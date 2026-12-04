@@ -359,6 +359,25 @@ static void finalize_link_manifest(const char *workdir, uint64_t build_id,
   sb_free(&manifest);
 }
 
+static int parse_line_ranges_env(tmt_line_range out[32]) {
+  const char *env = getenv("TMT_LINE_RANGES");
+  if (!env || !env[0]) return 0;
+  char buf[2048];
+  snprintf(buf, sizeof(buf), "%s", env);
+  int count = 0;
+  for (char *tok = strtok(buf, ";"); tok && count < 32; tok = strtok(NULL, ";")) {
+    char *colon = strrchr(tok, ':');
+    if (!colon) continue;
+    *colon = '\0';
+    char *dash = strchr(colon + 1, '-');
+    snprintf(out[count].path, sizeof(out[count].path), "%s", tok);
+    out[count].first = (uint32_t)strtoul(colon + 1, NULL, 10);
+    out[count].last = dash ? (uint32_t)strtoul(dash + 1, NULL, 10) : out[count].first;
+    count++;
+  }
+  return count;
+}
+
 int tmt_cc_main(int argc, char **argv, bool is_cxx) {
   const char *real_cc = getenv(is_cxx ? "TMT_REAL_CXX" : "TMT_REAL_CC");
   if (!real_cc || !real_cc[0]) {
@@ -483,7 +502,10 @@ int tmt_cc_main(int argc, char **argv, bool is_cxx) {
       av_push(&parse_args, orig_dir);
       for (int i = 0; i < clang_parse_flags.count; i++) av_push(&parse_args, clang_parse_flags.items[i]);
 
-      tmt_scan_opts sopts = { .project_root = proj_root, .profile = profile, .include_headers = false };
+      tmt_line_range lrs[32];
+      int nlr = parse_line_ranges_env(lrs);
+      tmt_scan_opts sopts = { .project_root = proj_root, .profile = profile, .include_headers = false,
+                              .line_ranges = lrs, .line_range_count = nlr };
       tmt_site_list sites;
       int scan_rc = tmt_ast_scan_file(abs_src, rel_src, (const char *const *)parse_args.items, parse_args.count, &sopts, &sites);
       av_free(&parse_args);
@@ -571,7 +593,10 @@ int tmt_cc_main(int argc, char **argv, bool is_cxx) {
         av_push(&parse_args, orig_dir);
         for (int j = 0; j < clang_parse_flags.count; j++) av_push(&parse_args, clang_parse_flags.items[j]);
 
-        tmt_scan_opts sopts = { .project_root = proj_root, .profile = profile, .include_headers = false };
+        tmt_line_range lrs[32];
+      int nlr = parse_line_ranges_env(lrs);
+      tmt_scan_opts sopts = { .project_root = proj_root, .profile = profile, .include_headers = false,
+                              .line_ranges = lrs, .line_range_count = nlr };
         tmt_site_list sites;
         int scan_rc = tmt_ast_scan_file(abs_src, rel_src, (const char *const *)parse_args.items, parse_args.count, &sopts, &sites);
         av_free(&parse_args);

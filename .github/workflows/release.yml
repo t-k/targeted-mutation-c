@@ -1,0 +1,85 @@
+name: Release
+
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  package:
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            target: linux-x64
+          - os: macos-15
+            target: darwin-arm64
+    steps:
+      - uses: actions/checkout@v4.4.0
+        with:
+          persist-credentials: false
+
+      - name: Install libclang (Ubuntu)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libclang-dev llvm-dev
+
+      - name: Install llvm (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          brew install llvm
+
+      - name: Build, test, and stage
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          if [ "$(uname)" = "Darwin" ]; then
+            LLVM_PREFIX="$(brew --prefix llvm)"
+            make CC=/usr/bin/clang LLVM_INC="$LLVM_PREFIX/include" build
+            TMT_LIBCLANG="$LLVM_PREFIX/lib/libclang.dylib" make CC=/usr/bin/clang LLVM_INC="$LLVM_PREFIX/include" test
+            make CC=/usr/bin/clang LLVM_INC="$LLVM_PREFIX/include" install PREFIX="$PWD/dist/targeted-mutation-c-$TARGET"
+          else
+            LLVM_INC="$(llvm-config --includedir)"
+            make CC=cc LLVM_INC="$LLVM_INC" build
+            make CC=cc LLVM_INC="$LLVM_INC" test
+            make CC=cc LLVM_INC="$LLVM_INC" install PREFIX="$PWD/dist/targeted-mutation-c-$TARGET"
+          fi
+          cp README.md LICENSE "dist/targeted-mutation-c-$TARGET/"
+          tar -czf "dist/targeted-mutation-c-$TARGET.tar.gz" -C dist "targeted-mutation-c-$TARGET"
+
+      - uses: actions/upload-artifact@v4.6.2
+        with:
+          name: release-${{ matrix.target }}
+          path: dist/targeted-mutation-c-*.tar.gz
+          retention-days: 1
+
+  publish:
+    needs: package
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4.3.0
+        with:
+          path: artifacts
+          merge-multiple: true
+
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          cd artifacts
+          sha256sum ./*.tar.gz > SHA256SUMS.txt
+          gh release create "$TAG" ./*.tar.gz SHA256SUMS.txt --generate-notes

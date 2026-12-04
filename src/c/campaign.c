@@ -467,6 +467,7 @@ int tmt_run_analyze(const tmt_config *cfg, tmt_mutant_list *mutants, tmt_stats *
   char env_cc[1200], env_cxx[1200], env_wd[1200], env_pr[1200], env_rt[1200], env_bid[64], env_prof[32];
   char env_inc[2048] = "TMT_INCLUDE_GLOBS=";
   char env_exc[2048] = "TMT_EXCLUDE_GLOBS=";
+  char env_lines[2048] = "TMT_LINE_RANGES=";
   snprintf(env_cc, sizeof(env_cc), "CC=%s/tmt-cc", bin_dir);
   snprintf(env_cxx, sizeof(env_cxx), "CXX=%s/tmt-cxx", bin_dir);
   snprintf(env_wd, sizeof(env_wd), "TMT_WORK_DIR=%s", workdir);
@@ -483,9 +484,15 @@ int tmt_run_analyze(const tmt_config *cfg, tmt_mutant_list *mutants, tmt_stats *
     if (i > 0) strncat(env_exc, ":", sizeof(env_exc) - strlen(env_exc) - 1);
     strncat(env_exc, cfg->exclude_globs[i], sizeof(env_exc) - strlen(env_exc) - 1);
   }
+  for (int i = 0; i < cfg->line_range_count; i++) {
+    char seg[600];
+    snprintf(seg, sizeof(seg), "%s%s:%u-%u", i > 0 ? ";" : "",
+             cfg->line_ranges[i].path, cfg->line_ranges[i].first, cfg->line_ranges[i].last);
+    strncat(env_lines, seg, sizeof(env_lines) - strlen(env_lines) - 1);
+  }
 
   const char *build_env[] = {
-    env_cc, env_cxx, env_wd, env_pr, env_rt, env_bid, env_prof, env_inc, env_exc, NULL
+    env_cc, env_cxx, env_wd, env_pr, env_rt, env_bid, env_prof, env_inc, env_exc, env_lines, NULL
   };
 
   if (cfg->progress && !cfg->quiet) {

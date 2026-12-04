@@ -1,0 +1,61 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-and-test:
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-15]
+    steps:
+      - uses: actions/checkout@v4.4.0
+        with:
+          persist-credentials: false
+
+      - name: Install libclang (Ubuntu)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libclang-dev llvm-dev
+
+      - name: Install llvm (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          brew install llvm
+
+      - name: Build and test
+        run: |
+          if [ "$(uname)" = "Darwin" ]; then
+            LLVM_PREFIX="$(brew --prefix llvm)"
+            make CC=/usr/bin/clang LLVM_INC="$LLVM_PREFIX/include" build
+            TMT_LIBCLANG="$LLVM_PREFIX/lib/libclang.dylib" make CC=/usr/bin/clang LLVM_INC="$LLVM_PREFIX/include" test
+          else
+            LLVM_INC="$(llvm-config --includedir)"
+            make CC=cc LLVM_INC="$LLVM_INC" build
+            make CC=cc LLVM_INC="$LLVM_INC" test
+          fi
+
+      - name: Verify install target
+        run: |
+          if [ "$(uname)" = "Darwin" ]; then
+            LLVM_PREFIX="$(brew --prefix llvm)"
+            make CC=/usr/bin/clang LLVM_INC="$LLVM_PREFIX/include" install PREFIX="$PWD/build/stage"
+          else
+            LLVM_INC="$(llvm-config --includedir)"
+            make CC=cc LLVM_INC="$LLVM_INC" install PREFIX="$PWD/build/stage"
+          fi
+          "$PWD/build/stage/bin/tmtc" --version
+          "$PWD/build/stage/bin/tmtc" --list-rules

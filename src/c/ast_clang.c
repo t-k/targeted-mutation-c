@@ -335,38 +335,47 @@ static bool check_inline_ignore(const char *src, size_t src_len, uint32_t target
   return false;
 }
 
-/* Verify all tokens in range belong to the same writable file and do not overlap macro expansion */
+static bool loc_in_file_offset(CXSourceLocation loc, CXFile expect_file, unsigned *out_off, unsigned *out_line, unsigned *out_col) {
+  CXFile ef = NULL;
+  unsigned line = 0, col = 0, off = 0;
+  g_lc.getExpansionLocation(loc, &ef, &line, &col, &off);
+  if (!ef || !g_lc.File_isEqual(ef, expect_file)) return false;
+  if (out_off) *out_off = off;
+  if (out_line) *out_line = line;
+  if (out_col) *out_col = col;
+  return true;
+}
+
+/* Verify operator token exists literally in source at expansion range and range does not straddle macro boundary */
 static bool verify_tokens_non_macro(scan_ctx *ctx, CXSourceRange range, const char *expected_op,
                                     uint32_t *op_start, uint32_t *op_end) {
+  CXSourceLocation rstart = g_lc.getRangeStart(range);
+  CXSourceLocation rend = g_lc.getRangeEnd(range);
+  CXFile base_file = NULL, end_file = NULL;
+  unsigned e_s = 0, e_e = 0;
+  g_lc.getExpansionLocation(rstart, &base_file, NULL, NULL, &e_s);
+  g_lc.getExpansionLocation(rend, &end_file, NULL, NULL, &e_e);
+  if (!base_file || !end_file || !g_lc.File_isEqual(base_file, end_file) || e_s >= e_e) {
+    return false;
+  }
+
+  /* Reject if the expression itself was generated from inside a function-like macro invocation
+     where start and end collapse to the same expansion token or spelling != expansion for the op */
   CXToken *tokens = NULL;
   unsigned ntok = 0;
   g_lc.tokenize(ctx->tu, range, &tokens, &ntok);
   if (!tokens || ntok == 0) return false;
 
-  CXSourceLocation rstart = g_lc.getRangeStart(range);
-  CXFile base_file = NULL;
-  unsigned s_off = 0, e_off = 0, l1 = 0, c1 = 0;
-  g_lc.getSpellingLocation(rstart, &base_file, &l1, &c1, &s_off);
-  g_lc.getExpansionLocation(rstart, NULL, NULL, NULL, &e_off);
-  if (!base_file || s_off != e_off) {
-    g_lc.disposeTokens(ctx->tu, tokens, ntok);
-    return false;
-  }
-
-  bool ok = true;
   bool found_op = (expected_op == NULL);
   int paren_depth = 0;
   for (unsigned i = 0; i < ntok; i++) {
     CXSourceLocation tloc = g_lc.getTokenLocation(ctx->tu, tokens[i]);
-    if (g_lc.Location_isInSystemHeader(tloc)) { ok = false; break; }
-    CXFile sf = NULL, ef = NULL;
-    unsigned so = 0, eo = 0;
-    g_lc.getSpellingLocation(tloc, &sf, NULL, NULL, &so);
+    if (g_lc.Location_isInSystemHeader(tloc)) { g_lc.disposeTokens(ctx->tu, tokens, ntok); return false; }
+    CXFile ef = NULL;
+    unsigned eo = 0;
     g_lc.getExpansionLocation(tloc, &ef, NULL, NULL, &eo);
-    if (!sf || !ef || !g_lc.File_isEqual(sf, base_file) || !g_lc.File_isEqual(ef, base_file) || so != eo) {
-      ok = false;
-      break;
-    }
+    if (!ef || !g_lc.File_isEqual(ef, base_file)) { g_lc.disposeTokens(ctx->tu, tokens, ntok); return false; }
+
     CXString sp = g_lc.getTokenSpelling(ctx->tu, tokens[i]);
     const char *ts = g_lc.getCString(sp);
     if (ts) {
@@ -374,18 +383,23 @@ static bool verify_tokens_non_macro(scan_ctx *ctx, CXSourceRange range, const ch
       else if (strcmp(ts, ")") == 0 && paren_depth > 0) paren_depth--;
       else if (expected_op && paren_depth == 0 && !found_op && strcmp(ts, expected_op) == 0) {
         CXSourceRange tr = g_lc.getTokenExtent(ctx->tu, tokens[i]);
-        unsigned os = 0, oe = 0;
-        g_lc.getSpellingLocation(g_lc.getRangeStart(tr), NULL, NULL, NULL, &os);
-        g_lc.getSpellingLocation(g_lc.getRangeEnd(tr), NULL, NULL, NULL, &oe);
-        if (op_start) *op_start = os;
-        if (op_end) *op_end = oe;
-        found_op = true;
+        unsigned os = 0, oe = 0, so = 0;
+        CXFile sf = NULL;
+        g_lc.getSpellingLocation(g_lc.getRangeStart(tr), &sf, NULL, NULL, &so);
+        g_lc.getExpansionLocation(g_lc.getRangeStart(tr), NULL, NULL, NULL, &os);
+        g_lc.getExpansionLocation(g_lc.getRangeEnd(tr), NULL, NULL, NULL, &oe);
+        /* Operator token itself must not come from a macro expansion */
+        if (sf && g_lc.File_isEqual(sf, base_file) && so == os && os < oe) {
+          if (op_start) *op_start = os;
+          if (op_end) *op_end = oe;
+          found_op = true;
+        }
       }
     }
     g_lc.disposeString(sp);
   }
   g_lc.disposeTokens(ctx->tu, tokens, ntok);
-  return ok && found_op;
+  return found_op;
 }
 
 static uint32_t binop_to_cmp_op(enum CXBinaryOperatorKind k) {
@@ -469,10 +483,11 @@ static enum CXChildVisitResult ast_visit(CXCursor cursor, CXCursor parent, CXCli
     bool want = (cmp_op != 0) || (ctx->opts->profile != TMT_PROFILE_TARGETED && (is_logic || is_arith || is_bit));
     if (want) {
       unsigned line = 0, col = 0, s_off = 0, e_off = 0;
-      g_lc.getSpellingLocation(start_loc, NULL, &line, &col, &s_off);
-      g_lc.getSpellingLocation(g_lc.getRangeEnd(range), NULL, NULL, NULL, &e_off);
+      CXFile exp_file = NULL;
+      g_lc.getExpansionLocation(start_loc, &exp_file, &line, &col, &s_off);
+      g_lc.getExpansionLocation(g_lc.getRangeEnd(range), NULL, NULL, NULL, &e_off);
 
-      if (line_in_ranges(ctx, line) && s_off < e_off && e_off <= ctx->src_len) {
+      if (exp_file && line_in_ranges(ctx, line) && s_off < e_off && e_off <= ctx->src_len) {
         const char *op_str = cmp_op ? tmt_op_symbol(cmp_op) :
                              (bk == CXBinaryOperator_LAnd ? "&&" :
                               bk == CXBinaryOperator_LOr ? "||" : NULL);
@@ -486,10 +501,16 @@ static enum CXChildVisitResult ast_visit(CXCursor cursor, CXCursor parent, CXCli
             unsigned ls = 0, le = 0, rs = 0, re = 0;
             CXSourceRange lr = g_lc.getCursorExtent(cp.c[0]);
             CXSourceRange rr = g_lc.getCursorExtent(cp.c[1]);
-            g_lc.getSpellingLocation(g_lc.getRangeStart(lr), NULL, NULL, NULL, &ls);
-            g_lc.getSpellingLocation(g_lc.getRangeEnd(lr), NULL, NULL, NULL, &le);
-            g_lc.getSpellingLocation(g_lc.getRangeStart(rr), NULL, NULL, NULL, &rs);
-            g_lc.getSpellingLocation(g_lc.getRangeEnd(rr), NULL, NULL, NULL, &re);
+            bool bounds_ok =
+              loc_in_file_offset(g_lc.getRangeStart(lr), exp_file, &ls, NULL, NULL) &&
+              loc_in_file_offset(g_lc.getRangeEnd(lr), exp_file, &le, NULL, NULL) &&
+              loc_in_file_offset(g_lc.getRangeStart(rr), exp_file, &rs, NULL, NULL) &&
+              loc_in_file_offset(g_lc.getRangeEnd(rr), exp_file, &re, NULL, NULL) &&
+              s_off <= ls && ls < le && le <= op_s && op_s < op_e && op_e <= rs && rs < re && re <= e_off;
+            if (!bounds_ok) {
+              ctx->out->skipped_macro++;
+              return CXChildVisit_Recurse;
+            }
 
             tmt_site site;
             memset(&site, 0, sizeof(site));
