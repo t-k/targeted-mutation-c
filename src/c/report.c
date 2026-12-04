@@ -1,0 +1,362 @@
+#define _POSIX_C_SOURCE 200809L
+
+#include "tmt_internal.h"
+
+#include <errno.h>
+#include <fcntl.h>
+#include <inttypes.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+static bool is_gap_verdict(uint32_t v) {
+  return v == TMT_V_INPUT_GAP || v == TMT_V_ASSERTION_GAP ||
+         v == TMT_V_SOURCE_SURVIVOR || v == TMT_V_PROBED_SURVIVOR ||
+         v == TMT_V_UNTESTED_CHANGE || v == TMT_V_WEAKENED_TEST;
+}
+
+static void emit_text(const tmt_config *cfg, const tmt_mutant_list *mutants,
+                      const tmt_stats *stats, FILE *fp) {
+  if (stats->baseline_failed) {
+    char clean[512];
+    tmt_sanitize_terminal(stats->baseline_error, clean, sizeof(clean));
+    fprintf(fp, "BASELINE FAILED: %s\n", clean);
+    return;
+  }
+
+  for (size_t i = 0; i < mutants->count; i++) {
+    const tmt_mutant *m = &mutants->items[i];
+    bool show = is_gap_verdict(m->verdict) && !m->suppressed;
+    if (m->verdict == TMT_V_UNREACHED && cfg->show_unreached) show = true;
+    if (m->verdict == TMT_V_KILLED && cfg->show_killed) show = true;
+    if (m->verdict == TMT_V_NON_VIABLE && cfg->show_non_viable) show = true;
+    if (m->verdict == TMT_V_TIMEOUT || m->verdict == TMT_V_UNSTABLE ||
+        m->verdict == TMT_V_ERROR || m->verdict == TMT_V_AUDIT_DISAGREEMENT) show = true;
+    if (cfg->verbose && m->suppressed) show = true;
+    if (!show) continue;
+
+    char f_c[512], o_c[256], r_c[256], d_c[256], w_c[128], iv_c[128];
+    tmt_sanitize_terminal(m->file, f_c, sizeof(f_c));
+    tmt_sanitize_terminal(m->original, o_c, sizeof(o_c));
+    tmt_sanitize_terminal(m->replacement, r_c, sizeof(r_c));
+    tmt_sanitize_terminal(m->detail, d_c, sizeof(d_c));
+    tmt_sanitize_terminal(m->witness, w_c, sizeof(w_c));
+    tmt_sanitize_terminal(m->interval_str, iv_c, sizeof(iv_c));
+
+    fprintf(fp, "%s  %s:%u:%u  [%s] (%s)\n",
+            tmt_verdict_name(m->verdict), f_c, m->line, m->col, m->id, tmt_rule_name(m->rule));
+    fprintf(fp, "    %s  ->  %s  [%s]\n", o_c, r_c, m->evidence[0] ? m->evidence : "replayed");
+    if (iv_c[0]) fprintf(fp, "  undistinguished threshold interval: %s\n", iv_c);
+    if (w_c[0]) fprintf(fp, "  %s\n", w_c);
+    if (d_c[0]) fprintf(fp, "  note: %s\n", d_c);
+    fprintf(fp, "\n");
+  }
+
+  uint32_t denom = stats->killed + stats->survived;
+  if (denom > 0) {
+    double score = 100.0 * (double)stats->killed / (double)denom;
+    fprintf(fp,
+      "%u sites, %u mutants (%.1f%% score): %u killed, %u survived (%u reported, %u suppressed), "
+      "%u unreached, %u non-viable, %u ignored, %u incomplete (%u probe replays, %u avoided, %.2fs)\n",
+      stats->total_sites, stats->total_mutants, score,
+      stats->killed, stats->survived, stats->reported_gaps, stats->suppressed_gaps,
+      stats->unreached, stats->non_viable, stats->ignored, stats->incomplete,
+      stats->probe_replays, stats->avoided_replays, stats->total_sec);
+  } else {
+    fprintf(fp,
+      "%u sites, %u mutants (score N/A): %u killed, %u survived, %u unreached, %u non-viable, %u ignored, %u incomplete (%.2fs)\n",
+      stats->total_sites, stats->total_mutants,
+      stats->killed, stats->survived, stats->unreached, stats->non_viable, stats->ignored, stats->incomplete,
+      stats->total_sec);
+  }
+}
+
+static void append_mutant_json(tmt_strbuf *sb, const tmt_mutant *m) {
+  sb_append_str(sb, "{\"id\":");
+  sb_append_json_escaped(sb, m->id);
+  sb_append_str(sb, ",\"file\":");
+  sb_append_json_escaped(sb, m->file);
+  sb_appendf(sb, ",\"line\":%u,\"col\":%u,\"fn\":", m->line, m->col);
+  sb_append_json_escaped(sb, m->enclosing_fn);
+  sb_append_str(sb, ",\"rule\":");
+  sb_append_json_escaped(sb, tmt_rule_name(m->rule));
+  sb_append_str(sb, ",\"domain\":");
+  sb_append_json_escaped(sb, tmt_dom_name(m->dom));
+  sb_append_str(sb, ",\"original\":");
+  sb_append_json_escaped(sb, m->original);
+  sb_append_str(sb, ",\"replacement\":");
+  sb_append_json_escaped(sb, m->replacement);
+  sb_append_str(sb, ",\"verdict\":");
+  sb_append_json_escaped(sb, tmt_verdict_name(m->verdict));
+  sb_append_str(sb, ",\"evidence\":");
+  sb_append_json_escaped(sb, m->evidence);
+  sb_appendf(sb, ",\"suppressed\":%s", m->suppressed ? "true" : "false");
+  if (m->witness[0]) {
+    sb_append_str(sb, ",\"witness\":");
+    sb_append_json_escaped(sb, m->witness);
+  } else {
+    sb_append_str(sb, ",\"witness\":null");
+  }
+  if (m->interval_str[0]) {
+    sb_append_str(sb, ",\"interval\":");
+    sb_append_json_escaped(sb, m->interval_str);
+  }
+  if (m->timeout_evidence[0]) {
+    sb_append_str(sb, ",\"timeout_evidence\":");
+    sb_append_json_escaped(sb, m->timeout_evidence);
+  }
+  if (m->detail[0]) {
+    sb_append_str(sb, ",\"detail\":");
+    sb_append_json_escaped(sb, m->detail);
+  }
+  sb_appendf(sb, ",\"duration_sec\":%.4f}", m->duration_sec);
+}
+
+static void emit_json(const tmt_mutant_list *mutants, const tmt_stats *stats, FILE *fp) {
+  tmt_strbuf sb;
+  sb_init(&sb);
+  uint32_t denom = stats->killed + stats->survived;
+  sb_appendf(&sb, "{\"schema\":1,\"tool\":\"targeted-mutation-c\",\"version\":\"%s\",", TMT_VERSION);
+  sb_appendf(&sb, "\"evaluation\":%s,",
+             stats->baseline_failed ? "\"baseline-failed\"" :
+             (stats->interrupted ? "\"interrupted\"" :
+              (stats->incomplete > 0 ? "\"incomplete\"" : "\"complete\"")));
+  if (stats->baseline_failed) {
+    sb_append_str(&sb, "\"error\":");
+    sb_append_json_escaped(&sb, stats->baseline_error);
+    sb_append_str(&sb, ",");
+  }
+  sb_appendf(&sb,
+    "\"summary\":{\"sites\":%u,\"mutants_total\":%u,\"mutants_run\":%u,"
+    "\"killed\":%u,\"survived\":%u,\"survivor_breakdown\":{\"reported\":%u,\"suppressed\":%u},"
+    "\"unreached\":%u,\"non_viable\":%u,\"ignored\":%u,\"incomplete\":%u,"
+    "\"timed_out\":%u,\"kill_grace_exited\":%u,\"forced_kills\":%u,\"unevaluated\":%u,"
+    "\"probe_replays\":%u,\"source_replays\":%u,\"avoided_replays\":%u,"
+    "\"interrupted\":%s,\"score\":",
+    stats->total_sites, stats->total_mutants, stats->killed + stats->survived,
+    stats->killed, stats->survived, stats->reported_gaps, stats->suppressed_gaps,
+    stats->unreached, stats->non_viable, stats->ignored, stats->incomplete,
+    stats->timed_out, stats->grace_exited, stats->forced_kills, stats->unevaluated,
+    stats->probe_replays, stats->source_replays, stats->avoided_replays,
+    stats->interrupted ? "true" : "false");
+  if (denom > 0) sb_appendf(&sb, "%.2f", 100.0 * (double)stats->killed / (double)denom);
+  else sb_append_str(&sb, "null");
+  sb_appendf(&sb, ",\"duration_sec\":%.3f},\"findings\":[", stats->total_sec);
+
+  for (size_t i = 0; i < mutants->count; i++) {
+    if (i > 0) sb_append(&sb, ",", 1);
+    append_mutant_json(&sb, &mutants->items[i]);
+  }
+  sb_append_str(&sb, "]}\n");
+  fwrite(sb.data, 1, sb.len, fp);
+  sb_free(&sb);
+}
+
+static void emit_jsonl(const tmt_mutant_list *mutants, const tmt_stats *stats, FILE *fp) {
+  tmt_strbuf sb;
+  sb_init(&sb);
+  sb_appendf(&sb, "{\"type\":\"summary\",\"schema\":1,\"evaluation\":%s,\"killed\":%u,\"survived\":%u,\"incomplete\":%u,\"timed_out\":%u,\"kill_grace_exited\":%u,\"forced_kills\":%u}\n",
+             stats->baseline_failed ? "\"baseline-failed\"" : (stats->incomplete > 0 ? "\"incomplete\"" : "\"complete\""),
+             stats->killed, stats->survived, stats->incomplete,
+             stats->timed_out, stats->grace_exited, stats->forced_kills);
+  for (size_t i = 0; i < mutants->count; i++) {
+    append_mutant_json(&sb, &mutants->items[i]);
+    sb_append(&sb, "\n", 1);
+  }
+  fwrite(sb.data, 1, sb.len, fp);
+  sb_free(&sb);
+}
+
+static void emit_sarif(const tmt_mutant_list *mutants, const tmt_stats *stats, FILE *fp) {
+  tmt_strbuf sb;
+  sb_init(&sb);
+  sb_appendf(&sb,
+    "{\"$schema\":\"https://json.schemastore.org/sarif-2.1.0.json\",\"version\":\"2.1.0\","
+    "\"runs\":[{\"tool\":{\"driver\":{\"name\":\"targeted-mutation-c\",\"version\":\"%s\"}},"
+    "\"invocations\":[{\"executionSuccessful\":%s}],\"results\":[",
+    TMT_VERSION, (!stats->baseline_failed && stats->incomplete == 0) ? "true" : "false");
+  bool first = true;
+  for (size_t i = 0; i < mutants->count; i++) {
+    const tmt_mutant *m = &mutants->items[i];
+    if (!is_gap_verdict(m->verdict) || m->suppressed) continue;
+    if (!first) sb_append(&sb, ",", 1);
+    first = false;
+    sb_append_str(&sb, "{\"ruleId\":");
+    sb_append_json_escaped(&sb, tmt_rule_name(m->rule));
+    sb_append_str(&sb, ",\"level\":\"warning\",\"message\":{\"text\":");
+    char msg[512];
+    snprintf(msg, sizeof(msg), "%s: %s -> %s%s%s",
+             tmt_verdict_name(m->verdict), m->original, m->replacement,
+             m->witness[0] ? " | " : "", m->witness);
+    sb_append_json_escaped(&sb, msg);
+    sb_append_str(&sb, "},\"partialFingerprints\":{\"targetedMutationId/v1\":");
+    sb_append_json_escaped(&sb, m->id);
+    sb_append_str(&sb, "},\"locations\":[{\"physicalLocation\":{\"artifactLocation\":{\"uri\":");
+    sb_append_json_escaped(&sb, m->file);
+    sb_appendf(&sb, "},\"region\":{\"startLine\":%u,\"startColumn\":%u}}}]}", m->line, m->col);
+  }
+  sb_append_str(&sb, "]}]}\n");
+  fwrite(sb.data, 1, sb.len, fp);
+  sb_free(&sb);
+}
+
+static void emit_markdown(const tmt_config *cfg, const tmt_mutant_list *mutants,
+                          const tmt_stats *stats, FILE *fp) {
+  if (stats->baseline_failed) {
+    fprintf(fp, "## targeted-mutation-c: Baseline Failed\n\n```\n%s\n```\n", stats->baseline_error);
+    return;
+  }
+  uint32_t denom = stats->killed + stats->survived;
+  fprintf(fp, "## targeted-mutation-c Report\n\n");
+  fprintf(fp, "| Metric | Count |\n|---|---|\n");
+  fprintf(fp, "| Sites | %u |\n| Killed | %u |\n| Survived (reported / suppressed) | %u (%u / %u) |\n",
+          stats->total_sites, stats->killed, stats->survived, stats->reported_gaps, stats->suppressed_gaps);
+  fprintf(fp, "| Unreached | %u |\n| Incomplete | %u |\n", stats->unreached, stats->incomplete);
+  if (denom > 0) fprintf(fp, "| Score | %.1f%% |\n\n", 100.0 * (double)stats->killed / (double)denom);
+  else fprintf(fp, "| Score | N/A |\n\n");
+
+  if (cfg->markdown_summary) fprintf(fp, "<details>\n<summary>Surviving Gaps (%u)</summary>\n\n", stats->reported_gaps);
+  fprintf(fp, "| Verdict | Location | Rule | Mutation | Witness |\n|---|---|---|---|---|\n");
+  for (size_t i = 0; i < mutants->count; i++) {
+    const tmt_mutant *m = &mutants->items[i];
+    if (!is_gap_verdict(m->verdict) || m->suppressed) continue;
+    fprintf(fp, "| `%s` | `%s:%u` | `%s` | `%s` -> `%s` | %s |\n",
+            tmt_verdict_name(m->verdict), m->file, m->line, tmt_rule_name(m->rule),
+            m->original, m->replacement, m->witness[0] ? m->witness : "-");
+  }
+  if (cfg->markdown_summary) fprintf(fp, "\n</details>\n");
+}
+
+static void emit_html(const tmt_mutant_list *mutants, const tmt_stats *stats, FILE *fp) {
+  uint32_t denom = stats->killed + stats->survived;
+  fprintf(fp, "<!doctype html><html><head><meta charset=\"utf-8\"><title>targeted-mutation-c</title>"
+              "<style>body{font-family:system-ui,sans-serif;margin:2rem}table{border-collapse:collapse;width:100%%}"
+              "th,td{border:1px solid #ddd;padding:6px 10px;text-align:left}th{background:#f5f5f5}</style></head><body>"
+              "<h1>targeted-mutation-c Report</h1><p>Sites: %u | Killed: %u | Survived: %u | Incomplete: %u | Score: ",
+          stats->total_sites, stats->killed, stats->survived, stats->incomplete);
+  if (denom > 0) fprintf(fp, "%.1f%%", 100.0 * (double)stats->killed / (double)denom);
+  else fprintf(fp, "N/A");
+  fprintf(fp, "</p><table><tr><th>Verdict</th><th>Location</th><th>Rule</th><th>Original</th><th>Replacement</th><th>Witness</th></tr>");
+  for (size_t i = 0; i < mutants->count; i++) {
+    const tmt_mutant *m = &mutants->items[i];
+    if (!is_gap_verdict(m->verdict) || m->suppressed) continue;
+    fprintf(fp, "<tr><td>%s</td><td>%s:%u</td><td>%s</td><td><code>%s</code></td><td><code>%s</code></td><td>%s</td></tr>",
+            tmt_verdict_name(m->verdict), m->file, m->line, tmt_rule_name(m->rule),
+            m->original, m->replacement, m->witness);
+  }
+  fprintf(fp, "</table></body></html>\n");
+}
+
+int tmt_report_emit(const tmt_config *cfg, const tmt_mutant_list *mutants,
+                    const tmt_stats *stats, FILE *stream, int fmt) {
+  int eff = fmt;
+  if (eff == TMT_FMT_AUTO) {
+    eff = isatty(fileno(stream)) ? TMT_FMT_TEXT : TMT_FMT_JSON;
+  }
+  switch (eff) {
+    case TMT_FMT_JSON:     emit_json(mutants, stats, stream); break;
+    case TMT_FMT_JSONL:    emit_jsonl(mutants, stats, stream); break;
+    case TMT_FMT_SARIF:    emit_sarif(mutants, stats, stream); break;
+    case TMT_FMT_MARKDOWN: emit_markdown(cfg, mutants, stats, stream); break;
+    case TMT_FMT_HTML:     emit_html(mutants, stats, stream); break;
+    default:               emit_text(cfg, mutants, stats, stream); break;
+  }
+  return 0;
+}
+
+static int write_format_file(const tmt_config *cfg, const tmt_mutant_list *mutants,
+                             const tmt_stats *stats, const char *path, int fmt) {
+  if (!path || !path[0]) return 0;
+  FILE *fp = fopen(path, "w");
+  if (!fp) return -1;
+  tmt_report_emit(cfg, mutants, stats, fp, fmt);
+  fclose(fp);
+  return 0;
+}
+
+int tmt_report_write_all(const tmt_config *cfg, const tmt_mutant_list *mutants,
+                         const tmt_stats *stats) {
+  if (cfg->out_path[0]) {
+    write_format_file(cfg, mutants, stats, cfg->out_path, cfg->format == TMT_FMT_AUTO ? TMT_FMT_TEXT : cfg->format);
+  } else {
+    tmt_report_emit(cfg, mutants, stats, stdout, cfg->format);
+  }
+  write_format_file(cfg, mutants, stats, cfg->json_out, TMT_FMT_JSON);
+  write_format_file(cfg, mutants, stats, cfg->jsonl_out, TMT_FMT_JSONL);
+  write_format_file(cfg, mutants, stats, cfg->sarif_out, TMT_FMT_SARIF);
+  write_format_file(cfg, mutants, stats, cfg->markdown_out, TMT_FMT_MARKDOWN);
+  write_format_file(cfg, mutants, stats, cfg->html_out, TMT_FMT_HTML);
+  if (cfg->emit_todos_path[0]) {
+    char err[256];
+    if (tmt_report_emit_todos(cfg->emit_todos_path, mutants, err, sizeof(err)) != 0) {
+      fprintf(stderr, "targeted-mutation-c: %s\n", err);
+      return -1;
+    }
+  }
+  return 0;
+}
+
+/* Refuse to overwrite existing file (O_CREAT | O_EXCL) */
+int tmt_report_emit_todos(const char *path, const tmt_mutant_list *mutants,
+                          char *err, size_t err_cap) {
+  int fd = open(path, O_CREAT | O_EXCL | O_WRONLY, 0644);
+  if (fd < 0) {
+    snprintf(err, err_cap, "--emit-todos refuses to overwrite existing file '%s'", path);
+    return -1;
+  }
+  FILE *fp = fdopen(fd, "w");
+  if (!fp) { close(fd); return -1; }
+  fprintf(fp, "# Targeted Mutation Testing TODOs\n\n");
+  for (size_t i = 0; i < mutants->count; i++) {
+    const tmt_mutant *m = &mutants->items[i];
+    if (!is_gap_verdict(m->verdict) || m->suppressed) continue;
+    fprintf(fp, "- [ ] `[%s]` `%s:%u` (%s): `%s` -> `%s` %s\n",
+            m->id, m->file, m->line, tmt_rule_name(m->rule),
+            m->original, m->replacement, m->witness);
+  }
+  fclose(fp);
+  return 0;
+}
+
+int tmt_run_explain(const tmt_config *cfg) {
+  if (!cfg->explain_target[0]) {
+    fprintf(stderr, "targeted-mutation-c explain: missing <id|file:line> argument\n");
+    return 1;
+  }
+  size_t len = 0;
+  char *buf = NULL;
+  if (cfg->explain_from[0]) {
+    buf = tmt_read_file(cfg->explain_from, &len);
+  } else {
+    /* Read JSON/JSONL from stdin */
+    tmt_strbuf sb;
+    sb_init(&sb);
+    char chunk[4096];
+    size_t n;
+    while ((n = fread(chunk, 1, sizeof(chunk), stdin)) > 0) sb_append(&sb, chunk, n);
+    buf = sb.data;
+    len = sb.len;
+  }
+  if (!buf || len == 0) {
+    fprintf(stderr, "targeted-mutation-c explain: no report input (use --from <report.json> or pipe stdin)\n");
+    free(buf);
+    return 1;
+  }
+  const char *hit = strstr(buf, cfg->explain_target);
+  if (!hit) {
+    fprintf(stderr, "targeted-mutation-c explain: no finding matching '%s'\n", cfg->explain_target);
+    free(buf);
+    return 1;
+  }
+  /* Find enclosing JSON object */
+  const char *start = hit;
+  while (start > buf && *start != '{') start--;
+  const char *end = hit;
+  while (*end && *end != '}') end++;
+  if (*end == '}') end++;
+  fwrite(start, 1, (size_t)(end - start), stdout);
+  fputc('\n', stdout);
+  free(buf);
+  return 0;
+}

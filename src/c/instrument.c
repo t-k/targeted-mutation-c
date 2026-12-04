@@ -1,0 +1,381 @@
+#define _POSIX_C_SOURCE 200809L
+
+#include "tmt_internal.h"
+
+#include <inttypes.h>
+#include <limits.h>
+#include <stdlib.h>
+#include <string.h>
+
+typedef struct span_node_s {
+  const tmt_site *site;
+  uint32_t assigned_id;
+  int parent;
+} span_node;
+
+static int cmp_span_node(const void *a, const void *b) {
+  const span_node *sa = (const span_node *)a;
+  const span_node *sb = (const span_node *)b;
+  if (sa->site->start_off != sb->site->start_off) {
+    return sa->site->start_off < sb->site->start_off ? -1 : 1;
+  }
+  /* Wider (outer) span comes first */
+  if (sa->site->end_off != sb->site->end_off) {
+    return sa->site->end_off > sb->site->end_off ? -1 : 1;
+  }
+  return 0;
+}
+
+static void render_range_with_children(const char *src, uint32_t range_start, uint32_t range_end,
+                                       const span_node *nodes, size_t n_nodes, int parent_idx,
+                                       tmt_strbuf *out);
+
+static void render_probe_node(const char *src, const span_node *nodes, size_t n_nodes,
+                              int idx, tmt_strbuf *out) {
+  const tmt_site *s = nodes[idx].site;
+  uint32_t sid = nodes[idx].assigned_id;
+
+  tmt_strbuf lhs, rhs;
+  sb_init(&lhs);
+  sb_init(&rhs);
+  render_range_with_children(src, s->lhs_start_off, s->lhs_end_off, nodes, n_nodes, idx, &lhs);
+  render_range_with_children(src, s->rhs_start_off, s->rhs_end_off, nodes, n_nodes, idx, &rhs);
+
+  if (s->rule == TMT_RULE_CMP_BOUNDARY || s->rule == TMT_RULE_CMP_NEGATION) {
+    switch (s->dom) {
+      case TMT_DOM_I32:
+        sb_appendf(out, "tmt_rt_cmp_i32(%uu, (int32_t)(%s), (int32_t)(%s), %uu)", sid, lhs.data ? lhs.data : "", rhs.data ? rhs.data : "", s->op);
+        break;
+      case TMT_DOM_U32:
+        sb_appendf(out, "tmt_rt_cmp_u32(%uu, (uint32_t)(%s), (uint32_t)(%s), %uu)", sid, lhs.data ? lhs.data : "", rhs.data ? rhs.data : "", s->op);
+        break;
+      case TMT_DOM_I64:
+        sb_appendf(out, "tmt_rt_cmp_i64(%uu, (int64_t)(%s), (int64_t)(%s), %uu)", sid, lhs.data ? lhs.data : "", rhs.data ? rhs.data : "", s->op);
+        break;
+      case TMT_DOM_U64:
+        sb_appendf(out, "tmt_rt_cmp_u64(%uu, (uint64_t)(%s), (uint64_t)(%s), %uu)", sid, lhs.data ? lhs.data : "", rhs.data ? rhs.data : "", s->op);
+        break;
+      case TMT_DOM_F64:
+        sb_appendf(out, "tmt_rt_cmp_f64(%uu, (double)(%s), (double)(%s), %uu)", sid, lhs.data ? lhs.data : "", rhs.data ? rhs.data : "", s->op);
+        break;
+      case TMT_DOM_PTR:
+        sb_appendf(out, "tmt_rt_cmp_ptr(%uu, (const void *)(%s), (const void *)(%s), %uu)", sid, lhs.data ? lhs.data : "", rhs.data ? rhs.data : "", s->op);
+        break;
+      default:
+        sb_append(out, src + s->start_off, s->end_off - s->start_off);
+        break;
+    }
+  } else if (s->rule == TMT_RULE_LOGICAL_OP) {
+    const char *orig_op = (s->op == 1u) ? "&&" : "||";
+    const char *flip_op = (s->op == 1u) ? "||" : "&&";
+    /* Preserve exact short-circuit evaluation, evaluation count, and 0/1 result value */
+    sb_appendf(out,
+      "(__extension__ ({ uint32_t tmt_m_ = tmt_rt_logic_mode(%uu); "
+      "tmt_m_ == 0u ? ((%s) %s (%s)) : "
+      "tmt_m_ == 1u ? ((%s) %s (%s)) : "
+      "tmt_m_ == 2u ? (!!(%s)) : "
+      "tmt_m_ == 3u ? (!!(%s)) : "
+      "tmt_m_ == 4u ? 1 : 0; }))",
+      sid,
+      lhs.data ? lhs.data : "", orig_op, rhs.data ? rhs.data : "",
+      lhs.data ? lhs.data : "", flip_op, rhs.data ? rhs.data : "",
+      lhs.data ? lhs.data : "",
+      rhs.data ? rhs.data : "");
+  } else {
+    sb_append(out, src + s->start_off, s->end_off - s->start_off);
+  }
+
+  sb_free(&lhs);
+  sb_free(&rhs);
+}
+
+static void render_range_with_children(const char *src, uint32_t range_start, uint32_t range_end,
+                                       const span_node *nodes, size_t n_nodes, int parent_idx,
+                                       tmt_strbuf *out) {
+  uint32_t cursor = range_start;
+  for (size_t i = 0; i < n_nodes; i++) {
+    if (nodes[i].parent != parent_idx) continue;
+    uint32_t cs = nodes[i].site->start_off;
+    uint32_t ce = nodes[i].site->end_off;
+    if (cs < cursor || ce > range_end) continue;
+    if (cs > cursor) sb_append(out, src + cursor, cs - cursor);
+    render_probe_node(src, nodes, n_nodes, (int)i, out);
+    cursor = ce;
+  }
+  if (range_end > cursor) {
+    sb_append(out, src + cursor, range_end - cursor);
+  }
+}
+
+/*
+ * Instrument eligible probe sites using AST bottom-up composition and
+ * Pulse-verified TmtCPatch_apply_spans for top-level disjoint spans.
+ */
+int tmt_instrument_source(const char *src, size_t src_len,
+                          const tmt_site_list *sites, uint32_t base_site_id,
+                          uint64_t build_id, char **out_src, size_t *out_len) {
+  span_node *nodes = NULL;
+  size_t n_nodes = 0;
+  if (sites->count > 0) {
+    nodes = (span_node *)calloc(sites->count, sizeof(span_node));
+    if (!nodes) return -1;
+    for (size_t i = 0; i < sites->count; i++) {
+      if (!sites->items[i].probe_eligible) continue;
+      if (sites->items[i].ignored) continue;
+      nodes[n_nodes].site = &sites->items[i];
+      nodes[n_nodes].assigned_id = base_site_id + (uint32_t)i;
+      nodes[n_nodes].parent = -1;
+      n_nodes++;
+    }
+  }
+
+  if (n_nodes > 1) {
+    qsort(nodes, n_nodes, sizeof(span_node), cmp_span_node);
+  }
+
+  /* Build nesting tree; drop partial overlaps defensively */
+  for (size_t i = 0; i < n_nodes; i++) {
+    int best_parent = -1;
+    for (size_t j = 0; j < i; j++) {
+      if (nodes[j].site->start_off <= nodes[i].site->start_off &&
+          nodes[j].site->end_off >= nodes[i].site->end_off) {
+        best_parent = (int)j;
+      }
+    }
+    nodes[i].parent = best_parent;
+  }
+
+  /* Collect top-level disjoint spans for Pulse-verified TmtCPatch */
+  uint32_t *starts = (uint32_t *)calloc(n_nodes + 1, sizeof(uint32_t));
+  uint32_t *ends = (uint32_t *)calloc(n_nodes + 1, sizeof(uint32_t));
+  uint32_t *roffs = (uint32_t *)calloc(n_nodes + 1, sizeof(uint32_t));
+  uint32_t *rlens = (uint32_t *)calloc(n_nodes + 1, sizeof(uint32_t));
+  tmt_strbuf repl_buf;
+  sb_init(&repl_buf);
+  uint32_t n_top = 0;
+  uint32_t last_end = 0;
+
+  for (size_t i = 0; i < n_nodes; i++) {
+    if (nodes[i].parent != -1) continue;
+    if (nodes[i].site->start_off < last_end) continue; /* skip partial overlap */
+    tmt_strbuf rendered;
+    sb_init(&rendered);
+    render_probe_node(src, nodes, n_nodes, (int)i, &rendered);
+    starts[n_top] = nodes[i].site->start_off;
+    ends[n_top] = nodes[i].site->end_off;
+    roffs[n_top] = (uint32_t)repl_buf.len;
+    rlens[n_top] = (uint32_t)rendered.len;
+    sb_append(&repl_buf, rendered.data ? rendered.data : "", rendered.len);
+    sb_free(&rendered);
+    last_end = nodes[i].site->end_off;
+    n_top++;
+  }
+
+  uint32_t out_cap = (uint32_t)(src_len + repl_buf.len + 1024);
+  uint32_t needed = TmtCPatch_validate_and_measure_spans(
+    (uint32_t)src_len, (uint32_t)repl_buf.len, n_top, starts, ends, roffs, rlens, out_cap);
+  if (needed == TmtCPatch_patch_invalid) {
+    free(nodes); free(starts); free(ends); free(roffs); free(rlens); sb_free(&repl_buf);
+    return -1;
+  }
+
+  uint8_t *patched = (uint8_t *)malloc((size_t)needed + 1);
+  if (!patched) {
+    free(nodes); free(starts); free(ends); free(roffs); free(rlens); sb_free(&repl_buf);
+    return -1;
+  }
+  uint32_t written = TmtCPatch_apply_spans(
+    (uint8_t *)src, (uint32_t)src_len,
+    (uint8_t *)(repl_buf.data ? repl_buf.data : ""), (uint32_t)repl_buf.len,
+    n_top, starts, ends, roffs, rlens, patched, needed);
+
+  free(nodes); free(starts); free(ends); free(roffs); free(rlens); sb_free(&repl_buf);
+  if (written == TmtCPatch_patch_invalid) {
+    free(patched);
+    return -1;
+  }
+
+  tmt_strbuf final_src;
+  sb_init(&final_src);
+  sb_append_str(&final_src, "#include \"tmt_c_rt.h\"\n#line 1\n");
+  sb_append(&final_src, (const char *)patched, written);
+  free(patched);
+
+  sb_appendf(&final_src,
+    "\n__attribute__((constructor)) static void tmt_rt_tu_reg_%016" PRIx64 "(void) { "
+    "tmt_rt_register_build(UINT64_C(0x%016" PRIx64 "), %uu); }\n",
+    build_id, build_id, (uint32_t)sites->count);
+
+  *out_src = final_src.data;
+  *out_len = final_src.len;
+  return 0;
+}
+
+int tmt_apply_single_source_mutant(const char *src, size_t src_len,
+                                   const tmt_mutant *m, char **out_src, size_t *out_len) {
+  uint32_t starts[1] = { m->start_off };
+  uint32_t ends[1] = { m->end_off };
+  uint32_t roffs[1] = { 0 };
+  uint32_t rlens[1] = { (uint32_t)strlen(m->replacement) };
+  uint32_t cap = (uint32_t)(src_len + rlens[0] + 64);
+
+  uint32_t needed = TmtCPatch_validate_and_measure_spans(
+    (uint32_t)src_len, rlens[0], 1, starts, ends, roffs, rlens, cap);
+  if (needed == TmtCPatch_patch_invalid) return -1;
+
+  uint8_t *dst = (uint8_t *)malloc((size_t)needed + 1);
+  if (!dst) return -1;
+  uint32_t written = TmtCPatch_apply_spans(
+    (uint8_t *)src, (uint32_t)src_len,
+    (uint8_t *)m->replacement, rlens[0],
+    1, starts, ends, roffs, rlens, dst, needed);
+  if (written == TmtCPatch_patch_invalid) {
+    free(dst);
+    return -1;
+  }
+  dst[written] = '\0';
+  *out_src = (char *)dst;
+  *out_len = written;
+  return 0;
+}
+
+static void push_mutant(tmt_mutant_list *out, const tmt_site *s, uint64_t build_id,
+                        uint32_t rule, uint32_t mut_op, uint64_t param_u64,
+                        const char *repl, const char *desc, bool probe_ok) {
+  tmt_mutant m;
+  memset(&m, 0, sizeof(m));
+  m.build_id = build_id;
+  m.site_id = s->site_id;
+  m.rule = rule;
+  m.dom = s->dom;
+  m.orig_op = s->op;
+  m.mut_op_or_mode = mut_op;
+  m.is_unsigned = s->is_unsigned;
+  m.probe_eligible = probe_ok ? 1 : 0;
+  m.uses_source_replay = probe_ok ? 0 : 1;
+  m.param_u64 = param_u64;
+  m.line = s->line;
+  m.col = s->col;
+  m.start_off = s->start_off;
+  m.end_off = s->end_off;
+  snprintf(m.file, sizeof(m.file), "%s", s->file);
+  snprintf(m.enclosing_fn, sizeof(m.enclosing_fn), "%s", s->enclosing_fn);
+  snprintf(m.original, sizeof(m.original), "%s", s->expr_text);
+  snprintf(m.replacement, sizeof(m.replacement), "%s", repl);
+  snprintf(m.description, sizeof(m.description), "%s", desc);
+  if (s->ignored) {
+    m.verdict = TMT_V_IGNORED;
+    m.suppressed = 1;
+    snprintf(m.evidence, sizeof(m.evidence), "static");
+    snprintf(m.detail, sizeof(m.detail), "%s", s->ignore_reason);
+  }
+  tmt_compute_mutant_id(m.file, m.enclosing_fn, m.original, s->occurrence,
+                        tmt_rule_name(rule), m.replacement, m.id);
+  tmt_mutant_list_push(out, &m);
+}
+
+static void replace_op_in_expr(const tmt_site *s, const char *new_op, char *out, size_t cap) {
+  size_t olen = strlen(s->expr_text);
+  if (s->op_start_off >= s->start_off && s->op_end_off <= s->end_off &&
+      s->op_end_off - s->start_off <= olen) {
+    size_t pre = s->op_start_off - s->start_off;
+    size_t post = s->op_end_off - s->start_off;
+    snprintf(out, cap, "%.*s%s%s", (int)pre, s->expr_text, new_op, s->expr_text + post);
+  } else {
+    snprintf(out, cap, "%s", new_op);
+  }
+}
+
+void tmt_expand_site_mutants(const tmt_site *s, uint64_t build_id, int profile,
+                             tmt_mutant_list *out) {
+  bool probe = (s->probe_eligible != 0 && profile != TMT_PROFILE_SOURCE_ONLY);
+  char repl[256];
+  char desc[256];
+
+  if (s->rule == TMT_RULE_CMP_BOUNDARY || s->rule == TMT_RULE_CMP_NEGATION) {
+    if (s->op >= TMT_OP_LT && s->op <= TMT_OP_GE && s->dom != TMT_DOM_PTR) {
+      uint32_t flipped = TmtCTypes_flip_cmp_op(s->op);
+      replace_op_in_expr(s, tmt_op_symbol(flipped), repl, sizeof(repl));
+      snprintf(desc, sizeof(desc), "replace %s with %s", tmt_op_symbol(s->op), tmt_op_symbol(flipped));
+      push_mutant(out, s, build_id, TMT_RULE_CMP_BOUNDARY, flipped, 0, repl, desc, probe);
+    }
+    uint32_t neg = TmtCTypes_negate_cmp_op(s->op);
+    replace_op_in_expr(s, tmt_op_symbol(neg), repl, sizeof(repl));
+    snprintf(desc, sizeof(desc), "replace %s with %s", tmt_op_symbol(s->op), tmt_op_symbol(neg));
+    push_mutant(out, s, build_id, TMT_RULE_CMP_NEGATION, neg, 0, repl, desc, probe);
+
+    /* Constant integer threshold K-1 / K+1 (checked in common type T before generating) */
+    if (s->rhs_is_const && s->op >= TMT_OP_LT && s->op <= TMT_OP_GE &&
+        s->dom >= TMT_DOM_I32 && s->dom <= TMT_DOM_U64) {
+      bool can_dec = false, can_inc = false;
+      uint64_t k_dec = 0, k_inc = 0;
+      if (s->dom == TMT_DOM_I32) {
+        int32_t k = (int32_t)(int64_t)s->rhs_const_u64;
+        if (k > INT32_MIN) { can_dec = true; k_dec = (uint64_t)(int64_t)(int32_t)(k - 1); }
+        if (k < INT32_MAX) { can_inc = true; k_inc = (uint64_t)(int64_t)(int32_t)(k + 1); }
+      } else if (s->dom == TMT_DOM_U32) {
+        uint32_t k = (uint32_t)s->rhs_const_u64;
+        if (k > 0u) { can_dec = true; k_dec = (uint64_t)(k - 1u); }
+        if (k < UINT32_MAX) { can_inc = true; k_inc = (uint64_t)(k + 1u); }
+      } else if (s->dom == TMT_DOM_I64) {
+        int64_t k = (int64_t)s->rhs_const_u64;
+        if (k > INT64_MIN) { can_dec = true; k_dec = (uint64_t)(k - 1LL); }
+        if (k < INT64_MAX) { can_inc = true; k_inc = (uint64_t)(k + 1LL); }
+      } else if (s->dom == TMT_DOM_U64) {
+        uint64_t k = s->rhs_const_u64;
+        if (k > 0ULL) { can_dec = true; k_dec = k - 1ULL; }
+        if (k < UINT64_MAX) { can_inc = true; k_inc = k + 1ULL; }
+      }
+
+      size_t lhs_len = (s->op_end_off >= s->start_off) ? (s->op_end_off - s->start_off) : 0;
+      if (lhs_len > strlen(s->expr_text)) lhs_len = strlen(s->expr_text);
+      if (can_dec) {
+        char lit[64];
+        tmt_format_literal(s->dom, k_dec, lit, sizeof(lit));
+        snprintf(repl, sizeof(repl), "%.*s %s", (int)lhs_len, s->expr_text, lit);
+        snprintf(desc, sizeof(desc), "decrement threshold to %s", lit);
+        push_mutant(out, s, build_id, TMT_RULE_INT_THRESHOLD, s->op, k_dec, repl, desc, probe);
+      }
+      if (can_inc) {
+        char lit[64];
+        tmt_format_literal(s->dom, k_inc, lit, sizeof(lit));
+        snprintf(repl, sizeof(repl), "%.*s %s", (int)lhs_len, s->expr_text, lit);
+        snprintf(desc, sizeof(desc), "increment threshold to %s", lit);
+        push_mutant(out, s, build_id, TMT_RULE_INT_THRESHOLD, s->op, k_inc, repl, desc, probe);
+      }
+    } else if (!s->rhs_is_const && s->op >= TMT_OP_LT && s->op <= TMT_OP_GE &&
+               s->dom >= TMT_DOM_I32 && s->dom <= TMT_DOM_U64 && probe) {
+      /* Variable RHS margin: rhs - 1 / rhs + 1 (endpoint overflow marks NON_VIABLE) */
+      snprintf(repl, sizeof(repl), "(%s) /* rhs - 1 */", s->expr_text);
+      push_mutant(out, s, build_id, TMT_RULE_CMP_MARGIN, 1u, 0, repl, "variable RHS margin -1", true);
+      snprintf(repl, sizeof(repl), "(%s) /* rhs + 1 */", s->expr_text);
+      push_mutant(out, s, build_id, TMT_RULE_CMP_MARGIN, 2u, 0, repl, "variable RHS margin +1", true);
+    }
+  } else if (s->rule == TMT_RULE_LOGICAL_OP) {
+    const char *flip = (s->op == 1u) ? "||" : "&&";
+    replace_op_in_expr(s, flip, repl, sizeof(repl));
+    snprintf(desc, sizeof(desc), "replace %s with %s", s->op == 1u ? "&&" : "||", flip);
+    push_mutant(out, s, build_id, TMT_RULE_LOGICAL_OP, 1u, 0, repl, desc, probe);
+
+    /* Logical operand drop: source & probe both use (!!(lhs)) / (!!(rhs)) so values match */
+    size_t llen = (s->lhs_end_off >= s->lhs_start_off && s->lhs_start_off >= s->start_off)
+                  ? (s->lhs_end_off - s->lhs_start_off) : 0;
+    size_t rlen = (s->rhs_end_off >= s->rhs_start_off && s->rhs_start_off >= s->start_off)
+                  ? (s->rhs_end_off - s->rhs_start_off) : 0;
+    size_t loff = s->lhs_start_off - s->start_off;
+    size_t roff = s->rhs_start_off - s->start_off;
+    size_t elen = strlen(s->expr_text);
+    if (loff + llen <= elen && llen > 0) {
+      snprintf(repl, sizeof(repl), "(!!(%.*s))", (int)llen, s->expr_text + loff);
+      push_mutant(out, s, build_id, TMT_RULE_LOGICAL_OPERAND, 2u, 0, repl, "replace logical expr with !!(lhs)", probe);
+    }
+    if (roff + rlen <= elen && rlen > 0) {
+      snprintf(repl, sizeof(repl), "(!!(%.*s))", (int)rlen, s->expr_text + roff);
+      push_mutant(out, s, build_id, TMT_RULE_LOGICAL_OPERAND, 3u, 0, repl, "replace logical expr with !!(rhs)", probe);
+    }
+  } else if (s->rule == TMT_RULE_LOOP_CONTROL) {
+    const char *flip = (s->op == 1u) ? "continue" : "break";
+    push_mutant(out, s, build_id, TMT_RULE_LOOP_CONTROL, s->op, 0, flip,
+                s->op == 1u ? "replace break with continue" : "replace continue with break", false);
+  }
+}

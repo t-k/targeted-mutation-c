@@ -1,0 +1,110 @@
+#define _POSIX_C_SOURCE 200809L
+
+#include "tmt_internal.h"
+
+#include <libgen.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+static void print_help(void) {
+  printf(
+    "targeted-mutation-c %s (tmtc / tmt-cc)\n"
+    "Targeted mutation testing for C with an F*/Pulse + C-with-PAL verified core.\n\n"
+    "Usage:\n"
+    "  targeted-mutation-c [analyze] --build-cmd <CMD> --test-cmd <CMD> [options] [paths...]\n"
+    "  targeted-mutation-c list [options] [files...]\n"
+    "  targeted-mutation-c explain <ID|FILE:LINE> [--from <REPORT>]\n"
+    "  targeted-mutation-c --list-rules | --version | --help\n\n"
+    "Key options:\n"
+    "  --dir <DIR>                   Project root directory (default: .)\n"
+    "  --build-cmd <CMD>             Build command (CC=tmt-cc, CXX=tmt-cxx injected)\n"
+    "  --test-cmd <CMD>              Test command\n"
+    "  --include <GLOB>              Include C source glob (repeatable)\n"
+    "  --exclude <GLOB>              Exclude C source glob (repeatable)\n"
+    "  --lines <PATH:FIRST[-LAST]>   Restrict to line range (repeatable)\n"
+    "  --mutators <PROFILE>          targeted | full | conventional | source-only\n"
+    "  --full / --source-only        Profile shorthands\n"
+    "  --deterministic               Skip provable survivors via F* interval algebra\n"
+    "  --verify-survivors            Force probe replay of all survivors\n"
+    "  --timeout <SEC>               Per-mutant timeout (default: adaptive 5s+5*baseline)\n"
+    "  --timeout-as-killed           Count diverged/reached timeouts as killed\n"
+    "  --network <inherit|none>      Loopback-only network isolation (macOS/Linux)\n"
+    "  --baseline <FILE>             Suppress known gaps from baseline\n"
+    "  --write-baseline <FILE>       Write/merge baseline (refused on incomplete runs)\n"
+    "  --checkpoint <FILE>           Crash-recoverable JSONL checkpoint\n"
+    "  --shard <K/N>                 Deterministic shard K of N\n"
+    "  --format <FMT>                text | json | jsonl | sarif | markdown | html\n"
+    "  --out <FILE> / --json-out <F> Write report to file\n"
+    "  --emit-todos <FILE>           Emit markdown TODO checklist (no overwrite)\n"
+    "  --min-score <PCT>             Fail with exit 2 if score < PCT\n",
+    TMT_VERSION);
+}
+
+static void print_rules(void) {
+  for (uint32_t r = 1; r <= 17; r++) {
+    printf("%2u  %-22s  %s\n", r, tmt_rule_name(r), r <= 4 ? "targeted" : "full");
+  }
+}
+
+int main(int argc, char **argv) {
+  /* Dispatch compiler wrapper mode when invoked as tmt-cc / tmt-cxx */
+  char argv0_copy[512];
+  snprintf(argv0_copy, sizeof(argv0_copy), "%s", argc > 0 ? argv[0] : "targeted-mutation-c");
+  const char *prog = basename(argv0_copy);
+  if (strcmp(prog, "tmt-cc") == 0) {
+    return tmt_cc_main(argc, argv, false);
+  }
+  if (strcmp(prog, "tmt-cxx") == 0) {
+    return tmt_cc_main(argc, argv, true);
+  }
+  if (argc >= 2 && strcmp(argv[1], "cc") == 0) {
+    return tmt_cc_main(argc - 1, argv + 1, false);
+  }
+  if (argc >= 2 && strcmp(argv[1], "cxx") == 0) {
+    return tmt_cc_main(argc - 1, argv + 1, true);
+  }
+
+  tmt_config cfg;
+  char err[512] = {0};
+  if (tmt_cli_parse(argc, argv, &cfg, err, sizeof(err)) != 0) {
+    fprintf(stderr, "targeted-mutation-c: %s\n", err);
+    return 1;
+  }
+
+  if (strcmp(cfg.subcommand, "help") == 0) {
+    print_help();
+    return 0;
+  }
+  if (strcmp(cfg.subcommand, "version") == 0) {
+    printf("targeted-mutation-c %s (abi=%u)\n", TMT_VERSION, TMT_RT_ABI_VERSION);
+    return 0;
+  }
+  if (strcmp(cfg.subcommand, "list-rules") == 0) {
+    print_rules();
+    return 0;
+  }
+  if (strcmp(cfg.subcommand, "explain") == 0) {
+    return tmt_run_explain(&cfg);
+  }
+
+  if (tmt_config_autodiscover(&cfg, err, sizeof(err)) != 0) {
+    fprintf(stderr, "targeted-mutation-c: %s\n", err);
+    return 1;
+  }
+
+  tmt_mutant_list mutants = {0};
+  tmt_stats stats;
+  int rc = 0;
+
+  if (strcmp(cfg.subcommand, "list") == 0) {
+    rc = tmt_run_list(&cfg, &mutants, &stats);
+    tmt_report_write_all(&cfg, &mutants, &stats);
+  } else {
+    rc = tmt_run_analyze(&cfg, &mutants, &stats);
+    tmt_report_write_all(&cfg, &mutants, &stats);
+  }
+
+  tmt_mutant_list_free(&mutants);
+  return rc;
+}

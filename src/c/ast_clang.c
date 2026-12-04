@@ -1,0 +1,681 @@
+#define _POSIX_C_SOURCE 200809L
+
+#include "tmt_internal.h"
+
+#include <clang-c/Index.h>
+#include <ctype.h>
+#include <dlfcn.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+
+/* Dynamic libclang function table so the binary works across Homebrew LLVM / CLT / Linux */
+typedef struct libclang_api_s {
+  void *handle;
+  CXIndex (*createIndex)(int, int);
+  void (*disposeIndex)(CXIndex);
+  enum CXErrorCode (*parseTranslationUnit2)(
+    CXIndex, const char *, const char *const *, int,
+    struct CXUnsavedFile *, unsigned, unsigned, CXTranslationUnit *);
+  void (*disposeTranslationUnit)(CXTranslationUnit);
+  unsigned (*getNumDiagnostics)(CXTranslationUnit);
+  CXDiagnostic (*getDiagnostic)(CXTranslationUnit, unsigned);
+  enum CXDiagnosticSeverity (*getDiagnosticSeverity)(CXDiagnostic);
+  void (*disposeDiagnostic)(CXDiagnostic);
+  CXCursor (*getTranslationUnitCursor)(CXTranslationUnit);
+  unsigned (*visitChildren)(CXCursor, CXCursorVisitor, CXClientData);
+  enum CXCursorKind (*getCursorKind)(CXCursor);
+  CXString (*getCursorSpelling)(CXCursor);
+  const char *(*getCString)(CXString);
+  void (*disposeString)(CXString);
+  CXSourceRange (*getCursorExtent)(CXCursor);
+  CXSourceLocation (*getRangeStart)(CXSourceRange);
+  CXSourceLocation (*getRangeEnd)(CXSourceRange);
+  void (*getSpellingLocation)(CXSourceLocation, CXFile *, unsigned *, unsigned *, unsigned *);
+  void (*getExpansionLocation)(CXSourceLocation, CXFile *, unsigned *, unsigned *, unsigned *);
+  int (*Location_isFromMainFile)(CXSourceLocation);
+  int (*Location_isInSystemHeader)(CXSourceLocation);
+  CXString (*getFileName)(CXFile);
+  int (*File_isEqual)(CXFile, CXFile);
+  CXType (*getCursorType)(CXCursor);
+  CXType (*getCanonicalType)(CXType);
+  long long (*Type_getSizeOf)(CXType);
+  unsigned (*isVolatileQualifiedType)(CXType);
+  enum CXBinaryOperatorKind (*getCursorBinaryOperatorKind)(CXCursor);
+  enum CXUnaryOperatorKind (*getCursorUnaryOperatorKind)(CXCursor);
+  CXEvalResult (*Cursor_Evaluate)(CXCursor);
+  CXEvalResultKind (*EvalResult_getKind)(CXEvalResult);
+  unsigned (*EvalResult_isUnsignedInt)(CXEvalResult);
+  unsigned long long (*EvalResult_getAsUnsigned)(CXEvalResult);
+  long long (*EvalResult_getAsLongLong)(CXEvalResult);
+  void (*EvalResult_dispose)(CXEvalResult);
+  void (*tokenize)(CXTranslationUnit, CXSourceRange, CXToken **, unsigned *);
+  void (*disposeTokens)(CXTranslationUnit, CXToken *, unsigned);
+  CXSourceLocation (*getTokenLocation)(CXTranslationUnit, CXToken);
+  CXSourceRange (*getTokenExtent)(CXTranslationUnit, CXToken);
+  CXString (*getTokenSpelling)(CXTranslationUnit, CXToken);
+} libclang_api;
+
+static libclang_api g_lc;
+static int g_lc_loaded = 0;
+
+static int load_libclang(void) {
+  if (g_lc_loaded) return g_lc.handle ? 0 : -1;
+  g_lc_loaded = 1;
+
+  const char *env_path = getenv("TMT_LIBCLANG");
+  const char *candidates[] = {
+    env_path,
+    "/opt/homebrew/opt/llvm@22/lib/libclang.dylib",
+    "/opt/homebrew/opt/llvm/lib/libclang.dylib",
+    "/usr/local/opt/llvm/lib/libclang.dylib",
+    "/Library/Developer/CommandLineTools/usr/lib/libclang.dylib",
+    "/Applications/Xcode.app/Contents/Frameworks/libclang.dylib",
+    "libclang.so",
+    "libclang-22.so",
+    "libclang-21.so",
+    "libclang-20.so",
+    "libclang-19.so",
+    "libclang-18.so",
+    "libclang-17.so",
+    "libclang.so.1"
+  };
+
+  for (size_t i = 0; i < sizeof(candidates) / sizeof(candidates[0]); i++) {
+    if (!candidates[i] || !candidates[i][0]) continue;
+    void *h = dlopen(candidates[i], RTLD_LAZY | RTLD_LOCAL);
+    if (h) {
+      /* Verify modern libclang with clang_getCursorBinaryOperatorKind */
+      if (dlsym(h, "clang_getCursorBinaryOperatorKind") != NULL) {
+        g_lc.handle = h;
+        break;
+      }
+      dlclose(h);
+    }
+  }
+  if (!g_lc.handle) return -1;
+
+#define LOAD_SYM(field, sym) \
+  do { \
+    *(void **)(&g_lc.field) = dlsym(g_lc.handle, #sym); \
+    if (!g_lc.field) { dlclose(g_lc.handle); g_lc.handle = NULL; return -1; } \
+  } while (0)
+
+  LOAD_SYM(createIndex, clang_createIndex);
+  LOAD_SYM(disposeIndex, clang_disposeIndex);
+  LOAD_SYM(parseTranslationUnit2, clang_parseTranslationUnit2);
+  LOAD_SYM(disposeTranslationUnit, clang_disposeTranslationUnit);
+  LOAD_SYM(getNumDiagnostics, clang_getNumDiagnostics);
+  LOAD_SYM(getDiagnostic, clang_getDiagnostic);
+  LOAD_SYM(getDiagnosticSeverity, clang_getDiagnosticSeverity);
+  LOAD_SYM(disposeDiagnostic, clang_disposeDiagnostic);
+  LOAD_SYM(getTranslationUnitCursor, clang_getTranslationUnitCursor);
+  LOAD_SYM(visitChildren, clang_visitChildren);
+  LOAD_SYM(getCursorKind, clang_getCursorKind);
+  LOAD_SYM(getCursorSpelling, clang_getCursorSpelling);
+  LOAD_SYM(getCString, clang_getCString);
+  LOAD_SYM(disposeString, clang_disposeString);
+  LOAD_SYM(getCursorExtent, clang_getCursorExtent);
+  LOAD_SYM(getRangeStart, clang_getRangeStart);
+  LOAD_SYM(getRangeEnd, clang_getRangeEnd);
+  LOAD_SYM(getSpellingLocation, clang_getSpellingLocation);
+  LOAD_SYM(getExpansionLocation, clang_getExpansionLocation);
+  LOAD_SYM(Location_isFromMainFile, clang_Location_isFromMainFile);
+  LOAD_SYM(Location_isInSystemHeader, clang_Location_isInSystemHeader);
+  LOAD_SYM(getFileName, clang_getFileName);
+  LOAD_SYM(File_isEqual, clang_File_isEqual);
+  LOAD_SYM(getCursorType, clang_getCursorType);
+  LOAD_SYM(getCanonicalType, clang_getCanonicalType);
+  LOAD_SYM(Type_getSizeOf, clang_Type_getSizeOf);
+  LOAD_SYM(isVolatileQualifiedType, clang_isVolatileQualifiedType);
+  LOAD_SYM(getCursorBinaryOperatorKind, clang_getCursorBinaryOperatorKind);
+  LOAD_SYM(getCursorUnaryOperatorKind, clang_getCursorUnaryOperatorKind);
+  LOAD_SYM(Cursor_Evaluate, clang_Cursor_Evaluate);
+  LOAD_SYM(EvalResult_getKind, clang_EvalResult_getKind);
+  LOAD_SYM(EvalResult_isUnsignedInt, clang_EvalResult_isUnsignedInt);
+  LOAD_SYM(EvalResult_getAsUnsigned, clang_EvalResult_getAsUnsigned);
+  LOAD_SYM(EvalResult_getAsLongLong, clang_EvalResult_getAsLongLong);
+  LOAD_SYM(EvalResult_dispose, clang_EvalResult_dispose);
+  LOAD_SYM(tokenize, clang_tokenize);
+  LOAD_SYM(disposeTokens, clang_disposeTokens);
+  LOAD_SYM(getTokenLocation, clang_getTokenLocation);
+  LOAD_SYM(getTokenExtent, clang_getTokenExtent);
+  LOAD_SYM(getTokenSpelling, clang_getTokenSpelling);
+#undef LOAD_SYM
+  return 0;
+}
+
+typedef struct scan_ctx_s {
+  CXTranslationUnit tu;
+  const char *src;
+  size_t src_len;
+  const char *rel_path;
+  const tmt_scan_opts *opts;
+  tmt_site_list *out;
+  char current_fn[128];
+  int in_const_ctx;
+  uint32_t fn_occ_counter;
+} scan_ctx;
+
+typedef struct child_pair_s {
+  CXCursor c[2];
+  int count;
+} child_pair;
+
+static enum CXChildVisitResult collect_two_children(CXCursor c, CXCursor parent, CXClientData data) {
+  (void)parent;
+  child_pair *cp = (child_pair *)data;
+  if (cp->count < 2) cp->c[cp->count++] = c;
+  return CXChildVisit_Continue;
+}
+
+typedef struct side_effect_check_s {
+  bool unsafe;
+} side_effect_check;
+
+static enum CXChildVisitResult check_side_effect_visitor(CXCursor c, CXCursor parent, CXClientData data) {
+  (void)parent;
+  side_effect_check *st = (side_effect_check *)data;
+  enum CXCursorKind k = g_lc.getCursorKind(c);
+  CXType ty = g_lc.getCursorType(c);
+  CXType canon = g_lc.getCanonicalType(ty);
+  if (g_lc.isVolatileQualifiedType(ty) || g_lc.isVolatileQualifiedType(canon) || canon.kind == CXType_Atomic) {
+    st->unsafe = true;
+    return CXChildVisit_Break;
+  }
+  if (k == CXCursor_CallExpr || k == CXCursor_CompoundAssignOperator || k == CXCursor_AsmStmt) {
+    st->unsafe = true;
+    return CXChildVisit_Break;
+  }
+  if (k == CXCursor_BinaryOperator) {
+    enum CXBinaryOperatorKind bk = g_lc.getCursorBinaryOperatorKind(c);
+    if (bk >= CXBinaryOperator_Assign && bk <= CXBinaryOperator_OrAssign) {
+      st->unsafe = true;
+      return CXChildVisit_Break;
+    }
+  }
+  if (k == CXCursor_UnaryOperator) {
+    enum CXUnaryOperatorKind uk = g_lc.getCursorUnaryOperatorKind(c);
+    if (uk == CXUnaryOperator_PostInc || uk == CXUnaryOperator_PostDec ||
+        uk == CXUnaryOperator_PreInc || uk == CXUnaryOperator_PreDec) {
+      st->unsafe = true;
+      return CXChildVisit_Break;
+    }
+  }
+  return CXChildVisit_Recurse;
+}
+
+static bool subtree_has_side_effect(CXCursor c) {
+  side_effect_check st = { false };
+  check_side_effect_visitor(c, c, &st);
+  if (st.unsafe) return true;
+  g_lc.visitChildren(c, check_side_effect_visitor, &st);
+  return st.unsafe;
+}
+
+/* Classify canonical C type into TMT domain after usual arithmetic conversions */
+static bool is_unsigned_kind(enum CXTypeKind k) {
+  return k == CXType_Bool || k == CXType_Char_U || k == CXType_UChar ||
+         k == CXType_UShort || k == CXType_UInt || k == CXType_ULong || k == CXType_ULongLong;
+}
+
+static bool is_signed_kind(enum CXTypeKind k) {
+  return k == CXType_Char_S || k == CXType_SChar || k == CXType_Short ||
+         k == CXType_Int || k == CXType_Long || k == CXType_LongLong || k == CXType_Enum;
+}
+
+static uint32_t classify_common_domain(CXCursor lhs, CXCursor rhs, bool *is_unsigned) {
+  CXType lt = g_lc.getCanonicalType(g_lc.getCursorType(lhs));
+  CXType rt = g_lc.getCanonicalType(g_lc.getCursorType(rhs));
+  *is_unsigned = false;
+
+  if (lt.kind == CXType_Pointer || rt.kind == CXType_Pointer) {
+    return TMT_DOM_PTR;
+  }
+  if (lt.kind == CXType_Float || lt.kind == CXType_Double ||
+      rt.kind == CXType_Float || rt.kind == CXType_Double) {
+    return TMT_DOM_F64;
+  }
+  if (lt.kind == CXType_LongDouble || rt.kind == CXType_LongDouble ||
+      lt.kind == CXType_Int128 || rt.kind == CXType_Int128 ||
+      lt.kind == CXType_UInt128 || rt.kind == CXType_UInt128 ||
+      lt.kind == CXType_Complex || rt.kind == CXType_Complex) {
+    return 0; /* unsupported */
+  }
+
+  /* Clang's implicit casts already normalize lhs/rhs to the common type (C11 §6.3.1.8). */
+  CXType common = lt;
+  long long sz_l = g_lc.Type_getSizeOf(lt);
+  long long sz_r = g_lc.Type_getSizeOf(rt);
+  if (sz_r > sz_l) common = rt;
+  else if (sz_r == sz_l && is_unsigned_kind(rt.kind)) common = rt;
+
+  long long sz = g_lc.Type_getSizeOf(common);
+  bool uns = is_unsigned_kind(common.kind);
+  bool sgn = is_signed_kind(common.kind);
+  if (!uns && !sgn) return 0;
+
+  /* Integer promotions: anything narrower than 4 bytes promotes to signed int (I32). */
+  if (sz < 4) {
+    *is_unsigned = false;
+    return TMT_DOM_I32;
+  }
+  if (sz == 4) {
+    *is_unsigned = uns;
+    return uns ? TMT_DOM_U32 : TMT_DOM_I32;
+  }
+  if (sz == 8) {
+    *is_unsigned = uns;
+    return uns ? TMT_DOM_U64 : TMT_DOM_I64;
+  }
+  return 0;
+}
+
+static bool line_in_ranges(const scan_ctx *ctx, uint32_t line) {
+  if (ctx->opts->line_range_count <= 0) return true;
+  for (int i = 0; i < ctx->opts->line_range_count; i++) {
+    const tmt_line_range *r = &ctx->opts->line_ranges[i];
+    if (strcmp(r->path, ctx->rel_path) == 0 || tmt_glob_match(r->path, ctx->rel_path)) {
+      if (line >= r->first && line <= r->last) return true;
+    }
+  }
+  return false;
+}
+
+/* Check inline // tmt:ignore[...] or block-comment tmt:ignore[...] on line or previous line */
+static bool check_inline_ignore(const char *src, size_t src_len, uint32_t target_line,
+                                uint32_t rule, char reason_out[128]) {
+  reason_out[0] = '\0';
+  uint32_t cur_line = 1;
+  size_t line_start = 0;
+  size_t prev_start = 0, prev_end = 0;
+  for (size_t i = 0; i <= src_len; i++) {
+    if (i == src_len || src[i] == '\n') {
+      if (cur_line == target_line - 1) {
+        prev_start = line_start;
+        prev_end = i;
+      }
+      if (cur_line == target_line) {
+        size_t spans[2][2] = { { prev_start, prev_end }, { line_start, i } };
+        const char *rname = tmt_rule_name(rule);
+        for (int s = 0; s < 2; s++) {
+          if (spans[s][1] <= spans[s][0]) continue;
+          size_t slen = spans[s][1] - spans[s][0];
+          char buf[1024];
+          if (slen >= sizeof(buf)) slen = sizeof(buf) - 1;
+          memcpy(buf, src + spans[s][0], slen);
+          buf[slen] = '\0';
+          const char *tag = strstr(buf, "tmt:ignore");
+          if (!tag) continue;
+          const char *br = tag + 10;
+          if (*br == '[') {
+            const char *close = strchr(br + 1, ']');
+            if (close) {
+              char rules_buf[256];
+              size_t rlen = (size_t)(close - (br + 1));
+              if (rlen >= sizeof(rules_buf)) rlen = sizeof(rules_buf) - 1;
+              memcpy(rules_buf, br + 1, rlen);
+              rules_buf[rlen] = '\0';
+              if (strstr(rules_buf, rname) != NULL || strcmp(rules_buf, "*") == 0) {
+                snprintf(reason_out, 128, "%s", close + 1);
+                return true;
+              }
+            }
+          } else {
+            snprintf(reason_out, 128, "%s", br);
+            return true;
+          }
+        }
+        return false;
+      }
+      cur_line++;
+      line_start = i + 1;
+    }
+  }
+  return false;
+}
+
+/* Verify all tokens in range belong to the same writable file and do not overlap macro expansion */
+static bool verify_tokens_non_macro(scan_ctx *ctx, CXSourceRange range, const char *expected_op,
+                                    uint32_t *op_start, uint32_t *op_end) {
+  CXToken *tokens = NULL;
+  unsigned ntok = 0;
+  g_lc.tokenize(ctx->tu, range, &tokens, &ntok);
+  if (!tokens || ntok == 0) return false;
+
+  CXSourceLocation rstart = g_lc.getRangeStart(range);
+  CXFile base_file = NULL;
+  unsigned s_off = 0, e_off = 0, l1 = 0, c1 = 0;
+  g_lc.getSpellingLocation(rstart, &base_file, &l1, &c1, &s_off);
+  g_lc.getExpansionLocation(rstart, NULL, NULL, NULL, &e_off);
+  if (!base_file || s_off != e_off) {
+    g_lc.disposeTokens(ctx->tu, tokens, ntok);
+    return false;
+  }
+
+  bool ok = true;
+  bool found_op = (expected_op == NULL);
+  int paren_depth = 0;
+  for (unsigned i = 0; i < ntok; i++) {
+    CXSourceLocation tloc = g_lc.getTokenLocation(ctx->tu, tokens[i]);
+    if (g_lc.Location_isInSystemHeader(tloc)) { ok = false; break; }
+    CXFile sf = NULL, ef = NULL;
+    unsigned so = 0, eo = 0;
+    g_lc.getSpellingLocation(tloc, &sf, NULL, NULL, &so);
+    g_lc.getExpansionLocation(tloc, &ef, NULL, NULL, &eo);
+    if (!sf || !ef || !g_lc.File_isEqual(sf, base_file) || !g_lc.File_isEqual(ef, base_file) || so != eo) {
+      ok = false;
+      break;
+    }
+    CXString sp = g_lc.getTokenSpelling(ctx->tu, tokens[i]);
+    const char *ts = g_lc.getCString(sp);
+    if (ts) {
+      if (strcmp(ts, "(") == 0) paren_depth++;
+      else if (strcmp(ts, ")") == 0 && paren_depth > 0) paren_depth--;
+      else if (expected_op && paren_depth == 0 && !found_op && strcmp(ts, expected_op) == 0) {
+        CXSourceRange tr = g_lc.getTokenExtent(ctx->tu, tokens[i]);
+        unsigned os = 0, oe = 0;
+        g_lc.getSpellingLocation(g_lc.getRangeStart(tr), NULL, NULL, NULL, &os);
+        g_lc.getSpellingLocation(g_lc.getRangeEnd(tr), NULL, NULL, NULL, &oe);
+        if (op_start) *op_start = os;
+        if (op_end) *op_end = oe;
+        found_op = true;
+      }
+    }
+    g_lc.disposeString(sp);
+  }
+  g_lc.disposeTokens(ctx->tu, tokens, ntok);
+  return ok && found_op;
+}
+
+static uint32_t binop_to_cmp_op(enum CXBinaryOperatorKind k) {
+  switch (k) {
+    case CXBinaryOperator_LT: return TMT_OP_LT;
+    case CXBinaryOperator_LE: return TMT_OP_LE;
+    case CXBinaryOperator_GT: return TMT_OP_GT;
+    case CXBinaryOperator_GE: return TMT_OP_GE;
+    case CXBinaryOperator_EQ: return TMT_OP_EQ;
+    case CXBinaryOperator_NE: return TMT_OP_NE;
+    default: return 0;
+  }
+}
+
+static enum CXChildVisitResult ast_visit(CXCursor cursor, CXCursor parent, CXClientData data) {
+  (void)parent;
+  scan_ctx *ctx = (scan_ctx *)data;
+  enum CXCursorKind kind = g_lc.getCursorKind(cursor);
+  CXSourceRange range = g_lc.getCursorExtent(cursor);
+  CXSourceLocation start_loc = g_lc.getRangeStart(range);
+
+  if (g_lc.Location_isInSystemHeader(start_loc)) {
+    return CXChildVisit_Continue;
+  }
+  bool from_main = g_lc.Location_isFromMainFile(start_loc) != 0;
+  if (!from_main && !ctx->opts->include_headers) {
+    if (kind == CXCursor_BinaryOperator) ctx->out->skipped_header++;
+    return CXChildVisit_Continue;
+  }
+
+  /* Track enclosing function name */
+  if (kind == CXCursor_FunctionDecl) {
+    CXString name = g_lc.getCursorSpelling(cursor);
+    const char *s = g_lc.getCString(name);
+    snprintf(ctx->current_fn, sizeof(ctx->current_fn), "%s", s ? s : "");
+    ctx->fn_occ_counter = 0;
+    g_lc.disposeString(name);
+    g_lc.visitChildren(cursor, ast_visit, ctx);
+    ctx->current_fn[0] = '\0';
+    return CXChildVisit_Continue;
+  }
+
+  /* Skip constant expression contexts (enum values, static_assert, sizeof/alignof) */
+  if (kind == CXCursor_EnumConstantDecl || kind == CXCursor_StaticAssert ||
+      kind == CXCursor_UnaryExpr) {
+    ctx->in_const_ctx++;
+    g_lc.visitChildren(cursor, ast_visit, ctx);
+    ctx->in_const_ctx--;
+    return CXChildVisit_Continue;
+  }
+
+  /* CaseStmt: skip case constant expr (child 0), visit body (child 1) normally */
+  if (kind == CXCursor_CaseStmt) {
+    child_pair cp = { .count = 0 };
+    g_lc.visitChildren(cursor, collect_two_children, &cp);
+    if (cp.count >= 2) {
+      g_lc.visitChildren(cp.c[1], ast_visit, ctx);
+    }
+    return CXChildVisit_Continue;
+  }
+
+  /* File-scope VarDecl initializers are constant contexts */
+  if (kind == CXCursor_VarDecl && ctx->current_fn[0] == '\0') {
+    return CXChildVisit_Continue;
+  }
+
+  if (ctx->in_const_ctx > 0) {
+    if (kind == CXCursor_BinaryOperator) ctx->out->skipped_const_ctx++;
+    return CXChildVisit_Continue;
+  }
+
+  if (kind == CXCursor_BinaryOperator && ctx->current_fn[0] != '\0') {
+    enum CXBinaryOperatorKind bk = g_lc.getCursorBinaryOperatorKind(cursor);
+    uint32_t cmp_op = binop_to_cmp_op(bk);
+    bool is_logic = (bk == CXBinaryOperator_LAnd || bk == CXBinaryOperator_LOr);
+    bool is_arith = (bk == CXBinaryOperator_Add || bk == CXBinaryOperator_Sub ||
+                     bk == CXBinaryOperator_Mul || bk == CXBinaryOperator_Div || bk == CXBinaryOperator_Rem);
+    bool is_bit = (bk == CXBinaryOperator_And || bk == CXBinaryOperator_Or ||
+                   bk == CXBinaryOperator_Xor || bk == CXBinaryOperator_Shl || bk == CXBinaryOperator_Shr);
+
+    bool want = (cmp_op != 0) || (ctx->opts->profile != TMT_PROFILE_TARGETED && (is_logic || is_arith || is_bit));
+    if (want) {
+      unsigned line = 0, col = 0, s_off = 0, e_off = 0;
+      g_lc.getSpellingLocation(start_loc, NULL, &line, &col, &s_off);
+      g_lc.getSpellingLocation(g_lc.getRangeEnd(range), NULL, NULL, NULL, &e_off);
+
+      if (line_in_ranges(ctx, line) && s_off < e_off && e_off <= ctx->src_len) {
+        const char *op_str = cmp_op ? tmt_op_symbol(cmp_op) :
+                             (bk == CXBinaryOperator_LAnd ? "&&" :
+                              bk == CXBinaryOperator_LOr ? "||" : NULL);
+        uint32_t op_s = 0, op_e = 0;
+        if (!verify_tokens_non_macro(ctx, range, op_str, &op_s, &op_e)) {
+          ctx->out->skipped_macro++;
+        } else {
+          child_pair cp = { .count = 0 };
+          g_lc.visitChildren(cursor, collect_two_children, &cp);
+          if (cp.count == 2) {
+            unsigned ls = 0, le = 0, rs = 0, re = 0;
+            CXSourceRange lr = g_lc.getCursorExtent(cp.c[0]);
+            CXSourceRange rr = g_lc.getCursorExtent(cp.c[1]);
+            g_lc.getSpellingLocation(g_lc.getRangeStart(lr), NULL, NULL, NULL, &ls);
+            g_lc.getSpellingLocation(g_lc.getRangeEnd(lr), NULL, NULL, NULL, &le);
+            g_lc.getSpellingLocation(g_lc.getRangeStart(rr), NULL, NULL, NULL, &rs);
+            g_lc.getSpellingLocation(g_lc.getRangeEnd(rr), NULL, NULL, NULL, &re);
+
+            tmt_site site;
+            memset(&site, 0, sizeof(site));
+            site.start_off = s_off;
+            site.end_off = e_off;
+            site.op_start_off = op_s;
+            site.op_end_off = op_e;
+            site.lhs_start_off = ls;
+            site.lhs_end_off = le;
+            site.rhs_start_off = rs;
+            site.rhs_end_off = re;
+            site.line = line;
+            site.col = col;
+            site.occurrence = ++ctx->fn_occ_counter;
+            snprintf(site.file, sizeof(site.file), "%s", ctx->rel_path);
+            snprintf(site.enclosing_fn, sizeof(site.enclosing_fn), "%s", ctx->current_fn);
+            size_t elen = e_off - s_off;
+            if (elen >= sizeof(site.expr_text)) elen = sizeof(site.expr_text) - 1;
+            memcpy(site.expr_text, ctx->src + s_off, elen);
+            site.expr_text[elen] = '\0';
+
+            if (cmp_op != 0) {
+              bool is_uns = false;
+              uint32_t dom = classify_common_domain(cp.c[0], cp.c[1], &is_uns);
+              if (dom == 0) {
+                ctx->out->skipped_unsupported_type++;
+              } else {
+                site.rule = (cmp_op <= TMT_OP_GE) ? TMT_RULE_CMP_BOUNDARY : TMT_RULE_CMP_NEGATION;
+                site.dom = dom;
+                site.op = cmp_op;
+                site.is_unsigned = is_uns ? 1 : 0;
+                if (subtree_has_side_effect(cp.c[0]) || subtree_has_side_effect(cp.c[1])) {
+                  site.probe_eligible = 0;
+                  snprintf(site.skip_reason, sizeof(site.skip_reason), "side-effect-or-volatile");
+                  ctx->out->skipped_side_effect++;
+                } else {
+                  site.probe_eligible = (ctx->opts->profile == TMT_PROFILE_SOURCE_ONLY) ? 0 : 1;
+                }
+                /* Evaluate constant RHS if integer domain */
+                if (dom >= TMT_DOM_I32 && dom <= TMT_DOM_U64) {
+                  CXEvalResult ev = g_lc.Cursor_Evaluate(cp.c[1]);
+                  if (ev && g_lc.EvalResult_getKind(ev) == CXEval_Int) {
+                    site.rhs_is_const = 1;
+                    if (is_uns) {
+                      uint64_t uv = g_lc.EvalResult_isUnsignedInt(ev)
+                                    ? (uint64_t)g_lc.EvalResult_getAsUnsigned(ev)
+                                    : (uint64_t)g_lc.EvalResult_getAsLongLong(ev);
+                      site.rhs_const_u64 = (dom == TMT_DOM_U32) ? (uint32_t)uv : uv;
+                    } else {
+                      int64_t sv = g_lc.EvalResult_getAsLongLong(ev);
+                      site.rhs_const_u64 = (dom == TMT_DOM_I32) ? (uint64_t)(int64_t)(int32_t)sv : (uint64_t)sv;
+                    }
+                  }
+                  if (ev) g_lc.EvalResult_dispose(ev);
+                }
+                if (check_inline_ignore(ctx->src, ctx->src_len, line, site.rule, site.ignore_reason)) {
+                  site.ignored = 1;
+                }
+                tmt_site_list_push(ctx->out, &site);
+              }
+            } else if (is_logic) {
+              site.rule = TMT_RULE_LOGICAL_OP;
+              site.op = (bk == CXBinaryOperator_LAnd) ? 1u : 2u;
+              site.probe_eligible = (ctx->opts->profile == TMT_PROFILE_SOURCE_ONLY) ? 0 : 1;
+              if (check_inline_ignore(ctx->src, ctx->src_len, line, site.rule, site.ignore_reason)) {
+                site.ignored = 1;
+              }
+              tmt_site_list_push(ctx->out, &site);
+            } else if (is_arith || is_bit) {
+              site.rule = is_arith ? TMT_RULE_ARITH_OP : TMT_RULE_BITWISE_OP;
+              site.op = (uint32_t)bk;
+              site.probe_eligible = 0; /* evaluated via isolated source replay */
+              if (check_inline_ignore(ctx->src, ctx->src_len, line, site.rule, site.ignore_reason)) {
+                site.ignored = 1;
+              }
+              tmt_site_list_push(ctx->out, &site);
+            }
+          }
+        }
+      }
+    }
+  } else if (ctx->opts->profile != TMT_PROFILE_TARGETED && ctx->current_fn[0] != '\0' &&
+             (kind == CXCursor_BreakStmt || kind == CXCursor_ContinueStmt)) {
+    unsigned line = 0, col = 0, s_off = 0, e_off = 0;
+    g_lc.getSpellingLocation(start_loc, NULL, &line, &col, &s_off);
+    g_lc.getSpellingLocation(g_lc.getRangeEnd(range), NULL, NULL, NULL, &e_off);
+    if (line_in_ranges(ctx, line) && s_off < e_off && e_off <= ctx->src_len &&
+        verify_tokens_non_macro(ctx, range, NULL, NULL, NULL)) {
+      tmt_site site;
+      memset(&site, 0, sizeof(site));
+      site.rule = TMT_RULE_LOOP_CONTROL;
+      site.op = (kind == CXCursor_BreakStmt) ? 1u : 2u;
+      site.start_off = s_off;
+      site.end_off = e_off;
+      site.line = line;
+      site.col = col;
+      site.occurrence = ++ctx->fn_occ_counter;
+      site.probe_eligible = 0;
+      snprintf(site.file, sizeof(site.file), "%s", ctx->rel_path);
+      snprintf(site.enclosing_fn, sizeof(site.enclosing_fn), "%s", ctx->current_fn);
+      snprintf(site.expr_text, sizeof(site.expr_text), "%s", kind == CXCursor_BreakStmt ? "break" : "continue");
+      if (check_inline_ignore(ctx->src, ctx->src_len, line, site.rule, site.ignore_reason)) {
+        site.ignored = 1;
+      }
+      tmt_site_list_push(ctx->out, &site);
+    }
+  }
+
+  return CXChildVisit_Recurse;
+}
+
+int tmt_ast_scan_file(const char *abs_path, const char *rel_path,
+                      const char *const *cc_args, int cc_argc,
+                      const tmt_scan_opts *opts, tmt_site_list *out) {
+  memset(out, 0, sizeof(*out));
+  if (load_libclang() != 0) {
+    fprintf(stderr, "targeted-mutation-c: failed to load libclang (set TMT_LIBCLANG)\n");
+    return -1;
+  }
+
+  size_t src_len = 0;
+  char *src = tmt_read_file(abs_path, &src_len);
+  if (!src) return -1;
+
+  CXIndex idx = g_lc.createIndex(0, 0);
+  CXTranslationUnit tu = NULL;
+
+  /* Augment libclang args with system SDK & resource headers when not explicitly provided */
+  const char **eff_args = (const char **)calloc((size_t)cc_argc + 8, sizeof(const char *));
+  int eff_argc = 0;
+  bool has_sysroot = false;
+  for (int i = 0; i < cc_argc; i++) {
+    if (strcmp(cc_args[i], "-isysroot") == 0) has_sysroot = true;
+    eff_args[eff_argc++] = cc_args[i];
+  }
+#ifdef __APPLE__
+  if (!has_sysroot) {
+    const char *sdk = "/Library/Developer/CommandLineTools/SDKs/MacOSX.sdk";
+    if (access(sdk, R_OK) == 0) {
+      eff_args[eff_argc++] = "-isysroot";
+      eff_args[eff_argc++] = sdk;
+    }
+  }
+  {
+    const char *res_inc = "/opt/homebrew/opt/llvm@22/lib/clang/22/include";
+    if (access(res_inc, R_OK) == 0) {
+      eff_args[eff_argc++] = "-isystem";
+      eff_args[eff_argc++] = res_inc;
+    }
+  }
+#endif
+
+  enum CXErrorCode ec = g_lc.parseTranslationUnit2(
+    idx, abs_path, eff_args, eff_argc, NULL, 0,
+    CXTranslationUnit_DetailedPreprocessingRecord, &tu);
+  free(eff_args);
+
+  if (ec != CXError_Success || !tu) {
+    out->parse_errors++;
+    g_lc.disposeIndex(idx);
+    free(src);
+    return -1;
+  }
+
+  unsigned ndiag = g_lc.getNumDiagnostics(tu);
+  for (unsigned i = 0; i < ndiag; i++) {
+    CXDiagnostic d = g_lc.getDiagnostic(tu, i);
+    enum CXDiagnosticSeverity sev = g_lc.getDiagnosticSeverity(d);
+    if (sev >= CXDiagnostic_Error) out->parse_errors++;
+    g_lc.disposeDiagnostic(d);
+  }
+
+  scan_ctx ctx;
+  memset(&ctx, 0, sizeof(ctx));
+  ctx.tu = tu;
+  ctx.src = src;
+  ctx.src_len = src_len;
+  ctx.rel_path = rel_path;
+  ctx.opts = opts;
+  ctx.out = out;
+
+  CXCursor root = g_lc.getTranslationUnitCursor(tu);
+  g_lc.visitChildren(root, ast_visit, &ctx);
+
+  g_lc.disposeTranslationUnit(tu);
+  g_lc.disposeIndex(idx);
+  free(src);
+  return 0;
+}

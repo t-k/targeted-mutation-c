@@ -1,0 +1,476 @@
+#define _POSIX_C_SOURCE 200809L
+
+#include "tmt_internal.h"
+
+#include <ctype.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <inttypes.h>
+#include <stdarg.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <time.h>
+#include <unistd.h>
+
+void sb_init(tmt_strbuf *sb) {
+  sb->data = NULL;
+  sb->len = 0;
+  sb->cap = 0;
+}
+
+void sb_free(tmt_strbuf *sb) {
+  free(sb->data);
+  sb->data = NULL;
+  sb->len = 0;
+  sb->cap = 0;
+}
+
+static int sb_reserve(tmt_strbuf *sb, size_t extra) {
+  if (sb->len + extra + 1 <= sb->cap) return 0;
+  size_t ncap = sb->cap ? sb->cap * 2 : 256;
+  while (ncap < sb->len + extra + 1) ncap *= 2;
+  char *p = (char *)realloc(sb->data, ncap);
+  if (!p) return -1;
+  sb->data = p;
+  sb->cap = ncap;
+  return 0;
+}
+
+int sb_append(tmt_strbuf *sb, const char *s, size_t n) {
+  if (sb_reserve(sb, n) != 0) return -1;
+  if (n > 0) memcpy(sb->data + sb->len, s, n);
+  sb->len += n;
+  sb->data[sb->len] = '\0';
+  return 0;
+}
+
+int sb_append_str(tmt_strbuf *sb, const char *s) {
+  return sb_append(sb, s ? s : "", s ? strlen(s) : 0);
+}
+
+int sb_appendf(tmt_strbuf *sb, const char *fmt, ...) {
+  va_list ap, ap2;
+  va_start(ap, fmt);
+  va_copy(ap2, ap);
+  int need = vsnprintf(NULL, 0, fmt, ap);
+  va_end(ap);
+  if (need < 0) { va_end(ap2); return -1; }
+  if (sb_reserve(sb, (size_t)need) != 0) { va_end(ap2); return -1; }
+  vsnprintf(sb->data + sb->len, (size_t)need + 1, fmt, ap2);
+  va_end(ap2);
+  sb->len += (size_t)need;
+  return 0;
+}
+
+void sb_append_json_escaped(tmt_strbuf *sb, const char *s) {
+  sb_append(sb, "\"", 1);
+  if (s) {
+    for (const unsigned char *p = (const unsigned char *)s; *p; p++) {
+      unsigned char c = *p;
+      if (c == '"') sb_append(sb, "\\\"", 2);
+      else if (c == '\\') sb_append(sb, "\\\\", 2);
+      else if (c == '\b') sb_append(sb, "\\b", 2);
+      else if (c == '\f') sb_append(sb, "\\f", 2);
+      else if (c == '\n') sb_append(sb, "\\n", 2);
+      else if (c == '\r') sb_append(sb, "\\r", 2);
+      else if (c == '\t') sb_append(sb, "\\t", 2);
+      else if (c < 0x20) sb_appendf(sb, "\\u%04x", (unsigned)c);
+      else sb_append(sb, (const char *)p, 1);
+    }
+  }
+  sb_append(sb, "\"", 1);
+}
+
+char *tmt_read_file(const char *path, size_t *out_len) {
+  FILE *fp = fopen(path, "rb");
+  if (!fp) return NULL;
+  if (fseek(fp, 0, SEEK_END) != 0) { fclose(fp); return NULL; }
+  long sz = ftell(fp);
+  if (sz < 0) { fclose(fp); return NULL; }
+  rewind(fp);
+  char *buf = (char *)malloc((size_t)sz + 1);
+  if (!buf) { fclose(fp); return NULL; }
+  size_t rd = sz > 0 ? fread(buf, 1, (size_t)sz, fp) : 0;
+  fclose(fp);
+  if (rd != (size_t)sz) { free(buf); return NULL; }
+  buf[sz] = '\0';
+  if (out_len) *out_len = (size_t)sz;
+  return buf;
+}
+
+int tmt_mkdir_p(const char *path) {
+  char tmp[1024];
+  size_t len = strlen(path);
+  if (len == 0 || len >= sizeof(tmp)) return -1;
+  memcpy(tmp, path, len + 1);
+  for (size_t i = 1; i < len; i++) {
+    if (tmp[i] == '/') {
+      tmp[i] = '\0';
+      if (mkdir(tmp, 0755) != 0 && errno != EEXIST) return -1;
+      tmp[i] = '/';
+    }
+  }
+  if (mkdir(tmp, 0755) != 0 && errno != EEXIST) return -1;
+  return 0;
+}
+
+int tmt_write_file_atomic(const char *path, const void *data, size_t len) {
+  char tmp[1280];
+  int n = snprintf(tmp, sizeof(tmp), "%s.tmp.%ld.%u", path, (long)getpid(), (unsigned)rand());
+  if (n <= 0 || (size_t)n >= sizeof(tmp)) return -1;
+  int fd = open(tmp, O_CREAT | O_EXCL | O_WRONLY, 0644);
+  if (fd < 0) return -1;
+  const uint8_t *p = (const uint8_t *)data;
+  size_t off = 0;
+  while (off < len) {
+    ssize_t w = write(fd, p + off, len - off);
+    if (w < 0) {
+      if (errno == EINTR) continue;
+      close(fd);
+      unlink(tmp);
+      return -1;
+    }
+    off += (size_t)w;
+  }
+  if (close(fd) != 0) { unlink(tmp); return -1; }
+  if (rename(tmp, path) != 0) { unlink(tmp); return -1; }
+  return 0;
+}
+
+/* Self-contained SHA-256 (FIPS 180-4) */
+static const uint32_t sha256_k[64] = {
+  0x428a2f98,0x71374491,0xb5c0fbcf,0xe9b5dba5,0x3956c25b,0x59f111f1,0x923f82a4,0xab1c5ed5,
+  0xd807aa98,0x12835b01,0x243185be,0x550c7dc3,0x72be5d74,0x80deb1fe,0x9bdc06a7,0xc19bf174,
+  0xe49b69c1,0xefbe4786,0x0fc19dc6,0x240ca1cc,0x2de92c6f,0x4a7484aa,0x5cb0a9dc,0x76f988da,
+  0x983e5152,0xa831c66d,0xb00327c8,0xbf597fc7,0xc6e00bf3,0xd5a79147,0x06ca6351,0x14292967,
+  0x27b70a85,0x2e1b2138,0x4d2c6dfc,0x53380d13,0x650a7354,0x766a0abb,0x81c2c92e,0x92722c85,
+  0xa2bfe8a1,0xa81a664b,0xc24b8b70,0xc76c51a3,0xd192e819,0xd6990624,0xf40e3585,0x106aa070,
+  0x19a4c116,0x1e376c08,0x2748774c,0x34b0bcb5,0x391c0cb3,0x4ed8aa4a,0x5b9cca4f,0x682e6ff3,
+  0x748f82ee,0x78a5636f,0x84c87814,0x8cc70208,0x90befffa,0xa4506ceb,0xbef9a3f7,0xc67178f2
+};
+
+static inline uint32_t rotr32(uint32_t x, uint32_t n) { return (x >> n) | (x << (32 - n)); }
+
+static void sha256_transform(uint32_t st[8], const uint8_t blk[64]) {
+  uint32_t w[64];
+  for (int i = 0; i < 16; i++) {
+    w[i] = ((uint32_t)blk[i * 4] << 24) | ((uint32_t)blk[i * 4 + 1] << 16) |
+           ((uint32_t)blk[i * 4 + 2] << 8) | (uint32_t)blk[i * 4 + 3];
+  }
+  for (int i = 16; i < 64; i++) {
+    uint32_t s0 = rotr32(w[i - 15], 7) ^ rotr32(w[i - 15], 18) ^ (w[i - 15] >> 3);
+    uint32_t s1 = rotr32(w[i - 2], 17) ^ rotr32(w[i - 2], 19) ^ (w[i - 2] >> 10);
+    w[i] = w[i - 16] + s0 + w[i - 7] + s1;
+  }
+  uint32_t a = st[0], b = st[1], c = st[2], d = st[3], e = st[4], f = st[5], g = st[6], h = st[7];
+  for (int i = 0; i < 64; i++) {
+    uint32_t S1 = rotr32(e, 6) ^ rotr32(e, 11) ^ rotr32(e, 25);
+    uint32_t ch = (e & f) ^ ((~e) & g);
+    uint32_t t1 = h + S1 + ch + sha256_k[i] + w[i];
+    uint32_t S0 = rotr32(a, 2) ^ rotr32(a, 13) ^ rotr32(a, 22);
+    uint32_t maj = (a & b) ^ (a & c) ^ (b & c);
+    uint32_t t2 = S0 + maj;
+    h = g; g = f; f = e; e = d + t1;
+    d = c; c = b; b = a; a = t1 + t2;
+  }
+  st[0] += a; st[1] += b; st[2] += c; st[3] += d;
+  st[4] += e; st[5] += f; st[6] += g; st[7] += h;
+}
+
+void tmt_sha256(const uint8_t *data, size_t len, uint8_t out[32]) {
+  uint32_t st[8] = {
+    0x6a09e667,0xbb67ae85,0x3c6ef372,0xa54ff53a,
+    0x510e527f,0x9b05688c,0x1f83d9ab,0x5be0cd19
+  };
+  size_t off = 0;
+  while (off + 64 <= len) {
+    sha256_transform(st, data + off);
+    off += 64;
+  }
+  uint8_t pad[128];
+  memset(pad, 0, sizeof(pad));
+  size_t rem = len - off;
+  if (rem > 0) memcpy(pad, data + off, rem);
+  pad[rem] = 0x80;
+  size_t pad_len = (rem < 56) ? 64 : 128;
+  uint64_t bit_len = (uint64_t)len * 8ULL;
+  for (int i = 0; i < 8; i++) {
+    pad[pad_len - 1 - i] = (uint8_t)(bit_len >> (i * 8));
+  }
+  sha256_transform(st, pad);
+  if (pad_len == 128) sha256_transform(st, pad + 64);
+  for (int i = 0; i < 8; i++) {
+    out[i * 4] = (uint8_t)(st[i] >> 24);
+    out[i * 4 + 1] = (uint8_t)(st[i] >> 16);
+    out[i * 4 + 2] = (uint8_t)(st[i] >> 8);
+    out[i * 4 + 3] = (uint8_t)st[i];
+  }
+}
+
+void tmt_sha256_hex(const uint8_t *data, size_t len, char out[65]) {
+  static const char hex[] = "0123456789abcdef";
+  uint8_t d[32];
+  tmt_sha256(data, len, d);
+  for (int i = 0; i < 32; i++) {
+    out[i * 2] = hex[d[i] >> 4];
+    out[i * 2 + 1] = hex[d[i] & 0x0f];
+  }
+  out[64] = '\0';
+}
+
+int tmt_sha256_file_hex(const char *path, char out[65]) {
+  size_t len = 0;
+  char *buf = tmt_read_file(path, &len);
+  if (!buf) return -1;
+  tmt_sha256_hex((const uint8_t *)buf, len, out);
+  free(buf);
+  return 0;
+}
+
+uint64_t tmt_fnv1a64(const void *data, size_t len) {
+  const uint8_t *p = (const uint8_t *)data;
+  uint64_t h = 14695981039346656037ULL;
+  for (size_t i = 0; i < len; i++) {
+    h ^= (uint64_t)p[i];
+    h *= 1099511628211ULL;
+  }
+  return h;
+}
+
+/* Strip ANSI CSI/OSC escapes, C0/C1 controls, BiDi overrides, and embedded newlines */
+void tmt_sanitize_terminal(const char *in, char *out, size_t out_cap) {
+  if (out_cap == 0) return;
+  if (!in) { out[0] = '\0'; return; }
+  size_t j = 0;
+  const unsigned char *p = (const unsigned char *)in;
+  while (*p && j + 1 < out_cap) {
+    if (*p == 0x1b) {
+      p++;
+      if (*p == '[') {
+        p++;
+        while (*p && !(*p >= 0x40 && *p <= 0x7e)) p++;
+        if (*p) p++;
+      } else if (*p == ']') {
+        p++;
+        while (*p && *p != 0x07 && !(*p == 0x1b && p[1] == '\\')) p++;
+        if (*p == 0x07) p++;
+        else if (*p == 0x1b) p += 2;
+      }
+      continue;
+    }
+    /* UTF-8 BiDi overrides U+202A..U+202E (E2 80 AA..AE) and U+2066..U+2069 (E2 81 A6..A9) */
+    if (p[0] == 0xe2 && p[1] == 0x80 && (p[2] >= 0xaa && p[2] <= 0xae)) { p += 3; continue; }
+    if (p[0] == 0xe2 && p[1] == 0x81 && (p[2] >= 0xa6 && p[2] <= 0xa9)) { p += 3; continue; }
+    if (*p == '\n' || *p == '\r' || *p == '\t') {
+      out[j++] = ' ';
+      p++;
+      continue;
+    }
+    if (*p < 0x20 || *p == 0x7f) { p++; continue; }
+    if (p[0] == 0xc2 && p[1] >= 0x80 && p[1] <= 0x9f) { p += 2; continue; } /* C1 */
+    out[j++] = (char)*p++;
+  }
+  out[j] = '\0';
+}
+
+int tmt_edit_distance(const char *a, const char *b) {
+  size_t la = strlen(a), lb = strlen(b);
+  if (la > 64 || lb > 64) return 999;
+  int dp[65][65];
+  for (size_t i = 0; i <= la; i++) dp[i][0] = (int)i;
+  for (size_t j = 0; j <= lb; j++) dp[0][j] = (int)j;
+  for (size_t i = 1; i <= la; i++) {
+    for (size_t j = 1; j <= lb; j++) {
+      int cost = (a[i - 1] == b[j - 1]) ? 0 : 1;
+      int m = dp[i - 1][j] + 1;
+      if (dp[i][j - 1] + 1 < m) m = dp[i][j - 1] + 1;
+      if (dp[i - 1][j - 1] + cost < m) m = dp[i - 1][j - 1] + cost;
+      dp[i][j] = m;
+    }
+  }
+  return dp[la][lb];
+}
+
+static bool glob_rec(const char *p, const char *t) {
+  while (*p) {
+    if (p[0] == '*' && p[1] == '*') {
+      while (*p == '*') p++;
+      if (*p == '/') p++;
+      if (!*p) return true;
+      for (const char *s = t; ; s++) {
+        if (glob_rec(p, s)) return true;
+        if (!*s) break;
+      }
+      return false;
+    } else if (*p == '*') {
+      p++;
+      for (const char *s = t; ; s++) {
+        if (glob_rec(p, s)) return true;
+        if (!*s || *s == '/') break;
+      }
+      return false;
+    } else if (*p == '?') {
+      if (!*t || *t == '/') return false;
+      p++; t++;
+    } else {
+      if (*p != *t) return false;
+      p++; t++;
+    }
+  }
+  return *t == '\0';
+}
+
+bool tmt_glob_match(const char *pattern, const char *text) {
+  return glob_rec(pattern, text);
+}
+
+const char *tmt_rule_name(uint32_t rule) {
+  switch (rule) {
+    case TMT_RULE_CMP_BOUNDARY:    return "comparison-boundary";
+    case TMT_RULE_CMP_NEGATION:    return "comparison-negation";
+    case TMT_RULE_INT_THRESHOLD:   return "integer-threshold";
+    case TMT_RULE_CMP_MARGIN:      return "comparison-margin";
+    case TMT_RULE_LOGICAL_OP:      return "logical-op";
+    case TMT_RULE_LOGICAL_OPERAND: return "logical-operand";
+    case TMT_RULE_COND_CONST:      return "condition-const";
+    case TMT_RULE_COND_NEGATE:     return "condition-negate";
+    case TMT_RULE_ARITH_OP:        return "arithmetic-op";
+    case TMT_RULE_BITWISE_OP:      return "bitwise-op";
+    case TMT_RULE_UNARY_OP:        return "unary-op";
+    case TMT_RULE_RETURN_VALUE:    return "return-value";
+    case TMT_RULE_LOOP_CONTROL:    return "loop-control";
+    case TMT_RULE_STMT_REMOVE:     return "statement-remove";
+    case TMT_RULE_COMPOUND_ASSIGN: return "compound-assign";
+    case TMT_RULE_INC_DEC:         return "inc-dec";
+    case TMT_RULE_PR_REVERT:       return "pr-revert";
+    default:                       return "unknown";
+  }
+}
+
+uint32_t tmt_rule_from_name(const char *name) {
+  for (uint32_t r = 1; r <= 17; r++) {
+    if (strcmp(name, tmt_rule_name(r)) == 0) return r;
+  }
+  return 0;
+}
+
+const char *tmt_verdict_name(uint32_t v) {
+  switch (v) {
+    case TMT_V_KILLED:             return "killed";
+    case TMT_V_INPUT_GAP:          return "input-gap";
+    case TMT_V_ASSERTION_GAP:      return "assertion-gap";
+    case TMT_V_SOURCE_SURVIVOR:    return "source-survivor";
+    case TMT_V_PROBED_SURVIVOR:    return "probed-survivor";
+    case TMT_V_UNTESTED_CHANGE:    return "untested-change";
+    case TMT_V_WEAKENED_TEST:      return "weakened-test";
+    case TMT_V_UNREACHED:          return "unreached";
+    case TMT_V_NON_VIABLE:         return "non-viable";
+    case TMT_V_TIMEOUT:            return "timeout";
+    case TMT_V_UNSTABLE:           return "unstable";
+    case TMT_V_BUILD_ERROR:        return "build-error";
+    case TMT_V_ERROR:              return "error";
+    case TMT_V_AUDIT_DISAGREEMENT: return "audit-disagreement";
+    case TMT_V_IGNORED:            return "ignored";
+    case TMT_V_UNEVALUATED:        return "unevaluated";
+    default:                       return "unknown";
+  }
+}
+
+const char *tmt_op_symbol(uint32_t op) {
+  switch (op) {
+    case TMT_OP_LT: return "<";
+    case TMT_OP_LE: return "<=";
+    case TMT_OP_GT: return ">";
+    case TMT_OP_GE: return ">=";
+    case TMT_OP_EQ: return "==";
+    case TMT_OP_NE: return "!=";
+    default:        return "?";
+  }
+}
+
+const char *tmt_dom_name(uint32_t dom) {
+  switch (dom) {
+    case TMT_DOM_I32: return "i32";
+    case TMT_DOM_U32: return "u32";
+    case TMT_DOM_I64: return "i64";
+    case TMT_DOM_U64: return "u64";
+    case TMT_DOM_F64: return "f64";
+    case TMT_DOM_PTR: return "ptr";
+    default:          return "unknown";
+  }
+}
+
+void tmt_format_literal(uint32_t dom, uint64_t val_u64, char *out, size_t out_cap) {
+  if (dom == TMT_DOM_I32) {
+    int32_t v = (int32_t)(int64_t)val_u64;
+    if (v == INT32_MIN) snprintf(out, out_cap, "(-INT32_C(2147483647) - 1)");
+    else snprintf(out, out_cap, "INT32_C(%" PRId32 ")", v);
+  } else if (dom == TMT_DOM_U32) {
+    uint32_t v = (uint32_t)val_u64;
+    snprintf(out, out_cap, "UINT32_C(%" PRIu32 ")", v);
+  } else if (dom == TMT_DOM_I64) {
+    int64_t v = (int64_t)val_u64;
+    if (v == INT64_MIN) snprintf(out, out_cap, "(-INT64_C(9223372036854775807) - 1)");
+    else snprintf(out, out_cap, "INT64_C(%" PRId64 ")", v);
+  } else if (dom == TMT_DOM_U64) {
+    snprintf(out, out_cap, "UINT64_C(%" PRIu64 ")", val_u64);
+  } else {
+    snprintf(out, out_cap, "%" PRIu64, val_u64);
+  }
+}
+
+void tmt_site_list_free(tmt_site_list *list) {
+  free(list->items);
+  memset(list, 0, sizeof(*list));
+}
+
+int tmt_site_list_push(tmt_site_list *list, const tmt_site *s) {
+  if (list->count >= list->cap) {
+    size_t ncap = list->cap ? list->cap * 2 : 64;
+    tmt_site *p = (tmt_site *)realloc(list->items, ncap * sizeof(tmt_site));
+    if (!p) return -1;
+    list->items = p;
+    list->cap = ncap;
+  }
+  list->items[list->count++] = *s;
+  return 0;
+}
+
+void tmt_mutant_list_free(tmt_mutant_list *list) {
+  free(list->items);
+  memset(list, 0, sizeof(*list));
+}
+
+int tmt_mutant_list_push(tmt_mutant_list *list, const tmt_mutant *m) {
+  if (list->count >= list->cap) {
+    size_t ncap = list->cap ? list->cap * 2 : 128;
+    tmt_mutant *p = (tmt_mutant *)realloc(list->items, ncap * sizeof(tmt_mutant));
+    if (!p) return -1;
+    list->items = p;
+    list->cap = ncap;
+  }
+  list->items[list->count++] = *m;
+  return 0;
+}
+
+double tmt_now_sec(void) {
+  struct timespec ts;
+  clock_gettime(CLOCK_MONOTONIC, &ts);
+  return (double)ts.tv_sec + (double)ts.tv_nsec * 1e-9;
+}
+
+void tmt_compute_mutant_id(const char *file, const char *fn, const char *expr,
+                           uint32_t occ, const char *rule, const char *repl,
+                           char out_id[32]) {
+  tmt_strbuf sb;
+  sb_init(&sb);
+  sb_appendf(&sb, "%s|%s|%s|%u|%s|%s",
+             file ? file : "", fn ? fn : "", expr ? expr : "",
+             occ, rule ? rule : "", repl ? repl : "");
+  char hex[65];
+  tmt_sha256_hex((const uint8_t *)sb.data, sb.len, hex);
+  sb_free(&sb);
+  memcpy(out_id, hex, 16);
+  out_id[16] = '\0';
+}

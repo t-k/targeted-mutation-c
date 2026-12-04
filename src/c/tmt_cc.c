@@ -1,0 +1,680 @@
+#define _POSIX_C_SOURCE 200809L
+
+#include "tmt_internal.h"
+
+#include <ctype.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <inttypes.h>
+#include <libgen.h>
+#include <limits.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/file.h>
+#include <sys/stat.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+typedef struct arg_vec_s {
+  char **items;
+  int count;
+  int cap;
+} arg_vec;
+
+static void av_push(arg_vec *v, const char *s) {
+  if (v->count + 1 >= v->cap) {
+    int ncap = v->cap ? v->cap * 2 : 32;
+    char **p = (char **)realloc(v->items, (size_t)ncap * sizeof(char *));
+    if (!p) return;
+    v->items = p;
+    v->cap = ncap;
+  }
+  v->items[v->count++] = strdup(s);
+  v->items[v->count] = NULL;
+}
+
+static void av_free(arg_vec *v) {
+  for (int i = 0; i < v->count; i++) free(v->items[i]);
+  free(v->items);
+  memset(v, 0, sizeof(*v));
+}
+
+/* Recursively expand @response files */
+static void expand_args(int argc, char **argv, arg_vec *out, int depth) {
+  if (depth > 8) return;
+  for (int i = 0; i < argc; i++) {
+    const char *a = argv[i];
+    if (a[0] == '@' && a[1] != '\0') {
+      size_t len = 0;
+      char *buf = tmt_read_file(a + 1, &len);
+      if (buf) {
+        arg_vec sub = {0};
+        char *p = buf;
+        while (*p) {
+          while (*p && isspace((unsigned char)*p)) p++;
+          if (!*p) break;
+          tmt_strbuf tok;
+          sb_init(&tok);
+          char quote = 0;
+          while (*p) {
+            if (quote) {
+              if (*p == quote) { quote = 0; p++; }
+              else if (*p == '\\' && p[1]) { p++; sb_append(&tok, p++, 1); }
+              else sb_append(&tok, p++, 1);
+            } else {
+              if (isspace((unsigned char)*p)) break;
+              if (*p == '"' || *p == '\'') { quote = *p++; }
+              else if (*p == '\\' && p[1]) { p++; sb_append(&tok, p++, 1); }
+              else sb_append(&tok, p++, 1);
+            }
+          }
+          if (tok.data) av_push(&sub, tok.data);
+          sb_free(&tok);
+        }
+        expand_args(sub.count, sub.items, out, depth + 1);
+        av_free(&sub);
+        free(buf);
+        continue;
+      }
+    }
+    av_push(out, a);
+  }
+}
+
+static int run_argv_sync(char *const *argv) {
+  pid_t pid = fork();
+  if (pid < 0) return 127;
+  if (pid == 0) {
+    execvp(argv[0], argv);
+    _exit(127);
+  }
+  int status = 0;
+  while (waitpid(pid, &status, 0) < 0) {
+    if (errno == EINTR) continue;
+    return 127;
+  }
+  if (WIFEXITED(status)) return WEXITSTATUS(status);
+  if (WIFSIGNALED(status)) return 128 + WTERMSIG(status);
+  return 1;
+}
+
+static bool has_ext(const char *path, const char *ext) {
+  size_t lp = strlen(path), le = strlen(ext);
+  return lp > le && strcmp(path + lp - le, ext) == 0;
+}
+
+static bool path_in_scope(const char *abs_path, const char *project_root,
+                          const char *inc_env, const char *exc_env, char rel_out[512]) {
+  size_t rlen = strlen(project_root);
+  if (strncmp(abs_path, project_root, rlen) != 0) return false;
+  const char *rel = abs_path + rlen;
+  if (*rel == '/') rel++;
+  snprintf(rel_out, 512, "%s", rel);
+
+  if (exc_env && exc_env[0]) {
+    char tmp[1024];
+    snprintf(tmp, sizeof(tmp), "%s", exc_env);
+    for (char *tok = strtok(tmp, ":"); tok; tok = strtok(NULL, ":")) {
+      if (tmt_glob_match(tok, rel)) return false;
+    }
+  }
+  if (inc_env && inc_env[0]) {
+    char tmp[1024];
+    snprintf(tmp, sizeof(tmp), "%s", inc_env);
+    bool matched = false;
+    for (char *tok = strtok(tmp, ":"); tok; tok = strtok(NULL, ":")) {
+      if (tmt_glob_match(tok, rel)) { matched = true; break; }
+    }
+    if (!matched) return false;
+  }
+  return true;
+}
+
+static void lock_fd(int fd, bool lock) {
+  struct flock fl;
+  memset(&fl, 0, sizeof(fl));
+  fl.l_type = lock ? F_WRLCK : F_UNLCK;
+  fl.l_whence = SEEK_SET;
+  while (fcntl(fd, F_SETLKW, &fl) < 0 && errno == EINTR) {}
+}
+
+/* Atomically reserve [base, base + count) site IDs across parallel compiler invocations */
+static uint32_t reserve_site_ids(const char *workdir, uint32_t count) {
+  char path[1024];
+  snprintf(path, sizeof(path), "%s/site_counter.dat", workdir);
+  int fd = open(path, O_CREAT | O_RDWR, 0644);
+  if (fd < 0) return 0;
+  lock_fd(fd, true);
+  char buf[64] = {0};
+  ssize_t n = read(fd, buf, sizeof(buf) - 1);
+  uint32_t cur = (n > 0) ? (uint32_t)strtoul(buf, NULL, 10) : 0u;
+  uint32_t next = cur + count;
+  lseek(fd, 0, SEEK_SET);
+  int wlen = snprintf(buf, sizeof(buf), "%u\n", next);
+  if (wlen > 0) {
+    if (ftruncate(fd, 0) == 0) {
+      ssize_t wr = write(fd, buf, (size_t)wlen);
+      (void)wr;
+    }
+  }
+  lock_fd(fd, false);
+  close(fd);
+  return cur;
+}
+
+static void append_expected_obj(const char *workdir, const char *obj_path) {
+  char path[1024];
+  snprintf(path, sizeof(path), "%s/expected-objs.log", workdir);
+  int fd = open(path, O_CREAT | O_WRONLY | O_APPEND, 0644);
+  if (fd < 0) return;
+  lock_fd(fd, true);
+  char line[1280];
+  int n = snprintf(line, sizeof(line), "%s\n", obj_path);
+  if (n > 0) { ssize_t w = write(fd, line, (size_t)n); (void)w; }
+  lock_fd(fd, false);
+  close(fd);
+}
+
+static void write_obj_sidecar(const char *workdir, const char *obj_path,
+                              const tmt_site_list *sites, uint32_t base_id) {
+  char obj_sha[65];
+  if (tmt_sha256_file_hex(obj_path, obj_sha) != 0) return;
+
+  char abs_obj[PATH_MAX];
+  const char *key_path = realpath(obj_path, abs_obj) ? abs_obj : obj_path;
+  char key_sha[65];
+  tmt_sha256_hex((const uint8_t *)key_path, strlen(key_path), key_sha);
+
+  char dir[1024];
+  snprintf(dir, sizeof(dir), "%s/objs", workdir);
+  tmt_mkdir_p(dir);
+
+  char sc_path[1280];
+  snprintf(sc_path, sizeof(sc_path), "%s/%s.sites.tsv", dir, key_sha);
+
+  tmt_strbuf sb;
+  sb_init(&sb);
+  sb_appendf(&sb, "OBJ\t%s\t%s\t%u\t%u\t%u\t%u\t%u\n",
+             key_path, obj_sha, sites->skipped_macro, sites->skipped_const_ctx,
+             sites->skipped_unsupported_type, sites->skipped_side_effect, sites->parse_errors);
+  for (size_t i = 0; i < sites->count; i++) {
+    const tmt_site *s = &sites->items[i];
+    char expr_clean[256];
+    tmt_sanitize_terminal(s->expr_text, expr_clean, sizeof(expr_clean));
+    sb_appendf(&sb, "SITE\t%u\t%u\t%u\t%u\t%u\t%u\t%u\t%u\t%u\t%u\t%u\t%u\t%u\t%u\t%u\t%u\t%u\t%u\t%016" PRIx64 "\t%s\t%s\t%s\t%s\n",
+               base_id + (uint32_t)i,
+               s->rule, s->dom, s->op,
+               s->start_off, s->end_off, s->op_start_off, s->op_end_off,
+               s->lhs_start_off, s->lhs_end_off, s->rhs_start_off, s->rhs_end_off,
+               s->line, s->col, s->occurrence,
+               (unsigned)s->probe_eligible, (unsigned)s->rhs_is_const,
+               (unsigned)s->is_unsigned, s->rhs_const_u64,
+               s->file, s->enclosing_fn, expr_clean, s->ignored ? s->ignore_reason : "-");
+  }
+  tmt_write_file_atomic(sc_path, sb.data ? sb.data : "", sb.len);
+  sb_free(&sb);
+  append_expected_obj(workdir, key_path);
+}
+
+/* Build and cache target-ABI runtime archive libtmt_c_rt.a with -fvisibility=hidden */
+static int ensure_runtime_archive(const char *real_cc, const char *workdir,
+                                  const char *rt_dir, const arg_vec *abi_flags,
+                                  char out_archive[1024]) {
+  tmt_strbuf key;
+  sb_init(&key);
+  sb_append_str(&key, real_cc);
+  for (int i = 0; i < abi_flags->count; i++) {
+    sb_append(&key, "|", 1);
+    sb_append_str(&key, abi_flags->items[i]);
+  }
+  char abi_hex[65];
+  tmt_sha256_hex((const uint8_t *)key.data, key.len, abi_hex);
+  sb_free(&key);
+  abi_hex[16] = '\0';
+
+  char dir[1024];
+  snprintf(dir, sizeof(dir), "%s/rt/%s", workdir, abi_hex);
+  tmt_mkdir_p(dir);
+  snprintf(out_archive, 1024, "%s/libtmt_c_rt.a", dir);
+
+  char lock_path[1100];
+  snprintf(lock_path, sizeof(lock_path), "%s/build.lock", dir);
+  int lfd = open(lock_path, O_CREAT | O_RDWR, 0644);
+  if (lfd >= 0) lock_fd(lfd, true);
+
+  struct stat st;
+  if (stat(out_archive, &st) == 0 && st.st_size > 0) {
+    if (lfd >= 0) { lock_fd(lfd, false); close(lfd); }
+    return 0;
+  }
+
+  char core_src[1024], rt_src[1024], core_o[1024], rt_o[1024], inc_flag[1100];
+  snprintf(core_src, sizeof(core_src), "%s/tmt_c_rt_core.c", rt_dir);
+  snprintf(rt_src, sizeof(rt_src), "%s/tmt_c_rt.c", rt_dir);
+  snprintf(core_o, sizeof(core_o), "%s/tmt_c_rt_core.o", dir);
+  snprintf(rt_o, sizeof(rt_o), "%s/tmt_c_rt.o", dir);
+  snprintf(inc_flag, sizeof(inc_flag), "-I%s", rt_dir);
+
+  const char *srcs[2] = { core_src, rt_src };
+  const char *objs[2] = { core_o, rt_o };
+  int rc = 0;
+  for (int k = 0; k < 2 && rc == 0; k++) {
+    arg_vec cmd = {0};
+    av_push(&cmd, real_cc);
+    av_push(&cmd, "-std=c11");
+    av_push(&cmd, "-O2");
+    av_push(&cmd, "-fPIC");
+    av_push(&cmd, "-fvisibility=hidden");
+    av_push(&cmd, inc_flag);
+    for (int i = 0; i < abi_flags->count; i++) av_push(&cmd, abi_flags->items[i]);
+    av_push(&cmd, "-c");
+    av_push(&cmd, srcs[k]);
+    av_push(&cmd, "-o");
+    av_push(&cmd, objs[k]);
+    rc = run_argv_sync(cmd.items);
+    av_free(&cmd);
+  }
+  if (rc == 0) {
+    char tmp_a[1100];
+    snprintf(tmp_a, sizeof(tmp_a), "%s.tmp.%ld", out_archive, (long)getpid());
+    arg_vec ar = {0};
+    av_push(&ar, "ar");
+    av_push(&ar, "rcs");
+    av_push(&ar, tmp_a);
+    av_push(&ar, core_o);
+    av_push(&ar, rt_o);
+    rc = run_argv_sync(ar.items);
+    av_free(&ar);
+    if (rc == 0) rename(tmp_a, out_archive);
+    else unlink(tmp_a);
+  }
+  if (lfd >= 0) { lock_fd(lfd, false); close(lfd); }
+  return rc;
+}
+
+/* Rewrite temp .c path in generated .d dependency file back to original source path */
+static void fix_depfile(const char *dep_path, const char *tmp_src, const char *orig_src) {
+  size_t len = 0;
+  char *buf = tmt_read_file(dep_path, &len);
+  if (!buf) return;
+  size_t tlen = strlen(tmp_src);
+  tmt_strbuf out;
+  sb_init(&out);
+  const char *p = buf;
+  while (*p) {
+    const char *hit = strstr(p, tmp_src);
+    if (!hit) {
+      sb_append_str(&out, p);
+      break;
+    }
+    sb_append(&out, p, (size_t)(hit - p));
+    sb_append_str(&out, orig_src);
+    p = hit + tlen;
+  }
+  tmt_write_file_atomic(dep_path, out.data ? out.data : "", out.len);
+  sb_free(&out);
+  free(buf);
+}
+
+/* Finalize link-time manifest from verified .o sidecars */
+static void finalize_link_manifest(const char *workdir, uint64_t build_id,
+                                   const arg_vec *linked_objs, const char *out_bin) {
+  char mdir[1024];
+  snprintf(mdir, sizeof(mdir), "%s/manifests", workdir);
+  tmt_mkdir_p(mdir);
+
+  tmt_strbuf manifest;
+  sb_init(&manifest);
+  sb_appendf(&manifest, "MANIFEST\t%016" PRIx64 "\t%s\n", build_id, out_bin ? out_bin : "a.out");
+
+  int mismatched = 0;
+  for (int i = 0; i < linked_objs->count; i++) {
+    char abs_obj[PATH_MAX];
+    const char *key_path = realpath(linked_objs->items[i], abs_obj) ? abs_obj : linked_objs->items[i];
+    char key_sha[65];
+    tmt_sha256_hex((const uint8_t *)key_path, strlen(key_path), key_sha);
+    char sc_path[1280];
+    snprintf(sc_path, sizeof(sc_path), "%s/objs/%s.sites.tsv", workdir, key_sha);
+    size_t slen = 0;
+    char *sc = tmt_read_file(sc_path, &slen);
+    if (!sc) continue;
+
+    /* Verify OBJ SHA-256 matches actual linked .o content */
+    char actual_sha[65];
+    if (tmt_sha256_file_hex(key_path, actual_sha) == 0 && strstr(sc, actual_sha) != NULL) {
+      sb_append(&manifest, sc, slen);
+    } else {
+      mismatched++;
+      sb_appendf(&manifest, "MISMATCH\t%s\n", key_path);
+    }
+    free(sc);
+  }
+  if (mismatched > 0) {
+    fprintf(stderr, "[tmt-cc] WARNING: %d linked object(s) differed from instrumented sidecar\n", mismatched);
+  }
+
+  char mpath[1280];
+  snprintf(mpath, sizeof(mpath), "%s/%016" PRIx64 ".tsv", mdir, build_id);
+  tmt_write_file_atomic(mpath, manifest.data ? manifest.data : "", manifest.len);
+  sb_free(&manifest);
+}
+
+int tmt_cc_main(int argc, char **argv, bool is_cxx) {
+  const char *real_cc = getenv(is_cxx ? "TMT_REAL_CXX" : "TMT_REAL_CC");
+  if (!real_cc || !real_cc[0]) {
+#ifdef __APPLE__
+    real_cc = is_cxx ? "/usr/bin/clang++" : "/usr/bin/clang";
+#else
+    real_cc = is_cxx ? "c++" : "cc";
+#endif
+  }
+
+  const char *workdir = getenv("TMT_WORK_DIR");
+  const char *proj_root = getenv("TMT_PROJECT_ROOT");
+  const char *rt_dir = getenv("TMT_RUNTIME_DIR");
+  if (!workdir || !workdir[0] || !proj_root || !proj_root[0] || !rt_dir || !rt_dir[0]) {
+    /* Outside a TMT session: transparent pass-through */
+    arg_vec pass = {0};
+    av_push(&pass, real_cc);
+    for (int i = 1; i < argc; i++) av_push(&pass, argv[i]);
+    int rc = run_argv_sync(pass.items);
+    av_free(&pass);
+    return rc;
+  }
+
+  arg_vec args = {0};
+  expand_args(argc - 1, argv + 1, &args, 0);
+
+  /* 1. Classify command action */
+  bool passthrough = false;
+  bool compile_only = false;
+  bool has_dep_gen = false;
+  const char *explicit_mf = NULL;
+  const char *explicit_mt = NULL;
+  const char *out_path = NULL;
+  arg_vec c_inputs = {0};
+  arg_vec o_inputs = {0};
+  arg_vec abi_flags = {0};
+  arg_vec clang_parse_flags = {0};
+
+  for (int i = 0; i < args.count; i++) {
+    const char *a = args.items[i];
+    if (strcmp(a, "-E") == 0 || strcmp(a, "-M") == 0 || strcmp(a, "-MM") == 0 ||
+        strcmp(a, "-fsyntax-only") == 0 || strcmp(a, "--version") == 0 ||
+        strcmp(a, "-dumpversion") == 0 || strncmp(a, "-print-", 7) == 0 ||
+        strcmp(a, "-S") == 0) {
+      passthrough = true;
+    } else if (strcmp(a, "-c") == 0) {
+      compile_only = true;
+    } else if (strcmp(a, "-MD") == 0 || strcmp(a, "-MMD") == 0) {
+      has_dep_gen = true;
+    } else if (strcmp(a, "-MF") == 0 && i + 1 < args.count) {
+      explicit_mf = args.items[++i];
+    } else if (strcmp(a, "-MT") == 0 && i + 1 < args.count) {
+      explicit_mt = args.items[++i];
+    } else if (strcmp(a, "-o") == 0 && i + 1 < args.count) {
+      out_path = args.items[++i];
+    } else if (strcmp(a, "-target") == 0 || strcmp(a, "-arch") == 0) {
+      av_push(&abi_flags, a);
+      if (i + 1 < args.count) av_push(&abi_flags, args.items[++i]);
+    } else if (strncmp(a, "--target=", 9) == 0 || strcmp(a, "-m32") == 0 ||
+               strcmp(a, "-m64") == 0 || strcmp(a, "-fPIC") == 0 || strcmp(a, "-fpic") == 0) {
+      av_push(&abi_flags, a);
+    } else if (a[0] == '-') {
+      /* Collect flags useful for libclang parsing */
+      if (strncmp(a, "-I", 2) == 0 || strncmp(a, "-D", 2) == 0 || strncmp(a, "-U", 2) == 0 ||
+          strncmp(a, "-std=", 5) == 0 || strcmp(a, "-isysroot") == 0 ||
+          strcmp(a, "-isystem") == 0 || strcmp(a, "-iquote") == 0) {
+        av_push(&clang_parse_flags, a);
+        if ((strcmp(a, "-I") == 0 || strcmp(a, "-D") == 0 || strcmp(a, "-U") == 0 ||
+             strcmp(a, "-isysroot") == 0 || strcmp(a, "-isystem") == 0 || strcmp(a, "-iquote") == 0) &&
+            i + 1 < args.count) {
+          av_push(&clang_parse_flags, args.items[++i]);
+        }
+      }
+    } else {
+      if (has_ext(a, ".c")) av_push(&c_inputs, a);
+      else if (has_ext(a, ".o")) av_push(&o_inputs, a);
+    }
+  }
+
+  if (passthrough || (c_inputs.count == 0 && o_inputs.count == 0)) {
+    arg_vec pass = {0};
+    av_push(&pass, real_cc);
+    for (int i = 0; i < args.count; i++) av_push(&pass, args.items[i]);
+    int rc = run_argv_sync(pass.items);
+    av_free(&pass); av_free(&args); av_free(&c_inputs); av_free(&o_inputs);
+    av_free(&abi_flags); av_free(&clang_parse_flags);
+    return rc;
+  }
+
+  const char *inc_env = getenv("TMT_INCLUDE_GLOBS");
+  const char *exc_env = getenv("TMT_EXCLUDE_GLOBS");
+  const char *prof_env = getenv("TMT_PROFILE");
+  int profile = prof_env ? atoi(prof_env) : TMT_PROFILE_TARGETED;
+  const char *bid_env = getenv("TMT_BUILD_ID");
+  uint64_t build_id = bid_env ? strtoull(bid_env, NULL, 16) : tmt_fnv1a64(workdir, strlen(workdir));
+  if (build_id == 0) build_id = 1ULL;
+
+  /* 2. Compile each in-scope .c individually with highest-priority -iquote <orig_dir> */
+  char inst_dir[1024];
+  snprintf(inst_dir, sizeof(inst_dir), "%s/inst", workdir);
+  tmt_mkdir_p(inst_dir);
+
+  arg_vec final_cmd = {0};
+  av_push(&final_cmd, real_cc);
+
+  arg_vec linked_objs = {0};
+  for (int i = 0; i < o_inputs.count; i++) av_push(&linked_objs, o_inputs.items[i]);
+
+  /* If compile_only with single in-scope .c, compile directly to target -o */
+  if (compile_only && c_inputs.count == 1) {
+    char abs_src[PATH_MAX];
+    char rel_src[512];
+    if (realpath(c_inputs.items[0], abs_src) &&
+        path_in_scope(abs_src, proj_root, inc_env, exc_env, rel_src)) {
+      char dir_copy[PATH_MAX];
+      snprintf(dir_copy, sizeof(dir_copy), "%s", abs_src);
+      char *orig_dir = dirname(dir_copy);
+
+      /* Build libclang parse flags with -iquote <orig_dir> first */
+      arg_vec parse_args = {0};
+      av_push(&parse_args, "-iquote");
+      av_push(&parse_args, orig_dir);
+      for (int i = 0; i < clang_parse_flags.count; i++) av_push(&parse_args, clang_parse_flags.items[i]);
+
+      tmt_scan_opts sopts = { .project_root = proj_root, .profile = profile, .include_headers = false };
+      tmt_site_list sites;
+      int scan_rc = tmt_ast_scan_file(abs_src, rel_src, (const char *const *)parse_args.items, parse_args.count, &sopts, &sites);
+      av_free(&parse_args);
+
+      if (scan_rc == 0 && sites.count > 0) {
+        size_t slen = 0;
+        char *src = tmt_read_file(abs_src, &slen);
+        uint32_t base_id = reserve_site_ids(workdir, (uint32_t)sites.count);
+        char *inst_src = NULL;
+        size_t inst_len = 0;
+        if (src && tmt_instrument_source(src, slen, &sites, base_id, build_id, &inst_src, &inst_len) == 0) {
+          char tmp_c[1280];
+          snprintf(tmp_c, sizeof(tmp_c), "%s/tu_%ld_%u.c", inst_dir, (long)getpid(), base_id);
+          tmt_write_file_atomic(tmp_c, inst_src, inst_len);
+
+          arg_vec cc_cmd = {0};
+          av_push(&cc_cmd, real_cc);
+          av_push(&cc_cmd, "-iquote");
+          av_push(&cc_cmd, orig_dir);
+          char rt_inc[1100];
+          snprintf(rt_inc, sizeof(rt_inc), "-I%s", rt_dir);
+          av_push(&cc_cmd, rt_inc);
+          for (int i = 0; i < args.count; i++) {
+            if (strcmp(args.items[i], c_inputs.items[0]) == 0) av_push(&cc_cmd, tmp_c);
+            else av_push(&cc_cmd, args.items[i]);
+          }
+          int rc = run_argv_sync(cc_cmd.items);
+          av_free(&cc_cmd);
+
+          if (rc == 0) {
+            /* Compute effective object path */
+            char obj_path[1024];
+            if (out_path) {
+              snprintf(obj_path, sizeof(obj_path), "%s", out_path);
+            } else {
+              char base_copy[512];
+              snprintf(base_copy, sizeof(base_copy), "%s", c_inputs.items[0]);
+              char *bn = basename(base_copy);
+              size_t bl = strlen(bn);
+              snprintf(obj_path, sizeof(obj_path), "%.*s.o", (int)(bl > 2 ? bl - 2 : bl), bn);
+            }
+            write_obj_sidecar(workdir, obj_path, &sites, base_id);
+            if (has_dep_gen) {
+              char dep_path[1024];
+              if (explicit_mf) snprintf(dep_path, sizeof(dep_path), "%s", explicit_mf);
+              else {
+                size_t ol = strlen(obj_path);
+                snprintf(dep_path, sizeof(dep_path), "%.*s.d", (int)(ol > 2 ? ol - 2 : ol), obj_path);
+              }
+              fix_depfile(dep_path, tmp_c, c_inputs.items[0]);
+            }
+            free(inst_src); free(src); tmt_site_list_free(&sites);
+            av_free(&final_cmd); av_free(&linked_objs); av_free(&args);
+            av_free(&c_inputs); av_free(&o_inputs); av_free(&abi_flags); av_free(&clang_parse_flags);
+            return 0;
+          }
+          free(inst_src);
+        }
+        free(src);
+      }
+      tmt_site_list_free(&sites);
+    }
+    /* Out-of-scope or fallback pass-through for -c */
+    for (int i = 0; i < args.count; i++) av_push(&final_cmd, args.items[i]);
+    int rc = run_argv_sync(final_cmd.items);
+    av_free(&final_cmd); av_free(&linked_objs); av_free(&args);
+    av_free(&c_inputs); av_free(&o_inputs); av_free(&abi_flags); av_free(&clang_parse_flags);
+    return rc;
+  }
+
+  /* 3. Link command (possibly with direct .c inputs): split-compile in-scope .c, then link + runtime */
+  for (int i = 0; i < args.count; i++) {
+    const char *a = args.items[i];
+    if (has_ext(a, ".c")) {
+      char abs_src[PATH_MAX];
+      char rel_src[512];
+      if (realpath(a, abs_src) &&
+          path_in_scope(abs_src, proj_root, inc_env, exc_env, rel_src)) {
+        char dir_copy[PATH_MAX];
+        snprintf(dir_copy, sizeof(dir_copy), "%s", abs_src);
+        char *orig_dir = dirname(dir_copy);
+
+        arg_vec parse_args = {0};
+        av_push(&parse_args, "-iquote");
+        av_push(&parse_args, orig_dir);
+        for (int j = 0; j < clang_parse_flags.count; j++) av_push(&parse_args, clang_parse_flags.items[j]);
+
+        tmt_scan_opts sopts = { .project_root = proj_root, .profile = profile, .include_headers = false };
+        tmt_site_list sites;
+        int scan_rc = tmt_ast_scan_file(abs_src, rel_src, (const char *const *)parse_args.items, parse_args.count, &sopts, &sites);
+        av_free(&parse_args);
+
+        if (scan_rc == 0 && sites.count > 0) {
+          size_t slen = 0;
+          char *src = tmt_read_file(abs_src, &slen);
+          uint32_t base_id = reserve_site_ids(workdir, (uint32_t)sites.count);
+          char *inst_src = NULL;
+          size_t inst_len = 0;
+          if (src && tmt_instrument_source(src, slen, &sites, base_id, build_id, &inst_src, &inst_len) == 0) {
+            char tmp_c[1280], tmp_o[1280];
+            snprintf(tmp_c, sizeof(tmp_c), "%s/tu_%ld_%u.c", inst_dir, (long)getpid(), base_id);
+            snprintf(tmp_o, sizeof(tmp_o), "%s/tu_%ld_%u.o", inst_dir, (long)getpid(), base_id);
+            tmt_write_file_atomic(tmp_c, inst_src, inst_len);
+
+            arg_vec cc_cmd = {0};
+            av_push(&cc_cmd, real_cc);
+            av_push(&cc_cmd, "-iquote");
+            av_push(&cc_cmd, orig_dir);
+            char rt_inc[1100];
+            snprintf(rt_inc, sizeof(rt_inc), "-I%s", rt_dir);
+            av_push(&cc_cmd, rt_inc);
+            for (int j = 0; j < clang_parse_flags.count; j++) av_push(&cc_cmd, clang_parse_flags.items[j]);
+            for (int j = 0; j < abi_flags.count; j++) av_push(&cc_cmd, abi_flags.items[j]);
+            /* Preserve -O* and -f* flags */
+            for (int j = 0; j < args.count; j++) {
+              const char *f = args.items[j];
+              if (strncmp(f, "-O", 2) == 0 || strncmp(f, "-f", 2) == 0 || strncmp(f, "-g", 2) == 0) {
+                av_push(&cc_cmd, f);
+              }
+            }
+            char dep_path[1024] = {0};
+            if (has_dep_gen) {
+              av_push(&cc_cmd, "-MMD");
+              if (explicit_mf) snprintf(dep_path, sizeof(dep_path), "%s", explicit_mf);
+              else if (out_path) snprintf(dep_path, sizeof(dep_path), "%s.d", out_path);
+              else {
+                char bc[512];
+                snprintf(bc, sizeof(bc), "%s", a);
+                char *bn = basename(bc);
+                size_t bl = strlen(bn);
+                snprintf(dep_path, sizeof(dep_path), "%.*s.d", (int)(bl > 2 ? bl - 2 : bl), bn);
+              }
+              av_push(&cc_cmd, "-MF");
+              av_push(&cc_cmd, dep_path);
+              av_push(&cc_cmd, "-MT");
+              if (explicit_mt) av_push(&cc_cmd, explicit_mt);
+              else if (out_path) av_push(&cc_cmd, out_path);
+              else {
+                char bc[512];
+                snprintf(bc, sizeof(bc), "%s", a);
+                char *bn = basename(bc);
+                size_t bl = strlen(bn);
+                char mt_buf[512];
+                snprintf(mt_buf, sizeof(mt_buf), "%.*s.o", (int)(bl > 2 ? bl - 2 : bl), bn);
+                av_push(&cc_cmd, mt_buf);
+              }
+            }
+            av_push(&cc_cmd, "-c");
+            av_push(&cc_cmd, tmp_c);
+            av_push(&cc_cmd, "-o");
+            av_push(&cc_cmd, tmp_o);
+
+            int crc = run_argv_sync(cc_cmd.items);
+            av_free(&cc_cmd);
+            free(inst_src); free(src);
+
+            if (crc == 0) {
+              write_obj_sidecar(workdir, tmp_o, &sites, base_id);
+              if (has_dep_gen && dep_path[0]) fix_depfile(dep_path, tmp_c, a);
+              av_push(&final_cmd, tmp_o);
+              av_push(&linked_objs, tmp_o);
+              tmt_site_list_free(&sites);
+              continue;
+            }
+          } else {
+            free(src);
+          }
+        }
+        tmt_site_list_free(&sites);
+      }
+    }
+    /* Skip -MD/-MMD/-MF/-MT on final link when already handled per-TU */
+    if (has_dep_gen && (strcmp(a, "-MD") == 0 || strcmp(a, "-MMD") == 0)) continue;
+    if (has_dep_gen && (strcmp(a, "-MF") == 0 || strcmp(a, "-MT") == 0)) { i++; continue; }
+    av_push(&final_cmd, a);
+  }
+
+  /* Always attach ABI-matched runtime archive on link commands */
+  char rt_archive[1024];
+  if (ensure_runtime_archive(real_cc, workdir, rt_dir, &abi_flags, rt_archive) == 0) {
+    av_push(&final_cmd, rt_archive);
+    av_push(&final_cmd, "-lm");
+    av_push(&final_cmd, "-lpthread");
+  }
+
+  int rc = run_argv_sync(final_cmd.items);
+  if (rc == 0) {
+    finalize_link_manifest(workdir, build_id, &linked_objs, out_path);
+  }
+
+  av_free(&final_cmd); av_free(&linked_objs); av_free(&args);
+  av_free(&c_inputs); av_free(&o_inputs); av_free(&abi_flags); av_free(&clang_parse_flags);
+  return rc;
+}

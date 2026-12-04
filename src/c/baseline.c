@@ -1,0 +1,170 @@
+#define _POSIX_C_SOURCE 200809L
+
+#include "tmt_internal.h"
+
+#include <errno.h>
+#include <fcntl.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+/* Baseline format (line-oriented TSV, schema 1):
+ * BLV1\t<id>\t<file>\t<fn>\t<rule>\t<original>\t<replacement>\t<reason>
+ */
+int tmt_baseline_apply(const char *path, tmt_mutant_list *mutants, char *err, size_t err_cap) {
+  size_t len = 0;
+  char *buf = tmt_read_file(path, &len);
+  if (!buf) {
+    snprintf(err, err_cap, "cannot read baseline file '%s'", path);
+    return -1;
+  }
+  char *line = buf;
+  while (line && *line) {
+    char *nl = strchr(line, '\n');
+    if (nl) *nl = '\0';
+    if (strncmp(line, "BLV1\t", 5) == 0) {
+      char *id = line + 5;
+      char *tab = strchr(id, '\t');
+      if (tab) {
+        *tab = '\0';
+        for (size_t i = 0; i < mutants->count; i++) {
+          if (strcmp(mutants->items[i].id, id) == 0) {
+            mutants->items[i].suppressed = 1;
+          }
+        }
+      }
+    }
+    line = nl ? nl + 1 : NULL;
+  }
+  free(buf);
+  return 0;
+}
+
+int tmt_baseline_write(const char *path, const tmt_mutant_list *mutants,
+                       bool replace, const tmt_stats *stats, char *err, size_t err_cap) {
+  if (stats->interrupted || stats->incomplete > 0) {
+    snprintf(err, err_cap, "refusing to update baseline: run was incomplete or interrupted");
+    return -1;
+  }
+  if (stats->total_mutants == 0 || (stats->killed == 0 && stats->survived == 0 && stats->ignored == 0)) {
+    snprintf(err, err_cap, "refusing to overwrite baseline with empty/all-unreached run");
+    return -1;
+  }
+
+  tmt_strbuf sb;
+  sb_init(&sb);
+  sb_append_str(&sb, "# targeted-mutation-c baseline schema 1\n");
+
+  /* Preserve existing out-of-scope entries when merging (!replace) */
+  if (!replace) {
+    size_t old_len = 0;
+    char *old = tmt_read_file(path, &old_len);
+    if (old) {
+      char *line = old;
+      while (line && *line) {
+        char *nl = strchr(line, '\n');
+        if (nl) *nl = '\0';
+        if (strncmp(line, "BLV1\t", 5) == 0) {
+          char id_buf[32] = {0};
+          const char *p = line + 5;
+          const char *t = strchr(p, '\t');
+          if (t && (size_t)(t - p) < sizeof(id_buf)) {
+            memcpy(id_buf, p, (size_t)(t - p));
+            bool in_current = false;
+            for (size_t i = 0; i < mutants->count; i++) {
+              if (strcmp(mutants->items[i].id, id_buf) == 0) { in_current = true; break; }
+            }
+            if (!in_current) {
+              sb_append_str(&sb, line);
+              sb_append(&sb, "\n", 1);
+            }
+          }
+        }
+        line = nl ? nl + 1 : NULL;
+      }
+      free(old);
+    }
+  }
+
+  for (size_t i = 0; i < mutants->count; i++) {
+    const tmt_mutant *m = &mutants->items[i];
+    if (m->verdict == TMT_V_INPUT_GAP || m->verdict == TMT_V_ASSERTION_GAP ||
+        m->verdict == TMT_V_SOURCE_SURVIVOR || m->verdict == TMT_V_PROBED_SURVIVOR ||
+        m->verdict == TMT_V_UNTESTED_CHANGE || m->verdict == TMT_V_WEAKENED_TEST) {
+      char o_clean[256], r_clean[256];
+      tmt_sanitize_terminal(m->original, o_clean, sizeof(o_clean));
+      tmt_sanitize_terminal(m->replacement, r_clean, sizeof(r_clean));
+      sb_appendf(&sb, "BLV1\t%s\t%s\t%s\t%s\t%s\t%s\tbaseline\n",
+                 m->id, m->file, m->enclosing_fn, tmt_rule_name(m->rule), o_clean, r_clean);
+    }
+  }
+
+  int rc = tmt_write_file_atomic(path, sb.data ? sb.data : "", sb.len);
+  sb_free(&sb);
+  if (rc != 0) {
+    snprintf(err, err_cap, "failed to write baseline '%s'", path);
+    return -1;
+  }
+  return 0;
+}
+
+int tmt_checkpoint_load(const char *path, const char *expected_fp,
+                        tmt_mutant_list *mutants, bool reset_on_mismatch) {
+  size_t len = 0;
+  char *buf = tmt_read_file(path, &len);
+  if (!buf) return 0;
+
+  bool matched_fp = false;
+  char *line = buf;
+  while (line && *line) {
+    char *nl = strchr(line, '\n');
+    if (nl) *nl = '\0';
+    if (strncmp(line, "FP\t", 3) == 0) {
+      if (strcmp(line + 3, expected_fp) != 0) {
+        free(buf);
+        if (reset_on_mismatch) { unlink(path); return 0; }
+        return -1;
+      }
+      matched_fp = true;
+    } else if (matched_fp && strncmp(line, "RES\t", 4) == 0) {
+      char id[32] = {0}, ev[32] = {0}, wit[128] = {0};
+      unsigned v = 0;
+      if (sscanf(line + 4, "%31[^\t]\t%u\t%31[^\t]\t%127[^\n]", id, &v, ev, wit) >= 3) {
+        for (size_t i = 0; i < mutants->count; i++) {
+          if (strcmp(mutants->items[i].id, id) == 0) {
+            mutants->items[i].verdict = (uint32_t)v;
+            snprintf(mutants->items[i].evidence, sizeof(mutants->items[i].evidence), "%s", ev);
+            if (wit[0] && strcmp(wit, "-") != 0) {
+              snprintf(mutants->items[i].witness, sizeof(mutants->items[i].witness), "%s", wit);
+            }
+            break;
+          }
+        }
+      }
+    }
+    line = nl ? nl + 1 : NULL;
+  }
+  free(buf);
+  return 0;
+}
+
+int tmt_checkpoint_append(const char *path, const char *fp, const tmt_mutant *m) {
+  if (!path || !path[0]) return 0;
+  struct stat st;
+  bool need_hdr = (stat(path, &st) != 0 || st.st_size == 0);
+  int fd = open(path, O_CREAT | O_WRONLY | O_APPEND, 0644);
+  if (fd < 0) return -1;
+  tmt_strbuf sb;
+  sb_init(&sb);
+  if (need_hdr) sb_appendf(&sb, "FP\t%s\n", fp);
+  sb_appendf(&sb, "RES\t%s\t%u\t%s\t%s\n",
+             m->id, m->verdict,
+             m->evidence[0] ? m->evidence : "replayed",
+             m->witness[0] ? m->witness : "-");
+  ssize_t w = write(fd, sb.data, sb.len);
+  (void)w;
+  sb_free(&sb);
+  close(fd);
+  return 0;
+}

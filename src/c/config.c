@@ -1,0 +1,416 @@
+#define _POSIX_C_SOURCE 200809L
+
+#include "tmt_internal.h"
+
+#include <ctype.h>
+#include <fcntl.h>
+#include <limits.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+void tmt_config_init_defaults(tmt_config *cfg) {
+  memset(cfg, 0, sizeof(*cfg));
+  snprintf(cfg->subcommand, sizeof(cfg->subcommand), "analyze");
+  snprintf(cfg->project_dir, sizeof(cfg->project_dir), ".");
+  cfg->profile = TMT_PROFILE_TARGETED;
+  cfg->format = TMT_FMT_AUTO;
+  cfg->jobs = 1;
+  cfg->timeout_sec = 0.0; /* adaptive 5s + 5 * baseline */
+  cfg->baseline_timeout_sec = 120.0;
+  cfg->build_timeout_sec = 300.0;
+  cfg->kill_grace_sec = 2.0;
+  cfg->min_score = -1.0;
+  cfg->timeout_recheck_serial = true;
+}
+
+static const char *known_flags[] = {
+  "--dir", "--work-dir", "--config", "--no-config",
+  "--build-cmd", "--test-cmd", "--test-file-cmd", "--test-files",
+  "--include", "--exclude", "--lines", "--since", "--undo-changes",
+  "--no-weakened-tests", "--include-headers",
+  "--mutators", "--full", "--conventional", "--source-only",
+  "--rule", "--exclude-rule", "--candidate",
+  "--deterministic", "--verify-survivors", "--verify-unreached",
+  "--audit", "--audit-ignores",
+  "--jobs", "-j", "--timeout", "--baseline-timeout", "--build-timeout",
+  "--kill-grace", "--timeout-as-killed", "--timeout-recheck",
+  "--after-abnormal-exit", "--after-failed-trial", "--network",
+  "--shard", "--checkpoint", "--checkpoint-reset-on-mismatch", "--report-only",
+  "--baseline", "--write-baseline", "--replace-baseline",
+  "--skip-killed-from", "--sample-prior-killed",
+  "--format", "--out", "--json-out", "--jsonl-out", "--sarif-out",
+  "--markdown-out", "--html-out", "--markdown-summary", "--emit-todos",
+  "--from", "--show-unreached", "--show-killed", "--show-non-viable",
+  "--ignore-likely-equivalent", "--min-score", "--fail-on-empty",
+  "--require-reached", "--quiet", "-q", "--verbose", "-v", "--progress",
+  "--list", "--list-rules", "--version", "--help", "-h",
+  NULL
+};
+
+static const char *suggest_flag(const char *unknown) {
+  const char *best = NULL;
+  int best_d = 4;
+  for (int i = 0; known_flags[i]; i++) {
+    int d = tmt_edit_distance(unknown, known_flags[i]);
+    if (d < best_d) { best_d = d; best = known_flags[i]; }
+  }
+  return best;
+}
+
+static bool has_unsafe_control_or_bidi(const char *buf, size_t len) {
+  for (size_t i = 0; i < len; i++) {
+    unsigned char c = (unsigned char)buf[i];
+    if (c == 0 || (c < 0x20 && c != '\n' && c != '\r' && c != '\t')) return true;
+    if (i + 2 < len && c == 0xe2 && (unsigned char)buf[i + 1] == 0x80 &&
+        (unsigned char)buf[i + 2] >= 0xaa && (unsigned char)buf[i + 2] <= 0xae) return true;
+  }
+  return false;
+}
+
+static void trim_ws(char *s) {
+  char *p = s;
+  while (*p && isspace((unsigned char)*p)) p++;
+  if (p != s) memmove(s, p, strlen(p) + 1);
+  size_t n = strlen(s);
+  while (n > 0 && isspace((unsigned char)s[n - 1])) s[--n] = '\0';
+}
+
+static void unquote_str(char *s) {
+  trim_ws(s);
+  size_t n = strlen(s);
+  if (n >= 2 && ((s[0] == '"' && s[n - 1] == '"') || (s[0] == '\'' && s[n - 1] == '\''))) {
+    memmove(s, s + 1, n - 2);
+    s[n - 2] = '\0';
+  }
+}
+
+/* Load flat key=value from tmt.toml / .tmt.toml with strict key validation */
+int tmt_config_load_file(tmt_config *cfg, const char *path, char *err, size_t err_cap) {
+  struct stat st;
+  if (lstat(path, &st) != 0) {
+    snprintf(err, err_cap, "cannot stat config '%s'", path);
+    return -1;
+  }
+  if (!S_ISREG(st.st_mode)) {
+    snprintf(err, err_cap, "config '%s' must be a regular file (symlinks rejected)", path);
+    return -1;
+  }
+  if (st.st_size > 1024 * 1024) {
+    snprintf(err, err_cap, "config '%s' exceeds 1 MiB limit", path);
+    return -1;
+  }
+
+  size_t len = 0;
+  char *buf = tmt_read_file(path, &len);
+  if (!buf) { snprintf(err, err_cap, "cannot read config '%s'", path); return -1; }
+  if (has_unsafe_control_or_bidi(buf, len)) {
+    free(buf);
+    snprintf(err, err_cap, "config '%s' contains forbidden control or BiDi characters", path);
+    return -1;
+  }
+
+  char *line = buf;
+  int lineno = 0;
+  while (line && *line) {
+    lineno++;
+    char *nl = strchr(line, '\n');
+    if (nl) *nl = '\0';
+    char *hash = strchr(line, '#');
+    if (hash) *hash = '\0';
+    trim_ws(line);
+    if (!*line || line[0] == '[') {
+      line = nl ? nl + 1 : NULL;
+      continue;
+    }
+    char *eq = strchr(line, '=');
+    if (!eq) {
+      snprintf(err, err_cap, "%s:%d: expected key = value", path, lineno);
+      free(buf);
+      return -1;
+    }
+    *eq = '\0';
+    char *k = line;
+    char *v = eq + 1;
+    trim_ws(k);
+    unquote_str(v);
+
+    if (strcmp(k, "build_cmd") == 0) snprintf(cfg->build_cmd, sizeof(cfg->build_cmd), "%s", v);
+    else if (strcmp(k, "test_cmd") == 0) snprintf(cfg->test_cmd, sizeof(cfg->test_cmd), "%s", v);
+    else if (strcmp(k, "test_file_cmd") == 0) snprintf(cfg->test_file_cmd, sizeof(cfg->test_file_cmd), "%s", v);
+    else if (strcmp(k, "test_files") == 0) snprintf(cfg->test_files_glob, sizeof(cfg->test_files_glob), "%s", v);
+    else if (strcmp(k, "include") == 0 && cfg->include_count < 16) snprintf(cfg->include_globs[cfg->include_count++], 256, "%s", v);
+    else if (strcmp(k, "exclude") == 0 && cfg->exclude_count < 16) snprintf(cfg->exclude_globs[cfg->exclude_count++], 256, "%s", v);
+    else if (strcmp(k, "jobs") == 0) cfg->jobs = atoi(v);
+    else if (strcmp(k, "timeout") == 0) cfg->timeout_sec = atof(v);
+    else if (strcmp(k, "baseline_timeout") == 0) cfg->baseline_timeout_sec = atof(v);
+    else if (strcmp(k, "kill_grace") == 0) cfg->kill_grace_sec = atof(v);
+    else if (strcmp(k, "min_score") == 0) cfg->min_score = atof(v);
+    else if (strcmp(k, "deterministic") == 0) cfg->deterministic = (strcmp(v, "true") == 0);
+    else if (strcmp(k, "timeout_as_killed") == 0) cfg->timeout_as_killed = (strcmp(v, "true") == 0);
+    else if (strcmp(k, "network") == 0) cfg->network_none = (strcmp(v, "none") == 0);
+    else if (strcmp(k, "profile") == 0) {
+      if (strcmp(v, "full") == 0) cfg->profile = TMT_PROFILE_FULL;
+      else if (strcmp(v, "source-only") == 0) cfg->profile = TMT_PROFILE_SOURCE_ONLY;
+      else if (strcmp(v, "conventional") == 0) cfg->profile = TMT_PROFILE_CONVENTIONAL;
+      else cfg->profile = TMT_PROFILE_TARGETED;
+    } else {
+      snprintf(err, err_cap, "%s:%d: unknown config key '%s'", path, lineno, k);
+      free(buf);
+      return -1;
+    }
+    line = nl ? nl + 1 : NULL;
+  }
+  free(buf);
+  return 0;
+}
+
+int tmt_config_autodiscover(tmt_config *cfg, char *err, size_t err_cap) {
+  if (cfg->no_config) return 0;
+  if (cfg->config_path[0]) {
+    return tmt_config_load_file(cfg, cfg->config_path, err, err_cap);
+  }
+  const char *names[] = { "tmt.toml", ".tmt.toml", ".config/tmt.toml" };
+  char found[512] = {0};
+  int count = 0;
+  for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
+    char p[1024];
+    snprintf(p, sizeof(p), "%s/%s", cfg->project_dir, names[i]);
+    struct stat st;
+    if (lstat(p, &st) == 0) {
+      snprintf(found, sizeof(found), "%s", p);
+      count++;
+    }
+  }
+  if (count > 1) {
+    snprintf(err, err_cap, "multiple config files found in '%s'; specify --config", cfg->project_dir);
+    return -1;
+  }
+  if (count == 1) {
+    return tmt_config_load_file(cfg, found, err, err_cap);
+  }
+  return 0;
+}
+
+static int parse_format(const char *s) {
+  if (strcmp(s, "text") == 0) return TMT_FMT_TEXT;
+  if (strcmp(s, "json") == 0) return TMT_FMT_JSON;
+  if (strcmp(s, "jsonl") == 0) return TMT_FMT_JSONL;
+  if (strcmp(s, "sarif") == 0) return TMT_FMT_SARIF;
+  if (strcmp(s, "markdown") == 0) return TMT_FMT_MARKDOWN;
+  if (strcmp(s, "html") == 0) return TMT_FMT_HTML;
+  return -1;
+}
+
+int tmt_cli_parse(int argc, char **argv, tmt_config *cfg, char *err, size_t err_cap) {
+  tmt_config_init_defaults(cfg);
+  int i = 1;
+  if (i < argc && argv[i][0] != '-') {
+    if (strcmp(argv[i], "analyze") == 0 || strcmp(argv[i], "list") == 0 ||
+        strcmp(argv[i], "explain") == 0 || strcmp(argv[i], "baseline") == 0 ||
+        strcmp(argv[i], "version") == 0 || strcmp(argv[i], "help") == 0) {
+      snprintf(cfg->subcommand, sizeof(cfg->subcommand), "%s", argv[i]);
+      i++;
+    }
+  }
+
+  for (; i < argc; i++) {
+    const char *a = argv[i];
+    if (strcmp(a, "--help") == 0 || strcmp(a, "-h") == 0) {
+      snprintf(cfg->subcommand, sizeof(cfg->subcommand), "help");
+      return 0;
+    } else if (strcmp(a, "--version") == 0) {
+      snprintf(cfg->subcommand, sizeof(cfg->subcommand), "version");
+      return 0;
+    } else if (strcmp(a, "--list-rules") == 0) {
+      snprintf(cfg->subcommand, sizeof(cfg->subcommand), "list-rules");
+      return 0;
+    } else if (strcmp(a, "--list") == 0) {
+      snprintf(cfg->subcommand, sizeof(cfg->subcommand), "list");
+    } else if (strcmp(a, "--dir") == 0 && i + 1 < argc) {
+      snprintf(cfg->project_dir, sizeof(cfg->project_dir), "%s", argv[++i]);
+    } else if (strcmp(a, "--work-dir") == 0 && i + 1 < argc) {
+      snprintf(cfg->work_dir, sizeof(cfg->work_dir), "%s", argv[++i]);
+    } else if (strcmp(a, "--config") == 0 && i + 1 < argc) {
+      snprintf(cfg->config_path, sizeof(cfg->config_path), "%s", argv[++i]);
+    } else if (strcmp(a, "--no-config") == 0) {
+      cfg->no_config = true;
+    } else if (strcmp(a, "--build-cmd") == 0 && i + 1 < argc) {
+      snprintf(cfg->build_cmd, sizeof(cfg->build_cmd), "%s", argv[++i]);
+    } else if (strcmp(a, "--test-cmd") == 0 && i + 1 < argc) {
+      snprintf(cfg->test_cmd, sizeof(cfg->test_cmd), "%s", argv[++i]);
+    } else if (strcmp(a, "--test-file-cmd") == 0 && i + 1 < argc) {
+      snprintf(cfg->test_file_cmd, sizeof(cfg->test_file_cmd), "%s", argv[++i]);
+    } else if (strcmp(a, "--test-files") == 0 && i + 1 < argc) {
+      snprintf(cfg->test_files_glob, sizeof(cfg->test_files_glob), "%s", argv[++i]);
+    } else if (strcmp(a, "--include") == 0 && i + 1 < argc) {
+      if (cfg->include_count < 16) snprintf(cfg->include_globs[cfg->include_count++], 256, "%s", argv[++i]);
+      else i++;
+    } else if (strcmp(a, "--exclude") == 0 && i + 1 < argc) {
+      if (cfg->exclude_count < 16) snprintf(cfg->exclude_globs[cfg->exclude_count++], 256, "%s", argv[++i]);
+      else i++;
+    } else if (strcmp(a, "--lines") == 0 && i + 1 < argc) {
+      const char *spec = argv[++i];
+      const char *colon = strrchr(spec, ':');
+      if (!colon) { snprintf(err, err_cap, "invalid --lines '%s' (expected PATH:FIRST[-LAST])", spec); return -1; }
+      if (cfg->line_range_count < 32) {
+        tmt_line_range *r = &cfg->line_ranges[cfg->line_range_count++];
+        size_t plen = (size_t)(colon - spec);
+        if (plen >= sizeof(r->path)) plen = sizeof(r->path) - 1;
+        memcpy(r->path, spec, plen);
+        r->path[plen] = '\0';
+        const char *dash = strchr(colon + 1, '-');
+        r->first = (uint32_t)strtoul(colon + 1, NULL, 10);
+        r->last = dash ? (uint32_t)strtoul(dash + 1, NULL, 10) : r->first;
+      }
+    } else if (strcmp(a, "--since") == 0 && i + 1 < argc) {
+      snprintf(cfg->since_rev, sizeof(cfg->since_rev), "%s", argv[++i]);
+    } else if (strcmp(a, "--undo-changes") == 0) {
+      cfg->undo_changes = true;
+    } else if (strcmp(a, "--no-weakened-tests") == 0) {
+      cfg->no_weakened_tests = true;
+    } else if (strcmp(a, "--include-headers") == 0) {
+      cfg->include_headers = true;
+    } else if (strcmp(a, "--mutators") == 0 && i + 1 < argc) {
+      const char *v = argv[++i];
+      if (strcmp(v, "targeted") == 0) cfg->profile = TMT_PROFILE_TARGETED;
+      else if (strcmp(v, "full") == 0) cfg->profile = TMT_PROFILE_FULL;
+      else if (strcmp(v, "conventional") == 0) cfg->profile = TMT_PROFILE_CONVENTIONAL;
+      else if (strcmp(v, "source-only") == 0) cfg->profile = TMT_PROFILE_SOURCE_ONLY;
+      else { snprintf(err, err_cap, "unknown --mutators profile '%s'", v); return -1; }
+    } else if (strcmp(a, "--full") == 0) {
+      cfg->profile = TMT_PROFILE_FULL;
+    } else if (strcmp(a, "--conventional") == 0) {
+      cfg->profile = TMT_PROFILE_CONVENTIONAL;
+    } else if (strcmp(a, "--source-only") == 0) {
+      cfg->profile = TMT_PROFILE_SOURCE_ONLY;
+    } else if (strcmp(a, "--rule") == 0 && i + 1 < argc) {
+      if (cfg->only_rule_count < 16) snprintf(cfg->only_rules[cfg->only_rule_count++], 64, "%s", argv[++i]);
+      else i++;
+    } else if (strcmp(a, "--exclude-rule") == 0 && i + 1 < argc) {
+      if (cfg->exclude_rule_count < 16) snprintf(cfg->exclude_rules[cfg->exclude_rule_count++], 64, "%s", argv[++i]);
+      else i++;
+    } else if (strcmp(a, "--candidate") == 0 && i + 1 < argc) {
+      snprintf(cfg->candidate_filter, sizeof(cfg->candidate_filter), "%s", argv[++i]);
+    } else if (strcmp(a, "--deterministic") == 0) {
+      cfg->deterministic = true;
+    } else if (strcmp(a, "--verify-survivors") == 0) {
+      cfg->verify_survivors = true;
+    } else if (strcmp(a, "--verify-unreached") == 0) {
+      cfg->verify_unreached = true;
+    } else if (strcmp(a, "--audit") == 0 && i + 1 < argc) {
+      cfg->audit_count = atoi(argv[++i]);
+    } else if (strcmp(a, "--audit-ignores") == 0) {
+      cfg->audit_ignores = true;
+    } else if ((strcmp(a, "-j") == 0 || strcmp(a, "--jobs") == 0) && i + 1 < argc) {
+      cfg->jobs = atoi(argv[++i]);
+      if (cfg->jobs < 1) cfg->jobs = 1;
+    } else if (strcmp(a, "--timeout") == 0 && i + 1 < argc) {
+      cfg->timeout_sec = atof(argv[++i]);
+    } else if (strcmp(a, "--baseline-timeout") == 0 && i + 1 < argc) {
+      cfg->baseline_timeout_sec = atof(argv[++i]);
+    } else if (strcmp(a, "--build-timeout") == 0 && i + 1 < argc) {
+      cfg->build_timeout_sec = atof(argv[++i]);
+    } else if (strcmp(a, "--kill-grace") == 0 && i + 1 < argc) {
+      cfg->kill_grace_sec = atof(argv[++i]);
+    } else if (strcmp(a, "--timeout-as-killed") == 0) {
+      cfg->timeout_as_killed = true;
+    } else if (strcmp(a, "--timeout-recheck") == 0 && i + 1 < argc) {
+      const char *v = argv[++i];
+      if (strcmp(v, "serial") == 0) cfg->timeout_recheck_serial = true;
+      else if (strcmp(v, "none") == 0) cfg->timeout_recheck_serial = false;
+      else { snprintf(err, err_cap, "invalid --timeout-recheck '%s'", v); return -1; }
+    } else if (strcmp(a, "--after-abnormal-exit") == 0 && i + 1 < argc) {
+      snprintf(cfg->after_abnormal_exit, sizeof(cfg->after_abnormal_exit), "%s", argv[++i]);
+    } else if (strcmp(a, "--after-failed-trial") == 0 && i + 1 < argc) {
+      snprintf(cfg->after_failed_trial, sizeof(cfg->after_failed_trial), "%s", argv[++i]);
+    } else if (strcmp(a, "--network") == 0 && i + 1 < argc) {
+      const char *v = argv[++i];
+      if (strcmp(v, "none") == 0) cfg->network_none = true;
+      else if (strcmp(v, "inherit") == 0) cfg->network_none = false;
+      else { snprintf(err, err_cap, "invalid --network '%s' (expected inherit|none)", v); return -1; }
+    } else if (strcmp(a, "--shard") == 0 && i + 1 < argc) {
+      if (sscanf(argv[++i], "%d/%d", &cfg->shard_index, &cfg->shard_count) != 2 ||
+          cfg->shard_index < 1 || cfg->shard_count < 1 || cfg->shard_index > cfg->shard_count) {
+        snprintf(err, err_cap, "invalid --shard (expected INDEX/COUNT)");
+        return -1;
+      }
+    } else if (strcmp(a, "--checkpoint") == 0 && i + 1 < argc) {
+      snprintf(cfg->checkpoint_path, sizeof(cfg->checkpoint_path), "%s", argv[++i]);
+    } else if (strcmp(a, "--checkpoint-reset-on-mismatch") == 0) {
+      cfg->checkpoint_reset_on_mismatch = true;
+    } else if (strcmp(a, "--report-only") == 0) {
+      cfg->report_only = true;
+    } else if (strcmp(a, "--baseline") == 0 && i + 1 < argc) {
+      snprintf(cfg->baseline_path, sizeof(cfg->baseline_path), "%s", argv[++i]);
+    } else if (strcmp(a, "--write-baseline") == 0 && i + 1 < argc) {
+      snprintf(cfg->write_baseline_path, sizeof(cfg->write_baseline_path), "%s", argv[++i]);
+    } else if (strcmp(a, "--replace-baseline") == 0) {
+      cfg->replace_baseline = true;
+    } else if (strcmp(a, "--skip-killed-from") == 0 && i + 1 < argc) {
+      snprintf(cfg->skip_killed_from, sizeof(cfg->skip_killed_from), "%s", argv[++i]);
+    } else if (strcmp(a, "--sample-prior-killed") == 0 && i + 1 < argc) {
+      cfg->sample_prior_killed = atoi(argv[++i]);
+    } else if (strcmp(a, "--format") == 0 && i + 1 < argc) {
+      int f = parse_format(argv[++i]);
+      if (f < 0) { snprintf(err, err_cap, "unknown --format '%s'", argv[i]); return -1; }
+      cfg->format = f;
+    } else if (strcmp(a, "--out") == 0 && i + 1 < argc) {
+      snprintf(cfg->out_path, sizeof(cfg->out_path), "%s", argv[++i]);
+    } else if (strcmp(a, "--json-out") == 0 && i + 1 < argc) {
+      snprintf(cfg->json_out, sizeof(cfg->json_out), "%s", argv[++i]);
+    } else if (strcmp(a, "--jsonl-out") == 0 && i + 1 < argc) {
+      snprintf(cfg->jsonl_out, sizeof(cfg->jsonl_out), "%s", argv[++i]);
+    } else if (strcmp(a, "--sarif-out") == 0 && i + 1 < argc) {
+      snprintf(cfg->sarif_out, sizeof(cfg->sarif_out), "%s", argv[++i]);
+    } else if (strcmp(a, "--markdown-out") == 0 && i + 1 < argc) {
+      snprintf(cfg->markdown_out, sizeof(cfg->markdown_out), "%s", argv[++i]);
+    } else if (strcmp(a, "--html-out") == 0 && i + 1 < argc) {
+      snprintf(cfg->html_out, sizeof(cfg->html_out), "%s", argv[++i]);
+    } else if (strcmp(a, "--markdown-summary") == 0) {
+      cfg->markdown_summary = true;
+    } else if (strcmp(a, "--emit-todos") == 0 && i + 1 < argc) {
+      snprintf(cfg->emit_todos_path, sizeof(cfg->emit_todos_path), "%s", argv[++i]);
+    } else if (strcmp(a, "--from") == 0 && i + 1 < argc) {
+      snprintf(cfg->explain_from, sizeof(cfg->explain_from), "%s", argv[++i]);
+    } else if (strcmp(a, "--show-unreached") == 0) {
+      cfg->show_unreached = true;
+    } else if (strcmp(a, "--show-killed") == 0) {
+      cfg->show_killed = true;
+    } else if (strcmp(a, "--show-non-viable") == 0) {
+      cfg->show_non_viable = true;
+    } else if (strcmp(a, "--ignore-likely-equivalent") == 0) {
+      cfg->ignore_likely_equivalent = true;
+    } else if (strcmp(a, "--min-score") == 0 && i + 1 < argc) {
+      cfg->min_score = atof(argv[++i]);
+    } else if (strcmp(a, "--fail-on-empty") == 0) {
+      cfg->fail_on_empty = true;
+    } else if (strcmp(a, "--require-reached") == 0) {
+      cfg->require_reached = true;
+    } else if (strcmp(a, "-q") == 0 || strcmp(a, "--quiet") == 0) {
+      cfg->quiet = true;
+    } else if (strcmp(a, "-v") == 0 || strcmp(a, "--verbose") == 0) {
+      cfg->verbose = true;
+    } else if (strcmp(a, "--progress") == 0) {
+      cfg->progress = true;
+    } else if (a[0] == '-') {
+      const char *sug = suggest_flag(a);
+      if (sug) snprintf(err, err_cap, "unknown option '%s'. Did you mean '%s'?", a, sug);
+      else snprintf(err, err_cap, "unknown option '%s'", a);
+      return -1;
+    } else {
+      if (strcmp(cfg->subcommand, "explain") == 0 && !cfg->explain_target[0]) {
+        snprintf(cfg->explain_target, sizeof(cfg->explain_target), "%s", a);
+      } else if (cfg->include_count < 16) {
+        snprintf(cfg->include_globs[cfg->include_count++], 256, "%s", a);
+      }
+    }
+  }
+
+  if (cfg->undo_changes && !cfg->since_rev[0]) {
+    snprintf(err, err_cap, "--undo-changes requires --since <REV>");
+    return -1;
+  }
+  return 0;
+}
