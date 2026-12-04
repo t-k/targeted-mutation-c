@@ -651,6 +651,7 @@ int tmt_ast_scan_file(const char *abs_path, const char *rel_path,
     if (strcmp(cc_args[i], "-isysroot") == 0) has_sysroot = true;
     eff_args[eff_argc++] = cc_args[i];
   }
+  (void)has_sysroot;
 #ifdef __APPLE__
   if (!has_sysroot) {
     const char *sdk = "/Library/Developer/CommandLineTools/SDKs/MacOSX.sdk";
