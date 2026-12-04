@@ -404,17 +404,17 @@ const char *tmt_dom_name(uint32_t dom) {
 void tmt_format_literal(uint32_t dom, uint64_t val_u64, char *out, size_t out_cap) {
   if (dom == TMT_DOM_I32) {
     int32_t v = (int32_t)(int64_t)val_u64;
-    if (v == INT32_MIN) snprintf(out, out_cap, "(-INT32_C(2147483647) - 1)");
-    else snprintf(out, out_cap, "INT32_C(%" PRId32 ")", v);
+    if (v == INT32_MIN) snprintf(out, out_cap, "(-2147483647 - 1)");
+    else snprintf(out, out_cap, "%" PRId32, v);
   } else if (dom == TMT_DOM_U32) {
     uint32_t v = (uint32_t)val_u64;
-    snprintf(out, out_cap, "UINT32_C(%" PRIu32 ")", v);
+    snprintf(out, out_cap, "%" PRIu32 "U", v);
   } else if (dom == TMT_DOM_I64) {
     int64_t v = (int64_t)val_u64;
-    if (v == INT64_MIN) snprintf(out, out_cap, "(-INT64_C(9223372036854775807) - 1)");
-    else snprintf(out, out_cap, "INT64_C(%" PRId64 ")", v);
+    if (v == INT64_MIN) snprintf(out, out_cap, "(-9223372036854775807LL - 1LL)");
+    else snprintf(out, out_cap, "%" PRId64 "LL", v);
   } else if (dom == TMT_DOM_U64) {
-    snprintf(out, out_cap, "UINT64_C(%" PRIu64 ")", val_u64);
+    snprintf(out, out_cap, "%" PRIu64 "ULL", val_u64);
   } else {
     snprintf(out, out_cap, "%" PRIu64, val_u64);
   }

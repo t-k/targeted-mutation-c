@@ -10,6 +10,7 @@
 #include <errno.h>
 #include <inttypes.h>
 #include <limits.h>
+#include <pthread.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
@@ -455,7 +456,278 @@ int tmt_run_list(const tmt_config *cfg, tmt_mutant_list *mutants, tmt_stats *sta
   return 0;
 }
 
-int tmt_run_analyze(const tmt_config *cfg, tmt_mutant_list *mutants, tmt_stats *stats) {
+typedef struct worker_pool_s {
+  const tmt_config *cfg;
+  const char *abs_proj;
+  const char *workdir;
+  const char *ckpt_fp;
+  uint64_t manifest_bid;
+  double mutant_timeout;
+  const trace_summary *base_ts;
+  tmt_mutant_list *mutants;
+  tmt_stats *stats;
+  pthread_mutex_t mu;
+  size_t next_idx;
+} worker_pool;
+
+static void *eval_worker_fn(void *arg) {
+  worker_pool *wp = (worker_pool *)arg;
+  for (;;) {
+    uint32_t sig_code = 0;
+    if (tmt_runner_interrupted(&sig_code)) {
+      pthread_mutex_lock(&wp->mu);
+      wp->stats->interrupted = true;
+      wp->stats->interrupted_code = sig_code;
+      pthread_mutex_unlock(&wp->mu);
+      break;
+    }
+
+    pthread_mutex_lock(&wp->mu);
+    if (wp->next_idx >= wp->mutants->count) {
+      pthread_mutex_unlock(&wp->mu);
+      break;
+    }
+    size_t i = wp->next_idx++;
+    pthread_mutex_unlock(&wp->mu);
+
+    tmt_mutant *m = &wp->mutants->items[i];
+    if (m->verdict != 0) continue;
+
+    /* Isolated source replay path (--source-only, pr-revert, or non-probe-eligible candidates) */
+    if (!m->probe_eligible || wp->cfg->profile == TMT_PROFILE_SOURCE_ONLY || m->rule == TMT_RULE_PR_REVERT) {
+      double t0 = tmt_now_sec();
+      uint32_t sv = TMT_V_ERROR;
+      char sev[32] = {0}, sdet[256] = {0};
+      tmt_source_replay_mutant(wp->cfg, wp->abs_proj, wp->workdir, i, wp->mutant_timeout, m, &sv, sev, sdet);
+      if (tmt_runner_interrupted(&sig_code)) {
+        pthread_mutex_lock(&wp->mu);
+        wp->stats->interrupted = true;
+        wp->stats->interrupted_code = sig_code;
+        m->verdict = TMT_V_UNEVALUATED;
+        pthread_mutex_unlock(&wp->mu);
+        break;
+      }
+      m->verdict = sv;
+      m->duration_sec = tmt_now_sec() - t0;
+      snprintf(m->evidence, sizeof(m->evidence), "%s", sev);
+      if (sdet[0]) snprintf(m->detail, sizeof(m->detail), "%s", sdet);
+      pthread_mutex_lock(&wp->mu);
+      wp->stats->source_replays++;
+      tmt_checkpoint_append(wp->cfg->checkpoint_path, wp->ckpt_fp, m);
+      pthread_mutex_unlock(&wp->mu);
+      continue;
+    }
+
+    const tmt_rt_slot *bslot = (m->site_id < TMT_RT_MAX_SITES) ? &wp->base_ts->slots[m->site_id] : NULL;
+    if (!bslot || (!bslot->reached && bslot->count == 0)) {
+      if (!wp->cfg->verify_unreached) {
+        m->verdict = TMT_V_UNREACHED;
+        snprintf(m->evidence, sizeof(m->evidence), "observed");
+        pthread_mutex_lock(&wp->mu);
+        tmt_checkpoint_append(wp->cfg->checkpoint_path, wp->ckpt_fp, m);
+        pthread_mutex_unlock(&wp->mu);
+        continue;
+      }
+    }
+
+    /* F* verified interval / order-mask analysis */
+    bool provable_input_gap = false;
+    if (bslot && bslot->reached && m->dom >= TMT_DOM_I32 && m->dom <= TMT_DOM_U64) {
+      if (m->rule == TMT_RULE_CMP_BOUNDARY || m->rule == TMT_RULE_CMP_NEGATION) {
+        if (TmtCInterval_eval_order_mask_agrees(m->orig_op, m->mut_op_or_mode, bslot->order_mask)) {
+          provable_input_gap = true;
+          if (m->rule == TMT_RULE_CMP_BOUNDARY && bslot->rhs_const) {
+            char vbuf[64];
+            format_val_from_rank(m->dom, bslot->last_rhs, vbuf, sizeof(vbuf));
+            snprintf(m->witness, sizeof(m->witness), "add input where lhs == %s", vbuf);
+          }
+        }
+      } else if (m->rule == TMT_RULE_INT_THRESHOLD && bslot->rhs_const) {
+        TmtCInterval_obs_u64 obs = {
+          bslot->has_below != 0, bslot->max_below, bslot->has_eq != 0,
+          bslot->has_above != 0, bslot->min_above
+        };
+        TmtCInterval_threshold_plan_u64 plan;
+        if (m->dom == TMT_DOM_I32) plan = TmtCInterval_synthesize_i32(m->orig_op, bslot->last_rhs, obs);
+        else if (m->dom == TMT_DOM_U32) plan = TmtCInterval_synthesize_u32(m->orig_op, bslot->last_rhs, obs);
+        else if (m->dom == TMT_DOM_I64) plan = TmtCInterval_synthesize_i64(m->orig_op, bslot->last_rhs, obs);
+        else plan = TmtCInterval_synthesize_u64(m->orig_op, bslot->last_rhs, obs);
+
+        uint64_t param_rank = (m->dom == TMT_DOM_I32 || m->dom == TMT_DOM_I64)
+                              ? tmt_rt_rank_i64((int64_t)m->param_u64) : m->param_u64;
+        if (plan.has_lower && param_rank == plan.lower_threshold) {
+          provable_input_gap = true;
+          char wbuf[64], lo_s[64], hi_s[64];
+          format_val_from_rank(m->dom, plan.lower_witness, wbuf, sizeof(wbuf));
+          format_val_from_rank(m->dom, plan.undist_lo, lo_s, sizeof(lo_s));
+          format_val_from_rank(m->dom, plan.undist_hi, hi_s, sizeof(hi_s));
+          snprintf(m->witness, sizeof(m->witness), "add input where lhs == %s", wbuf);
+          snprintf(m->interval_str, sizeof(m->interval_str), "[%s, %s]", lo_s, hi_s);
+        } else if (plan.has_upper && param_rank == plan.upper_threshold) {
+          provable_input_gap = true;
+          char wbuf[64], lo_s[64], hi_s[64];
+          format_val_from_rank(m->dom, plan.upper_witness, wbuf, sizeof(wbuf));
+          format_val_from_rank(m->dom, plan.undist_lo, lo_s, sizeof(lo_s));
+          format_val_from_rank(m->dom, plan.undist_hi, hi_s, sizeof(hi_s));
+          snprintf(m->witness, sizeof(m->witness), "add input where lhs == %s", wbuf);
+          snprintf(m->interval_str, sizeof(m->interval_str), "[%s, %s]", lo_s, hi_s);
+        }
+      }
+    }
+
+    if (provable_input_gap && wp->cfg->deterministic && !wp->cfg->verify_survivors) {
+      m->verdict = TMT_V_INPUT_GAP;
+      snprintf(m->evidence, sizeof(m->evidence), "observed");
+      pthread_mutex_lock(&wp->mu);
+      wp->stats->avoided_replays++;
+      tmt_checkpoint_append(wp->cfg->checkpoint_path, wp->ckpt_fp, m);
+      pthread_mutex_unlock(&wp->mu);
+      continue;
+    }
+
+    /* Probe replay */
+    char trial_dir[1280];
+    snprintf(trial_dir, sizeof(trial_dir), "%s/trial-%zu", wp->workdir, i);
+    tmt_mkdir_p(trial_dir);
+
+    char env_td[1400], env_mut[256];
+    snprintf(env_td, sizeof(env_td), "TMT_C_TRACE_DIR=%s", trial_dir);
+    snprintf(env_mut, sizeof(env_mut), "TMT_C_MUTANT=%u:%016" PRIx64 ":%u:%u:%u:%u:%016" PRIx64,
+             TMT_RT_ABI_VERSION, wp->manifest_bid, m->site_id, m->rule,
+             m->mut_op_or_mode, m->is_unsigned ? 0u : 1u, m->param_u64);
+    const char *trial_env[] = { env_td, env_mut, NULL };
+
+    tmt_proc_result r;
+    tmt_runner_exec(wp->cfg->test_cmd, wp->abs_proj, trial_env, wp->mutant_timeout, wp->cfg->kill_grace_sec, wp->cfg->network_none, &r);
+    m->duration_sec = r.elapsed_sec;
+
+    if (tmt_runner_interrupted(&sig_code)) {
+      rm_rf_dir(trial_dir);
+      pthread_mutex_lock(&wp->mu);
+      wp->stats->interrupted = true;
+      wp->stats->interrupted_code = sig_code;
+      m->verdict = TMT_V_UNEVALUATED;
+      pthread_mutex_unlock(&wp->mu);
+      break;
+    }
+
+    trace_summary ts;
+    trace_summary_init(&ts);
+    collect_trace_dir(trial_dir, wp->manifest_bid, r.stderr_tail, &ts);
+
+    bool is_cmp_rule = (m->rule >= TMT_RULE_CMP_BOUNDARY && m->rule <= TMT_RULE_CMP_MARGIN);
+    bool slot_diverged = (m->site_id < TMT_RT_MAX_SITES && ts.slots[m->site_id].diverged != 0) || ts.any_diverged_event;
+    bool slot_reached = (m->site_id < TMT_RT_MAX_SITES && ts.slots[m->site_id].reached != 0) || ts.any_reached_event;
+    bool slot_overflow = (m->site_id < TMT_RT_MAX_SITES && ts.slots[m->site_id].overflow_hit != 0);
+
+    bool inc_to = false, inc_grace = false, inc_force = false;
+    if (ts.any_error_marker || ts.any_corrupt_done || ts.any_overflow_or_reentrant || ts.expected_build_starts == 0) {
+      m->verdict = TMT_V_ERROR;
+      snprintf(m->evidence, sizeof(m->evidence), "replayed");
+      snprintf(m->detail, sizeof(m->detail), "trace integrity failure during trial");
+    } else if (slot_overflow && m->rule == TMT_RULE_CMP_MARGIN) {
+      m->verdict = TMT_V_NON_VIABLE;
+      snprintf(m->evidence, sizeof(m->evidence), "replayed");
+      snprintf(m->detail, sizeof(m->detail), "variable RHS reached domain endpoint");
+    } else if (r.timed_out) {
+      inc_to = true;
+      inc_grace = r.grace_exited;
+      inc_force = r.forced_kill;
+      if (wp->cfg->timeout_as_killed && (slot_diverged || (!is_cmp_rule && slot_reached))) {
+        bool ok_kill = slot_diverged;
+        if (!ok_kill) {
+          tmt_proc_result ctrl_r;
+          const char *ctrl_env[] = { NULL };
+          tmt_runner_exec(wp->cfg->test_cmd, wp->abs_proj, ctrl_env, wp->mutant_timeout, wp->cfg->kill_grace_sec, wp->cfg->network_none, &ctrl_r);
+          ok_kill = (ctrl_r.exit_code == 0 && !ctrl_r.timed_out);
+        }
+        if (ok_kill) {
+          m->verdict = TMT_V_KILLED;
+          snprintf(m->evidence, sizeof(m->evidence), "timeout-killed");
+          snprintf(m->timeout_evidence, sizeof(m->timeout_evidence), "%s", slot_diverged ? "diverged" : "reached");
+        } else {
+          m->verdict = TMT_V_TIMEOUT;
+          snprintf(m->evidence, sizeof(m->evidence), "replayed");
+        }
+      } else {
+        m->verdict = TMT_V_TIMEOUT;
+        snprintf(m->evidence, sizeof(m->evidence), "replayed");
+      }
+    } else if (r.term_sig != 0 || r.exit_code != 0) {
+      if (slot_diverged) {
+        m->verdict = TMT_V_KILLED;
+        snprintf(m->evidence, sizeof(m->evidence), r.term_sig != 0 ? "replayed-crash" : "replayed");
+        snprintf(m->killed_by, sizeof(m->killed_by), "%s", wp->cfg->test_cmd);
+      } else if (!is_cmp_rule && slot_reached) {
+        /* Independent trace dir for serial recheck + control run */
+        char recheck_dir[1280];
+        snprintf(recheck_dir, sizeof(recheck_dir), "%s/recheck-%zu", wp->workdir, i);
+        tmt_mkdir_p(recheck_dir);
+        char env_rtd[1400];
+        snprintf(env_rtd, sizeof(env_rtd), "TMT_C_TRACE_DIR=%s", recheck_dir);
+        const char *recheck_env[] = { env_rtd, env_mut, NULL };
+        tmt_proc_result ctrl_r, mut_r2;
+        const char *ctrl_env[] = { NULL };
+        tmt_runner_exec(wp->cfg->test_cmd, wp->abs_proj, ctrl_env, wp->mutant_timeout, wp->cfg->kill_grace_sec, wp->cfg->network_none, &ctrl_r);
+        tmt_runner_exec(wp->cfg->test_cmd, wp->abs_proj, recheck_env, wp->mutant_timeout, wp->cfg->kill_grace_sec, wp->cfg->network_none, &mut_r2);
+        trace_summary ts2;
+        trace_summary_init(&ts2);
+        collect_trace_dir(recheck_dir, wp->manifest_bid, mut_r2.stderr_tail, &ts2);
+        bool r2_reached = (m->site_id < TMT_RT_MAX_SITES && ts2.slots[m->site_id].reached != 0) || ts2.any_reached_event;
+        trace_summary_free(&ts2);
+        rm_rf_dir(recheck_dir);
+
+        if (ctrl_r.exit_code == 0 && !ctrl_r.timed_out && (mut_r2.term_sig != 0 || mut_r2.exit_code != 0) && r2_reached) {
+          m->verdict = TMT_V_KILLED;
+          snprintf(m->evidence, sizeof(m->evidence), mut_r2.term_sig != 0 ? "replayed-crash" : "replayed");
+          snprintf(m->killed_by, sizeof(m->killed_by), "%s (confirmed)", wp->cfg->test_cmd);
+        } else {
+          m->verdict = (ctrl_r.exit_code != 0) ? TMT_V_ERROR : TMT_V_UNSTABLE;
+          snprintf(m->evidence, sizeof(m->evidence), "replayed");
+          snprintf(m->detail, sizeof(m->detail), "failure did not reproduce cleanly against control");
+        }
+      } else {
+        m->verdict = TMT_V_UNSTABLE;
+        snprintf(m->evidence, sizeof(m->evidence), "replayed");
+        snprintf(m->detail, sizeof(m->detail), "abnormal exit without proven divergence");
+      }
+    } else {
+      if (ts.any_missing_done) {
+        m->verdict = TMT_V_ERROR;
+        snprintf(m->evidence, sizeof(m->evidence), "replayed");
+        snprintf(m->detail, sizeof(m->detail), "missing .done trace on passing trial");
+      } else if (provable_input_gap && !slot_diverged) {
+        m->verdict = TMT_V_INPUT_GAP;
+        snprintf(m->evidence, sizeof(m->evidence), "replayed");
+      } else if (slot_diverged) {
+        m->verdict = TMT_V_ASSERTION_GAP;
+        snprintf(m->evidence, sizeof(m->evidence), "replayed");
+      } else if (!slot_reached) {
+        m->verdict = TMT_V_UNREACHED;
+        snprintf(m->evidence, sizeof(m->evidence), "replayed");
+      } else {
+        m->verdict = TMT_V_PROBED_SURVIVOR;
+        snprintf(m->evidence, sizeof(m->evidence), "replayed");
+      }
+    }
+
+    trace_summary_free(&ts);
+    rm_rf_dir(trial_dir);
+
+    pthread_mutex_lock(&wp->mu);
+    wp->stats->probe_replays++;
+    if (inc_to) wp->stats->timed_out++;
+    if (inc_grace) wp->stats->grace_exited++;
+    if (inc_force) wp->stats->forced_kills++;
+    tmt_checkpoint_append(wp->cfg->checkpoint_path, wp->ckpt_fp, m);
+    pthread_mutex_unlock(&wp->mu);
+  }
+  return NULL;
+}
+
+int tmt_run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_stats *stats) {
+  tmt_config eff_cfg = *cfg_in;
+  const tmt_config *cfg = &eff_cfg;
   memset(stats, 0, sizeof(*stats));
   double t_start = tmt_now_sec();
   tmt_runner_install_signal_handlers();
@@ -473,6 +745,18 @@ int tmt_run_analyze(const tmt_config *cfg, tmt_mutant_list *mutants, tmt_stats *
     snprintf(stats->baseline_error, sizeof(stats->baseline_error),
              "invalid project dir '%s'", cfg->project_dir);
     return 1;
+  }
+
+  /* Apply --since <REV> diff scope and --undo-changes revert candidates */
+  tmt_mutant_list undo_mutants = {0};
+  if (eff_cfg.since_rev[0]) {
+    char gerr[256] = {0};
+    if (tmt_git_apply_since(&eff_cfg, abs_proj, &undo_mutants, gerr, sizeof(gerr)) != 0) {
+      stats->baseline_failed = true;
+      snprintf(stats->baseline_error, sizeof(stats->baseline_error), "%s", gerr);
+      tmt_mutant_list_free(&undo_mutants);
+      return 1;
+    }
   }
 
   char bin_dir[1024], rt_dir[1024];
@@ -563,6 +847,10 @@ int tmt_run_analyze(const tmt_config *cfg, tmt_mutant_list *mutants, tmt_stats *
     tmt_mutant_list_push(mutants, m);
   }
   tmt_mutant_list_free(&all_mutants);
+  for (size_t i = 0; i < undo_mutants.count; i++) {
+    tmt_mutant_list_push(mutants, &undo_mutants.items[i]);
+  }
+  tmt_mutant_list_free(&undo_mutants);
 
   /* Detect instrumentation failures logged by tmt-cc */
   char ifail_path[1280];
@@ -616,8 +904,12 @@ int tmt_run_analyze(const tmt_config *cfg, tmt_mutant_list *mutants, tmt_stats *
   trace_summary_init(&base_ts);
   collect_trace_dir(base_tdir, manifest_bid, tres.stderr_tail, &base_ts);
 
+  bool has_probe_sites = false;
+  for (size_t i = 0; i < mutants->count; i++) {
+    if (mutants->items[i].probe_eligible) { has_probe_sites = true; break; }
+  }
   bool baseline_trace_incomplete =
-    (sites.count > 0 && base_ts.expected_build_starts == 0) ||
+    (cfg->profile != TMT_PROFILE_SOURCE_ONLY && has_probe_sites && base_ts.expected_build_starts == 0) ||
     base_ts.any_missing_done || base_ts.any_corrupt_done ||
     base_ts.any_error_marker || base_ts.any_overflow_or_reentrant;
 
@@ -665,232 +957,68 @@ int tmt_run_analyze(const tmt_config *cfg, tmt_mutant_list *mutants, tmt_stats *
   double mutant_timeout = cfg->timeout_sec > 0.0 ? cfg->timeout_sec : (5.0 + 5.0 * stats->baseline_sec);
   if (mutant_timeout < 5.0) mutant_timeout = 5.0;
 
-  /* 5. Evaluate each mutant using F* verified interval analysis + probe replay */
-  for (size_t i = 0; i < mutants->count && !cfg->report_only; i++) {
-    uint32_t sig_code = 0;
-    if (tmt_runner_interrupted(&sig_code)) {
-      stats->interrupted = true;
-      stats->interrupted_code = sig_code;
-      for (size_t j = i; j < mutants->count; j++) {
-        if (mutants->items[j].verdict == 0) mutants->items[j].verdict = TMT_V_UNEVALUATED;
-      }
-      break;
-    }
+  /* 5. Evaluate mutants via parallel worker pool (-j N) */
+  if (!cfg->report_only && mutants->count > 0) {
+    worker_pool wp;
+    memset(&wp, 0, sizeof(wp));
+    wp.cfg = cfg;
+    wp.abs_proj = abs_proj;
+    wp.workdir = workdir;
+    wp.ckpt_fp = ckpt_fp;
+    wp.manifest_bid = manifest_bid;
+    wp.mutant_timeout = mutant_timeout;
+    wp.base_ts = &base_ts;
+    wp.mutants = mutants;
+    wp.stats = stats;
+    pthread_mutex_init(&wp.mu, NULL);
 
-    tmt_mutant *m = &mutants->items[i];
-    if (m->verdict != 0) continue; /* ignored or resumed from checkpoint */
+    int njobs = cfg->jobs;
+    if (njobs < 1) njobs = 1;
+    if (njobs > 32) njobs = 32;
+    if ((size_t)njobs > mutants->count) njobs = (int)mutants->count;
 
-    if (!m->probe_eligible) {
-      m->verdict = TMT_V_NON_VIABLE;
-      snprintf(m->evidence, sizeof(m->evidence), "static");
-      snprintf(m->detail, sizeof(m->detail), "requires isolated source replay");
-      tmt_checkpoint_append(cfg->checkpoint_path, ckpt_fp, m);
-      continue;
-    }
-
-    const tmt_rt_slot *bslot = (m->site_id < TMT_RT_MAX_SITES) ? &base_ts.slots[m->site_id] : NULL;
-    if (!bslot || (!bslot->reached && bslot->count == 0)) {
-      if (!cfg->verify_unreached) {
-        m->verdict = TMT_V_UNREACHED;
-        snprintf(m->evidence, sizeof(m->evidence), "observed");
-        tmt_checkpoint_append(cfg->checkpoint_path, ckpt_fp, m);
-        continue;
-      }
-    }
-
-    /* Check F* interval / order-mask analysis for deterministic zero-replay pruning & witness synthesis */
-    bool provable_input_gap = false;
-    if (bslot && bslot->reached && m->dom >= TMT_DOM_I32 && m->dom <= TMT_DOM_U64) {
-      if (m->rule == TMT_RULE_CMP_BOUNDARY || m->rule == TMT_RULE_CMP_NEGATION) {
-        if (TmtCInterval_eval_order_mask_agrees(m->orig_op, m->mut_op_or_mode, bslot->order_mask)) {
-          provable_input_gap = true;
-          if (m->rule == TMT_RULE_CMP_BOUNDARY && bslot->rhs_const) {
-            char vbuf[64];
-            format_val_from_rank(m->dom, bslot->last_rhs, vbuf, sizeof(vbuf));
-            snprintf(m->witness, sizeof(m->witness), "add input where lhs == %s", vbuf);
-          }
-        }
-      } else if (m->rule == TMT_RULE_INT_THRESHOLD && bslot->rhs_const) {
-        TmtCInterval_obs_u64 obs = {
-          bslot->has_below != 0, bslot->max_below, bslot->has_eq != 0,
-          bslot->has_above != 0, bslot->min_above
-        };
-        TmtCInterval_threshold_plan_u64 plan;
-        if (m->dom == TMT_DOM_I32) plan = TmtCInterval_synthesize_i32(m->orig_op, bslot->last_rhs, obs);
-        else if (m->dom == TMT_DOM_U32) plan = TmtCInterval_synthesize_u32(m->orig_op, bslot->last_rhs, obs);
-        else if (m->dom == TMT_DOM_I64) plan = TmtCInterval_synthesize_i64(m->orig_op, bslot->last_rhs, obs);
-        else plan = TmtCInterval_synthesize_u64(m->orig_op, bslot->last_rhs, obs);
-
-        uint64_t param_rank = (m->dom == TMT_DOM_I32 || m->dom == TMT_DOM_I64)
-                              ? tmt_rt_rank_i64((int64_t)m->param_u64) : m->param_u64;
-        if (plan.has_lower && param_rank == plan.lower_threshold) {
-          provable_input_gap = true;
-          char wbuf[64], lo_s[64], hi_s[64];
-          format_val_from_rank(m->dom, plan.lower_witness, wbuf, sizeof(wbuf));
-          format_val_from_rank(m->dom, plan.undist_lo, lo_s, sizeof(lo_s));
-          format_val_from_rank(m->dom, plan.undist_hi, hi_s, sizeof(hi_s));
-          snprintf(m->witness, sizeof(m->witness), "add input where lhs == %s", wbuf);
-          snprintf(m->interval_str, sizeof(m->interval_str), "[%s, %s]", lo_s, hi_s);
-        } else if (plan.has_upper && param_rank == plan.upper_threshold) {
-          provable_input_gap = true;
-          char wbuf[64], lo_s[64], hi_s[64];
-          format_val_from_rank(m->dom, plan.upper_witness, wbuf, sizeof(wbuf));
-          format_val_from_rank(m->dom, plan.undist_lo, lo_s, sizeof(lo_s));
-          format_val_from_rank(m->dom, plan.undist_hi, hi_s, sizeof(hi_s));
-          snprintf(m->witness, sizeof(m->witness), "add input where lhs == %s", wbuf);
-          snprintf(m->interval_str, sizeof(m->interval_str), "[%s, %s]", lo_s, hi_s);
-        }
-      }
-    }
-
-    if (provable_input_gap && cfg->deterministic && !cfg->verify_survivors) {
-      m->verdict = TMT_V_INPUT_GAP;
-      snprintf(m->evidence, sizeof(m->evidence), "observed");
-      stats->avoided_replays++;
-      tmt_checkpoint_append(cfg->checkpoint_path, ckpt_fp, m);
-      continue;
-    }
-
-    if (!m->probe_eligible) {
-      m->verdict = TMT_V_NON_VIABLE;
-      snprintf(m->evidence, sizeof(m->evidence), "static");
-      snprintf(m->detail, sizeof(m->detail), "requires isolated source replay");
-      tmt_checkpoint_append(cfg->checkpoint_path, ckpt_fp, m);
-      continue;
-    }
-
-    /* Probe replay */
-    stats->probe_replays++;
-    char trial_dir[1280];
-    snprintf(trial_dir, sizeof(trial_dir), "%s/trial-%zu", workdir, i);
-    tmt_mkdir_p(trial_dir);
-
-    char env_td[1400], env_mut[256];
-    snprintf(env_td, sizeof(env_td), "TMT_C_TRACE_DIR=%s", trial_dir);
-    snprintf(env_mut, sizeof(env_mut), "TMT_C_MUTANT=%u:%016" PRIx64 ":%u:%u:%u:%u:%016" PRIx64,
-             TMT_RT_ABI_VERSION, manifest_bid, m->site_id, m->rule,
-             m->mut_op_or_mode, m->is_unsigned ? 0u : 1u, m->param_u64);
-    const char *trial_env[] = { env_td, env_mut, NULL };
-
-    tmt_proc_result r;
-    tmt_runner_exec(cfg->test_cmd, abs_proj, trial_env, mutant_timeout, cfg->kill_grace_sec, cfg->network_none, &r);
-    m->duration_sec = r.elapsed_sec;
-
-    /* Check interrupt immediately after trial before recording verdict or checkpoint */
-    if (tmt_runner_interrupted(&sig_code)) {
-      rm_rf_dir(trial_dir);
-      stats->interrupted = true;
-      stats->interrupted_code = sig_code;
-      for (size_t j = i; j < mutants->count; j++) {
-        if (mutants->items[j].verdict == 0) mutants->items[j].verdict = TMT_V_UNEVALUATED;
-      }
-      break;
-    }
-
-    trace_summary ts;
-    trace_summary_init(&ts);
-    collect_trace_dir(trial_dir, manifest_bid, r.stderr_tail, &ts);
-
-    bool is_cmp_rule = (m->rule >= TMT_RULE_CMP_BOUNDARY && m->rule <= TMT_RULE_CMP_MARGIN);
-    bool slot_diverged = (m->site_id < TMT_RT_MAX_SITES && ts.slots[m->site_id].diverged != 0) || ts.any_diverged_event;
-    bool slot_reached = (m->site_id < TMT_RT_MAX_SITES && ts.slots[m->site_id].reached != 0) || ts.any_reached_event;
-    bool slot_overflow = (m->site_id < TMT_RT_MAX_SITES && ts.slots[m->site_id].overflow_hit != 0);
-
-    /* Known trace corruption/overflow/start_failed always takes precedence over kill */
-    if (ts.any_error_marker || ts.any_corrupt_done || ts.any_overflow_or_reentrant || ts.expected_build_starts == 0) {
-      m->verdict = TMT_V_ERROR;
-      snprintf(m->evidence, sizeof(m->evidence), "replayed");
-      snprintf(m->detail, sizeof(m->detail), "trace integrity failure during trial");
-    } else if (slot_overflow && m->rule == TMT_RULE_CMP_MARGIN) {
-      m->verdict = TMT_V_NON_VIABLE;
-      snprintf(m->evidence, sizeof(m->evidence), "replayed");
-      snprintf(m->detail, sizeof(m->detail), "variable RHS reached domain endpoint");
-    } else if (r.timed_out) {
-      stats->timed_out++;
-      if (r.grace_exited) stats->grace_exited++;
-      if (r.forced_kill) stats->forced_kills++;
-      if (cfg->timeout_as_killed && (slot_diverged || (!is_cmp_rule && slot_reached))) {
-        m->verdict = TMT_V_KILLED;
-        snprintf(m->evidence, sizeof(m->evidence), "timeout-killed");
-        snprintf(m->timeout_evidence, sizeof(m->timeout_evidence), "%s", slot_diverged ? "diverged" : "reached");
-      } else {
-        m->verdict = TMT_V_TIMEOUT;
-        snprintf(m->evidence, sizeof(m->evidence), "replayed");
-      }
-    } else if (r.term_sig != 0) {
-      if (slot_diverged) {
-        m->verdict = TMT_V_KILLED;
-        snprintf(m->evidence, sizeof(m->evidence), "replayed-crash");
-        snprintf(m->killed_by, sizeof(m->killed_by), "signal %d", r.term_sig);
-      } else if (!is_cmp_rule && slot_reached) {
-        /* Design §6.1: weak evidence (reached without diverged) -> serial recheck + control run */
-        tmt_proc_result ctrl_r, mut_r2;
-        const char *ctrl_env[] = { NULL };
-        tmt_runner_exec(cfg->test_cmd, abs_proj, ctrl_env, mutant_timeout, cfg->kill_grace_sec, cfg->network_none, &ctrl_r);
-        tmt_runner_exec(cfg->test_cmd, abs_proj, trial_env, mutant_timeout, cfg->kill_grace_sec, cfg->network_none, &mut_r2);
-        if (ctrl_r.exit_code == 0 && !ctrl_r.timed_out && (mut_r2.term_sig != 0 || mut_r2.exit_code != 0)) {
-          m->verdict = TMT_V_KILLED;
-          snprintf(m->evidence, sizeof(m->evidence), "replayed-crash");
-          snprintf(m->killed_by, sizeof(m->killed_by), "signal %d (confirmed)", r.term_sig);
-        } else {
-          m->verdict = (ctrl_r.exit_code != 0) ? TMT_V_ERROR : TMT_V_UNSTABLE;
-          snprintf(m->evidence, sizeof(m->evidence), "replayed");
-          snprintf(m->detail, sizeof(m->detail), "signal %d did not reproduce cleanly against control", r.term_sig);
-        }
-      } else {
-        m->verdict = TMT_V_UNSTABLE;
-        snprintf(m->evidence, sizeof(m->evidence), "replayed");
-        snprintf(m->detail, sizeof(m->detail), "signal %d without proven divergence", r.term_sig);
-      }
-    } else if (r.exit_code != 0) {
-      if (slot_diverged) {
-        m->verdict = TMT_V_KILLED;
-        snprintf(m->evidence, sizeof(m->evidence), "replayed");
-        snprintf(m->killed_by, sizeof(m->killed_by), "%s", cfg->test_cmd);
-      } else if (!is_cmp_rule && slot_reached) {
-        /* Design §6.1: diverged_unknown non-zero exit -> serial recheck + control run */
-        tmt_proc_result ctrl_r, mut_r2;
-        const char *ctrl_env[] = { NULL };
-        tmt_runner_exec(cfg->test_cmd, abs_proj, ctrl_env, mutant_timeout, cfg->kill_grace_sec, cfg->network_none, &ctrl_r);
-        tmt_runner_exec(cfg->test_cmd, abs_proj, trial_env, mutant_timeout, cfg->kill_grace_sec, cfg->network_none, &mut_r2);
-        if (ctrl_r.exit_code == 0 && !ctrl_r.timed_out && mut_r2.exit_code != 0) {
-          m->verdict = TMT_V_KILLED;
-          snprintf(m->evidence, sizeof(m->evidence), "replayed");
-          snprintf(m->killed_by, sizeof(m->killed_by), "%s (confirmed)", cfg->test_cmd);
-        } else {
-          m->verdict = (ctrl_r.exit_code != 0) ? TMT_V_ERROR : TMT_V_UNSTABLE;
-          snprintf(m->evidence, sizeof(m->evidence), "replayed");
-          snprintf(m->detail, sizeof(m->detail), "non-zero exit %d did not reproduce cleanly", r.exit_code);
-        }
-      } else {
-        m->verdict = TMT_V_UNSTABLE;
-        snprintf(m->evidence, sizeof(m->evidence), "replayed");
-        snprintf(m->detail, sizeof(m->detail), "non-zero exit %d without divergence", r.exit_code);
-      }
+    if (njobs == 1) {
+      eval_worker_fn(&wp);
     } else {
-      /* Normal exit 0: require complete .done traces */
-      if (ts.any_missing_done) {
-        m->verdict = TMT_V_ERROR;
-        snprintf(m->evidence, sizeof(m->evidence), "replayed");
-        snprintf(m->detail, sizeof(m->detail), "missing .done trace on passing trial");
-      } else if (provable_input_gap && !slot_diverged) {
-        m->verdict = TMT_V_INPUT_GAP;
-        snprintf(m->evidence, sizeof(m->evidence), "replayed");
-      } else if (slot_diverged) {
-        m->verdict = TMT_V_ASSERTION_GAP;
-        snprintf(m->evidence, sizeof(m->evidence), "replayed");
-      } else if (!slot_reached) {
-        m->verdict = TMT_V_UNREACHED;
-        snprintf(m->evidence, sizeof(m->evidence), "replayed");
-      } else {
-        m->verdict = TMT_V_PROBED_SURVIVOR;
-        snprintf(m->evidence, sizeof(m->evidence), "replayed");
+      pthread_t threads[32];
+      for (int t = 0; t < njobs; t++) pthread_create(&threads[t], NULL, eval_worker_fn, &wp);
+      for (int t = 0; t < njobs; t++) pthread_join(threads[t], NULL);
+    }
+    pthread_mutex_destroy(&wp.mu);
+
+    if (stats->interrupted) {
+      for (size_t j = 0; j < mutants->count; j++) {
+        if (mutants->items[j].verdict == 0) mutants->items[j].verdict = TMT_V_UNEVALUATED;
       }
     }
+  }
 
-    trace_summary_free(&ts);
-    rm_rf_dir(trial_dir);
-    tmt_checkpoint_append(cfg->checkpoint_path, ckpt_fp, m);
+  /* 5b. --audit N: cross-check up to N probe-evaluated mutants against isolated source rebuild */
+  if (cfg->audit_count > 0 && !stats->interrupted && !cfg->report_only) {
+    int audited = 0;
+    for (size_t i = 0; i < mutants->count && audited < cfg->audit_count; i++) {
+      tmt_mutant *m = &mutants->items[i];
+      if (!m->probe_eligible || m->rule == TMT_RULE_PR_REVERT) continue;
+      bool probe_killed = (m->verdict == TMT_V_KILLED);
+      bool probe_survived = (m->verdict == TMT_V_INPUT_GAP || m->verdict == TMT_V_ASSERTION_GAP ||
+                             m->verdict == TMT_V_PROBED_SURVIVOR);
+      if (!probe_killed && !probe_survived) continue;
+
+      uint32_t sv = TMT_V_ERROR;
+      char sev[32] = {0}, sdet[256] = {0};
+      tmt_source_replay_mutant(cfg, abs_proj, workdir, 100000 + i, mutant_timeout, m, &sv, sev, sdet);
+      stats->source_replays++;
+      audited++;
+
+      bool src_killed = (sv == TMT_V_KILLED);
+      bool src_survived = (sv == TMT_V_SOURCE_SURVIVOR);
+      if ((probe_killed && src_survived) || (probe_survived && src_killed)) {
+        m->verdict = TMT_V_AUDIT_DISAGREEMENT;
+        snprintf(m->evidence, sizeof(m->evidence), "source-replay");
+        snprintf(m->detail, sizeof(m->detail), "audit disagreement: probe=%s vs source-rebuild=%s",
+                 probe_killed ? "killed" : "survived", src_killed ? "killed" : "survived");
+      }
+    }
   }
 
   /* 6. Apply baseline suppression if configured */

@@ -327,6 +327,13 @@ int tmt_checkpoint_load(const char *path, const char *expected_fp,
                         tmt_mutant_list *mutants, bool reset_on_mismatch);
 int tmt_checkpoint_append(const char *path, const char *fp, const tmt_mutant *m);
 
+/* source_replay.c */
+int tmt_git_apply_since(tmt_config *cfg, const char *abs_proj,
+                        tmt_mutant_list *undo_mutants, char *err, size_t err_cap);
+int tmt_source_replay_mutant(const tmt_config *cfg, const char *abs_proj, const char *workdir,
+                             size_t trial_idx, double timeout_sec, const tmt_mutant *m,
+                             uint32_t *out_verdict, char out_evidence[32], char out_detail[256]);
+
 /* campaign.c */
 int tmt_run_analyze(const tmt_config *cfg, tmt_mutant_list *mutants, tmt_stats *stats);
 int tmt_run_list(const tmt_config *cfg, tmt_mutant_list *mutants, tmt_stats *stats);

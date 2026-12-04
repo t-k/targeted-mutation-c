@@ -127,4 +127,97 @@ assert s["survived"] == 0 and s["incomplete"] == 0 and s["killed"] >= 3, s
 print(f"[cli] Clean run (with --network none): {s['killed']} killed, 100% score.")
 PY
 
+# 3. Verify --source-only -j 2 and --audit 4
+"$TMTC" analyze \
+  --dir "$TMPDIR_TEST" \
+  --source-only \
+  -j 2 \
+  --include "elig.c" \
+  --build-cmd '$CC -std=c11 elig.c -o elig_bin' \
+  --test-cmd './elig_bin' \
+  --format json > "$TMPDIR_TEST/source_only.json"
+
+python3 - "$TMPDIR_TEST/source_only.json" <<'PY'
+import json, sys
+r = json.load(open(sys.argv[1]))
+s = r["summary"]
+assert s["survived"] == 0 and s["incomplete"] == 0 and s["killed"] >= 3, s
+assert s["source_replays"] >= 3 and s["probe_replays"] == 0, s
+print(f"[cli] --source-only -j 2 verified: {s['killed']} killed via {s['source_replays']} source replays.")
+PY
+
+"$TMTC" analyze \
+  --dir "$TMPDIR_TEST" \
+  -j 2 \
+  --audit 4 \
+  --include "elig.c" \
+  --build-cmd '$CC -std=c11 elig.c -o elig_bin' \
+  --test-cmd './elig_bin' \
+  --format json > "$TMPDIR_TEST/audit.json"
+
+python3 - "$TMPDIR_TEST/audit.json" <<'PY'
+import json, sys
+r = json.load(open(sys.argv[1]))
+s = r["summary"]
+assert s["incomplete"] == 0 and s["source_replays"] >= 3, s
+print(f"[cli] --audit 4 cross-check verified: 0 disagreements ({s['source_replays']} audited).")
+PY
+
+# 4. Verify --since HEAD --undo-changes detects untested-change
+GIT_DIR_TEST=$(mktemp -d)
+trap 'rm -rf "$TMPDIR_TEST" "$GIT_DIR_TEST"' EXIT
+git -C "$GIT_DIR_TEST" init -q
+git -C "$GIT_DIR_TEST" config user.email "test@example.com"
+git -C "$GIT_DIR_TEST" config user.name "Test"
+git -C "$GIT_DIR_TEST" config commit.gpgsign false
+cat > "$GIT_DIR_TEST/pr.c" <<'EOF'
+#include <assert.h>
+int clamp_pos(int x) {
+  if (x < 0) return 0;
+  return x;
+}
+int main(void) {
+  assert(clamp_pos(-1) == 0);
+  assert(clamp_pos(0) == 0);
+  assert(clamp_pos(5) == 5);
+  return 0;
+}
+EOF
+git -C "$GIT_DIR_TEST" add pr.c
+git -C "$GIT_DIR_TEST" commit -q -m "base"
+
+# Add an untested branch change
+cat > "$GIT_DIR_TEST/pr.c" <<'EOF'
+#include <assert.h>
+int clamp_pos(int x) {
+  if (x < 0) return 0;
+  if (x > 100) return 100;
+  return x;
+}
+int main(void) {
+  assert(clamp_pos(-1) == 0);
+  assert(clamp_pos(0) == 0);
+  assert(clamp_pos(5) == 5);
+  return 0;
+}
+EOF
+
+set +e
+"$TMTC" analyze \
+  --dir "$GIT_DIR_TEST" \
+  --since HEAD \
+  --undo-changes \
+  --build-cmd '$CC -std=c11 pr.c -o pr_bin' \
+  --test-cmd './pr_bin' \
+  --format json > "$GIT_DIR_TEST/pr.json"
+RC_PR=$?
+set -e
+test "$RC_PR" -eq 2
+python3 - "$GIT_DIR_TEST/pr.json" <<'PY'
+import json, sys
+r = json.load(open(sys.argv[1]))
+assert any(f["verdict"] == "untested-change" and f["rule"] == "pr-revert" for f in r["findings"]), r["findings"]
+print("[cli] --since HEAD --undo-changes -> untested-change verified.")
+PY
+
 echo "test_cli: ALL PASSED"

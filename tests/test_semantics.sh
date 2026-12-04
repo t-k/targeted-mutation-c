@@ -127,9 +127,9 @@ assert r["evaluation"] == "complete", f"Expected complete evaluation, got {r}"
 s = r["summary"]
 assert s["incomplete"] == 0, f"Unexpected incomplete: {s}"
 assert s["killed"] > 0, f"Expected killed mutants, got {s}"
-# Verify int64_t < 2147483647 generated INT64_C(2147483648) (no 32-bit overflow!)
+# Verify int64_t < 2147483647 generated 2147483648LL (no 32-bit overflow, no <stdint.h> required!)
 repls = [f["replacement"] for f in r["findings"]]
-assert any("INT64_C(2147483648)" in x for x in repls), f"Missing INT64_C(2147483648) in {repls}"
+assert any("2147483648LL" in x for x in repls), f"Missing 2147483648LL in {repls}"
 # Verify logical operand uses !!(a)
 assert any("!!(a)" in x for x in repls), f"Missing !!(a) in {repls}"
 print(f"[semantics] OK: {s['sites']} sites, {s['killed']} killed, {s['survived']} survived, 0 incomplete")

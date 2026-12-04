@@ -355,11 +355,17 @@ void tmt_expand_site_mutants(const tmt_site *s, uint64_t build_id, int profile,
       }
     } else if (!s->rhs_is_const && s->op >= TMT_OP_LT && s->op <= TMT_OP_GE &&
                s->dom >= TMT_DOM_I32 && s->dom <= TMT_DOM_U64 && probe) {
-      /* Variable RHS margin: rhs - 1 / rhs + 1 (endpoint overflow marks NON_VIABLE) */
-      snprintf(repl, sizeof(repl), "(%s) /* rhs - 1 */", s->expr_text);
-      push_mutant(out, s, build_id, TMT_RULE_CMP_MARGIN, 1u, 0, repl, "variable RHS margin -1", true);
-      snprintf(repl, sizeof(repl), "(%s) /* rhs + 1 */", s->expr_text);
-      push_mutant(out, s, build_id, TMT_RULE_CMP_MARGIN, 2u, 0, repl, "variable RHS margin +1", true);
+      /* Variable RHS margin: real C expressions matching probe semantics */
+      size_t lhs_len = (s->op_end_off >= s->start_off) ? (s->op_end_off - s->start_off) : 0;
+      size_t roff = (s->rhs_start_off >= s->start_off) ? (s->rhs_start_off - s->start_off) : 0;
+      size_t rlen = (s->rhs_end_off >= s->rhs_start_off) ? (s->rhs_end_off - s->rhs_start_off) : 0;
+      size_t elen = strlen(s->expr_text);
+      if (lhs_len <= elen && roff + rlen <= elen && rlen > 0) {
+        snprintf(repl, sizeof(repl), "%.*s ((%.*s) - 1)", (int)lhs_len, s->expr_text, (int)rlen, s->expr_text + roff);
+        push_mutant(out, s, build_id, TMT_RULE_CMP_MARGIN, 1u, 0, repl, "variable RHS margin -1", true);
+        snprintf(repl, sizeof(repl), "%.*s ((%.*s) + 1)", (int)lhs_len, s->expr_text, (int)rlen, s->expr_text + roff);
+        push_mutant(out, s, build_id, TMT_RULE_CMP_MARGIN, 2u, 0, repl, "variable RHS margin +1", true);
+      }
     }
   } else if (s->rule == TMT_RULE_LOGICAL_OP) {
     const char *flip = (s->op == 1u) ? "||" : "&&";
