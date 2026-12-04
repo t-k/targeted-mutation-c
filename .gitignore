@@ -1,0 +1,9 @@
+build/
+docs.local/
+.worktree/
+.tmt-c-work/
+*.o
+*.a
+*.so
+*.dylib
+.DS_Store

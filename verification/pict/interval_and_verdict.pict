@@ -1,0 +1,13 @@
+# PICT model for targeted-mutation-c core interval & verdict matrix
+Domain: I32, U32, I64, U64, F64
+Op: LT, LE, GT, GE, EQ, NE
+ThresholdPos: MIN, NEAR_MIN, MID, NEAR_MAX, MAX
+ObsMask: EMPTY, BELOW_ONLY, EQ_ONLY, ABOVE_ONLY, BELOW_EQ, BELOW_ABOVE, EQ_ABOVE, ALL_THREE, UNORDERED
+GapKind: TIGHT, LOOSE, NONE
+
+# F64 only uses UNORDERED or standard masks; integer domains never produce UNORDERED
+IF [Domain] <> "F64" THEN [ObsMask] <> "UNORDERED";
+IF [Domain] = "F64" THEN [ThresholdPos] = "MID";
+# EQ/NE do not have tight/loose threshold gaps in the same sense as relational ops
+IF [Op] IN {"EQ", "NE"} THEN [GapKind] = "NONE";
+IF [ObsMask] IN {"EMPTY", "EQ_ONLY", "UNORDERED"} THEN [GapKind] = "NONE";

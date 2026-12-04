@@ -1,0 +1,12 @@
+#!/bin/sh
+set -eu
+cd "$(dirname "$0")/.."
+tla=${TLA2TOOLS_EXE:-$(command -v tla2tools 2>/dev/null || echo "$HOME/.local/bin/tla2tools")}
+if [ ! -x "$tla" ]; then
+  echo "tla2tools not found at $tla" >&2
+  exit 1
+fi
+"$tla" -deadlock -workers auto -cleanup \
+  -config verification/tla/CampaignState.cfg \
+  verification/tla/CampaignState.tla
+echo "TLA+ CampaignState verified successfully."

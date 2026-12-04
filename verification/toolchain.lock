@@ -1,0 +1,12 @@
+# Verified toolchain pin for targeted-mutation-c
+FSTAR_VERSION="F* 2026.11.15"
+KARAMEL_COMMIT="3384ecaf654baca53b109c2e2665112eaa6d7f00"
+Z3_VERSION="5.4.1"
+LLVM_VERSION="22.1.8"
+ABI_VERSION="1"
+
+# KaRaMeL extraction entry points (must match scripts/verify-fstar.sh)
+FSTAR_ENTRIES="TmtCTypes.flip_cmp_op TmtCTypes.negate_cmp_op TmtCTypes.compute_exit_code TmtCInterval.obs_wf_check_u64 TmtCInterval.synthesize_u64 TmtCInterval.synthesize_i64 TmtCInterval.synthesize_u32 TmtCInterval.synthesize_i32 TmtCInterval.eval_order_mask_agrees TmtCPatch.validate_and_measure_spans TmtCPatch.apply_spans"
+
+# C-with-PAL verified kernel functions (must match scripts/verify-pal.sh)
+PAL_KERNELS="tmt_rt_rank_i64 tmt_rt_unrank_i64 tmt_rt_parse_hex_u64 tmt_rt_slot_record_u64 tmt_rt_slot_merge tmt_rt_eval_cmp_i32 tmt_rt_eval_cmp_u32 tmt_rt_eval_cmp_i64 tmt_rt_eval_cmp_u64"

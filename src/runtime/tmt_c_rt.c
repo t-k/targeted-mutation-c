@@ -1,0 +1,698 @@
+#define _POSIX_C_SOURCE 200809L
+
+#include "tmt_c_rt.h"
+
+#include <errno.h>
+#include <fcntl.h>
+#include <limits.h>
+#include <math.h>
+#include <pthread.h>
+#include <signal.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+
+typedef struct tmt_rt_state_s {
+  pthread_mutex_t mu;
+  uint64_t build_id;
+  uint32_t expected_sites;
+  uint32_t load_seq;
+  pid_t owner_pid;
+  uint64_t overflow_sites;
+  uint64_t reentrant_skipped;
+  uint8_t start_failed;
+  uint8_t flushed;
+  uint8_t reached_emitted;
+  uint8_t diverged_emitted;
+  char trace_dir[1024];
+  char instance_id[128];
+  tmt_rt_mutant_spec mutant;
+  tmt_rt_slot slots[TMT_RT_MAX_SITES];
+} tmt_rt_state;
+
+static tmt_rt_state g_rt = {
+  .mu = PTHREAD_MUTEX_INITIALIZER
+};
+
+static pthread_once_t g_rt_once = PTHREAD_ONCE_INIT;
+static _Thread_local volatile sig_atomic_t tmt_rt_in_probe = 0;
+
+static uint64_t fnv1a_update(uint64_t h, const void *data, size_t n) {
+  const uint8_t *p = (const uint8_t *)data;
+  for (size_t i = 0; i < n; i++) {
+    h ^= (uint64_t)p[i];
+    h *= 1099511628211ULL;
+  }
+  return h;
+}
+
+static int parse_dec_u32(const char *s, size_t len, uint32_t *out) {
+  if (len == 0 || len > 10) return 0;
+  uint64_t acc = 0;
+  for (size_t i = 0; i < len; i++) {
+    if (s[i] < '0' || s[i] > '9') return 0;
+    acc = acc * 10ULL + (uint64_t)(s[i] - '0');
+    if (acc > UINT32_MAX) return 0;
+  }
+  *out = (uint32_t)acc;
+  return 1;
+}
+
+/*
+ * Format: "<abi>:<build_id_hex>:<site_id>:<rule>:<op_or_mode>:<is_signed>:<param_hex>"
+ * Returns 1 on valid active spec, 0 on empty/unset, -1 on invalid spec/ABI/rule.
+ */
+int tmt_rt_parse_mutant_spec(const char *env, tmt_rt_mutant_spec *out) {
+  memset(out, 0, sizeof(*out));
+  if (!env || !env[0]) return 0;
+
+  const char *fields[7];
+  size_t lens[7];
+  const char *p = env;
+  for (int i = 0; i < 7; i++) {
+    fields[i] = p;
+    const char *sep = (i < 6) ? strchr(p, ':') : NULL;
+    if (i < 6) {
+      if (!sep) { out->invalid = 1; return -1; }
+      lens[i] = (size_t)(sep - p);
+      p = sep + 1;
+    } else {
+      if (strchr(p, ':') != NULL) { out->invalid = 1; return -1; }
+      lens[i] = strlen(p);
+    }
+  }
+
+  uint32_t abi = 0, site_id = 0, rule = 0, op_or_mode = 0, is_signed = 0;
+  uint64_t build_id = 0, param_u64 = 0;
+  if (!parse_dec_u32(fields[0], lens[0], &abi) || abi != TMT_RT_ABI_VERSION) {
+    out->invalid = 1;
+    return -1;
+  }
+  if (!tmt_rt_parse_hex_u64((const uint8_t *)fields[1], (uint32_t)lens[1], &build_id)) {
+    out->invalid = 1;
+    return -1;
+  }
+  if (!parse_dec_u32(fields[2], lens[2], &site_id)) {
+    out->invalid = 1;
+    return -1;
+  }
+  if (!parse_dec_u32(fields[3], lens[3], &rule) || rule < 1u || rule > 17u) {
+    out->invalid = 1;
+    return -1;
+  }
+  if (!parse_dec_u32(fields[4], lens[4], &op_or_mode)) {
+    out->invalid = 1;
+    return -1;
+  }
+  if (!parse_dec_u32(fields[5], lens[5], &is_signed) || is_signed > 1u) {
+    out->invalid = 1;
+    return -1;
+  }
+  if (!tmt_rt_parse_hex_u64((const uint8_t *)fields[6], (uint32_t)lens[6], &param_u64)) {
+    out->invalid = 1;
+    return -1;
+  }
+
+  out->active = 1;
+  out->build_id = build_id;
+  out->site_id = site_id;
+  out->rule = rule;
+  out->op_or_mode = op_or_mode;
+  out->is_signed = (uint8_t)is_signed;
+  out->param_u64 = param_u64;
+  return 1;
+}
+
+static void write_all_fd(int fd, const void *buf, size_t len) {
+  const uint8_t *p = (const uint8_t *)buf;
+  size_t off = 0;
+  while (off < len) {
+    ssize_t n = write(fd, p + off, len - off);
+    if (n < 0) {
+      if (errno == EINTR) continue;
+      break;
+    }
+    off += (size_t)n;
+  }
+}
+
+static void emit_start_file_locked(void) {
+  if (!g_rt.trace_dir[0]) return;
+  g_rt.owner_pid = getpid();
+  uintptr_t addr = (uintptr_t)&g_rt;
+
+  int fd = -1;
+  char path[1280];
+  for (uint32_t seq = 0; seq < 1024; seq++) {
+    int n = snprintf(g_rt.instance_id, sizeof(g_rt.instance_id), "%ld-%lx-%u",
+                     (long)g_rt.owner_pid, (unsigned long)addr, seq);
+    if (n <= 0 || (size_t)n >= sizeof(g_rt.instance_id)) break;
+    int pn = snprintf(path, sizeof(path), "%s/mod-%s.start", g_rt.trace_dir, g_rt.instance_id);
+    if (pn <= 0 || (size_t)pn >= sizeof(path)) break;
+    fd = open(path, O_CREAT | O_EXCL | O_WRONLY, 0600);
+    if (fd >= 0) {
+      g_rt.load_seq = seq;
+      break;
+    }
+    if (errno != EEXIST) break;
+  }
+
+  if (fd < 0) {
+    g_rt.start_failed = 1;
+    fprintf(stderr, "[TMT_RT_ERR] start_failed build=%016llx pid=%ld errno=%d\n",
+            (unsigned long long)g_rt.build_id, (long)g_rt.owner_pid, errno);
+    char fail_path[1280];
+    int fn = snprintf(fail_path, sizeof(fail_path), "%s/err-%ld-%lx.fail",
+                      g_rt.trace_dir, (long)g_rt.owner_pid, (unsigned long)addr);
+    if (fn > 0 && (size_t)fn < sizeof(fail_path)) {
+      int ffd = open(fail_path, O_CREAT | O_WRONLY | O_TRUNC, 0600);
+      if (ffd >= 0) {
+        const char msg[] = "START_FAILED\n";
+        write_all_fd(ffd, msg, sizeof(msg) - 1);
+        close(ffd);
+      }
+    }
+    return;
+  }
+
+  char body[256];
+  int blen = snprintf(body, sizeof(body), "ABI %u\nBUILD %016llx\nSITES %u\nPID %ld\n",
+                      TMT_RT_ABI_VERSION,
+                      (unsigned long long)g_rt.build_id,
+                      g_rt.expected_sites,
+                      (long)g_rt.owner_pid);
+  if (blen > 0) {
+    write_all_fd(fd, body, (size_t)blen);
+  }
+  close(fd);
+}
+
+static void emit_event_file(const char *suffix, const char *payload, size_t plen) {
+  if (!g_rt.trace_dir[0] || !g_rt.instance_id[0]) return;
+  char path[1280];
+  int pn = snprintf(path, sizeof(path), "%s/ev-%s.%s", g_rt.trace_dir, g_rt.instance_id, suffix);
+  if (pn <= 0 || (size_t)pn >= sizeof(path)) return;
+  int fd = open(path, O_CREAT | O_WRONLY | O_TRUNC, 0600);
+  if (fd >= 0) {
+    write_all_fd(fd, payload, plen);
+    close(fd);
+  }
+}
+
+static void tmt_rt_flush(void) {
+  if (!g_rt.trace_dir[0]) return;
+  tmt_rt_in_probe = 1;
+  pthread_mutex_lock(&g_rt.mu);
+  if (g_rt.flushed) {
+    pthread_mutex_unlock(&g_rt.mu);
+    tmt_rt_in_probe = 0;
+    return;
+  }
+  g_rt.flushed = 1;
+
+  /* Snapshot under mutex so PAL-updated slots are consistent during I/O. */
+  tmt_rt_slot *snap = (tmt_rt_slot *)malloc(sizeof(tmt_rt_slot) * TMT_RT_MAX_SITES);
+  uint64_t build_id = g_rt.build_id;
+  uint64_t overflow_sites = g_rt.overflow_sites;
+  uint64_t reentrant_skipped = g_rt.reentrant_skipped;
+  uint8_t start_failed = g_rt.start_failed;
+  uint8_t invalid_spec = g_rt.mutant.invalid;
+  char inst[128];
+  memcpy(inst, g_rt.instance_id, sizeof(inst));
+  if (snap) {
+    memcpy(snap, g_rt.slots, sizeof(tmt_rt_slot) * TMT_RT_MAX_SITES);
+  }
+  pthread_mutex_unlock(&g_rt.mu);
+  tmt_rt_in_probe = 0;
+
+  if (!snap || !inst[0]) {
+    free(snap);
+    return;
+  }
+
+  char tmp_path[1280];
+  char done_path[1280];
+  int tn = snprintf(tmp_path, sizeof(tmp_path), "%s/mod-%s.done.tmp", g_rt.trace_dir, inst);
+  int dn = snprintf(done_path, sizeof(done_path), "%s/mod-%s.done", g_rt.trace_dir, inst);
+  if (tn <= 0 || (size_t)tn >= sizeof(tmp_path) || dn <= 0 || (size_t)dn >= sizeof(done_path)) {
+    free(snap);
+    return;
+  }
+
+  FILE *fp = fopen(tmp_path, "w");
+  if (!fp) {
+    free(snap);
+    return;
+  }
+
+  uint64_t hash = 14695981039346656037ULL;
+  uint64_t emitted = 0;
+  char line[256];
+  int hlen = snprintf(line, sizeof(line), "HDR\t%u\t%016llx\t%u\n",
+                      TMT_RT_ABI_VERSION, (unsigned long long)build_id,
+                      (unsigned)invalid_spec);
+  if (hlen > 0) {
+    fwrite(line, 1, (size_t)hlen, fp);
+    hash = fnv1a_update(hash, line, (size_t)hlen);
+  }
+
+  for (uint32_t i = 0; i < TMT_RT_MAX_SITES; i++) {
+    const tmt_rt_slot *s = &snap[i];
+    if (!s->reached && s->count == 0) continue;
+    int len = snprintf(line, sizeof(line),
+      "S\t%u\t%u\t%u\t%llu\t%u\t%u\t%016llx\t%u\t%u\t%016llx\t%u\t%016llx\t%u\t%u\t%u\n",
+      i,
+      s->dom,
+      s->op,
+      (unsigned long long)s->count,
+      s->order_mask,
+      (unsigned)s->has_below,
+      (unsigned long long)s->max_below,
+      (unsigned)s->has_eq,
+      (unsigned)s->has_above,
+      (unsigned long long)s->min_above,
+      (unsigned)s->rhs_const,
+      (unsigned long long)s->last_rhs,
+      (unsigned)s->overflow_hit,
+      (unsigned)s->reached,
+      (unsigned)s->diverged);
+    if (len > 0) {
+      fwrite(line, 1, (size_t)len, fp);
+      hash = fnv1a_update(hash, line, (size_t)len);
+      emitted++;
+    }
+  }
+
+  fprintf(fp, "END\t%llu\t%016llx\t%llu\t%llu\t%u\n",
+          (unsigned long long)emitted,
+          (unsigned long long)hash,
+          (unsigned long long)overflow_sites,
+          (unsigned long long)reentrant_skipped,
+          (unsigned)start_failed);
+  fclose(fp);
+  rename(tmp_path, done_path);
+  free(snap);
+}
+
+static void tmt_rt_atfork_prepare(void) {
+  pthread_mutex_lock(&g_rt.mu);
+}
+
+static void tmt_rt_atfork_parent(void) {
+  pthread_mutex_unlock(&g_rt.mu);
+}
+
+static void tmt_rt_atfork_child(void) {
+  pthread_mutex_init(&g_rt.mu, NULL);
+  memset(g_rt.slots, 0, sizeof(g_rt.slots));
+  g_rt.overflow_sites = 0;
+  g_rt.reentrant_skipped = 0;
+  g_rt.start_failed = 0;
+  g_rt.flushed = 0;
+  g_rt.reached_emitted = 0;
+  g_rt.diverged_emitted = 0;
+  g_rt.instance_id[0] = '\0';
+  emit_start_file_locked();
+}
+
+static void tmt_rt_init_once(void) {
+  const char *tdir = getenv("TMT_C_TRACE_DIR");
+  if (tdir && tdir[0]) {
+    size_t n = strlen(tdir);
+    if (n < sizeof(g_rt.trace_dir)) {
+      memcpy(g_rt.trace_dir, tdir, n + 1);
+    }
+  }
+  const char *mspec = getenv("TMT_C_MUTANT");
+  if (mspec && mspec[0]) {
+    if (tmt_rt_parse_mutant_spec(mspec, &g_rt.mutant) < 0) {
+      fprintf(stderr, "[TMT_RT_ERR] invalid_mutant_spec=%s\n", mspec);
+    }
+  }
+  pthread_atfork(tmt_rt_atfork_prepare, tmt_rt_atfork_parent, tmt_rt_atfork_child);
+  atexit(tmt_rt_flush);
+  if (g_rt.trace_dir[0]) {
+    pthread_mutex_lock(&g_rt.mu);
+    emit_start_file_locked();
+    pthread_mutex_unlock(&g_rt.mu);
+  }
+}
+
+__attribute__((constructor))
+static void tmt_rt_ctor(void) {
+  pthread_once(&g_rt_once, tmt_rt_init_once);
+}
+
+__attribute__((destructor))
+static void tmt_rt_dtor(void) {
+  tmt_rt_flush();
+}
+
+void tmt_rt_register_build(uint64_t build_id, uint32_t site_count) {
+  pthread_once(&g_rt_once, tmt_rt_init_once);
+  pthread_mutex_lock(&g_rt.mu);
+  if (g_rt.build_id == 0) {
+    g_rt.build_id = build_id;
+    g_rt.expected_sites = site_count;
+    if (g_rt.trace_dir[0] && g_rt.instance_id[0]) {
+      /* Rewrite start file with registered build_id so parent sees exact build_id. */
+      char path[1280];
+      int pn = snprintf(path, sizeof(path), "%s/mod-%s.start", g_rt.trace_dir, g_rt.instance_id);
+      if (pn > 0 && (size_t)pn < sizeof(path)) {
+        int fd = open(path, O_WRONLY | O_TRUNC, 0600);
+        if (fd >= 0) {
+          char body[256];
+          int blen = snprintf(body, sizeof(body), "ABI %u\nBUILD %016llx\nSITES %u\nPID %ld\n",
+                              TMT_RT_ABI_VERSION, (unsigned long long)g_rt.build_id,
+                              g_rt.expected_sites, (long)g_rt.owner_pid);
+          if (blen > 0) write_all_fd(fd, body, (size_t)blen);
+          close(fd);
+        }
+      }
+    }
+  }
+  pthread_mutex_unlock(&g_rt.mu);
+}
+
+static int mutant_matches(uint32_t site_id) {
+  return g_rt.mutant.active && !g_rt.mutant.invalid &&
+         g_rt.mutant.site_id == site_id &&
+         (g_rt.mutant.build_id == 0 || g_rt.build_id == 0 || g_rt.mutant.build_id == g_rt.build_id);
+}
+
+static void note_active_events(int did_diverge) {
+  int emit_r = 0, emit_d = 0;
+  pthread_mutex_lock(&g_rt.mu);
+  if (!g_rt.reached_emitted) {
+    g_rt.reached_emitted = 1;
+    emit_r = 1;
+  }
+  if (did_diverge && !g_rt.diverged_emitted) {
+    g_rt.diverged_emitted = 1;
+    emit_d = 1;
+  }
+  pthread_mutex_unlock(&g_rt.mu);
+  if (emit_r) emit_event_file("reached", "R\n", 2);
+  if (emit_d) emit_event_file("diverged", "D\n", 2);
+}
+
+int tmt_rt_cmp_i32(uint32_t site_id, int32_t lhs, int32_t rhs, uint32_t op) {
+  pthread_once(&g_rt_once, tmt_rt_init_once);
+  int orig = tmt_rt_eval_cmp_i32_op(op, lhs, rhs);
+  if (tmt_rt_in_probe) {
+    g_rt.reentrant_skipped++;
+    return orig;
+  }
+  tmt_rt_in_probe = 1;
+  uint64_t lrank = tmt_rt_rank_i64((int64_t)lhs);
+  uint64_t rrank = tmt_rt_rank_i64((int64_t)rhs);
+  int res = orig;
+  int is_active = mutant_matches(site_id);
+  uint8_t overflow_hit = 0;
+
+  if (is_active) {
+    uint32_t rule = g_rt.mutant.rule;
+    if (rule == TMT_RULE_CMP_BOUNDARY || rule == TMT_RULE_CMP_NEGATION) {
+      res = tmt_rt_eval_cmp_i32_op(g_rt.mutant.op_or_mode, lhs, rhs);
+    } else if (rule == TMT_RULE_INT_THRESHOLD) {
+      int32_t k = (int32_t)(int64_t)g_rt.mutant.param_u64;
+      res = tmt_rt_eval_cmp_i32_op(op, lhs, k);
+    } else if (rule == TMT_RULE_CMP_MARGIN) {
+      if (g_rt.mutant.op_or_mode == 1u) {
+        if (rhs == INT32_MIN) { overflow_hit = 1; }
+        else { res = tmt_rt_eval_cmp_i32_op(op, lhs, (int32_t)(rhs - 1)); }
+      } else if (g_rt.mutant.op_or_mode == 2u) {
+        if (rhs == INT32_MAX) { overflow_hit = 1; }
+        else { res = tmt_rt_eval_cmp_i32_op(op, lhs, (int32_t)(rhs + 1)); }
+      }
+    }
+  }
+
+  pthread_mutex_lock(&g_rt.mu);
+  if (site_id < TMT_RT_MAX_SITES) {
+    tmt_rt_slot_record_u64(&g_rt.slots[site_id], TMT_DOM_I32, op, lrank, rrank);
+    if (overflow_hit) g_rt.slots[site_id].overflow_hit = 1;
+    if (is_active && res != orig) g_rt.slots[site_id].diverged = 1;
+  } else {
+    g_rt.overflow_sites++;
+  }
+  pthread_mutex_unlock(&g_rt.mu);
+
+  if (is_active) note_active_events(res != orig);
+  tmt_rt_in_probe = 0;
+  return res;
+}
+
+int tmt_rt_cmp_u32(uint32_t site_id, uint32_t lhs, uint32_t rhs, uint32_t op) {
+  pthread_once(&g_rt_once, tmt_rt_init_once);
+  int orig = tmt_rt_eval_cmp_u32_op(op, lhs, rhs);
+  if (tmt_rt_in_probe) {
+    g_rt.reentrant_skipped++;
+    return orig;
+  }
+  tmt_rt_in_probe = 1;
+  int res = orig;
+  int is_active = mutant_matches(site_id);
+  uint8_t overflow_hit = 0;
+
+  if (is_active) {
+    uint32_t rule = g_rt.mutant.rule;
+    if (rule == TMT_RULE_CMP_BOUNDARY || rule == TMT_RULE_CMP_NEGATION) {
+      res = tmt_rt_eval_cmp_u32_op(g_rt.mutant.op_or_mode, lhs, rhs);
+    } else if (rule == TMT_RULE_INT_THRESHOLD) {
+      uint32_t k = (uint32_t)g_rt.mutant.param_u64;
+      res = tmt_rt_eval_cmp_u32_op(op, lhs, k);
+    } else if (rule == TMT_RULE_CMP_MARGIN) {
+      if (g_rt.mutant.op_or_mode == 1u) {
+        if (rhs == 0u) { overflow_hit = 1; }
+        else { res = tmt_rt_eval_cmp_u32_op(op, lhs, rhs - 1u); }
+      } else if (g_rt.mutant.op_or_mode == 2u) {
+        if (rhs == UINT32_MAX) { overflow_hit = 1; }
+        else { res = tmt_rt_eval_cmp_u32_op(op, lhs, rhs + 1u); }
+      }
+    }
+  }
+
+  pthread_mutex_lock(&g_rt.mu);
+  if (site_id < TMT_RT_MAX_SITES) {
+    tmt_rt_slot_record_u64(&g_rt.slots[site_id], TMT_DOM_U32, op, (uint64_t)lhs, (uint64_t)rhs);
+    if (overflow_hit) g_rt.slots[site_id].overflow_hit = 1;
+    if (is_active && res != orig) g_rt.slots[site_id].diverged = 1;
+  } else {
+    g_rt.overflow_sites++;
+  }
+  pthread_mutex_unlock(&g_rt.mu);
+
+  if (is_active) note_active_events(res != orig);
+  tmt_rt_in_probe = 0;
+  return res;
+}
+
+int tmt_rt_cmp_i64(uint32_t site_id, int64_t lhs, int64_t rhs, uint32_t op) {
+  pthread_once(&g_rt_once, tmt_rt_init_once);
+  int orig = tmt_rt_eval_cmp_i64_op(op, lhs, rhs);
+  if (tmt_rt_in_probe) {
+    g_rt.reentrant_skipped++;
+    return orig;
+  }
+  tmt_rt_in_probe = 1;
+  uint64_t lrank = tmt_rt_rank_i64(lhs);
+  uint64_t rrank = tmt_rt_rank_i64(rhs);
+  int res = orig;
+  int is_active = mutant_matches(site_id);
+  uint8_t overflow_hit = 0;
+
+  if (is_active) {
+    uint32_t rule = g_rt.mutant.rule;
+    if (rule == TMT_RULE_CMP_BOUNDARY || rule == TMT_RULE_CMP_NEGATION) {
+      res = tmt_rt_eval_cmp_i64_op(g_rt.mutant.op_or_mode, lhs, rhs);
+    } else if (rule == TMT_RULE_INT_THRESHOLD) {
+      int64_t k = (int64_t)g_rt.mutant.param_u64;
+      res = tmt_rt_eval_cmp_i64_op(op, lhs, k);
+    } else if (rule == TMT_RULE_CMP_MARGIN) {
+      if (g_rt.mutant.op_or_mode == 1u) {
+        if (rhs == INT64_MIN) { overflow_hit = 1; }
+        else { res = tmt_rt_eval_cmp_i64_op(op, lhs, rhs - 1LL); }
+      } else if (g_rt.mutant.op_or_mode == 2u) {
+        if (rhs == INT64_MAX) { overflow_hit = 1; }
+        else { res = tmt_rt_eval_cmp_i64_op(op, lhs, rhs + 1LL); }
+      }
+    }
+  }
+
+  pthread_mutex_lock(&g_rt.mu);
+  if (site_id < TMT_RT_MAX_SITES) {
+    tmt_rt_slot_record_u64(&g_rt.slots[site_id], TMT_DOM_I64, op, lrank, rrank);
+    if (overflow_hit) g_rt.slots[site_id].overflow_hit = 1;
+    if (is_active && res != orig) g_rt.slots[site_id].diverged = 1;
+  } else {
+    g_rt.overflow_sites++;
+  }
+  pthread_mutex_unlock(&g_rt.mu);
+
+  if (is_active) note_active_events(res != orig);
+  tmt_rt_in_probe = 0;
+  return res;
+}
+
+int tmt_rt_cmp_u64(uint32_t site_id, uint64_t lhs, uint64_t rhs, uint32_t op) {
+  pthread_once(&g_rt_once, tmt_rt_init_once);
+  int orig = tmt_rt_eval_cmp_u64_op(op, lhs, rhs);
+  if (tmt_rt_in_probe) {
+    g_rt.reentrant_skipped++;
+    return orig;
+  }
+  tmt_rt_in_probe = 1;
+  int res = orig;
+  int is_active = mutant_matches(site_id);
+  uint8_t overflow_hit = 0;
+
+  if (is_active) {
+    uint32_t rule = g_rt.mutant.rule;
+    if (rule == TMT_RULE_CMP_BOUNDARY || rule == TMT_RULE_CMP_NEGATION) {
+      res = tmt_rt_eval_cmp_u64_op(g_rt.mutant.op_or_mode, lhs, rhs);
+    } else if (rule == TMT_RULE_INT_THRESHOLD) {
+      res = tmt_rt_eval_cmp_u64_op(op, lhs, g_rt.mutant.param_u64);
+    } else if (rule == TMT_RULE_CMP_MARGIN) {
+      if (g_rt.mutant.op_or_mode == 1u) {
+        if (rhs == 0ULL) { overflow_hit = 1; }
+        else { res = tmt_rt_eval_cmp_u64_op(op, lhs, rhs - 1ULL); }
+      } else if (g_rt.mutant.op_or_mode == 2u) {
+        if (rhs == UINT64_MAX) { overflow_hit = 1; }
+        else { res = tmt_rt_eval_cmp_u64_op(op, lhs, rhs + 1ULL); }
+      }
+    }
+  }
+
+  pthread_mutex_lock(&g_rt.mu);
+  if (site_id < TMT_RT_MAX_SITES) {
+    tmt_rt_slot_record_u64(&g_rt.slots[site_id], TMT_DOM_U64, op, lhs, rhs);
+    if (overflow_hit) g_rt.slots[site_id].overflow_hit = 1;
+    if (is_active && res != orig) g_rt.slots[site_id].diverged = 1;
+  } else {
+    g_rt.overflow_sites++;
+  }
+  pthread_mutex_unlock(&g_rt.mu);
+
+  if (is_active) note_active_events(res != orig);
+  tmt_rt_in_probe = 0;
+  return res;
+}
+
+static int eval_f64_op(uint32_t op, double lhs, double rhs) {
+  switch (op) {
+    case TMT_OP_LT: return lhs < rhs ? 1 : 0;
+    case TMT_OP_LE: return lhs <= rhs ? 1 : 0;
+    case TMT_OP_GT: return lhs > rhs ? 1 : 0;
+    case TMT_OP_GE: return lhs >= rhs ? 1 : 0;
+    case TMT_OP_EQ: return lhs == rhs ? 1 : 0;
+    case TMT_OP_NE: return lhs != rhs ? 1 : 0;
+    default: return 0;
+  }
+}
+
+int tmt_rt_cmp_f64(uint32_t site_id, double lhs, double rhs, uint32_t op) {
+  pthread_once(&g_rt_once, tmt_rt_init_once);
+  int orig = eval_f64_op(op, lhs, rhs);
+  if (tmt_rt_in_probe) {
+    g_rt.reentrant_skipped++;
+    return orig;
+  }
+  tmt_rt_in_probe = 1;
+  int res = orig;
+  int is_active = mutant_matches(site_id);
+  if (is_active && (g_rt.mutant.rule == TMT_RULE_CMP_BOUNDARY || g_rt.mutant.rule == TMT_RULE_CMP_NEGATION)) {
+    res = eval_f64_op(g_rt.mutant.op_or_mode, lhs, rhs);
+  }
+
+  uint32_t mask = 0;
+  if (isnan(lhs) || isnan(rhs)) mask = TMT_MASK_UNORDERED;
+  else if (lhs < rhs) mask = TMT_MASK_BELOW;
+  else if (lhs == rhs) mask = TMT_MASK_EQ;
+  else mask = TMT_MASK_ABOVE;
+
+  pthread_mutex_lock(&g_rt.mu);
+  if (site_id < TMT_RT_MAX_SITES) {
+    tmt_rt_slot *s = &g_rt.slots[site_id];
+    s->reached = 1;
+    if (s->count < UINT64_MAX) s->count++;
+    s->dom = TMT_DOM_F64;
+    s->op = op;
+    s->order_mask |= mask;
+    if (mask == TMT_MASK_EQ) s->has_eq = 1;
+    if (is_active && res != orig) s->diverged = 1;
+  } else {
+    g_rt.overflow_sites++;
+  }
+  pthread_mutex_unlock(&g_rt.mu);
+
+  if (is_active) note_active_events(res != orig);
+  tmt_rt_in_probe = 0;
+  return res;
+}
+
+int tmt_rt_cmp_ptr(uint32_t site_id, const void *lhs, const void *rhs, uint32_t op) {
+  pthread_once(&g_rt_once, tmt_rt_init_once);
+  int orig = (op == TMT_OP_EQ) ? (lhs == rhs ? 1 : 0) : (op == TMT_OP_NE ? (lhs != rhs ? 1 : 0) : 0);
+  if (tmt_rt_in_probe) {
+    g_rt.reentrant_skipped++;
+    return orig;
+  }
+  tmt_rt_in_probe = 1;
+  int res = orig;
+  int is_active = mutant_matches(site_id);
+  if (is_active && g_rt.mutant.rule == TMT_RULE_CMP_NEGATION) {
+    uint32_t mop = g_rt.mutant.op_or_mode;
+    res = (mop == TMT_OP_EQ) ? (lhs == rhs ? 1 : 0) : (mop == TMT_OP_NE ? (lhs != rhs ? 1 : 0) : orig);
+  }
+
+  pthread_mutex_lock(&g_rt.mu);
+  if (site_id < TMT_RT_MAX_SITES) {
+    tmt_rt_slot *s = &g_rt.slots[site_id];
+    s->reached = 1;
+    if (s->count < UINT64_MAX) s->count++;
+    s->dom = TMT_DOM_PTR;
+    s->op = op;
+    s->order_mask |= (lhs == rhs) ? TMT_MASK_EQ : TMT_MASK_ABOVE;
+    if (lhs == rhs) s->has_eq = 1;
+    if (is_active && res != orig) s->diverged = 1;
+  } else {
+    g_rt.overflow_sites++;
+  }
+  pthread_mutex_unlock(&g_rt.mu);
+
+  if (is_active) note_active_events(res != orig);
+  tmt_rt_in_probe = 0;
+  return res;
+}
+
+uint32_t tmt_rt_logic_mode(uint32_t site_id) {
+  pthread_once(&g_rt_once, tmt_rt_init_once);
+  if (tmt_rt_in_probe) {
+    g_rt.reentrant_skipped++;
+    return 0u;
+  }
+  tmt_rt_in_probe = 1;
+  int is_active = mutant_matches(site_id);
+  pthread_mutex_lock(&g_rt.mu);
+  if (site_id < TMT_RT_MAX_SITES) {
+    tmt_rt_slot *s = &g_rt.slots[site_id];
+    s->reached = 1;
+    if (s->count < UINT64_MAX) s->count++;
+  } else {
+    g_rt.overflow_sites++;
+  }
+  pthread_mutex_unlock(&g_rt.mu);
+  if (is_active) {
+    note_active_events(0);
+    tmt_rt_in_probe = 0;
+    return g_rt.mutant.op_or_mode;
+  }
+  tmt_rt_in_probe = 0;
+  return 0u;
+}
+
+void tmt_rt_mark_reached(uint32_t site_id) {
+  (void)tmt_rt_logic_mode(site_id);
+}

@@ -1,0 +1,343 @@
+#ifndef TMT_INTERNAL_H
+#define TMT_INTERNAL_H
+
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stddef.h>
+
+#include "Custard.h"
+#include "tmt_c_rt.h"
+
+#define TMT_VERSION "0.1.0"
+
+/* Verdict codes (mirror TmtCTypes.fst) */
+#define TMT_V_KILLED             1u
+#define TMT_V_INPUT_GAP          2u
+#define TMT_V_ASSERTION_GAP      3u
+#define TMT_V_SOURCE_SURVIVOR    4u
+#define TMT_V_UNTESTED_CHANGE    5u
+#define TMT_V_WEAKENED_TEST      6u
+#define TMT_V_UNREACHED          7u
+#define TMT_V_NON_VIABLE         8u
+#define TMT_V_TIMEOUT            9u
+#define TMT_V_UNSTABLE           10u
+#define TMT_V_BUILD_ERROR        11u
+#define TMT_V_ERROR              12u
+#define TMT_V_AUDIT_DISAGREEMENT 13u
+#define TMT_V_IGNORED            14u
+#define TMT_V_PROBED_SURVIVOR    15u
+#define TMT_V_UNEVALUATED        16u
+
+/* Profile modes */
+#define TMT_PROFILE_TARGETED     0
+#define TMT_PROFILE_FULL         1
+#define TMT_PROFILE_CONVENTIONAL 2
+#define TMT_PROFILE_SOURCE_ONLY  3
+
+/* Output formats */
+#define TMT_FMT_AUTO     0
+#define TMT_FMT_TEXT     1
+#define TMT_FMT_JSON     2
+#define TMT_FMT_JSONL    3
+#define TMT_FMT_SARIF    4
+#define TMT_FMT_MARKDOWN 5
+#define TMT_FMT_HTML     6
+
+typedef struct tmt_strbuf_s {
+  char *data;
+  size_t len;
+  size_t cap;
+} tmt_strbuf;
+
+typedef struct tmt_site_s {
+  uint32_t site_id;          /* runtime slot index within build */
+  uint32_t rule;             /* primary rule (1..17) */
+  uint32_t dom;              /* TMT_DOM_* */
+  uint32_t op;               /* TMT_OP_* for comparisons */
+  uint32_t start_off;        /* byte offset in source */
+  uint32_t end_off;          /* byte offset in source */
+  uint32_t op_start_off;     /* operator token byte offset */
+  uint32_t op_end_off;
+  uint32_t lhs_start_off;
+  uint32_t lhs_end_off;
+  uint32_t rhs_start_off;
+  uint32_t rhs_end_off;
+  uint32_t line;
+  uint32_t col;
+  uint32_t occurrence;       /* occurrence index within enclosing_fn */
+  uint8_t probe_eligible;    /* 1 if safe for 1-build probe */
+  uint8_t rhs_is_const;      /* 1 if RHS is constant integer */
+  uint8_t is_unsigned;       /* 1 if unsigned domain */
+  uint8_t ignored;           /* 1 if matched tmt:ignore */
+  uint64_t rhs_const_u64;    /* constant RHS value in common type T */
+  char file[512];            /* project-relative or canonical path */
+  char enclosing_fn[128];
+  char expr_text[256];
+  char skip_reason[64];      /* reason if probe_eligible == 0 */
+  char ignore_reason[128];
+  char stable_key[64];       /* move-resilient prefix hash */
+} tmt_site;
+
+typedef struct tmt_site_list_s {
+  tmt_site *items;
+  size_t count;
+  size_t cap;
+  uint32_t skipped_macro;
+  uint32_t skipped_const_ctx;
+  uint32_t skipped_unsupported_type;
+  uint32_t skipped_side_effect;
+  uint32_t skipped_header;
+  uint32_t parse_errors;
+} tmt_site_list;
+
+typedef struct tmt_mutant_s {
+  char id[32];               /* move-resilient 16-hex SHA-256 ID */
+  uint64_t build_id;
+  uint32_t site_id;
+  uint32_t rule;
+  uint32_t dom;
+  uint32_t orig_op;
+  uint32_t mut_op_or_mode;
+  uint8_t is_unsigned;
+  uint8_t probe_eligible;
+  uint8_t uses_source_replay;
+  uint8_t likely_equivalent;
+  uint8_t suppressed;        /* suppressed by baseline or tmt:ignore */
+  uint64_t param_u64;        /* threshold constant or 0 */
+  uint32_t line;
+  uint32_t col;
+  uint32_t start_off;
+  uint32_t end_off;
+  char file[512];
+  char enclosing_fn[128];
+  char original[256];
+  char replacement[256];
+  char description[256];
+  /* Evaluation result */
+  uint32_t verdict;          /* TMT_V_* */
+  char evidence[32];         /* observed / replayed / replayed-crash / source-replay / timeout-killed / prior-report / static */
+  char timeout_evidence[16]; /* diverged / reached / "" */
+  char witness[128];         /* distinguishing input or interval */
+  char interval_str[128];    /* undistinguished threshold interval */
+  char killed_by[256];       /* test file or command that killed it */
+  char detail[256];
+  double duration_sec;
+} tmt_mutant;
+
+typedef struct tmt_mutant_list_s {
+  tmt_mutant *items;
+  size_t count;
+  size_t cap;
+} tmt_mutant_list;
+
+typedef struct tmt_line_range_s {
+  char path[512];
+  uint32_t first;
+  uint32_t last;
+} tmt_line_range;
+
+typedef struct tmt_config_s {
+  char subcommand[32];
+  char project_dir[512];
+  char work_dir[512];
+  char config_path[512];
+  char build_cmd[1024];
+  char test_cmd[1024];
+  char test_file_cmd[1024];
+  char test_files_glob[512];
+  char since_rev[128];
+  char baseline_path[512];
+  char write_baseline_path[512];
+  char checkpoint_path[512];
+  char skip_killed_from[512];
+  char out_path[512];
+  char json_out[512];
+  char jsonl_out[512];
+  char sarif_out[512];
+  char markdown_out[512];
+  char html_out[512];
+  char emit_todos_path[512];
+  char explain_target[256];
+  char explain_from[512];
+  char after_abnormal_exit[512];
+  char after_failed_trial[512];
+  char candidate_filter[64];
+  char include_globs[16][256];
+  int include_count;
+  char exclude_globs[16][256];
+  int exclude_count;
+  char exclude_rules[16][64];
+  int exclude_rule_count;
+  char only_rules[16][64];
+  int only_rule_count;
+  tmt_line_range line_ranges[32];
+  int line_range_count;
+  int profile;               /* TMT_PROFILE_* */
+  int format;                /* TMT_FMT_* */
+  int jobs;
+  int shard_index;           /* 1-based, 0 = disabled */
+  int shard_count;
+  int audit_count;
+  int sample_prior_killed;
+  double timeout_sec;        /* <= 0 means adaptive 5s + 5*baseline */
+  double baseline_timeout_sec;
+  double build_timeout_sec;
+  double kill_grace_sec;
+  double min_score;          /* < 0 means disabled */
+  bool no_config;
+  bool include_headers;
+  bool deterministic;
+  bool verify_survivors;
+  bool verify_unreached;
+  bool timeout_as_killed;
+  bool timeout_recheck_serial;
+  bool undo_changes;
+  bool no_weakened_tests;
+  bool replace_baseline;
+  bool checkpoint_reset_on_mismatch;
+  bool report_only;
+  bool network_none;
+  bool markdown_summary;
+  bool show_unreached;
+  bool show_killed;
+  bool show_non_viable;
+  bool ignore_likely_equivalent;
+  bool fail_on_empty;
+  bool require_reached;
+  bool audit_ignores;
+  bool quiet;
+  bool verbose;
+  bool progress;
+} tmt_config;
+
+typedef struct tmt_stats_s {
+  uint32_t total_sites;
+  uint32_t total_mutants;
+  uint32_t killed;
+  uint32_t survived;
+  uint32_t reported_gaps;
+  uint32_t suppressed_gaps;
+  uint32_t unreached;
+  uint32_t non_viable;
+  uint32_t ignored;
+  uint32_t incomplete;
+  uint32_t timed_out;
+  uint32_t grace_exited;
+  uint32_t forced_kills;
+  uint32_t unevaluated;
+  uint32_t probe_replays;
+  uint32_t source_replays;
+  uint32_t avoided_replays;
+  uint32_t skipped_prior_killed;
+  bool interrupted;
+  uint32_t interrupted_code;
+  bool baseline_failed;
+  char baseline_error[512];
+  double baseline_sec;
+  double total_sec;
+} tmt_stats;
+
+/* util.c */
+void sb_init(tmt_strbuf *sb);
+void sb_free(tmt_strbuf *sb);
+int sb_append(tmt_strbuf *sb, const char *s, size_t n);
+int sb_append_str(tmt_strbuf *sb, const char *s);
+int sb_appendf(tmt_strbuf *sb, const char *fmt, ...);
+void sb_append_json_escaped(tmt_strbuf *sb, const char *s);
+char *tmt_read_file(const char *path, size_t *out_len);
+int tmt_write_file_atomic(const char *path, const void *data, size_t len);
+int tmt_mkdir_p(const char *path);
+void tmt_sha256(const uint8_t *data, size_t len, uint8_t out[32]);
+void tmt_sha256_hex(const uint8_t *data, size_t len, char out[65]);
+int tmt_sha256_file_hex(const char *path, char out[65]);
+uint64_t tmt_fnv1a64(const void *data, size_t len);
+void tmt_sanitize_terminal(const char *in, char *out, size_t out_cap);
+int tmt_edit_distance(const char *a, const char *b);
+bool tmt_glob_match(const char *pattern, const char *text);
+const char *tmt_rule_name(uint32_t rule);
+uint32_t tmt_rule_from_name(const char *name);
+const char *tmt_verdict_name(uint32_t verdict);
+const char *tmt_op_symbol(uint32_t op);
+const char *tmt_dom_name(uint32_t dom);
+void tmt_format_literal(uint32_t dom, uint64_t val_u64, char *out, size_t out_cap);
+void tmt_site_list_free(tmt_site_list *list);
+int tmt_site_list_push(tmt_site_list *list, const tmt_site *s);
+void tmt_mutant_list_free(tmt_mutant_list *list);
+int tmt_mutant_list_push(tmt_mutant_list *list, const tmt_mutant *m);
+double tmt_now_sec(void);
+void tmt_compute_mutant_id(const char *file, const char *fn, const char *expr,
+                           uint32_t occ, const char *rule, const char *repl,
+                           char out_id[32]);
+
+/* ast_clang.c */
+typedef struct tmt_scan_opts_s {
+  const char *project_root;
+  int profile;
+  bool include_headers;
+  const tmt_line_range *line_ranges;
+  int line_range_count;
+} tmt_scan_opts;
+
+int tmt_ast_scan_file(const char *abs_path, const char *rel_path,
+                      const char *const *cc_args, int cc_argc,
+                      const tmt_scan_opts *opts, tmt_site_list *out);
+
+/* instrument.c */
+int tmt_instrument_source(const char *src, size_t src_len,
+                          const tmt_site_list *sites, uint32_t base_site_id,
+                          uint64_t build_id, char **out_src, size_t *out_len);
+int tmt_apply_single_source_mutant(const char *src, size_t src_len,
+                                   const tmt_mutant *m, char **out_src, size_t *out_len);
+void tmt_expand_site_mutants(const tmt_site *s, uint64_t build_id, int profile,
+                             tmt_mutant_list *out);
+
+/* tmt_cc.c */
+int tmt_cc_main(int argc, char **argv, bool is_cxx);
+
+/* config.c */
+void tmt_config_init_defaults(tmt_config *cfg);
+int tmt_config_load_file(tmt_config *cfg, const char *path, char *err, size_t err_cap);
+int tmt_config_autodiscover(tmt_config *cfg, char *err, size_t err_cap);
+int tmt_cli_parse(int argc, char **argv, tmt_config *cfg, char *err, size_t err_cap);
+
+/* runner.c */
+typedef struct tmt_proc_result_s {
+  int exit_code;
+  int term_sig;
+  bool timed_out;
+  bool grace_exited;
+  bool forced_kill;
+  bool spawn_failed;
+  double elapsed_sec;
+  char stderr_tail[1024];
+} tmt_proc_result;
+
+void tmt_runner_install_signal_handlers(void);
+bool tmt_runner_interrupted(uint32_t *out_code);
+int tmt_runner_exec(const char *cmd, const char *cwd, const char *const *extra_env,
+                    double timeout_sec, double kill_grace_sec, bool network_none,
+                    tmt_proc_result *out);
+
+/* baseline.c */
+int tmt_baseline_apply(const char *path, tmt_mutant_list *mutants, char *err, size_t err_cap);
+int tmt_baseline_write(const char *path, const tmt_mutant_list *mutants,
+                       bool replace, const tmt_stats *stats, char *err, size_t err_cap);
+int tmt_checkpoint_load(const char *path, const char *expected_fp,
+                        tmt_mutant_list *mutants, bool reset_on_mismatch);
+int tmt_checkpoint_append(const char *path, const char *fp, const tmt_mutant *m);
+
+/* campaign.c */
+int tmt_run_analyze(const tmt_config *cfg, tmt_mutant_list *mutants, tmt_stats *stats);
+int tmt_run_list(const tmt_config *cfg, tmt_mutant_list *mutants, tmt_stats *stats);
+
+/* report.c */
+int tmt_report_emit(const tmt_config *cfg, const tmt_mutant_list *mutants,
+                    const tmt_stats *stats, FILE *stream, int fmt);
+int tmt_report_write_all(const tmt_config *cfg, const tmt_mutant_list *mutants,
+                         const tmt_stats *stats);
+int tmt_report_emit_todos(const char *path, const tmt_mutant_list *mutants,
+                          char *err, size_t err_cap);
+int tmt_run_explain(const tmt_config *cfg);
+
+#endif

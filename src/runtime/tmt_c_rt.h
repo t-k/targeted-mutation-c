@@ -1,0 +1,115 @@
+#ifndef TMT_C_RT_H
+#define TMT_C_RT_H
+
+#include <stdbool.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+#define TMT_RT_ABI_VERSION 1u
+#define TMT_RT_MAX_SITES   65536u
+
+/* Comparison operators (must match TmtCTypes.fst) */
+#define TMT_OP_LT 1u
+#define TMT_OP_LE 2u
+#define TMT_OP_GT 3u
+#define TMT_OP_GE 4u
+#define TMT_OP_EQ 5u
+#define TMT_OP_NE 6u
+
+/* Domains (must match TmtCTypes.fst) */
+#define TMT_DOM_I32 1u
+#define TMT_DOM_U32 2u
+#define TMT_DOM_I64 3u
+#define TMT_DOM_U64 4u
+#define TMT_DOM_F64 5u
+#define TMT_DOM_PTR 6u
+
+/* Rule kinds (ABI v1: 1..17) */
+#define TMT_RULE_CMP_BOUNDARY    1u
+#define TMT_RULE_CMP_NEGATION    2u
+#define TMT_RULE_INT_THRESHOLD   3u
+#define TMT_RULE_CMP_MARGIN      4u
+#define TMT_RULE_LOGICAL_OP      5u
+#define TMT_RULE_LOGICAL_OPERAND 6u
+#define TMT_RULE_COND_CONST      7u
+#define TMT_RULE_COND_NEGATE     8u
+#define TMT_RULE_ARITH_OP        9u
+#define TMT_RULE_BITWISE_OP      10u
+#define TMT_RULE_UNARY_OP        11u
+#define TMT_RULE_RETURN_VALUE    12u
+#define TMT_RULE_LOOP_CONTROL    13u
+#define TMT_RULE_STMT_REMOVE     14u
+#define TMT_RULE_COMPOUND_ASSIGN 15u
+#define TMT_RULE_INC_DEC         16u
+#define TMT_RULE_PR_REVERT       17u
+
+/* Order-class bitmask */
+#define TMT_MASK_BELOW     1u
+#define TMT_MASK_EQ        2u
+#define TMT_MASK_ABOVE     4u
+#define TMT_MASK_UNORDERED 8u
+
+typedef struct tmt_rt_slot_s {
+  uint64_t count;
+  uint64_t max_below;
+  uint64_t min_above;
+  uint64_t last_rhs;
+  uint32_t order_mask;
+  uint32_t dom;
+  uint32_t op;
+  uint8_t has_below;
+  uint8_t has_eq;
+  uint8_t has_above;
+  uint8_t rhs_init;
+  uint8_t rhs_const;
+  uint8_t overflow_hit;
+  uint8_t reached;
+  uint8_t diverged;
+} tmt_rt_slot;
+
+typedef struct tmt_rt_mutant_spec_s {
+  uint64_t build_id;
+  uint64_t param_u64;
+  uint32_t site_id;
+  uint32_t rule;
+  uint32_t op_or_mode;
+  uint8_t active;
+  uint8_t is_signed;
+  uint8_t invalid;
+} tmt_rt_mutant_spec;
+
+/* PAL-verified pure/sequential core kernels (tmt_c_rt_core.c) */
+#ifndef C2PULSE
+uint64_t tmt_rt_rank_i64(int64_t v);
+int64_t tmt_rt_unrank_i64(uint64_t r);
+int tmt_rt_parse_hex_u64(const uint8_t *buf, uint32_t len, uint64_t *out);
+void tmt_rt_slot_record_u64(tmt_rt_slot *s, uint32_t dom, uint32_t op, uint64_t lhs_rank, uint64_t rhs_rank);
+void tmt_rt_slot_merge(tmt_rt_slot *dst, const tmt_rt_slot *src);
+int tmt_rt_eval_cmp_i32_op(uint32_t op, int32_t lhs, int32_t rhs);
+int tmt_rt_eval_cmp_u32_op(uint32_t op, uint32_t lhs, uint32_t rhs);
+int tmt_rt_eval_cmp_i64_op(uint32_t op, int64_t lhs, int64_t rhs);
+int tmt_rt_eval_cmp_u64_op(uint32_t op, uint64_t lhs, uint64_t rhs);
+#endif
+
+/* Runtime probe entry points called from instrumented C code */
+void tmt_rt_register_build(uint64_t build_id, uint32_t site_count);
+int tmt_rt_cmp_i32(uint32_t site_id, int32_t lhs, int32_t rhs, uint32_t op);
+int tmt_rt_cmp_u32(uint32_t site_id, uint32_t lhs, uint32_t rhs, uint32_t op);
+int tmt_rt_cmp_i64(uint32_t site_id, int64_t lhs, int64_t rhs, uint32_t op);
+int tmt_rt_cmp_u64(uint32_t site_id, uint64_t lhs, uint64_t rhs, uint32_t op);
+int tmt_rt_cmp_f64(uint32_t site_id, double lhs, double rhs, uint32_t op);
+int tmt_rt_cmp_ptr(uint32_t site_id, const void *lhs, const void *rhs, uint32_t op);
+uint32_t tmt_rt_logic_mode(uint32_t site_id);
+void tmt_rt_mark_reached(uint32_t site_id);
+
+/* Mutant spec parser (also exposed for unit tests) */
+int tmt_rt_parse_mutant_spec(const char *env, tmt_rt_mutant_spec *out);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif
