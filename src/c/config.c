@@ -204,7 +204,6 @@ static int parse_format(const char *s) {
 }
 
 int tmt_cli_parse(int argc, char **argv, tmt_config *cfg, char *err, size_t err_cap) {
-  tmt_config_init_defaults(cfg);
   int i = 1;
   if (i < argc && argv[i][0] != '-') {
     if (strcmp(argv[i], "analyze") == 0 || strcmp(argv[i], "list") == 0 ||

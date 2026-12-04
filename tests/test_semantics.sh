@@ -43,6 +43,20 @@ static int logic_val(int a, int b) {
   return a && b;
 }
 
+static int ptr_order_cmp(const int *arr) {
+  const int *p = arr;
+  return p < p + 1;
+}
+
+static int float_int_round(float f, int i) {
+  return f == i;
+}
+
+static int user_var_tmt_m(int b) {
+  int tmt_m_ = 1;
+  return tmt_m_ && b;
+}
+
 static int volatile_reads = 0;
 static volatile int g_vol = 5;
 static int read_vol(void) {
@@ -78,6 +92,12 @@ int main(void) {
 
   assert(logic_val(2, 3) == 1);
   assert(logic_val(0, 3) == 0);
+
+  int arr[2] = { 10, 20 };
+  assert(ptr_order_cmp(arr) == 1);
+  assert(float_int_round(16777216.0f, 16777217) == 1);
+  assert(user_var_tmt_m(1) == 1);
+  assert(user_var_tmt_m(0) == 0);
 
   assert(check_vol() == 1);
   assert(read_vol() == 5 && volatile_reads == 1);

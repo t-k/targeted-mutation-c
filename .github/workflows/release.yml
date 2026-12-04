@@ -79,7 +79,8 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: ${{ github.ref_name }}
+          REPO: ${{ github.repository }}
         run: |
           cd artifacts
           sha256sum ./*.tar.gz > SHA256SUMS.txt
-          gh release create "$TAG" ./*.tar.gz SHA256SUMS.txt --generate-notes
+          gh release create "$TAG" --repo "$REPO" ./*.tar.gz SHA256SUMS.txt --generate-notes

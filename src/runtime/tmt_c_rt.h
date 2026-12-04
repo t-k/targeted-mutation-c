@@ -26,6 +26,7 @@ extern "C" {
 #define TMT_DOM_U64 4u
 #define TMT_DOM_F64 5u
 #define TMT_DOM_PTR 6u
+#define TMT_DOM_F32 7u
 
 /* Rule kinds (ABI v1: 1..17) */
 #define TMT_RULE_CMP_BOUNDARY    1u

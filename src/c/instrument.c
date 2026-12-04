@@ -58,6 +58,10 @@ static void render_probe_node(const char *src, const span_node *nodes, size_t n_
       case TMT_DOM_F64:
         sb_appendf(out, "tmt_rt_cmp_f64(%uu, (double)(%s), (double)(%s), %uu)", sid, lhs.data ? lhs.data : "", rhs.data ? rhs.data : "", s->op);
         break;
+      case TMT_DOM_F32:
+        /* Preserve IEEE binary32 rounding (e.g. float 16777216.0f == int 16777217) before widening */
+        sb_appendf(out, "tmt_rt_cmp_f64(%uu, (double)(float)(%s), (double)(float)(%s), %uu)", sid, lhs.data ? lhs.data : "", rhs.data ? rhs.data : "", s->op);
+        break;
       case TMT_DOM_PTR:
         sb_appendf(out, "tmt_rt_cmp_ptr(%uu, (const void *)(%s), (const void *)(%s), %uu)", sid, lhs.data ? lhs.data : "", rhs.data ? rhs.data : "", s->op);
         break;
@@ -68,19 +72,20 @@ static void render_probe_node(const char *src, const span_node *nodes, size_t n_
   } else if (s->rule == TMT_RULE_LOGICAL_OP) {
     const char *orig_op = (s->op == 1u) ? "&&" : "||";
     const char *flip_op = (s->op == 1u) ? "||" : "&&";
-    /* Preserve exact short-circuit evaluation, evaluation count, and 0/1 result value */
+    /* Preserve exact short-circuit evaluation, evaluation count, 0/1 value, and avoid identifier shadowing */
     sb_appendf(out,
-      "(__extension__ ({ uint32_t tmt_m_ = tmt_rt_logic_mode(%uu); "
-      "tmt_m_ == 0u ? ((%s) %s (%s)) : "
-      "tmt_m_ == 1u ? ((%s) %s (%s)) : "
-      "tmt_m_ == 2u ? (!!(%s)) : "
-      "tmt_m_ == 3u ? (!!(%s)) : "
-      "tmt_m_ == 4u ? 1 : 0; }))",
-      sid,
-      lhs.data ? lhs.data : "", orig_op, rhs.data ? rhs.data : "",
-      lhs.data ? lhs.data : "", flip_op, rhs.data ? rhs.data : "",
-      lhs.data ? lhs.data : "",
-      rhs.data ? rhs.data : "");
+      "(__extension__ ({ uint32_t tmt_rt_m_%u_ = tmt_rt_logic_mode(%uu); "
+      "tmt_rt_m_%u_ == 0u ? ((%s) %s (%s)) : "
+      "tmt_rt_m_%u_ == 1u ? ((%s) %s (%s)) : "
+      "tmt_rt_m_%u_ == 2u ? (!!(%s)) : "
+      "tmt_rt_m_%u_ == 3u ? (!!(%s)) : "
+      "tmt_rt_m_%u_ == 4u ? 1 : 0; }))",
+      sid, sid,
+      sid, lhs.data ? lhs.data : "", orig_op, rhs.data ? rhs.data : "",
+      sid, lhs.data ? lhs.data : "", flip_op, rhs.data ? rhs.data : "",
+      sid, lhs.data ? lhs.data : "",
+      sid, rhs.data ? rhs.data : "",
+      sid);
   } else {
     sb_append(out, src + s->start_off, s->end_off - s->start_off);
   }
@@ -197,7 +202,12 @@ int tmt_instrument_source(const char *src, size_t src_len,
 
   tmt_strbuf final_src;
   sb_init(&final_src);
-  sb_append_str(&final_src, "#include \"tmt_c_rt.h\"\n#line 1\n");
+  sb_append_str(&final_src, "#include \"tmt_c_rt.h\"\n");
+  if (sites->count > 0 && sites->items[0].file[0]) {
+    sb_appendf(&final_src, "#line 1 \"%s\"\n", sites->items[0].file);
+  } else {
+    sb_append_str(&final_src, "#line 1\n");
+  }
   sb_append(&final_src, (const char *)patched, written);
   free(patched);
 

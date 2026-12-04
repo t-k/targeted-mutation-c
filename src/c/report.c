@@ -228,6 +228,18 @@ static void emit_markdown(const tmt_config *cfg, const tmt_mutant_list *mutants,
   if (cfg->markdown_summary) fprintf(fp, "\n</details>\n");
 }
 
+static void fputs_html_escaped(FILE *fp, const char *s) {
+  if (!s) return;
+  for (const unsigned char *p = (const unsigned char *)s; *p; p++) {
+    if (*p == '&') fputs("&amp;", fp);
+    else if (*p == '<') fputs("&lt;", fp);
+    else if (*p == '>') fputs("&gt;", fp);
+    else if (*p == '"') fputs("&quot;", fp);
+    else if (*p == '\'') fputs("&#39;", fp);
+    else fputc(*p, fp);
+  }
+}
+
 static void emit_html(const tmt_mutant_list *mutants, const tmt_stats *stats, FILE *fp) {
   uint32_t denom = stats->killed + stats->survived;
   fprintf(fp, "<!doctype html><html><head><meta charset=\"utf-8\"><title>targeted-mutation-c</title>"
@@ -241,9 +253,13 @@ static void emit_html(const tmt_mutant_list *mutants, const tmt_stats *stats, FI
   for (size_t i = 0; i < mutants->count; i++) {
     const tmt_mutant *m = &mutants->items[i];
     if (!is_gap_verdict(m->verdict) || m->suppressed) continue;
-    fprintf(fp, "<tr><td>%s</td><td>%s:%u</td><td>%s</td><td><code>%s</code></td><td><code>%s</code></td><td>%s</td></tr>",
-            tmt_verdict_name(m->verdict), m->file, m->line, tmt_rule_name(m->rule),
-            m->original, m->replacement, m->witness);
+    fputs("<tr><td>", fp); fputs_html_escaped(fp, tmt_verdict_name(m->verdict));
+    fputs("</td><td>", fp); fputs_html_escaped(fp, m->file); fprintf(fp, ":%u", m->line);
+    fputs("</td><td>", fp); fputs_html_escaped(fp, tmt_rule_name(m->rule));
+    fputs("</td><td><code>", fp); fputs_html_escaped(fp, m->original);
+    fputs("</code></td><td><code>", fp); fputs_html_escaped(fp, m->replacement);
+    fputs("</code></td><td>", fp); fputs_html_escaped(fp, m->witness);
+    fputs("</td></tr>", fp);
   }
   fprintf(fp, "</table></body></html>\n");
 }
@@ -277,24 +293,25 @@ static int write_format_file(const tmt_config *cfg, const tmt_mutant_list *mutan
 
 int tmt_report_write_all(const tmt_config *cfg, const tmt_mutant_list *mutants,
                          const tmt_stats *stats) {
+  int rc = 0;
   if (cfg->out_path[0]) {
-    write_format_file(cfg, mutants, stats, cfg->out_path, cfg->format == TMT_FMT_AUTO ? TMT_FMT_TEXT : cfg->format);
+    if (write_format_file(cfg, mutants, stats, cfg->out_path, cfg->format == TMT_FMT_AUTO ? TMT_FMT_TEXT : cfg->format) != 0) rc = -1;
   } else {
     tmt_report_emit(cfg, mutants, stats, stdout, cfg->format);
   }
-  write_format_file(cfg, mutants, stats, cfg->json_out, TMT_FMT_JSON);
-  write_format_file(cfg, mutants, stats, cfg->jsonl_out, TMT_FMT_JSONL);
-  write_format_file(cfg, mutants, stats, cfg->sarif_out, TMT_FMT_SARIF);
-  write_format_file(cfg, mutants, stats, cfg->markdown_out, TMT_FMT_MARKDOWN);
-  write_format_file(cfg, mutants, stats, cfg->html_out, TMT_FMT_HTML);
+  if (write_format_file(cfg, mutants, stats, cfg->json_out, TMT_FMT_JSON) != 0) rc = -1;
+  if (write_format_file(cfg, mutants, stats, cfg->jsonl_out, TMT_FMT_JSONL) != 0) rc = -1;
+  if (write_format_file(cfg, mutants, stats, cfg->sarif_out, TMT_FMT_SARIF) != 0) rc = -1;
+  if (write_format_file(cfg, mutants, stats, cfg->markdown_out, TMT_FMT_MARKDOWN) != 0) rc = -1;
+  if (write_format_file(cfg, mutants, stats, cfg->html_out, TMT_FMT_HTML) != 0) rc = -1;
   if (cfg->emit_todos_path[0]) {
     char err[256];
     if (tmt_report_emit_todos(cfg->emit_todos_path, mutants, err, sizeof(err)) != 0) {
       fprintf(stderr, "targeted-mutation-c: %s\n", err);
-      return -1;
+      rc = -1;
     }
   }
-  return 0;
+  return rc;
 }
 
 /* Refuse to overwrite existing file (O_CREAT | O_EXCL) */

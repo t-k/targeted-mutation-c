@@ -135,6 +135,10 @@ int tmt_runner_exec(const char *cmd, const char *cwd, const char *const *extra_e
     pid_t wp = waitpid(pid, &status, WNOHANG);
     if (wp == pid) {
       reaped = true;
+      if (sent_term || g_interrupted_sig != 0) {
+        /* Ensure no orphan grandchildren survive in the process group */
+        kill(-pid, SIGKILL);
+      }
       break;
     }
 

@@ -168,9 +168,25 @@ static void append_expected_obj(const char *workdir, const char *obj_path) {
   int fd = open(path, O_CREAT | O_WRONLY | O_APPEND, 0644);
   if (fd < 0) return;
   lock_fd(fd, true);
-  char line[1280];
-  int n = snprintf(line, sizeof(line), "%s\n", obj_path);
-  if (n > 0) { ssize_t w = write(fd, line, (size_t)n); (void)w; }
+  size_t plen = strlen(obj_path);
+  ssize_t w1 = write(fd, obj_path, plen);
+  ssize_t w2 = write(fd, "\n", 1);
+  (void)w1; (void)w2;
+  lock_fd(fd, false);
+  close(fd);
+}
+
+static void record_inst_failure(const char *workdir, const char *src_path, const char *reason) {
+  char path[1024];
+  snprintf(path, sizeof(path), "%s/inst-failures.log", workdir);
+  int fd = open(path, O_CREAT | O_WRONLY | O_APPEND, 0644);
+  if (fd < 0) return;
+  lock_fd(fd, true);
+  ssize_t w1 = write(fd, src_path, strlen(src_path));
+  ssize_t w2 = write(fd, "\t", 1);
+  ssize_t w3 = write(fd, reason, strlen(reason));
+  ssize_t w4 = write(fd, "\n", 1);
+  (void)w1; (void)w2; (void)w3; (void)w4;
   lock_fd(fd, false);
   close(fd);
 }
@@ -353,8 +369,11 @@ static void finalize_link_manifest(const char *workdir, uint64_t build_id,
     fprintf(stderr, "[tmt-cc] WARNING: %d linked object(s) differed from instrumented sidecar\n", mismatched);
   }
 
+  char out_sha[65];
+  const char *ob = out_bin ? out_bin : "a.out";
+  tmt_sha256_hex((const uint8_t *)ob, strlen(ob), out_sha);
   char mpath[1280];
-  snprintf(mpath, sizeof(mpath), "%s/%016" PRIx64 ".tsv", mdir, build_id);
+  snprintf(mpath, sizeof(mpath), "%s/%016" PRIx64 "-%.8s.tsv", mdir, build_id, out_sha);
   tmt_write_file_atomic(mpath, manifest.data ? manifest.data : "", manifest.len);
   sb_free(&manifest);
 }
@@ -435,18 +454,26 @@ int tmt_cc_main(int argc, char **argv, bool is_cxx) {
       out_path = args.items[++i];
     } else if (strcmp(a, "-target") == 0 || strcmp(a, "-arch") == 0) {
       av_push(&abi_flags, a);
-      if (i + 1 < args.count) av_push(&abi_flags, args.items[++i]);
+      av_push(&clang_parse_flags, a);
+      if (i + 1 < args.count) {
+        const char *nv = args.items[++i];
+        av_push(&abi_flags, nv);
+        av_push(&clang_parse_flags, nv);
+      }
     } else if (strncmp(a, "--target=", 9) == 0 || strcmp(a, "-m32") == 0 ||
                strcmp(a, "-m64") == 0 || strcmp(a, "-fPIC") == 0 || strcmp(a, "-fpic") == 0) {
       av_push(&abi_flags, a);
+      av_push(&clang_parse_flags, a);
     } else if (a[0] == '-') {
       /* Collect flags useful for libclang parsing */
       if (strncmp(a, "-I", 2) == 0 || strncmp(a, "-D", 2) == 0 || strncmp(a, "-U", 2) == 0 ||
           strncmp(a, "-std=", 5) == 0 || strcmp(a, "-isysroot") == 0 ||
-          strcmp(a, "-isystem") == 0 || strcmp(a, "-iquote") == 0) {
+          strcmp(a, "-isystem") == 0 || strcmp(a, "-iquote") == 0 ||
+          strcmp(a, "-include") == 0 || strcmp(a, "-pthread") == 0) {
         av_push(&clang_parse_flags, a);
         if ((strcmp(a, "-I") == 0 || strcmp(a, "-D") == 0 || strcmp(a, "-U") == 0 ||
-             strcmp(a, "-isysroot") == 0 || strcmp(a, "-isystem") == 0 || strcmp(a, "-iquote") == 0) &&
+             strcmp(a, "-isysroot") == 0 || strcmp(a, "-isystem") == 0 ||
+             strcmp(a, "-iquote") == 0 || strcmp(a, "-include") == 0) &&
             i + 1 < args.count) {
           av_push(&clang_parse_flags, args.items[++i]);
         }
@@ -532,21 +559,22 @@ int tmt_cc_main(int argc, char **argv, bool is_cxx) {
             if (strcmp(args.items[i], c_inputs.items[0]) == 0) av_push(&cc_cmd, tmp_c);
             else av_push(&cc_cmd, args.items[i]);
           }
+          char obj_path[1024];
+          if (out_path) {
+            snprintf(obj_path, sizeof(obj_path), "%s", out_path);
+          } else {
+            char base_copy[512];
+            snprintf(base_copy, sizeof(base_copy), "%s", c_inputs.items[0]);
+            char *bn = basename(base_copy);
+            size_t bl = strlen(bn);
+            snprintf(obj_path, sizeof(obj_path), "%.*s.o", (int)(bl > 2 ? bl - 2 : bl), bn);
+            av_push(&cc_cmd, "-o");
+            av_push(&cc_cmd, obj_path);
+          }
           int rc = run_argv_sync(cc_cmd.items);
           av_free(&cc_cmd);
 
           if (rc == 0) {
-            /* Compute effective object path */
-            char obj_path[1024];
-            if (out_path) {
-              snprintf(obj_path, sizeof(obj_path), "%s", out_path);
-            } else {
-              char base_copy[512];
-              snprintf(base_copy, sizeof(base_copy), "%s", c_inputs.items[0]);
-              char *bn = basename(base_copy);
-              size_t bl = strlen(bn);
-              snprintf(obj_path, sizeof(obj_path), "%.*s.o", (int)(bl > 2 ? bl - 2 : bl), bn);
-            }
             write_obj_sidecar(workdir, obj_path, &sites, base_id);
             if (has_dep_gen) {
               char dep_path[1024];
@@ -562,9 +590,12 @@ int tmt_cc_main(int argc, char **argv, bool is_cxx) {
             av_free(&c_inputs); av_free(&o_inputs); av_free(&abi_flags); av_free(&clang_parse_flags);
             return 0;
           }
+          record_inst_failure(workdir, rel_src, "instrumented-compile-failed");
           free(inst_src);
         }
         free(src);
+      } else if (scan_rc != 0) {
+        record_inst_failure(workdir, rel_src, "libclang-parse-failed");
       }
       tmt_site_list_free(&sites);
     }
@@ -686,9 +717,17 @@ int tmt_cc_main(int argc, char **argv, bool is_cxx) {
     av_push(&final_cmd, a);
   }
 
-  /* Always attach ABI-matched runtime archive on link commands */
+  /* Always attach ABI-matched C11 runtime archive on link commands (always build RT with C compiler) */
+  const char *rt_cc = getenv("TMT_REAL_CC");
+  if (!rt_cc || !rt_cc[0]) {
+#ifdef __APPLE__
+    rt_cc = "/usr/bin/clang";
+#else
+    rt_cc = "cc";
+#endif
+  }
   char rt_archive[1024];
-  if (ensure_runtime_archive(real_cc, workdir, rt_dir, &abi_flags, rt_archive) == 0) {
+  if (ensure_runtime_archive(rt_cc, workdir, rt_dir, &abi_flags, rt_archive) == 0) {
     av_push(&final_cmd, rt_archive);
     av_push(&final_cmd, "-lm");
     av_push(&final_cmd, "-lpthread");

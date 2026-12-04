@@ -1,4 +1,8 @@
 #define _POSIX_C_SOURCE 200809L
+#define _XOPEN_SOURCE 700
+#ifdef __APPLE__
+#define _DARWIN_C_SOURCE
+#endif
 
 #include "tmt_internal.h"
 
@@ -36,13 +40,17 @@ static void trace_summary_free(trace_summary *ts) {
 }
 
 static void rm_rf_dir(const char *dir) {
+  struct stat dst;
+  /* Refuse to traverse or delete symlinks or non-directories */
+  if (lstat(dir, &dst) != 0 || !S_ISDIR(dst.st_mode)) return;
   DIR *d = opendir(dir);
   if (!d) return;
   struct dirent *de;
   while ((de = readdir(d)) != NULL) {
     if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0) continue;
     char p[1280];
-    snprintf(p, sizeof(p), "%s/%s", dir, de->d_name);
+    int pn = snprintf(p, sizeof(p), "%s/%s", dir, de->d_name);
+    if (pn <= 0 || (size_t)pn >= sizeof(p)) continue;
     struct stat st;
     if (lstat(p, &st) == 0 && S_ISDIR(st.st_mode)) rm_rf_dir(p);
     else unlink(p);
@@ -51,14 +59,15 @@ static void rm_rf_dir(const char *dir) {
   rmdir(dir);
 }
 
-/* Parse a single .done file, verify FNV-1a checksum and footer flags, and merge slots via PAL kernel */
-static bool parse_and_merge_done(const char *path, trace_summary *ts) {
+/* Parse a single .done file, verify HDR, build_id, FNV-1a checksum, no trailing bytes, and merge via PAL kernel */
+static bool parse_and_merge_done(const char *path, uint64_t expected_build_id, trace_summary *ts) {
   size_t len = 0;
   char *buf = tmt_read_file(path, &len);
   if (!buf) return false;
 
   uint64_t hash = 14695981039346656037ULL;
   uint64_t count_seen = 0;
+  bool got_hdr = false;
   bool got_end = false;
   bool ok = true;
 
@@ -66,6 +75,11 @@ static bool parse_and_merge_done(const char *path, trace_summary *ts) {
   while (line && *line) {
     char *nl = strchr(line, '\n');
     size_t lbytes = nl ? (size_t)(nl - line + 1) : strlen(line);
+    if (got_end) {
+      /* Trailing data after END is corruption */
+      ok = false;
+      break;
+    }
     if (strncmp(line, "END\t", 4) == 0) {
       unsigned long long cnt = 0, hhex = 0, ovf = 0, reent = 0;
       unsigned sf = 0;
@@ -76,7 +90,8 @@ static bool parse_and_merge_done(const char *path, trace_summary *ts) {
       } else {
         ok = false;
       }
-      break;
+      line = nl ? nl + 1 : NULL;
+      continue;
     }
 
     /* Update checksum over raw line including '\n' */
@@ -89,15 +104,20 @@ static bool parse_and_merge_done(const char *path, trace_summary *ts) {
       unsigned abi = 0, inv = 0;
       unsigned long long bid = 0;
       if (sscanf(line + 4, "%u\t%llx\t%u", &abi, &bid, &inv) != 3 ||
-          abi != TMT_RT_ABI_VERSION || inv != 0) {
+          abi != TMT_RT_ABI_VERSION || inv != 0 ||
+          (expected_build_id != 0 && bid != expected_build_id)) {
         ok = false;
+      } else {
+        got_hdr = true;
       }
     } else if (strncmp(line, "S\t", 2) == 0) {
       unsigned sid = 0, dom = 0, op = 0, mask = 0, hb = 0, he = 0, ha = 0, rc = 0, ovh = 0, rch = 0, div = 0;
       unsigned long long cnt = 0, mb = 0, ma = 0, lr = 0;
       if (sscanf(line + 2, "%u\t%u\t%u\t%llu\t%u\t%u\t%llx\t%u\t%u\t%llx\t%u\t%llx\t%u\t%u\t%u",
                  &sid, &dom, &op, &cnt, &mask, &hb, &mb, &he, &ha, &ma, &rc, &lr, &ovh, &rch, &div) == 15) {
-        if (sid < TMT_RT_MAX_SITES) {
+        if (sid >= TMT_RT_MAX_SITES) {
+          ok = false;
+        } else {
           tmt_rt_slot s;
           memset(&s, 0, sizeof(s));
           s.dom = dom;
@@ -127,17 +147,28 @@ static bool parse_and_merge_done(const char *path, trace_summary *ts) {
             }
           }
           tmt_rt_slot_merge(&ts->slots[sid], &s);
+          count_seen++;
         }
-        count_seen++;
       } else {
         ok = false;
       }
+    } else {
+      ok = false;
     }
     line = nl ? nl + 1 : NULL;
   }
 
   free(buf);
-  return got_end && ok;
+  return got_hdr && got_end && ok;
+}
+
+static bool verify_event_bytes(const char *path, const char expected[2]) {
+  size_t len = 0;
+  char *buf = tmt_read_file(path, &len);
+  if (!buf) return false;
+  bool ok = (len == 2 && buf[0] == expected[0] && buf[1] == expected[1]);
+  free(buf);
+  return ok;
 }
 
 static void collect_trace_dir(const char *tdir, uint64_t expected_build_id,
@@ -178,26 +209,25 @@ static void collect_trace_dir(const char *tdir, uint64_t expected_build_id,
       memcpy(inst, name + 4, ilen);
       inst[ilen] = '\0';
 
-      /* Check matching .done file */
-      char dpath[1280];
-      snprintf(dpath, sizeof(dpath), "%s/mod-%s.done", tdir, inst);
-      struct stat st;
-      if (stat(dpath, &st) == 0) {
-        ts->done_count++;
-        if (!parse_and_merge_done(dpath, ts)) {
-          ts->any_corrupt_done = true;
-        }
-      } else {
-        ts->any_missing_done = true;
-      }
-
-      /* Only accept events belonging to a verified .start of the expected build */
+      /* Check matching .done file (only merge when .start matches expected build_id) */
       if (matches_build) {
+        char dpath[1280];
+        snprintf(dpath, sizeof(dpath), "%s/mod-%s.done", tdir, inst);
+        struct stat st;
+        if (stat(dpath, &st) == 0) {
+          ts->done_count++;
+          if (!parse_and_merge_done(dpath, expected_build_id, ts)) {
+            ts->any_corrupt_done = true;
+          }
+        } else {
+          ts->any_missing_done = true;
+        }
+
         char rpath[1280], dvpath[1280];
         snprintf(rpath, sizeof(rpath), "%s/ev-%s.reached", tdir, inst);
         snprintf(dvpath, sizeof(dvpath), "%s/ev-%s.diverged", tdir, inst);
-        if (stat(rpath, &st) == 0 && st.st_size > 0) ts->any_reached_event = true;
-        if (stat(dvpath, &st) == 0 && st.st_size > 0) ts->any_diverged_event = true;
+        if (verify_event_bytes(rpath, "R\n")) ts->any_reached_event = true;
+        if (verify_event_bytes(dvpath, "D\n")) ts->any_diverged_event = true;
       }
     }
   }
@@ -454,9 +484,14 @@ int tmt_run_analyze(const tmt_config *cfg, tmt_mutant_list *mutants, tmt_stats *
     snprintf(workdir, sizeof(workdir), "%s", cfg->work_dir);
     tmt_mkdir_p(workdir);
   } else {
-    snprintf(workdir, sizeof(workdir), "%s/.tmt-c-work", abs_proj);
-    rm_rf_dir(workdir);
-    tmt_mkdir_p(workdir);
+    const char *tmp_base = getenv("TMPDIR");
+    if (!tmp_base || !tmp_base[0]) tmp_base = "/tmp";
+    int wn = snprintf(workdir, sizeof(workdir), "%s/tmt-c-XXXXXX", tmp_base);
+    if (wn <= 0 || (size_t)wn >= sizeof(workdir) || !mkdtemp(workdir)) {
+      stats->baseline_failed = true;
+      snprintf(stats->baseline_error, sizeof(stats->baseline_error), "failed to create temporary work dir");
+      return 1;
+    }
     temp_workdir = true;
   }
 
@@ -529,12 +564,23 @@ int tmt_run_analyze(const tmt_config *cfg, tmt_mutant_list *mutants, tmt_stats *
   }
   tmt_mutant_list_free(&all_mutants);
 
-  if (obj_mismatch) {
-    for (size_t i = 0; i < mutants->count; i++) {
-      mutants->items[i].verdict = TMT_V_ERROR;
-      snprintf(mutants->items[i].detail, sizeof(mutants->items[i].detail), "linked object SHA-256 mismatch with sidecar");
+  /* Detect instrumentation failures logged by tmt-cc */
+  char ifail_path[1280];
+  snprintf(ifail_path, sizeof(ifail_path), "%s/inst-failures.log", workdir);
+  struct stat ifst;
+  bool has_inst_failures = (stat(ifail_path, &ifst) == 0 && ifst.st_size > 0);
+
+  if (obj_mismatch || has_inst_failures) {
+    if (mutants->count == 0) {
+      stats->incomplete = 1;
+    } else {
+      for (size_t i = 0; i < mutants->count; i++) {
+        mutants->items[i].verdict = TMT_V_ERROR;
+        snprintf(mutants->items[i].detail, sizeof(mutants->items[i].detail),
+                 "%s", obj_mismatch ? "linked object SHA-256 mismatch with sidecar" : "instrumentation failed for target source");
+      }
+      compute_stats(mutants, stats);
     }
-    compute_stats(mutants, stats);
     if (temp_workdir) rm_rf_dir(workdir);
     tmt_site_list_free(&sites);
     return 3;
@@ -594,11 +640,26 @@ int tmt_run_analyze(const tmt_config *cfg, tmt_mutant_list *mutants, tmt_stats *
     return 3;
   }
 
-  /* 4. Apply checkpoint if provided */
+  /* 4. Apply checkpoint with full fingerprint (test_cmd + build_cmd + profile + timeout policy + sites) */
+  tmt_strbuf fp_in;
+  sb_init(&fp_in);
+  sb_appendf(&fp_in, "%s|%s|%d|%d", cfg->build_cmd, cfg->test_cmd, cfg->profile, cfg->timeout_as_killed ? 1 : 0);
+  for (size_t i = 0; i < mutants->count; i++) {
+    sb_appendf(&fp_in, "|%s:%u", mutants->items[i].id, mutants->items[i].line);
+  }
   char ckpt_fp[65];
-  tmt_sha256_hex((const uint8_t *)cfg->test_cmd, strlen(cfg->test_cmd), ckpt_fp);
+  tmt_sha256_hex((const uint8_t *)fp_in.data, fp_in.len, ckpt_fp);
+  sb_free(&fp_in);
   if (cfg->checkpoint_path[0]) {
-    tmt_checkpoint_load(cfg->checkpoint_path, ckpt_fp, mutants, cfg->checkpoint_reset_on_mismatch);
+    if (tmt_checkpoint_load(cfg->checkpoint_path, ckpt_fp, mutants, cfg->checkpoint_reset_on_mismatch) != 0) {
+      stats->baseline_failed = true;
+      snprintf(stats->baseline_error, sizeof(stats->baseline_error),
+               "checkpoint '%s' fingerprint mismatch (use --checkpoint-reset-on-mismatch to reset)", cfg->checkpoint_path);
+      trace_summary_free(&base_ts);
+      tmt_site_list_free(&sites);
+      if (temp_workdir) rm_rf_dir(workdir);
+      return 1;
+    }
   }
 
   double mutant_timeout = cfg->timeout_sec > 0.0 ? cfg->timeout_sec : (5.0 + 5.0 * stats->baseline_sec);
@@ -715,6 +776,17 @@ int tmt_run_analyze(const tmt_config *cfg, tmt_mutant_list *mutants, tmt_stats *
     tmt_runner_exec(cfg->test_cmd, abs_proj, trial_env, mutant_timeout, cfg->kill_grace_sec, cfg->network_none, &r);
     m->duration_sec = r.elapsed_sec;
 
+    /* Check interrupt immediately after trial before recording verdict or checkpoint */
+    if (tmt_runner_interrupted(&sig_code)) {
+      rm_rf_dir(trial_dir);
+      stats->interrupted = true;
+      stats->interrupted_code = sig_code;
+      for (size_t j = i; j < mutants->count; j++) {
+        if (mutants->items[j].verdict == 0) mutants->items[j].verdict = TMT_V_UNEVALUATED;
+      }
+      break;
+    }
+
     trace_summary ts;
     trace_summary_init(&ts);
     collect_trace_dir(trial_dir, manifest_bid, r.stderr_tail, &ts);
@@ -822,9 +894,13 @@ int tmt_run_analyze(const tmt_config *cfg, tmt_mutant_list *mutants, tmt_stats *
   }
 
   /* 6. Apply baseline suppression if configured */
+  bool io_error = false;
   if (cfg->baseline_path[0]) {
     char berr[256];
-    tmt_baseline_apply(cfg->baseline_path, mutants, berr, sizeof(berr));
+    if (tmt_baseline_apply(cfg->baseline_path, mutants, berr, sizeof(berr)) != 0) {
+      fprintf(stderr, "targeted-mutation-c: %s\n", berr);
+      io_error = true;
+    }
   }
 
   compute_stats(mutants, stats);
@@ -834,6 +910,7 @@ int tmt_run_analyze(const tmt_config *cfg, tmt_mutant_list *mutants, tmt_stats *
     char berr[256];
     if (tmt_baseline_write(cfg->write_baseline_path, mutants, cfg->replace_baseline, stats, berr, sizeof(berr)) != 0) {
       fprintf(stderr, "targeted-mutation-c: %s\n", berr);
+      io_error = true;
     }
   }
 
@@ -848,7 +925,7 @@ int tmt_run_analyze(const tmt_config *cfg, tmt_mutant_list *mutants, tmt_stats *
 
   return (int)TmtCTypes_compute_exit_code(
     stats->interrupted ? stats->interrupted_code : 0u,
-    stats->baseline_failed,
+    stats->baseline_failed || io_error,
     stats->incomplete,
     stats->reported_gaps,
     below_min,

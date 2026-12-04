@@ -66,7 +66,9 @@ int main(int argc, char **argv) {
   }
 
   tmt_config cfg;
+  tmt_config_init_defaults(&cfg);
   char err[512] = {0};
+  /* First pass: parse CLI to get --dir, --config, --no-config, subcommand */
   if (tmt_cli_parse(argc, argv, &cfg, err, sizeof(err)) != 0) {
     fprintf(stderr, "targeted-mutation-c: %s\n", err);
     return 1;
@@ -88,10 +90,19 @@ int main(int argc, char **argv) {
     return tmt_run_explain(&cfg);
   }
 
-  if (tmt_config_autodiscover(&cfg, err, sizeof(err)) != 0) {
+  /* Load project config first, then re-apply CLI flags so explicit CLI args always win */
+  tmt_config base_cfg;
+  tmt_config_init_defaults(&base_cfg);
+  snprintf(base_cfg.project_dir, sizeof(base_cfg.project_dir), "%s", cfg.project_dir);
+  snprintf(base_cfg.config_path, sizeof(base_cfg.config_path), "%s", cfg.config_path);
+  base_cfg.no_config = cfg.no_config;
+  if (tmt_config_autodiscover(&base_cfg, err, sizeof(err)) != 0) {
     fprintf(stderr, "targeted-mutation-c: %s\n", err);
     return 1;
   }
+  /* Overlay CLI arguments onto config-loaded defaults */
+  tmt_cli_parse(argc, argv, &base_cfg, err, sizeof(err));
+  cfg = base_cfg;
 
   tmt_mutant_list mutants = {0};
   tmt_stats stats;
@@ -99,10 +110,10 @@ int main(int argc, char **argv) {
 
   if (strcmp(cfg.subcommand, "list") == 0) {
     rc = tmt_run_list(&cfg, &mutants, &stats);
-    tmt_report_write_all(&cfg, &mutants, &stats);
+    if (tmt_report_write_all(&cfg, &mutants, &stats) != 0 && rc == 0) rc = 1;
   } else {
     rc = tmt_run_analyze(&cfg, &mutants, &stats);
-    tmt_report_write_all(&cfg, &mutants, &stats);
+    if (tmt_report_write_all(&cfg, &mutants, &stats) != 0 && rc == 0) rc = 1;
   }
 
   tmt_mutant_list_free(&mutants);

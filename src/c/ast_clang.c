@@ -232,9 +232,11 @@ static uint32_t classify_common_domain(CXCursor lhs, CXCursor rhs, bool *is_unsi
   if (lt.kind == CXType_Pointer || rt.kind == CXType_Pointer) {
     return TMT_DOM_PTR;
   }
-  if (lt.kind == CXType_Float || lt.kind == CXType_Double ||
-      rt.kind == CXType_Float || rt.kind == CXType_Double) {
+  if (lt.kind == CXType_Double || rt.kind == CXType_Double) {
     return TMT_DOM_F64;
+  }
+  if (lt.kind == CXType_Float || rt.kind == CXType_Float) {
+    return TMT_DOM_F32;
   }
   if (lt.kind == CXType_LongDouble || rt.kind == CXType_LongDouble ||
       lt.kind == CXType_Int128 || rt.kind == CXType_Int128 ||
@@ -535,7 +537,7 @@ static enum CXChildVisitResult ast_visit(CXCursor cursor, CXCursor parent, CXCli
             if (cmp_op != 0) {
               bool is_uns = false;
               uint32_t dom = classify_common_domain(cp.c[0], cp.c[1], &is_uns);
-              if (dom == 0) {
+              if (dom == 0 || (dom == TMT_DOM_PTR && cmp_op != TMT_OP_EQ && cmp_op != TMT_OP_NE)) {
                 ctx->out->skipped_unsupported_type++;
               } else {
                 site.rule = (cmp_op <= TMT_OP_GE) ? TMT_RULE_CMP_BOUNDARY : TMT_RULE_CMP_NEGATION;

@@ -8,6 +8,7 @@
 #include <math.h>
 #include <pthread.h>
 #include <signal.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -20,7 +21,7 @@ typedef struct tmt_rt_state_s {
   uint32_t load_seq;
   pid_t owner_pid;
   uint64_t overflow_sites;
-  uint64_t reentrant_skipped;
+  _Atomic uint64_t reentrant_skipped;
   uint8_t start_failed;
   uint8_t flushed;
   uint8_t reached_emitted;
@@ -215,7 +216,7 @@ static void tmt_rt_flush(void) {
   tmt_rt_slot *snap = (tmt_rt_slot *)malloc(sizeof(tmt_rt_slot) * TMT_RT_MAX_SITES);
   uint64_t build_id = g_rt.build_id;
   uint64_t overflow_sites = g_rt.overflow_sites;
-  uint64_t reentrant_skipped = g_rt.reentrant_skipped;
+  uint64_t reentrant_skipped = atomic_load_explicit(&g_rt.reentrant_skipped, memory_order_relaxed);
   uint8_t start_failed = g_rt.start_failed;
   uint8_t invalid_spec = g_rt.mutant.invalid;
   char inst[128];
@@ -304,10 +305,12 @@ static void tmt_rt_atfork_parent(void) {
 }
 
 static void tmt_rt_atfork_child(void) {
+  pthread_mutex_unlock(&g_rt.mu);
+  pthread_mutex_destroy(&g_rt.mu);
   pthread_mutex_init(&g_rt.mu, NULL);
   memset(g_rt.slots, 0, sizeof(g_rt.slots));
   g_rt.overflow_sites = 0;
-  g_rt.reentrant_skipped = 0;
+  atomic_store_explicit(&g_rt.reentrant_skipped, 0ULL, memory_order_relaxed);
   g_rt.start_failed = 0;
   g_rt.flushed = 0;
   g_rt.reached_emitted = 0;
@@ -401,7 +404,7 @@ int tmt_rt_cmp_i32(uint32_t site_id, int32_t lhs, int32_t rhs, uint32_t op) {
   pthread_once(&g_rt_once, tmt_rt_init_once);
   int orig = tmt_rt_eval_cmp_i32_op(op, lhs, rhs);
   if (tmt_rt_in_probe) {
-    g_rt.reentrant_skipped++;
+    atomic_fetch_add_explicit(&g_rt.reentrant_skipped, 1ULL, memory_order_relaxed);
     return orig;
   }
   tmt_rt_in_probe = 1;
@@ -448,7 +451,7 @@ int tmt_rt_cmp_u32(uint32_t site_id, uint32_t lhs, uint32_t rhs, uint32_t op) {
   pthread_once(&g_rt_once, tmt_rt_init_once);
   int orig = tmt_rt_eval_cmp_u32_op(op, lhs, rhs);
   if (tmt_rt_in_probe) {
-    g_rt.reentrant_skipped++;
+    atomic_fetch_add_explicit(&g_rt.reentrant_skipped, 1ULL, memory_order_relaxed);
     return orig;
   }
   tmt_rt_in_probe = 1;
@@ -493,7 +496,7 @@ int tmt_rt_cmp_i64(uint32_t site_id, int64_t lhs, int64_t rhs, uint32_t op) {
   pthread_once(&g_rt_once, tmt_rt_init_once);
   int orig = tmt_rt_eval_cmp_i64_op(op, lhs, rhs);
   if (tmt_rt_in_probe) {
-    g_rt.reentrant_skipped++;
+    atomic_fetch_add_explicit(&g_rt.reentrant_skipped, 1ULL, memory_order_relaxed);
     return orig;
   }
   tmt_rt_in_probe = 1;
@@ -540,7 +543,7 @@ int tmt_rt_cmp_u64(uint32_t site_id, uint64_t lhs, uint64_t rhs, uint32_t op) {
   pthread_once(&g_rt_once, tmt_rt_init_once);
   int orig = tmt_rt_eval_cmp_u64_op(op, lhs, rhs);
   if (tmt_rt_in_probe) {
-    g_rt.reentrant_skipped++;
+    atomic_fetch_add_explicit(&g_rt.reentrant_skipped, 1ULL, memory_order_relaxed);
     return orig;
   }
   tmt_rt_in_probe = 1;
@@ -596,7 +599,7 @@ int tmt_rt_cmp_f64(uint32_t site_id, double lhs, double rhs, uint32_t op) {
   pthread_once(&g_rt_once, tmt_rt_init_once);
   int orig = eval_f64_op(op, lhs, rhs);
   if (tmt_rt_in_probe) {
-    g_rt.reentrant_skipped++;
+    atomic_fetch_add_explicit(&g_rt.reentrant_skipped, 1ULL, memory_order_relaxed);
     return orig;
   }
   tmt_rt_in_probe = 1;
@@ -636,7 +639,7 @@ int tmt_rt_cmp_ptr(uint32_t site_id, const void *lhs, const void *rhs, uint32_t 
   pthread_once(&g_rt_once, tmt_rt_init_once);
   int orig = (op == TMT_OP_EQ) ? (lhs == rhs ? 1 : 0) : (op == TMT_OP_NE ? (lhs != rhs ? 1 : 0) : 0);
   if (tmt_rt_in_probe) {
-    g_rt.reentrant_skipped++;
+    atomic_fetch_add_explicit(&g_rt.reentrant_skipped, 1ULL, memory_order_relaxed);
     return orig;
   }
   tmt_rt_in_probe = 1;
@@ -670,7 +673,7 @@ int tmt_rt_cmp_ptr(uint32_t site_id, const void *lhs, const void *rhs, uint32_t 
 uint32_t tmt_rt_logic_mode(uint32_t site_id) {
   pthread_once(&g_rt_once, tmt_rt_init_once);
   if (tmt_rt_in_probe) {
-    g_rt.reentrant_skipped++;
+    atomic_fetch_add_explicit(&g_rt.reentrant_skipped, 1ULL, memory_order_relaxed);
     return 0u;
   }
   tmt_rt_in_probe = 1;
