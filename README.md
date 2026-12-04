@@ -7,6 +7,8 @@
 
 > Part of the Targeted Mutation Testing series: [Rust](https://github.com/t-k/targeted-mutation) · [JavaScript/TypeScript](https://github.com/t-k/targeted-mutation-ts) · [Go](https://github.com/t-k/targeted-mutation-go) · [Kotlin](https://github.com/t-k/targeted-mutation-kotlin) · [Python](https://github.com/t-k/targeted-mutation-python) · [Swift](https://github.com/t-k/targeted-mutation-swift) · [F\*/Pulse](https://github.com/t-k/targeted-mutation-fstar)
 
+![Classic Mutation Testing vs. Targeted Mutation Testing](docs/images/classic-vs-targeted.svg)
+
 ## Key Features
 
 - **1-build runtime-switched probes (`tmt-cc` / `tmt-cxx`)**: Wraps your existing C/C++ build command (`make`, `cmake`, `meson`, `node scripts/build-compiler.mjs`, etc.) without editing build scripts. Compiles in-scope translation units once with runtime-switched probes and links an ABI-matched `-fvisibility=hidden` runtime archive.
