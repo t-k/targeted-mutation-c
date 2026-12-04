@@ -9,6 +9,7 @@
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
@@ -34,12 +35,43 @@ static void iso_rm_rf(const char *dir) {
   rmdir(dir);
 }
 
+/* Execute command via argv array without shell interpolation; capture stdout */
+static char *exec_capture_argv(char *const *argv, size_t *out_len, int *out_exit) {
+  int pfd[2];
+  if (pipe(pfd) != 0) { if (out_exit) *out_exit = -1; return NULL; }
+  pid_t pid = fork();
+  if (pid < 0) { close(pfd[0]); close(pfd[1]); if (out_exit) *out_exit = -1; return NULL; }
+  if (pid == 0) {
+    close(pfd[0]);
+    dup2(pfd[1], STDOUT_FILENO);
+    close(pfd[1]);
+    int devnull = open("/dev/null", O_WRONLY);
+    if (devnull >= 0) { dup2(devnull, STDERR_FILENO); close(devnull); }
+    execvp(argv[0], argv);
+    _exit(127);
+  }
+  close(pfd[1]);
+  tmt_strbuf sb;
+  sb_init(&sb);
+  char buf[4096];
+  ssize_t n;
+  while ((n = read(pfd[0], buf, sizeof(buf))) > 0) sb_append(&sb, buf, (size_t)n);
+  close(pfd[0]);
+  int status = 0;
+  while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
+  int ec = WIFEXITED(status) ? WEXITSTATUS(status) : 128;
+  if (out_exit) *out_exit = ec;
+  if (ec != 0) { sb_free(&sb); return NULL; }
+  if (out_len) *out_len = sb.len;
+  return sb.data ? sb.data : strdup("");
+}
+
 static int run_cp(const char *src, const char *dst) {
   pid_t pid = fork();
   if (pid < 0) return -1;
   if (pid == 0) {
     int devnull = open("/dev/null", O_WRONLY);
-    if (devnull >= 0) { dup2(devnull, 2); close(devnull); }
+    if (devnull >= 0) { dup2(devnull, STDERR_FILENO); close(devnull); }
 #ifdef __APPLE__
     execl("/bin/cp", "cp", "-c", "-R", src, dst, (char *)NULL);
 #else
@@ -51,7 +83,6 @@ static int run_cp(const char *src, const char *dst) {
   while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
   if (WIFEXITED(status) && WEXITSTATUS(status) == 0) return 0;
 
-  /* Fallback without -c if filesystem does not support APFS clonefile */
   pid = fork();
   if (pid < 0) return -1;
   if (pid == 0) {
@@ -63,7 +94,6 @@ static int run_cp(const char *src, const char *dst) {
 }
 
 static int clone_project_isolated(const char *abs_proj, const char *iso_dir) {
-  if (tmt_mkdir_p(iso_dir) != 0) return -1;
   DIR *d = opendir(abs_proj);
   if (!d) return -1;
   struct dirent *de;
@@ -71,57 +101,43 @@ static int clone_project_isolated(const char *abs_proj, const char *iso_dir) {
   while ((de = readdir(d)) != NULL) {
     const char *name = de->d_name;
     if (strcmp(name, ".") == 0 || strcmp(name, "..") == 0) continue;
-    if (strcmp(name, ".tmt-c-work") == 0 || strcmp(name, ".worktree") == 0) continue;
+    if (strcmp(name, ".tmt-c-work") == 0 || strcmp(name, ".worktree") == 0 || strcmp(name, ".git") == 0) continue;
     char src[1280], dst[1280];
     int sn = snprintf(src, sizeof(src), "%s/%s", abs_proj, name);
     int dn = snprintf(dst, sizeof(dst), "%s/%s", iso_dir, name);
     if (sn <= 0 || (size_t)sn >= sizeof(src) || dn <= 0 || (size_t)dn >= sizeof(dst)) continue;
-
-    /* Symlink heavy read-only directories so cloning stays instant */
-    if (strcmp(name, ".git") == 0 || strcmp(name, "node_modules") == 0) {
-      if (symlink(src, dst) != 0) { rc = -1; break; }
-    } else {
-      if (run_cp(src, dst) != 0) { rc = -1; break; }
-    }
+    if (run_cp(src, dst) != 0) { rc = -1; break; }
   }
   closedir(d);
   return rc;
-}
-
-static char *git_show_file(const char *abs_proj, const char *rev, const char *rel_path, size_t *out_len) {
-  char cmd[2048];
-  snprintf(cmd, sizeof(cmd), "git -C '%s' show '%s:%s' 2>/dev/null", abs_proj, rev, rel_path);
-  FILE *fp = popen(cmd, "r");
-  if (!fp) return NULL;
-  tmt_strbuf sb;
-  sb_init(&sb);
-  char buf[4096];
-  size_t n;
-  while ((n = fread(buf, 1, sizeof(buf), fp)) > 0) sb_append(&sb, buf, n);
-  int st = pclose(fp);
-  if (st != 0) { sb_free(&sb); return NULL; }
-  if (out_len) *out_len = sb.len;
-  return sb.data;
 }
 
 int tmt_git_apply_since(tmt_config *cfg, const char *abs_proj,
                         tmt_mutant_list *undo_mutants, char *err, size_t err_cap) {
   if (!cfg->since_rev[0]) return 0;
 
-  /* Reject shell metacharacters in rev */
-  for (const char *p = cfg->since_rev; *p; p++) {
-    if (*p == '\'' || *p == ';' || *p == '&' || *p == '|' || *p == '$' || *p == '`') {
-      snprintf(err, err_cap, "invalid characters in --since revision '%s'", cfg->since_rev);
-      return -1;
-    }
+  /* Resolve rev to commit SHA via argv array (no shell interpolation) */
+  char rev_arg[256];
+  snprintf(rev_arg, sizeof(rev_arg), "%s^{commit}", cfg->since_rev);
+  char *rev_argv[] = { "git", "-C", (char *)abs_proj, "rev-parse", "--verify", rev_arg, NULL };
+  int ec = 0;
+  char *resolved = exec_capture_argv(rev_argv, NULL, &ec);
+  if (!resolved || ec != 0) {
+    free(resolved);
+    snprintf(err, err_cap, "git rev-parse failed for --since '%s'", cfg->since_rev);
+    return -1;
   }
+  char *nl = strchr(resolved, '\n');
+  if (nl) *nl = '\0';
+  snprintf(cfg->since_rev, sizeof(cfg->since_rev), "%s", resolved);
+  free(resolved);
 
-  char cmd[1024];
-  snprintf(cmd, sizeof(cmd), "git -C '%s' diff -U0 --no-color '%s' -- '*.c' 2>/dev/null",
-           abs_proj, cfg->since_rev);
-  FILE *fp = popen(cmd, "r");
-  if (!fp) {
-    snprintf(err, err_cap, "failed to invoke git diff for --since '%s'", cfg->since_rev);
+  char *diff_argv[] = { "git", "-C", (char *)abs_proj, "diff", "-U0", "--no-color", cfg->since_rev, "--", "*.c", NULL };
+  size_t dlen = 0;
+  char *diff_out = exec_capture_argv(diff_argv, &dlen, &ec);
+  if (!diff_out || ec != 0) {
+    free(diff_out);
+    snprintf(err, err_cap, "git diff failed for --since '%s'", cfg->since_rev);
     return -1;
   }
 
@@ -129,12 +145,13 @@ int tmt_git_apply_since(tmt_config *cfg, const char *abs_proj,
   char cur_file[512] = {0};
   char seen_files[32][512];
   int seen_count = 0;
+  int total_matched_files = 0;
 
-  char line[2048];
-  while (fgets(line, sizeof(line), fp)) {
+  char *line = diff_out;
+  while (line && *line) {
+    char *eol = strchr(line, '\n');
+    if (eol) *eol = '\0';
     if (strncmp(line, "+++ b/", 6) == 0) {
-      char *nl = strchr(line + 6, '\n');
-      if (nl) *nl = '\0';
       snprintf(cur_file, sizeof(cur_file), "%s", line + 6);
       bool dup = false;
       for (int i = 0; i < seen_count; i++) {
@@ -142,6 +159,7 @@ int tmt_git_apply_since(tmt_config *cfg, const char *abs_proj,
       }
       if (!dup && seen_count < 32) {
         snprintf(seen_files[seen_count++], 512, "%s", cur_file);
+        total_matched_files++;
         if (!had_explicit_includes && cfg->include_count < 16) {
           snprintf(cfg->include_globs[cfg->include_count++], 256, "%s", cur_file);
         }
@@ -156,8 +174,8 @@ int tmt_git_apply_since(tmt_config *cfg, const char *abs_proj,
           snprintf(m.file, sizeof(m.file), "%s", cur_file);
           snprintf(m.enclosing_fn, sizeof(m.enclosing_fn), "<file>");
           snprintf(m.original, sizeof(m.original), "current %s", cur_file);
-          snprintf(m.replacement, sizeof(m.replacement), "revert to %s", cfg->since_rev);
-          snprintf(m.description, sizeof(m.description), "revert %s to %s", cur_file, cfg->since_rev);
+          snprintf(m.replacement, sizeof(m.replacement), "revert to %.12s", cfg->since_rev);
+          snprintf(m.description, sizeof(m.description), "revert %s to %.12s", cur_file, cfg->since_rev);
           tmt_compute_mutant_id(m.file, m.enclosing_fn, m.original, 1, "pr-revert", m.replacement, m.id);
           tmt_mutant_list_push(undo_mutants, &m);
         }
@@ -177,22 +195,38 @@ int tmt_git_apply_since(tmt_config *cfg, const char *abs_proj,
         }
       }
     }
+    line = eol ? eol + 1 : NULL;
   }
-  pclose(fp);
+  free(diff_out);
 
-  /* Also include untracked .c files */
-  snprintf(cmd, sizeof(cmd), "git -C '%s' ls-files --others --exclude-standard -- '*.c' 2>/dev/null", abs_proj);
-  fp = popen(cmd, "r");
-  if (fp) {
-    while (fgets(line, sizeof(line), fp)) {
-      char *nl = strchr(line, '\n');
-      if (nl) *nl = '\0';
-      if (!line[0]) continue;
-      if (!had_explicit_includes && cfg->include_count < 16) {
-        snprintf(cfg->include_globs[cfg->include_count++], 256, "%s", line);
+  /* Also include untracked .c files with full-file line range */
+  char *untracked_argv[] = { "git", "-C", (char *)abs_proj, "ls-files", "--others", "--exclude-standard", "--", "*.c", NULL };
+  char *ut_out = exec_capture_argv(untracked_argv, NULL, &ec);
+  if (ut_out && ec == 0) {
+    char *ul = ut_out;
+    while (ul && *ul) {
+      char *eol = strchr(ul, '\n');
+      if (eol) *eol = '\0';
+      if (ul[0]) {
+        total_matched_files++;
+        if (!had_explicit_includes && cfg->include_count < 16) {
+          snprintf(cfg->include_globs[cfg->include_count++], 256, "%s", ul);
+        }
+        if (cfg->line_range_count < 32) {
+          tmt_line_range *r = &cfg->line_ranges[cfg->line_range_count++];
+          snprintf(r->path, sizeof(r->path), "%s", ul);
+          r->first = 1;
+          r->last = UINT32_MAX;
+        }
       }
+      ul = eol ? eol + 1 : NULL;
     }
-    pclose(fp);
+  }
+  free(ut_out);
+
+  /* Empty diff must stay 0 candidates rather than falling back to whole project */
+  if (total_matched_files == 0 && !had_explicit_includes) {
+    snprintf(cfg->include_globs[cfg->include_count++], 256, "__tmt_empty_since_diff__");
   }
   return 0;
 }
@@ -200,12 +234,21 @@ int tmt_git_apply_since(tmt_config *cfg, const char *abs_proj,
 int tmt_source_replay_mutant(const tmt_config *cfg, const char *abs_proj, const char *workdir,
                              size_t trial_idx, double timeout_sec, const tmt_mutant *m,
                              uint32_t *out_verdict, char out_evidence[32], char out_detail[256]) {
+  (void)trial_idx;
   char iso_dir[1280];
-  snprintf(iso_dir, sizeof(iso_dir), "%s/iso-%zu", workdir, trial_idx);
-  if (clone_project_isolated(abs_proj, iso_dir) != 0) {
+  int in = snprintf(iso_dir, sizeof(iso_dir), "%s/iso-XXXXXX", workdir);
+  if (in <= 0 || (size_t)in >= sizeof(iso_dir) || !mkdtemp(iso_dir)) {
     *out_verdict = TMT_V_ERROR;
     snprintf(out_evidence, 32, "source-replay");
-    snprintf(out_detail, 256, "failed to create isolated workspace");
+    snprintf(out_detail, 256, "failed to create isolated temp dir");
+    return -1;
+  }
+
+  if (clone_project_isolated(abs_proj, iso_dir) != 0) {
+    iso_rm_rf(iso_dir);
+    *out_verdict = TMT_V_ERROR;
+    snprintf(out_evidence, 32, "source-replay");
+    snprintf(out_detail, 256, "failed to clone isolated workspace");
     return -1;
   }
 
@@ -214,12 +257,16 @@ int tmt_source_replay_mutant(const tmt_config *cfg, const char *abs_proj, const 
 
   int patch_rc = -1;
   if (m->rule == TMT_RULE_PR_REVERT) {
+    char spec[768];
+    snprintf(spec, sizeof(spec), "%s:%s", cfg->since_rev, m->file);
+    char *show_argv[] = { "git", "-C", (char *)abs_proj, "show", spec, NULL };
     size_t old_len = 0;
-    char *old_src = git_show_file(abs_proj, cfg->since_rev, m->file, &old_len);
-    if (old_src) {
+    int ec = 0;
+    char *old_src = exec_capture_argv(show_argv, &old_len, &ec);
+    if (old_src && ec == 0) {
       patch_rc = tmt_write_file_atomic(target_path, old_src, old_len);
-      free(old_src);
     }
+    free(old_src);
   } else {
     size_t slen = 0;
     char *src = tmt_read_file(target_path, &slen);
@@ -242,7 +289,6 @@ int tmt_source_replay_mutant(const tmt_config *cfg, const char *abs_proj, const 
     return 0;
   }
 
-  /* Build uninstrumented mutated source in isolated workspace */
   const char *real_cc = getenv("TMT_REAL_CC");
   if (!real_cc || !real_cc[0]) {
 #ifdef __APPLE__
@@ -256,7 +302,13 @@ int tmt_source_replay_mutant(const tmt_config *cfg, const char *abs_proj, const 
   const char *benv[] = { env_cc, NULL };
 
   tmt_proc_result bres;
-  tmt_runner_exec(cfg->build_cmd, iso_dir, benv, cfg->build_timeout_sec, cfg->kill_grace_sec, false, &bres);
+  if (tmt_runner_exec(cfg->build_cmd, iso_dir, benv, cfg->build_timeout_sec, cfg->kill_grace_sec, false, &bres) != 0 || bres.spawn_failed) {
+    iso_rm_rf(iso_dir);
+    *out_verdict = TMT_V_ERROR;
+    snprintf(out_evidence, 32, "source-replay");
+    snprintf(out_detail, 256, "failed to spawn isolated build");
+    return -1;
+  }
   if (bres.exit_code != 0 || bres.timed_out) {
     iso_rm_rf(iso_dir);
     *out_verdict = TMT_V_NON_VIABLE;
@@ -265,10 +317,15 @@ int tmt_source_replay_mutant(const tmt_config *cfg, const char *abs_proj, const 
     return 0;
   }
 
-  /* Run test suite against mutated binary */
   const char *tenv[] = { NULL };
   tmt_proc_result tres;
-  tmt_runner_exec(cfg->test_cmd, iso_dir, tenv, timeout_sec, cfg->kill_grace_sec, cfg->network_none, &tres);
+  if (tmt_runner_exec(cfg->test_cmd, iso_dir, tenv, timeout_sec, cfg->kill_grace_sec, cfg->network_none, &tres) != 0 || tres.spawn_failed) {
+    iso_rm_rf(iso_dir);
+    *out_verdict = TMT_V_ERROR;
+    snprintf(out_evidence, 32, "source-replay");
+    snprintf(out_detail, 256, "failed to spawn isolated test");
+    return -1;
+  }
   iso_rm_rf(iso_dir);
 
   if (tres.timed_out) {

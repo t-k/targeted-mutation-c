@@ -40,14 +40,53 @@ bool tmt_runner_interrupted(uint32_t *out_code) {
   return false;
 }
 
+extern char **environ;
+
+/* Build child envp array in parent (async-signal-safe: no setenv after fork in multithreaded process) */
+static char **build_child_envp(const char *const *extra_env) {
+  size_t base_n = 0;
+  if (environ) while (environ[base_n]) base_n++;
+  size_t extra_n = 0;
+  if (extra_env) while (extra_env[extra_n]) extra_n++;
+
+  char **envp = (char **)calloc(base_n + extra_n + 1, sizeof(char *));
+  if (!envp) return NULL;
+  size_t out_n = 0;
+
+  for (size_t i = 0; i < base_n; i++) {
+    const char *eq = strchr(environ[i], '=');
+    size_t klen = eq ? (size_t)(eq - environ[i]) : strlen(environ[i]);
+    bool overridden = false;
+    for (size_t j = 0; j < extra_n; j++) {
+      if (strncmp(environ[i], extra_env[j], klen) == 0 && extra_env[j][klen] == '=') {
+        overridden = true;
+        break;
+      }
+    }
+    if (!overridden) envp[out_n++] = environ[i];
+  }
+  for (size_t j = 0; j < extra_n; j++) {
+    envp[out_n++] = (char *)extra_env[j];
+  }
+  envp[out_n] = NULL;
+  return envp;
+}
+
 int tmt_runner_exec(const char *cmd, const char *cwd, const char *const *extra_env,
                     double timeout_sec, double kill_grace_sec, bool network_none,
                     tmt_proc_result *out) {
   memset(out, 0, sizeof(*out));
   double t0 = tmt_now_sec();
 
+  char **child_envp = build_child_envp(extra_env);
+  if (!child_envp) {
+    out->spawn_failed = true;
+    return -1;
+  }
+
   int err_pipe[2];
   if (pipe(err_pipe) != 0) {
+    free(child_envp);
     out->spawn_failed = true;
     return -1;
   }
@@ -55,6 +94,7 @@ int tmt_runner_exec(const char *cmd, const char *cwd, const char *const *extra_e
 
   pid_t pid = fork();
   if (pid < 0) {
+    free(child_envp);
     close(err_pipe[0]);
     close(err_pipe[1]);
     out->spawn_failed = true;
@@ -73,37 +113,26 @@ int tmt_runner_exec(const char *cmd, const char *cwd, const char *const *extra_e
     close(err_pipe[1]);
 
     if (cwd && cwd[0] && chdir(cwd) != 0) _exit(126);
-    if (extra_env) {
-      for (int i = 0; extra_env[i]; i++) {
-        const char *eq = strchr(extra_env[i], '=');
-        if (eq) {
-          char k[256];
-          size_t kl = (size_t)(eq - extra_env[i]);
-          if (kl < sizeof(k)) {
-            memcpy(k, extra_env[i], kl);
-            k[kl] = '\0';
-            setenv(k, eq + 1, 1);
-          }
-        }
-      }
-    }
 
     if (network_none) {
 #ifdef __APPLE__
       const char *profile = "(version 1)(allow default)(deny network-outbound)(allow network-outbound (local ip))";
-      execl("/usr/bin/sandbox-exec", "sandbox-exec", "-p", profile, "/bin/sh", "-c", cmd, (char *)NULL);
+      char *argv_net[] = { "sandbox-exec", "-p", (char *)profile, "/bin/sh", "-c", (char *)cmd, NULL };
+      execve("/usr/bin/sandbox-exec", argv_net, child_envp);
       _exit(126); /* fail closed if sandbox-exec unavailable */
 #else
-      execl("/usr/bin/unshare", "unshare", "--user", "--map-root-user", "--net",
-            "/bin/sh", "-c", cmd, (char *)NULL);
+      char *argv_net[] = { "unshare", "--user", "--map-root-user", "--net", "/bin/sh", "-c", (char *)cmd, NULL };
+      execve("/usr/bin/unshare", argv_net, child_envp);
       _exit(126);
 #endif
     } else {
-      execl("/bin/sh", "sh", "-c", cmd, (char *)NULL);
+      char *argv_sh[] = { "sh", "-c", (char *)cmd, NULL };
+      execve("/bin/sh", argv_sh, child_envp);
       _exit(127);
     }
   }
 
+  free(child_envp);
   setpgid(pid, pid);
   close(err_pipe[1]);
 

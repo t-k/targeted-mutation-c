@@ -839,6 +839,10 @@ int tmt_run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_stat
   for (size_t i = 0; i < sites.count; i++) {
     tmt_expand_site_mutants(&sites.items[i], manifest_bid, cfg->profile, &all_mutants);
   }
+  for (size_t i = 0; i < undo_mutants.count; i++) {
+    tmt_mutant_list_push(&all_mutants, &undo_mutants.items[i]);
+  }
+  tmt_mutant_list_free(&undo_mutants);
   for (size_t i = 0; i < all_mutants.count; i++) {
     tmt_mutant *m = &all_mutants.items[i];
     if (rule_filtered(cfg, m->rule)) continue;
@@ -847,10 +851,6 @@ int tmt_run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_stat
     tmt_mutant_list_push(mutants, m);
   }
   tmt_mutant_list_free(&all_mutants);
-  for (size_t i = 0; i < undo_mutants.count; i++) {
-    tmt_mutant_list_push(mutants, &undo_mutants.items[i]);
-  }
-  tmt_mutant_list_free(&undo_mutants);
 
   /* Detect instrumentation failures logged by tmt-cc */
   char ifail_path[1280];
@@ -981,8 +981,12 @@ int tmt_run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_stat
       eval_worker_fn(&wp);
     } else {
       pthread_t threads[32];
-      for (int t = 0; t < njobs; t++) pthread_create(&threads[t], NULL, eval_worker_fn, &wp);
-      for (int t = 0; t < njobs; t++) pthread_join(threads[t], NULL);
+      int created = 0;
+      for (int t = 0; t < njobs; t++) {
+        if (pthread_create(&threads[created], NULL, eval_worker_fn, &wp) == 0) created++;
+      }
+      if (created < njobs) eval_worker_fn(&wp);
+      for (int t = 0; t < created; t++) pthread_join(threads[t], NULL);
     }
     pthread_mutex_destroy(&wp.mu);
 
@@ -997,6 +1001,12 @@ int tmt_run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_stat
   if (cfg->audit_count > 0 && !stats->interrupted && !cfg->report_only) {
     int audited = 0;
     for (size_t i = 0; i < mutants->count && audited < cfg->audit_count; i++) {
+      uint32_t sig_code = 0;
+      if (tmt_runner_interrupted(&sig_code)) {
+        stats->interrupted = true;
+        stats->interrupted_code = sig_code;
+        break;
+      }
       tmt_mutant *m = &mutants->items[i];
       if (!m->probe_eligible || m->rule == TMT_RULE_PR_REVERT) continue;
       bool probe_killed = (m->verdict == TMT_V_KILLED);
@@ -1007,16 +1017,22 @@ int tmt_run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_stat
       uint32_t sv = TMT_V_ERROR;
       char sev[32] = {0}, sdet[256] = {0};
       tmt_source_replay_mutant(cfg, abs_proj, workdir, 100000 + i, mutant_timeout, m, &sv, sev, sdet);
+      if (tmt_runner_interrupted(&sig_code)) {
+        stats->interrupted = true;
+        stats->interrupted_code = sig_code;
+        break;
+      }
       stats->source_replays++;
       audited++;
 
       bool src_killed = (sv == TMT_V_KILLED);
       bool src_survived = (sv == TMT_V_SOURCE_SURVIVOR);
-      if ((probe_killed && src_survived) || (probe_survived && src_killed)) {
+      if (sv == TMT_V_ERROR || sv == TMT_V_TIMEOUT || sv == TMT_V_NON_VIABLE ||
+          (probe_killed && src_survived) || (probe_survived && src_killed)) {
         m->verdict = TMT_V_AUDIT_DISAGREEMENT;
         snprintf(m->evidence, sizeof(m->evidence), "source-replay");
         snprintf(m->detail, sizeof(m->detail), "audit disagreement: probe=%s vs source-rebuild=%s",
-                 probe_killed ? "killed" : "survived", src_killed ? "killed" : "survived");
+                 probe_killed ? "killed" : "survived", tmt_verdict_name(sv));
       }
     }
   }
