@@ -111,12 +111,20 @@ int main(void) {
 }
 EOF
 
+NET_FLAG="--network inherit"
+if [ "$(uname)" = "Darwin" ]; then
+  NET_FLAG="--network none"
+elif unshare --user --map-root-user --net true 2>/dev/null; then
+  NET_FLAG="--network none"
+fi
+
+# shellcheck disable=SC2086
 "$TMTC" analyze \
   --dir "$TMPDIR_TEST" \
   --include "elig.c" \
   --build-cmd '$CC -std=c11 elig.c -o elig_bin' \
   --test-cmd './elig_bin' \
-  --network none \
+  $NET_FLAG \
   --format json > "$TMPDIR_TEST/clean.json"
 
 python3 - "$TMPDIR_TEST/clean.json" <<'PY'

@@ -72,13 +72,16 @@ static int load_libclang(void) {
     "/Library/Developer/CommandLineTools/usr/lib/libclang.dylib",
     "/Applications/Xcode.app/Contents/Frameworks/libclang.dylib",
     "libclang.so",
-    "libclang-22.so",
-    "libclang-21.so",
-    "libclang-20.so",
-    "libclang-19.so",
-    "libclang-18.so",
-    "libclang-17.so",
-    "libclang.so.1"
+    "libclang.so.1",
+    "libclang-22.so.1",
+    "libclang-21.so.1",
+    "libclang-20.so.1",
+    "libclang-19.so.1",
+    "libclang-18.so.1",
+    "libclang-17.so.1",
+    "/usr/lib/llvm-18/lib/libclang.so.1",
+    "/usr/lib/x86_64-linux-gnu/libclang-18.so.1",
+    "/usr/lib/aarch64-linux-gnu/libclang-18.so.1"
   };
 
   for (size_t i = 0; i < sizeof(candidates) / sizeof(candidates[0]); i++) {
