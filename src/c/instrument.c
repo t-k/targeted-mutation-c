@@ -46,26 +46,26 @@ static void render_probe_node(const char *src, const span_node *nodes, size_t n_
   if (s->rule == TMT_RULE_CMP_BOUNDARY || s->rule == TMT_RULE_CMP_NEGATION) {
     switch (s->dom) {
       case TMT_DOM_I32:
-        sb_appendf(out, "tmt_rt_cmp_i32(%uu, (int32_t)(%s), (int32_t)(%s), %uu)", sid, lhs.data ? lhs.data : "", rhs.data ? rhs.data : "", s->op);
+        sb_appendf(out, "tmt_rt_gate_i32(%uu, (int32_t)(%s), (int32_t)(%s), %uu)", sid, lhs.data ? lhs.data : "", rhs.data ? rhs.data : "", s->op);
         break;
       case TMT_DOM_U32:
-        sb_appendf(out, "tmt_rt_cmp_u32(%uu, (uint32_t)(%s), (uint32_t)(%s), %uu)", sid, lhs.data ? lhs.data : "", rhs.data ? rhs.data : "", s->op);
+        sb_appendf(out, "tmt_rt_gate_u32(%uu, (uint32_t)(%s), (uint32_t)(%s), %uu)", sid, lhs.data ? lhs.data : "", rhs.data ? rhs.data : "", s->op);
         break;
       case TMT_DOM_I64:
-        sb_appendf(out, "tmt_rt_cmp_i64(%uu, (int64_t)(%s), (int64_t)(%s), %uu)", sid, lhs.data ? lhs.data : "", rhs.data ? rhs.data : "", s->op);
+        sb_appendf(out, "tmt_rt_gate_i64(%uu, (int64_t)(%s), (int64_t)(%s), %uu)", sid, lhs.data ? lhs.data : "", rhs.data ? rhs.data : "", s->op);
         break;
       case TMT_DOM_U64:
-        sb_appendf(out, "tmt_rt_cmp_u64(%uu, (uint64_t)(%s), (uint64_t)(%s), %uu)", sid, lhs.data ? lhs.data : "", rhs.data ? rhs.data : "", s->op);
+        sb_appendf(out, "tmt_rt_gate_u64(%uu, (uint64_t)(%s), (uint64_t)(%s), %uu)", sid, lhs.data ? lhs.data : "", rhs.data ? rhs.data : "", s->op);
         break;
       case TMT_DOM_F64:
-        sb_appendf(out, "tmt_rt_cmp_f64(%uu, (double)(%s), (double)(%s), %uu)", sid, lhs.data ? lhs.data : "", rhs.data ? rhs.data : "", s->op);
+        sb_appendf(out, "tmt_rt_gate_f64(%uu, (double)(%s), (double)(%s), %uu)", sid, lhs.data ? lhs.data : "", rhs.data ? rhs.data : "", s->op);
         break;
       case TMT_DOM_F32:
         /* Preserve IEEE binary32 rounding (e.g. float 16777216.0f == int 16777217) before widening */
-        sb_appendf(out, "tmt_rt_cmp_f64(%uu, (double)(float)(%s), (double)(float)(%s), %uu)", sid, lhs.data ? lhs.data : "", rhs.data ? rhs.data : "", s->op);
+        sb_appendf(out, "tmt_rt_gate_f64(%uu, (double)(float)(%s), (double)(float)(%s), %uu)", sid, lhs.data ? lhs.data : "", rhs.data ? rhs.data : "", s->op);
         break;
       case TMT_DOM_PTR:
-        sb_appendf(out, "tmt_rt_cmp_ptr(%uu, (const void *)(%s), (const void *)(%s), %uu)", sid, lhs.data ? lhs.data : "", rhs.data ? rhs.data : "", s->op);
+        sb_appendf(out, "tmt_rt_gate_ptr(%uu, (const void *)(%s), (const void *)(%s), %uu)", sid, lhs.data ? lhs.data : "", rhs.data ? rhs.data : "", s->op);
         break;
       default:
         sb_append(out, src + s->start_off, s->end_off - s->start_off);
@@ -76,7 +76,7 @@ static void render_probe_node(const char *src, const span_node *nodes, size_t n_
     const char *flip_op = (s->op == 1u) ? "||" : "&&";
     /* Preserve exact short-circuit evaluation, evaluation count, 0/1 value, and avoid identifier shadowing */
     sb_appendf(out,
-      "(__extension__ ({ uint32_t tmt_rt_m_%u_ = tmt_rt_logic_mode(%uu); "
+      "(__extension__ ({ uint32_t tmt_rt_m_%u_ = tmt_rt_gate_logic_mode(%uu); "
       "tmt_rt_m_%u_ == 0u ? ((%s) %s (%s)) : "
       "tmt_rt_m_%u_ == 1u ? ((%s) %s (%s)) : "
       "tmt_rt_m_%u_ == 2u ? (!!(%s)) : "

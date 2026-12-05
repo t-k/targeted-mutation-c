@@ -11,6 +11,10 @@ extern "C" {
 #define TMT_RT_ABI_VERSION 1u
 #define TMT_RT_MAX_SITES   65536u
 
+/* Fast inline gate sentinel values for tmt_rt_fast_active_site */
+#define TMT_RT_FAST_SLOWPATH 0xFFFFFFFFu
+#define TMT_RT_FAST_OFF      0xFFFFFFFEu
+
 /* Comparison operators (must match TmtCTypes.fst) */
 #define TMT_OP_LT 1u
 #define TMT_OP_LE 2u
@@ -108,6 +112,113 @@ void tmt_rt_mark_reached(uint32_t site_id);
 
 /* Mutant spec parser (also exposed for unit tests) */
 int tmt_rt_parse_mutant_spec(const char *env, tmt_rt_mutant_spec *out);
+
+#ifndef C2PULSE
+/*
+ * Phase 2 fast inline gate:
+ * In replay mode, non-selected sites execute the original comparison inline
+ * with zero function call overhead (allowing the compiler to constant-fold op
+ * and restore loop optimizations). Selected sites, baseline mode, invalid specs,
+ * and out-of-range site IDs fall through to the full runtime entry points.
+ */
+extern uint32_t tmt_rt_fast_active_site;
+
+static inline int tmt_rt_gate_i32(uint32_t site_id, int32_t lhs, int32_t rhs, uint32_t op) {
+  uint32_t act = tmt_rt_fast_active_site;
+  if (__builtin_expect(act != TMT_RT_FAST_SLOWPATH && act != site_id && site_id < TMT_RT_MAX_SITES, 1)) {
+    switch (op) {
+      case TMT_OP_LT: return lhs < rhs ? 1 : 0;
+      case TMT_OP_LE: return lhs <= rhs ? 1 : 0;
+      case TMT_OP_GT: return lhs > rhs ? 1 : 0;
+      case TMT_OP_GE: return lhs >= rhs ? 1 : 0;
+      case TMT_OP_EQ: return lhs == rhs ? 1 : 0;
+      case TMT_OP_NE: return lhs != rhs ? 1 : 0;
+      default: return 0;
+    }
+  }
+  return tmt_rt_cmp_i32(site_id, lhs, rhs, op);
+}
+
+static inline int tmt_rt_gate_u32(uint32_t site_id, uint32_t lhs, uint32_t rhs, uint32_t op) {
+  uint32_t act = tmt_rt_fast_active_site;
+  if (__builtin_expect(act != TMT_RT_FAST_SLOWPATH && act != site_id && site_id < TMT_RT_MAX_SITES, 1)) {
+    switch (op) {
+      case TMT_OP_LT: return lhs < rhs ? 1 : 0;
+      case TMT_OP_LE: return lhs <= rhs ? 1 : 0;
+      case TMT_OP_GT: return lhs > rhs ? 1 : 0;
+      case TMT_OP_GE: return lhs >= rhs ? 1 : 0;
+      case TMT_OP_EQ: return lhs == rhs ? 1 : 0;
+      case TMT_OP_NE: return lhs != rhs ? 1 : 0;
+      default: return 0;
+    }
+  }
+  return tmt_rt_cmp_u32(site_id, lhs, rhs, op);
+}
+
+static inline int tmt_rt_gate_i64(uint32_t site_id, int64_t lhs, int64_t rhs, uint32_t op) {
+  uint32_t act = tmt_rt_fast_active_site;
+  if (__builtin_expect(act != TMT_RT_FAST_SLOWPATH && act != site_id && site_id < TMT_RT_MAX_SITES, 1)) {
+    switch (op) {
+      case TMT_OP_LT: return lhs < rhs ? 1 : 0;
+      case TMT_OP_LE: return lhs <= rhs ? 1 : 0;
+      case TMT_OP_GT: return lhs > rhs ? 1 : 0;
+      case TMT_OP_GE: return lhs >= rhs ? 1 : 0;
+      case TMT_OP_EQ: return lhs == rhs ? 1 : 0;
+      case TMT_OP_NE: return lhs != rhs ? 1 : 0;
+      default: return 0;
+    }
+  }
+  return tmt_rt_cmp_i64(site_id, lhs, rhs, op);
+}
+
+static inline int tmt_rt_gate_u64(uint32_t site_id, uint64_t lhs, uint64_t rhs, uint32_t op) {
+  uint32_t act = tmt_rt_fast_active_site;
+  if (__builtin_expect(act != TMT_RT_FAST_SLOWPATH && act != site_id && site_id < TMT_RT_MAX_SITES, 1)) {
+    switch (op) {
+      case TMT_OP_LT: return lhs < rhs ? 1 : 0;
+      case TMT_OP_LE: return lhs <= rhs ? 1 : 0;
+      case TMT_OP_GT: return lhs > rhs ? 1 : 0;
+      case TMT_OP_GE: return lhs >= rhs ? 1 : 0;
+      case TMT_OP_EQ: return lhs == rhs ? 1 : 0;
+      case TMT_OP_NE: return lhs != rhs ? 1 : 0;
+      default: return 0;
+    }
+  }
+  return tmt_rt_cmp_u64(site_id, lhs, rhs, op);
+}
+
+static inline int tmt_rt_gate_f64(uint32_t site_id, double lhs, double rhs, uint32_t op) {
+  uint32_t act = tmt_rt_fast_active_site;
+  if (__builtin_expect(act != TMT_RT_FAST_SLOWPATH && act != site_id && site_id < TMT_RT_MAX_SITES, 1)) {
+    switch (op) {
+      case TMT_OP_LT: return lhs < rhs ? 1 : 0;
+      case TMT_OP_LE: return lhs <= rhs ? 1 : 0;
+      case TMT_OP_GT: return lhs > rhs ? 1 : 0;
+      case TMT_OP_GE: return lhs >= rhs ? 1 : 0;
+      case TMT_OP_EQ: return lhs == rhs ? 1 : 0;
+      case TMT_OP_NE: return lhs != rhs ? 1 : 0;
+      default: return 0;
+    }
+  }
+  return tmt_rt_cmp_f64(site_id, lhs, rhs, op);
+}
+
+static inline int tmt_rt_gate_ptr(uint32_t site_id, const void *lhs, const void *rhs, uint32_t op) {
+  uint32_t act = tmt_rt_fast_active_site;
+  if (__builtin_expect(act != TMT_RT_FAST_SLOWPATH && act != site_id && site_id < TMT_RT_MAX_SITES, 1)) {
+    return (op == TMT_OP_EQ) ? (lhs == rhs ? 1 : 0) : (op == TMT_OP_NE ? (lhs != rhs ? 1 : 0) : 0);
+  }
+  return tmt_rt_cmp_ptr(site_id, lhs, rhs, op);
+}
+
+static inline uint32_t tmt_rt_gate_logic_mode(uint32_t site_id) {
+  uint32_t act = tmt_rt_fast_active_site;
+  if (__builtin_expect(act != TMT_RT_FAST_SLOWPATH && act != site_id && site_id < TMT_RT_MAX_SITES, 1)) {
+    return 0u;
+  }
+  return tmt_rt_logic_mode(site_id);
+}
+#endif
 
 #ifdef __cplusplus
 }

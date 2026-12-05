@@ -28,9 +28,7 @@ typedef struct tmt_rt_state_s {
   pid_t owner_pid;
   uint64_t overflow_sites;
   _Atomic uint64_t reentrant_skipped;
-  _Atomic uint8_t target_reached_fast;
-  _Atomic uint8_t target_diverged_fast;
-  _Atomic uint8_t target_overflow_fast;
+  _Atomic uint8_t target_flags_fast; /* bit 0=reached, bit 1=diverged, bit 2=overflow */
   _Atomic uint8_t post_flush_obs;
   uint8_t start_failed;
   uint8_t flushed;
@@ -50,7 +48,70 @@ static pthread_once_t g_rt_once = PTHREAD_ONCE_INIT;
 static _Atomic int g_rt_inited = 0;
 static _Atomic uint8_t g_rt_mode = TMT_MODE_CONTROL;
 static _Atomic uint32_t g_rt_active_site = TMT_RT_MAX_SITES;
+static _Atomic uint8_t g_rt_flushed_atomic = 0;
 static _Thread_local volatile sig_atomic_t tmt_rt_in_probe = 0;
+
+/* Exported to instrumented TUs for Phase 2 inline fast gate (immutable after ctor) */
+uint32_t tmt_rt_fast_active_site = TMT_RT_FAST_SLOWPATH;
+
+/*
+ * Lock-free atomic summary for baseline subsumption fast-path (TLA+ RuntimePublish.tla).
+ * Allocated lazily ONLY in baseline mode (zero overhead in replay/control mode).
+ * Flags bits: 1=rhs_init, 2=rhs_const_broken, 4=has_below, 8=has_eq, 16=has_above, 32=has_unordered.
+ * Invariant: max_below / min_above / last_rhs are stored BEFORE publishing flags with release order.
+ */
+#define TMT_FO_RHS_INIT   1u
+#define TMT_FO_RHS_BROKEN 2u
+#define TMT_FO_HAS_BELOW  4u
+#define TMT_FO_HAS_EQ     8u
+#define TMT_FO_HAS_ABOVE  16u
+#define TMT_FO_UNORDERED  32u
+
+typedef struct tmt_fast_obs_s {
+  _Atomic uint64_t max_below;
+  _Atomic uint64_t min_above;
+  _Atomic uint64_t last_rhs;
+  _Atomic uint32_t flags;
+} tmt_fast_obs;
+
+static _Atomic(tmt_fast_obs *) g_fast_obs = NULL;
+
+static inline bool fast_obs_u64_subsumed(uint32_t site_id, uint64_t lrank, uint64_t rrank) {
+  if (__builtin_expect(site_id >= TMT_RT_MAX_SITES, 0)) return false;
+  if (__builtin_expect(atomic_load_explicit(&g_rt_flushed_atomic, memory_order_acquire) != 0, 0)) return false;
+  tmt_fast_obs *arr = atomic_load_explicit(&g_fast_obs, memory_order_acquire);
+  if (__builtin_expect(!arr, 0)) return false;
+  tmt_fast_obs *fo = &arr[site_id];
+  uint32_t fl = atomic_load_explicit(&fo->flags, memory_order_acquire);
+  if (!(fl & TMT_FO_RHS_INIT)) return false;
+  if (!(fl & TMT_FO_RHS_BROKEN)) {
+    if (atomic_load_explicit(&fo->last_rhs, memory_order_relaxed) != rrank) return false;
+  }
+  if (lrank < rrank) {
+    return (fl & TMT_FO_HAS_BELOW) && (lrank <= atomic_load_explicit(&fo->max_below, memory_order_relaxed));
+  } else if (lrank == rrank) {
+    return (fl & TMT_FO_HAS_EQ) != 0;
+  } else {
+    return (fl & TMT_FO_HAS_ABOVE) && (atomic_load_explicit(&fo->min_above, memory_order_relaxed) <= lrank);
+  }
+}
+
+static inline void fast_obs_u64_publish_locked(uint32_t site_id, const tmt_rt_slot *s) {
+  tmt_fast_obs *arr = atomic_load_explicit(&g_fast_obs, memory_order_relaxed);
+  if (!arr || site_id >= TMT_RT_MAX_SITES) return;
+  tmt_fast_obs *fo = &arr[site_id];
+  /* TLA+ RuntimePublish: write payload values BEFORE publishing flags with release order */
+  if (s->has_below) atomic_store_explicit(&fo->max_below, s->max_below, memory_order_relaxed);
+  if (s->has_above) atomic_store_explicit(&fo->min_above, s->min_above, memory_order_relaxed);
+  if (s->rhs_init) atomic_store_explicit(&fo->last_rhs, s->last_rhs, memory_order_relaxed);
+  uint32_t fl = 0;
+  if (s->rhs_init) fl |= TMT_FO_RHS_INIT;
+  if (s->rhs_init && !s->rhs_const) fl |= TMT_FO_RHS_BROKEN;
+  if (s->has_below) fl |= TMT_FO_HAS_BELOW;
+  if (s->has_eq) fl |= TMT_FO_HAS_EQ;
+  if (s->has_above) fl |= TMT_FO_HAS_ABOVE;
+  atomic_store_explicit(&fo->flags, fl, memory_order_release);
+}
 
 static void tmt_rt_init_once(void);
 
@@ -232,6 +293,7 @@ static void tmt_rt_flush(void) {
     return;
   }
   g_rt.flushed = 1;
+  atomic_store_explicit(&g_rt_flushed_atomic, 1u, memory_order_release);
 
   uint64_t build_id = g_rt.build_id;
   uint64_t overflow_sites = g_rt.overflow_sites;
@@ -358,14 +420,15 @@ static void tmt_rt_atfork_child(void) {
   if (clear_n > TMT_RT_MAX_SITES) clear_n = TMT_RT_MAX_SITES;
   if (clear_n > 0) {
     memset(g_rt.slots, 0, sizeof(tmt_rt_slot) * (size_t)clear_n);
+    tmt_fast_obs *arr = atomic_load_explicit(&g_fast_obs, memory_order_relaxed);
+    if (arr) memset(arr, 0, sizeof(tmt_fast_obs) * (size_t)clear_n);
   }
   g_rt.max_touched_site = 0;
   g_rt.overflow_sites = 0;
   atomic_store_explicit(&g_rt.reentrant_skipped, 0ULL, memory_order_relaxed);
-  atomic_store_explicit(&g_rt.target_reached_fast, 0u, memory_order_relaxed);
-  atomic_store_explicit(&g_rt.target_diverged_fast, 0u, memory_order_relaxed);
-  atomic_store_explicit(&g_rt.target_overflow_fast, 0u, memory_order_relaxed);
+  atomic_store_explicit(&g_rt.target_flags_fast, 0u, memory_order_relaxed);
   atomic_store_explicit(&g_rt.post_flush_obs, 0u, memory_order_relaxed);
+  atomic_store_explicit(&g_rt_flushed_atomic, 0u, memory_order_relaxed);
   g_rt.start_failed = 0;
   g_rt.flushed = 0;
   g_rt.reached_emitted = 0;
@@ -391,15 +454,22 @@ static void tmt_rt_init_once(void) {
   if (g_rt.mutant.invalid) {
     atomic_store_explicit(&g_rt_mode, TMT_MODE_INVALID, memory_order_relaxed);
     atomic_store_explicit(&g_rt_active_site, TMT_RT_MAX_SITES, memory_order_relaxed);
+    tmt_rt_fast_active_site = TMT_RT_FAST_SLOWPATH;
   } else if (g_rt.mutant.active) {
     atomic_store_explicit(&g_rt_mode, TMT_MODE_REPLAY, memory_order_relaxed);
     atomic_store_explicit(&g_rt_active_site, g_rt.mutant.site_id, memory_order_relaxed);
+    tmt_rt_fast_active_site = (g_rt.mutant.site_id < TMT_RT_MAX_SITES)
+                                ? g_rt.mutant.site_id : TMT_RT_FAST_SLOWPATH;
   } else if (g_rt.trace_dir[0]) {
     atomic_store_explicit(&g_rt_mode, TMT_MODE_BASELINE, memory_order_relaxed);
     atomic_store_explicit(&g_rt_active_site, TMT_RT_MAX_SITES, memory_order_relaxed);
+    tmt_rt_fast_active_site = TMT_RT_FAST_SLOWPATH;
+    tmt_fast_obs *arr = (tmt_fast_obs *)calloc(TMT_RT_MAX_SITES, sizeof(tmt_fast_obs));
+    if (arr) atomic_store_explicit(&g_fast_obs, arr, memory_order_release);
   } else {
     atomic_store_explicit(&g_rt_mode, TMT_MODE_CONTROL, memory_order_relaxed);
     atomic_store_explicit(&g_rt_active_site, TMT_RT_MAX_SITES, memory_order_relaxed);
+    tmt_rt_fast_active_site = TMT_RT_FAST_OFF;
   }
   pthread_atfork(tmt_rt_atfork_prepare, tmt_rt_atfork_parent, tmt_rt_atfork_child);
   atexit(tmt_rt_flush);
@@ -461,10 +531,9 @@ static void note_site_overflow(void) {
 
 static inline void record_replay_target(uint32_t site_id, uint32_t dom, uint32_t op,
                                         int did_diverge, uint8_t overflow_hit) {
-  uint8_t r_seen = atomic_load_explicit(&g_rt.target_reached_fast, memory_order_acquire);
-  uint8_t d_seen = atomic_load_explicit(&g_rt.target_diverged_fast, memory_order_acquire);
-  uint8_t o_seen = atomic_load_explicit(&g_rt.target_overflow_fast, memory_order_acquire);
-  if (__builtin_expect(r_seen && (!did_diverge || d_seen) && (!overflow_hit || o_seen), 1)) {
+  uint8_t need = 1u | (did_diverge ? 2u : 0u) | (overflow_hit ? 4u : 0u);
+  uint8_t have = atomic_load_explicit(&g_rt.target_flags_fast, memory_order_acquire);
+  if (__builtin_expect((have & need) == need, 1)) {
     return;
   }
   int emit_r = 0, emit_d = 0;
@@ -492,9 +561,26 @@ static inline void record_replay_target(uint32_t site_id, uint32_t dom, uint32_t
   pthread_mutex_unlock(&g_rt.mu);
   if (emit_r) emit_event_file("reached", "R\n", 2);
   if (emit_d) emit_event_file("diverged", "D\n", 2);
-  atomic_store_explicit(&g_rt.target_reached_fast, 1u, memory_order_release);
-  if (did_diverge) atomic_store_explicit(&g_rt.target_diverged_fast, 1u, memory_order_release);
-  if (overflow_hit) atomic_store_explicit(&g_rt.target_overflow_fast, 1u, memory_order_release);
+  atomic_fetch_or_explicit(&g_rt.target_flags_fast, need, memory_order_release);
+}
+
+static inline void record_baseline_u64(uint32_t site_id, uint32_t dom, uint32_t op,
+                                       uint64_t lrank, uint64_t rrank) {
+  if (__builtin_expect(fast_obs_u64_subsumed(site_id, lrank, rrank), 1)) {
+    return;
+  }
+  pthread_mutex_lock(&g_rt.mu);
+  if (g_rt.flushed) {
+    atomic_store_explicit(&g_rt.post_flush_obs, 1u, memory_order_relaxed);
+  } else if (site_id < TMT_RT_MAX_SITES) {
+    tmt_rt_slot *s = &g_rt.slots[site_id];
+    tmt_rt_slot_record_u64(s, dom, op, lrank, rrank);
+    fast_obs_u64_publish_locked(site_id, s);
+    if (site_id + 1u > g_rt.max_touched_site) g_rt.max_touched_site = site_id + 1u;
+  } else {
+    g_rt.overflow_sites++;
+  }
+  pthread_mutex_unlock(&g_rt.mu);
 }
 
 int tmt_rt_cmp_i32(uint32_t site_id, int32_t lhs, int32_t rhs, uint32_t op) {
@@ -537,16 +623,7 @@ int tmt_rt_cmp_i32(uint32_t site_id, int32_t lhs, int32_t rhs, uint32_t op) {
     return res;
   }
 
-  uint64_t lrank = tmt_rt_rank_i64((int64_t)lhs);
-  uint64_t rrank = tmt_rt_rank_i64((int64_t)rhs);
-  pthread_mutex_lock(&g_rt.mu);
-  if (site_id < TMT_RT_MAX_SITES) {
-    tmt_rt_slot_record_u64(&g_rt.slots[site_id], TMT_DOM_I32, op, lrank, rrank);
-    if (site_id + 1u > g_rt.max_touched_site) g_rt.max_touched_site = site_id + 1u;
-  } else {
-    g_rt.overflow_sites++;
-  }
-  pthread_mutex_unlock(&g_rt.mu);
+  record_baseline_u64(site_id, TMT_DOM_I32, op, tmt_rt_rank_i64((int64_t)lhs), tmt_rt_rank_i64((int64_t)rhs));
   tmt_rt_in_probe = 0;
   return orig;
 }
@@ -591,14 +668,7 @@ int tmt_rt_cmp_u32(uint32_t site_id, uint32_t lhs, uint32_t rhs, uint32_t op) {
     return res;
   }
 
-  pthread_mutex_lock(&g_rt.mu);
-  if (site_id < TMT_RT_MAX_SITES) {
-    tmt_rt_slot_record_u64(&g_rt.slots[site_id], TMT_DOM_U32, op, (uint64_t)lhs, (uint64_t)rhs);
-    if (site_id + 1u > g_rt.max_touched_site) g_rt.max_touched_site = site_id + 1u;
-  } else {
-    g_rt.overflow_sites++;
-  }
-  pthread_mutex_unlock(&g_rt.mu);
+  record_baseline_u64(site_id, TMT_DOM_U32, op, (uint64_t)lhs, (uint64_t)rhs);
   tmt_rt_in_probe = 0;
   return orig;
 }
@@ -643,16 +713,7 @@ int tmt_rt_cmp_i64(uint32_t site_id, int64_t lhs, int64_t rhs, uint32_t op) {
     return res;
   }
 
-  uint64_t lrank = tmt_rt_rank_i64(lhs);
-  uint64_t rrank = tmt_rt_rank_i64(rhs);
-  pthread_mutex_lock(&g_rt.mu);
-  if (site_id < TMT_RT_MAX_SITES) {
-    tmt_rt_slot_record_u64(&g_rt.slots[site_id], TMT_DOM_I64, op, lrank, rrank);
-    if (site_id + 1u > g_rt.max_touched_site) g_rt.max_touched_site = site_id + 1u;
-  } else {
-    g_rt.overflow_sites++;
-  }
-  pthread_mutex_unlock(&g_rt.mu);
+  record_baseline_u64(site_id, TMT_DOM_I64, op, tmt_rt_rank_i64(lhs), tmt_rt_rank_i64(rhs));
   tmt_rt_in_probe = 0;
   return orig;
 }
@@ -696,14 +757,7 @@ int tmt_rt_cmp_u64(uint32_t site_id, uint64_t lhs, uint64_t rhs, uint32_t op) {
     return res;
   }
 
-  pthread_mutex_lock(&g_rt.mu);
-  if (site_id < TMT_RT_MAX_SITES) {
-    tmt_rt_slot_record_u64(&g_rt.slots[site_id], TMT_DOM_U64, op, lhs, rhs);
-    if (site_id + 1u > g_rt.max_touched_site) g_rt.max_touched_site = site_id + 1u;
-  } else {
-    g_rt.overflow_sites++;
-  }
-  pthread_mutex_unlock(&g_rt.mu);
+  record_baseline_u64(site_id, TMT_DOM_U64, op, lhs, rhs);
   tmt_rt_in_probe = 0;
   return orig;
 }

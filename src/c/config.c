@@ -1,4 +1,7 @@
 #define _POSIX_C_SOURCE 200809L
+#ifdef __APPLE__
+#define _DARWIN_C_SOURCE
+#endif
 
 #include "tmt_internal.h"
 
@@ -303,7 +306,14 @@ int tmt_cli_parse(int argc, char **argv, tmt_config *cfg, char *err, size_t err_
     } else if (strcmp(a, "--audit-ignores") == 0) {
       cfg->audit_ignores = true;
     } else if ((strcmp(a, "-j") == 0 || strcmp(a, "--jobs") == 0) && i + 1 < argc) {
-      cfg->jobs = atoi(argv[++i]);
+      const char *jv = argv[++i];
+      if (strcmp(jv, "auto") == 0) {
+        long ncpu = sysconf(_SC_NPROCESSORS_ONLN);
+        cfg->jobs = (ncpu > 0) ? (int)ncpu : 1;
+        if (cfg->jobs > 32) cfg->jobs = 32;
+      } else {
+        cfg->jobs = atoi(jv);
+      }
       if (cfg->jobs < 1) cfg->jobs = 1;
     } else if (strcmp(a, "--timeout") == 0 && i + 1 < argc) {
       cfg->timeout_sec = atof(argv[++i]);

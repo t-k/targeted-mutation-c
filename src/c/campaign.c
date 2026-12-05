@@ -810,6 +810,76 @@ int tmt_run_list(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_stats *
   return 0;
 }
 
+typedef struct test_file_cov_s {
+  char rel_path[512];
+  uint8_t reached_bits[(TMT_RT_MAX_SITES + 7u) / 8u];
+} test_file_cov;
+
+static void tfc_set_bit(test_file_cov *tfc, uint32_t sid) {
+  if (sid < TMT_RT_MAX_SITES) tfc->reached_bits[sid >> 3] |= (uint8_t)(1u << (sid & 7u));
+}
+
+static bool tfc_has_bit(const test_file_cov *tfc, uint32_t sid) {
+  if (sid >= TMT_RT_MAX_SITES) return false;
+  return (tfc->reached_bits[sid >> 3] & (uint8_t)(1u << (sid & 7u))) != 0;
+}
+
+/* Format test_file_cmd by shell-quoting rel_path into {file} (or appending if no {file}) */
+static void format_test_file_cmd(const char *tmpl, const char *rel_path, char *out, size_t cap) {
+  char quoted[1024];
+  size_t q = 0;
+  quoted[q++] = '\'';
+  for (const char *p = rel_path; *p && q + 5 < sizeof(quoted); p++) {
+    if (*p == '\'') {
+      memcpy(quoted + q, "'\\''", 4);
+      q += 4;
+    } else {
+      quoted[q++] = *p;
+    }
+  }
+  quoted[q++] = '\'';
+  quoted[q] = '\0';
+
+  const char *ph = strstr(tmpl, "{file}");
+  if (ph) {
+    size_t pre = (size_t)(ph - tmpl);
+    snprintf(out, cap, "%.*s%s%s", (int)pre, tmpl, quoted, ph + 6);
+  } else {
+    snprintf(out, cap, "%s %s", tmpl, quoted);
+  }
+}
+
+static int walk_test_files(const char *abs_proj, const char *cur_dir, const char *glob_pat,
+                           int depth, target_file_list *out) {
+  if (depth > 32) return 0;
+  DIR *d = opendir(cur_dir);
+  if (!d) return 0;
+  struct dirent *de;
+  int rc = 0;
+  while (rc == 0 && (de = readdir(d)) != NULL) {
+    const char *name = de->d_name;
+    if (strcmp(name, ".") == 0 || strcmp(name, "..") == 0) continue;
+    if (strcmp(name, ".git") == 0 || strcmp(name, ".worktree") == 0 ||
+        strcmp(name, ".tmt-c-work") == 0 || strcmp(name, "node_modules") == 0) continue;
+    char full[PATH_MAX];
+    int fn = snprintf(full, sizeof(full), "%s/%s", cur_dir, name);
+    if (fn <= 0 || (size_t)fn >= sizeof(full)) continue;
+    struct stat st;
+    if (lstat(full, &st) != 0) continue;
+    if (S_ISDIR(st.st_mode)) {
+      rc = walk_test_files(abs_proj, full, glob_pat, depth + 1, out);
+    } else if (S_ISREG(st.st_mode)) {
+      char resolved[PATH_MAX], rel[512];
+      if (!realpath(full, resolved) || !path_under_proj(resolved, abs_proj, rel)) continue;
+      if (tmt_glob_match(strip_dot_slash(glob_pat), rel)) {
+        rc = tfl_push_unique(out, resolved, rel);
+      }
+    }
+  }
+  closedir(d);
+  return rc;
+}
+
 typedef struct worker_pool_s {
   const tmt_config *cfg;
   const char *abs_proj;
@@ -819,6 +889,8 @@ typedef struct worker_pool_s {
   double mutant_timeout;
   const trace_summary *base_ts;
   const int *equiv_rep;
+  const test_file_cov *test_files;
+  size_t test_file_count;
   tmt_mutant_list *mutants;
   tmt_stats *stats;
   pthread_mutex_t mu;
@@ -945,130 +1017,199 @@ static void *eval_worker_fn(void *arg) {
       continue;
     }
 
-    /* Probe replay */
-    char trial_dir[1280];
-    snprintf(trial_dir, sizeof(trial_dir), "%s/trial-%zu", wp->workdir, i);
-    tmt_mkdir_p(trial_dir);
+    /* Probe replay (supports per-test-file selective execution with fail-fast kill) */
+    bool use_tf = (wp->test_files != NULL && wp->test_file_count > 0 && wp->cfg->test_file_cmd[0]);
+    size_t tf_indices_stack[64];
+    size_t *tf_indices = tf_indices_stack;
+    size_t n_runs = 1;
+    if (use_tf) {
+      if (wp->test_file_count > 64) {
+        tf_indices = (size_t *)malloc(wp->test_file_count * sizeof(size_t));
+        if (!tf_indices) {
+          m->verdict = TMT_V_ERROR;
+          snprintf(m->evidence, sizeof(m->evidence), "replayed");
+          snprintf(m->detail, sizeof(m->detail), "out of memory selecting test files");
+          continue;
+        }
+      }
+      n_runs = 0;
+      for (size_t ti = 0; ti < wp->test_file_count; ti++) {
+        if (tfc_has_bit(&wp->test_files[ti], m->site_id)) {
+          tf_indices[n_runs++] = ti;
+        }
+      }
+      if (n_runs == 0) {
+        if (tf_indices != tf_indices_stack) free(tf_indices);
+        m->verdict = TMT_V_UNREACHED;
+        snprintf(m->evidence, sizeof(m->evidence), "observed");
+        pthread_mutex_lock(&wp->mu);
+        tmt_checkpoint_append(wp->cfg->checkpoint_path, wp->ckpt_fp, m);
+        pthread_mutex_unlock(&wp->mu);
+        continue;
+      }
+    }
 
-    char env_td[1400], env_mut[256];
-    snprintf(env_td, sizeof(env_td), "TMT_C_TRACE_DIR=%s", trial_dir);
+    bool any_slot_diverged = false;
+    bool any_slot_reached = false;
+    bool any_missing_done = false;
+    bool inc_to = false, inc_grace = false, inc_force = false;
+    double total_dur = 0.0;
+    bool finalized = false;
+
+    char env_mut[256];
     snprintf(env_mut, sizeof(env_mut), "TMT_C_MUTANT=%u:%016" PRIx64 ":%u:%u:%u:%u:%016" PRIx64,
              TMT_RT_ABI_VERSION, wp->manifest_bid, m->site_id, m->rule,
              m->mut_op_or_mode, m->is_unsigned ? 0u : 1u, m->param_u64);
-    const char *trial_env[] = { env_td, env_mut, NULL };
 
-    tmt_proc_result r;
-    tmt_runner_exec(wp->cfg->test_cmd, wp->abs_proj, trial_env, wp->mutant_timeout, wp->cfg->kill_grace_sec, wp->cfg->network_none, &r);
-    m->duration_sec = r.elapsed_sec;
+    for (size_t ri = 0; ri < n_runs && !finalized; ri++) {
+      char run_cmd[2048];
+      const char *cmd_str = wp->cfg->test_cmd;
+      const char *run_label = wp->cfg->test_cmd;
+      if (use_tf) {
+        const test_file_cov *tf = &wp->test_files[tf_indices[ri]];
+        format_test_file_cmd(wp->cfg->test_file_cmd, tf->rel_path, run_cmd, sizeof(run_cmd));
+        cmd_str = run_cmd;
+        run_label = tf->rel_path;
+      }
 
-    if (tmt_runner_interrupted(&sig_code)) {
-      rm_rf_dir(trial_dir);
-      pthread_mutex_lock(&wp->mu);
-      wp->stats->interrupted = true;
-      wp->stats->interrupted_code = sig_code;
-      m->verdict = TMT_V_UNEVALUATED;
-      pthread_mutex_unlock(&wp->mu);
-      break;
-    }
+      char trial_dir[1280];
+      snprintf(trial_dir, sizeof(trial_dir), "%s/trial-%zu-%zu", wp->workdir, i, ri);
+      tmt_mkdir_p(trial_dir);
 
-    trace_summary ts;
-    trace_summary_init_target(&ts, m->site_id);
-    collect_trace_dir(trial_dir, wp->manifest_bid, r.stderr_tail, &ts);
+      char env_td[1400];
+      snprintf(env_td, sizeof(env_td), "TMT_C_TRACE_DIR=%s", trial_dir);
+      const char *trial_env[] = { env_td, env_mut, NULL };
 
-    bool is_cmp_rule = (m->rule >= TMT_RULE_CMP_BOUNDARY && m->rule <= TMT_RULE_CMP_MARGIN);
-    bool slot_diverged = (ts.target_slot.diverged != 0) || ts.any_diverged_event;
-    bool slot_reached = (ts.target_slot.reached != 0) || ts.any_reached_event;
-    bool slot_overflow = (ts.target_slot.overflow_hit != 0);
+      tmt_proc_result r;
+      tmt_runner_exec(cmd_str, wp->abs_proj, trial_env, wp->mutant_timeout, wp->cfg->kill_grace_sec, wp->cfg->network_none, &r);
+      total_dur += r.elapsed_sec;
 
-    bool inc_to = false, inc_grace = false, inc_force = false;
-    if (ts.any_error_marker || ts.any_corrupt_done || ts.any_overflow_or_reentrant || ts.expected_build_starts == 0) {
-      m->verdict = TMT_V_ERROR;
-      snprintf(m->evidence, sizeof(m->evidence), "replayed");
-      snprintf(m->detail, sizeof(m->detail), "trace integrity failure during trial");
-    } else if (slot_overflow && m->rule == TMT_RULE_CMP_MARGIN) {
-      m->verdict = TMT_V_NON_VIABLE;
-      snprintf(m->evidence, sizeof(m->evidence), "replayed");
-      snprintf(m->detail, sizeof(m->detail), "variable RHS reached domain endpoint");
-    } else if (r.timed_out) {
-      inc_to = true;
-      inc_grace = r.grace_exited;
-      inc_force = r.forced_kill;
-      if (wp->cfg->timeout_as_killed && (slot_diverged || (!is_cmp_rule && slot_reached))) {
-        bool ok_kill = slot_diverged;
-        if (!ok_kill) {
-          tmt_proc_result ctrl_r;
-          const char *ctrl_env[] = { NULL };
-          tmt_runner_exec(wp->cfg->test_cmd, wp->abs_proj, ctrl_env, wp->mutant_timeout, wp->cfg->kill_grace_sec, wp->cfg->network_none, &ctrl_r);
-          ok_kill = (ctrl_r.exit_code == 0 && !ctrl_r.timed_out);
-        }
-        if (ok_kill) {
-          m->verdict = TMT_V_KILLED;
-          snprintf(m->evidence, sizeof(m->evidence), "timeout-killed");
-          snprintf(m->timeout_evidence, sizeof(m->timeout_evidence), "%s", slot_diverged ? "diverged" : "reached");
+      if (tmt_runner_interrupted(&sig_code)) {
+        rm_rf_dir(trial_dir);
+        if (tf_indices != tf_indices_stack) free(tf_indices);
+        pthread_mutex_lock(&wp->mu);
+        wp->stats->interrupted = true;
+        wp->stats->interrupted_code = sig_code;
+        m->verdict = TMT_V_UNEVALUATED;
+        pthread_mutex_unlock(&wp->mu);
+        goto worker_done;
+      }
+
+      trace_summary ts;
+      trace_summary_init_target(&ts, m->site_id);
+      collect_trace_dir(trial_dir, wp->manifest_bid, r.stderr_tail, &ts);
+
+      bool is_cmp_rule = (m->rule >= TMT_RULE_CMP_BOUNDARY && m->rule <= TMT_RULE_CMP_MARGIN);
+      bool slot_diverged = (ts.target_slot.diverged != 0) || ts.any_diverged_event;
+      bool slot_reached = (ts.target_slot.reached != 0) || ts.any_reached_event;
+      bool slot_overflow = (ts.target_slot.overflow_hit != 0);
+      if (slot_diverged) any_slot_diverged = true;
+      if (slot_reached) any_slot_reached = true;
+      if (ts.any_missing_done) any_missing_done = true;
+
+      if (ts.any_error_marker || ts.any_corrupt_done || ts.any_overflow_or_reentrant || ts.expected_build_starts == 0) {
+        m->verdict = TMT_V_ERROR;
+        snprintf(m->evidence, sizeof(m->evidence), "replayed");
+        snprintf(m->detail, sizeof(m->detail), "trace integrity failure during trial");
+        finalized = true;
+      } else if (slot_overflow && m->rule == TMT_RULE_CMP_MARGIN) {
+        m->verdict = TMT_V_NON_VIABLE;
+        snprintf(m->evidence, sizeof(m->evidence), "replayed");
+        snprintf(m->detail, sizeof(m->detail), "variable RHS reached domain endpoint");
+        finalized = true;
+      } else if (r.timed_out) {
+        inc_to = true;
+        inc_grace = r.grace_exited;
+        inc_force = r.forced_kill;
+        if (wp->cfg->timeout_as_killed && (slot_diverged || (!is_cmp_rule && slot_reached))) {
+          bool ok_kill = slot_diverged;
+          if (!ok_kill) {
+            tmt_proc_result ctrl_r;
+            const char *ctrl_env[] = { NULL };
+            tmt_runner_exec(cmd_str, wp->abs_proj, ctrl_env, wp->mutant_timeout, wp->cfg->kill_grace_sec, wp->cfg->network_none, &ctrl_r);
+            ok_kill = (ctrl_r.exit_code == 0 && !ctrl_r.timed_out);
+          }
+          if (ok_kill) {
+            m->verdict = TMT_V_KILLED;
+            snprintf(m->evidence, sizeof(m->evidence), "timeout-killed");
+            snprintf(m->timeout_evidence, sizeof(m->timeout_evidence), "%s", slot_diverged ? "diverged" : "reached");
+            snprintf(m->killed_by, sizeof(m->killed_by), "%s", run_label);
+          } else {
+            m->verdict = TMT_V_TIMEOUT;
+            snprintf(m->evidence, sizeof(m->evidence), "replayed");
+          }
         } else {
           m->verdict = TMT_V_TIMEOUT;
           snprintf(m->evidence, sizeof(m->evidence), "replayed");
         }
-      } else {
-        m->verdict = TMT_V_TIMEOUT;
-        snprintf(m->evidence, sizeof(m->evidence), "replayed");
-      }
-    } else if (r.term_sig != 0 || r.exit_code != 0) {
-      if (slot_diverged) {
-        m->verdict = TMT_V_KILLED;
-        snprintf(m->evidence, sizeof(m->evidence), r.term_sig != 0 ? "replayed-crash" : "replayed");
-        snprintf(m->killed_by, sizeof(m->killed_by), "%s", wp->cfg->test_cmd);
-      } else if (!is_cmp_rule && slot_reached) {
-        /* Independent trace dir for serial recheck + control run */
-        char recheck_dir[1280];
-        snprintf(recheck_dir, sizeof(recheck_dir), "%s/recheck-%zu", wp->workdir, i);
-        tmt_mkdir_p(recheck_dir);
-        char env_rtd[1400];
-        snprintf(env_rtd, sizeof(env_rtd), "TMT_C_TRACE_DIR=%s", recheck_dir);
-        const char *recheck_env[] = { env_rtd, env_mut, NULL };
-        tmt_proc_result ctrl_r, mut_r2;
-        const char *ctrl_env[] = { NULL };
-        tmt_runner_exec(wp->cfg->test_cmd, wp->abs_proj, ctrl_env, wp->mutant_timeout, wp->cfg->kill_grace_sec, wp->cfg->network_none, &ctrl_r);
-        tmt_runner_exec(wp->cfg->test_cmd, wp->abs_proj, recheck_env, wp->mutant_timeout, wp->cfg->kill_grace_sec, wp->cfg->network_none, &mut_r2);
-        trace_summary ts2;
-        trace_summary_init_target(&ts2, m->site_id);
-        collect_trace_dir(recheck_dir, wp->manifest_bid, mut_r2.stderr_tail, &ts2);
-        bool r2_corrupt = ts2.any_error_marker || ts2.any_corrupt_done ||
-                          ts2.any_overflow_or_reentrant || ts2.expected_build_starts == 0;
-        bool r2_reached = !r2_corrupt && ((ts2.target_slot.reached != 0) || ts2.any_reached_event);
-        trace_summary_free(&ts2);
-        rm_rf_dir(recheck_dir);
-
-        if (r2_corrupt) {
-          m->verdict = TMT_V_ERROR;
-          snprintf(m->evidence, sizeof(m->evidence), "replayed");
-          snprintf(m->detail, sizeof(m->detail), "trace integrity failure during serial recheck");
-        } else if (ctrl_r.exit_code == 0 && !ctrl_r.timed_out && (mut_r2.term_sig != 0 || mut_r2.exit_code != 0) && r2_reached) {
+        finalized = true;
+      } else if (r.term_sig != 0 || r.exit_code != 0) {
+        if (slot_diverged) {
           m->verdict = TMT_V_KILLED;
-          snprintf(m->evidence, sizeof(m->evidence), mut_r2.term_sig != 0 ? "replayed-crash" : "replayed");
-          snprintf(m->killed_by, sizeof(m->killed_by), "%s (confirmed)", wp->cfg->test_cmd);
+          snprintf(m->evidence, sizeof(m->evidence), r.term_sig != 0 ? "replayed-crash" : "replayed");
+          snprintf(m->killed_by, sizeof(m->killed_by), "%s", run_label);
+          finalized = true;
+        } else if (!is_cmp_rule && slot_reached) {
+          char recheck_dir[1280];
+          snprintf(recheck_dir, sizeof(recheck_dir), "%s/recheck-%zu-%zu", wp->workdir, i, ri);
+          tmt_mkdir_p(recheck_dir);
+          char env_rtd[1400];
+          snprintf(env_rtd, sizeof(env_rtd), "TMT_C_TRACE_DIR=%s", recheck_dir);
+          const char *recheck_env[] = { env_rtd, env_mut, NULL };
+          tmt_proc_result ctrl_r, mut_r2;
+          const char *ctrl_env[] = { NULL };
+          tmt_runner_exec(cmd_str, wp->abs_proj, ctrl_env, wp->mutant_timeout, wp->cfg->kill_grace_sec, wp->cfg->network_none, &ctrl_r);
+          tmt_runner_exec(cmd_str, wp->abs_proj, recheck_env, wp->mutant_timeout, wp->cfg->kill_grace_sec, wp->cfg->network_none, &mut_r2);
+          trace_summary ts2;
+          trace_summary_init_target(&ts2, m->site_id);
+          collect_trace_dir(recheck_dir, wp->manifest_bid, mut_r2.stderr_tail, &ts2);
+          bool r2_corrupt = ts2.any_error_marker || ts2.any_corrupt_done ||
+                            ts2.any_overflow_or_reentrant || ts2.expected_build_starts == 0;
+          bool r2_reached = !r2_corrupt && ((ts2.target_slot.reached != 0) || ts2.any_reached_event);
+          trace_summary_free(&ts2);
+          rm_rf_dir(recheck_dir);
+
+          if (r2_corrupt) {
+            m->verdict = TMT_V_ERROR;
+            snprintf(m->evidence, sizeof(m->evidence), "replayed");
+            snprintf(m->detail, sizeof(m->detail), "trace integrity failure during serial recheck");
+          } else if (ctrl_r.exit_code == 0 && !ctrl_r.timed_out && (mut_r2.term_sig != 0 || mut_r2.exit_code != 0) && r2_reached) {
+            m->verdict = TMT_V_KILLED;
+            snprintf(m->evidence, sizeof(m->evidence), mut_r2.term_sig != 0 ? "replayed-crash" : "replayed");
+            snprintf(m->killed_by, sizeof(m->killed_by), "%s (confirmed)", run_label);
+          } else {
+            m->verdict = (ctrl_r.exit_code != 0) ? TMT_V_ERROR : TMT_V_UNSTABLE;
+            snprintf(m->evidence, sizeof(m->evidence), "replayed");
+            snprintf(m->detail, sizeof(m->detail), "failure did not reproduce cleanly against control");
+          }
+          finalized = true;
         } else {
-          m->verdict = (ctrl_r.exit_code != 0) ? TMT_V_ERROR : TMT_V_UNSTABLE;
+          m->verdict = TMT_V_UNSTABLE;
           snprintf(m->evidence, sizeof(m->evidence), "replayed");
-          snprintf(m->detail, sizeof(m->detail), "failure did not reproduce cleanly against control");
+          snprintf(m->detail, sizeof(m->detail), "abnormal exit without proven divergence");
+          finalized = true;
         }
-      } else {
-        m->verdict = TMT_V_UNSTABLE;
-        snprintf(m->evidence, sizeof(m->evidence), "replayed");
-        snprintf(m->detail, sizeof(m->detail), "abnormal exit without proven divergence");
       }
-    } else {
-      if (ts.any_missing_done) {
+
+      trace_summary_free(&ts);
+      rm_rf_dir(trial_dir);
+    }
+
+    if (tf_indices != tf_indices_stack) free(tf_indices);
+    m->duration_sec = total_dur;
+
+    if (!finalized) {
+      if (any_missing_done) {
         m->verdict = TMT_V_ERROR;
         snprintf(m->evidence, sizeof(m->evidence), "replayed");
         snprintf(m->detail, sizeof(m->detail), "missing .done trace on passing trial");
-      } else if (provable_input_gap && !slot_diverged) {
+      } else if (provable_input_gap && !any_slot_diverged) {
         m->verdict = TMT_V_INPUT_GAP;
         snprintf(m->evidence, sizeof(m->evidence), "replayed");
-      } else if (slot_diverged) {
+      } else if (any_slot_diverged) {
         m->verdict = TMT_V_ASSERTION_GAP;
         snprintf(m->evidence, sizeof(m->evidence), "replayed");
-      } else if (!slot_reached) {
+      } else if (!any_slot_reached) {
         m->verdict = TMT_V_UNREACHED;
         snprintf(m->evidence, sizeof(m->evidence), "replayed");
       } else {
@@ -1076,9 +1217,6 @@ static void *eval_worker_fn(void *arg) {
         snprintf(m->evidence, sizeof(m->evidence), "replayed");
       }
     }
-
-    trace_summary_free(&ts);
-    rm_rf_dir(trial_dir);
 
     pthread_mutex_lock(&wp->mu);
     wp->stats->probe_replays++;
@@ -1088,6 +1226,7 @@ static void *eval_worker_fn(void *arg) {
     tmt_checkpoint_append(wp->cfg->checkpoint_path, wp->ckpt_fp, m);
     pthread_mutex_unlock(&wp->mu);
   }
+worker_done:
   return NULL;
 }
 
@@ -1098,10 +1237,10 @@ int tmt_run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_stat
   double t_start = tmt_now_sec();
   tmt_runner_install_signal_handlers();
 
-  if (!cfg->build_cmd[0] || !cfg->test_cmd[0]) {
+  if (!cfg->build_cmd[0] || (!cfg->test_cmd[0] && !(cfg->test_file_cmd[0] && cfg->test_files_glob[0]))) {
     stats->baseline_failed = true;
     snprintf(stats->baseline_error, sizeof(stats->baseline_error),
-             "analyze requires --build-cmd and --test-cmd (or tmt.toml)");
+             "analyze requires --build-cmd and --test-cmd (or --test-file-cmd with --test-files / tmt.toml)");
     return 1;
   }
 
@@ -1462,31 +1601,6 @@ int tmt_run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_stat
   }
 
   /* 3. Baseline run with full trace completion verification */
-  char base_tdir[1280];
-  snprintf(base_tdir, sizeof(base_tdir), "%s/trace-baseline", workdir);
-  tmt_mkdir_p(base_tdir);
-  char env_tdir[1400];
-  snprintf(env_tdir, sizeof(env_tdir), "TMT_C_TRACE_DIR=%s", base_tdir);
-  const char *base_env[] = { env_tdir, NULL };
-
-  if (cfg->progress && !cfg->quiet) {
-    fprintf(stderr, "[tmtc] running baseline test suite (%zu sites, %zu mutants)...\n",
-            sites.count, mutants->count);
-  }
-  tmt_proc_result tres;
-  tmt_runner_exec(cfg->test_cmd, abs_proj, base_env, cfg->baseline_timeout_sec, cfg->kill_grace_sec, cfg->network_none, &tres);
-  stats->baseline_sec = tres.elapsed_sec;
-
-  if (tres.exit_code != 0 || tres.timed_out) {
-    stats->baseline_failed = true;
-    snprintf(stats->baseline_error, sizeof(stats->baseline_error),
-             "baseline test suite failed (exit=%d, timed_out=%d): %s",
-             tres.exit_code, tres.timed_out ? 1 : 0, tres.stderr_tail);
-    if (temp_workdir) rm_rf_dir(workdir);
-    tmt_site_list_free(&sites);
-    return 1;
-  }
-
   trace_summary base_ts;
   if (trace_summary_init_full(&base_ts) != 0) {
     stats->baseline_failed = true;
@@ -1495,7 +1609,137 @@ int tmt_run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_stat
     tmt_site_list_free(&sites);
     return 1;
   }
-  collect_trace_dir(base_tdir, manifest_bid, tres.stderr_tail, &base_ts);
+
+  test_file_cov *tf_cov = NULL;
+  size_t tf_count = 0;
+  bool use_test_files = (cfg->test_file_cmd[0] && cfg->test_files_glob[0] && !is_source_only);
+  if (use_test_files) {
+    target_file_list tfl = {0};
+    if (walk_test_files(abs_proj, abs_proj, cfg->test_files_glob, 0, &tfl) != 0) {
+      stats->baseline_failed = true;
+      snprintf(stats->baseline_error, sizeof(stats->baseline_error), "out of memory collecting --test-files");
+      tfl_free(&tfl);
+      trace_summary_free(&base_ts);
+      free(tf_cov);
+      tmt_site_list_free(&sites);
+      if (temp_workdir) rm_rf_dir(workdir);
+      return 1;
+    }
+    if (tfl.count > 1) qsort(tfl.items, tfl.count, sizeof(target_file), cmp_target_file);
+    if (tfl.count == 0) {
+      tfl_free(&tfl);
+      if (!cfg->test_cmd[0]) {
+        stats->baseline_failed = true;
+        snprintf(stats->baseline_error, sizeof(stats->baseline_error),
+                 "no test files matched --test-files '%s'", cfg->test_files_glob);
+        trace_summary_free(&base_ts);
+        tmt_site_list_free(&sites);
+        if (temp_workdir) rm_rf_dir(workdir);
+        return 1;
+      }
+      use_test_files = false;
+    } else {
+      tf_cov = (test_file_cov *)calloc(tfl.count, sizeof(test_file_cov));
+      if (!tf_cov) {
+        tfl_free(&tfl);
+        stats->baseline_failed = true;
+        snprintf(stats->baseline_error, sizeof(stats->baseline_error), "out of memory allocating test file coverage");
+        trace_summary_free(&base_ts);
+        tmt_site_list_free(&sites);
+        if (temp_workdir) rm_rf_dir(workdir);
+        return 1;
+      }
+      tf_count = tfl.count;
+      for (size_t ti = 0; ti < tf_count; ti++) {
+        snprintf(tf_cov[ti].rel_path, sizeof(tf_cov[ti].rel_path), "%s", tfl.items[ti].rel_path);
+      }
+      tfl_free(&tfl);
+    }
+  }
+
+  if (cfg->progress && !cfg->quiet) {
+    fprintf(stderr, "[tmtc] running baseline test suite (%zu sites, %zu mutants)...\n",
+            sites.count, mutants->count);
+  }
+
+  if (use_test_files) {
+    double total_bsec = 0.0;
+    for (size_t ti = 0; ti < tf_count; ti++) {
+      char f_tdir[1280], f_env_td[1400], f_cmd[2048];
+      snprintf(f_tdir, sizeof(f_tdir), "%s/trace-base-tf-%zu", workdir, ti);
+      tmt_mkdir_p(f_tdir);
+      snprintf(f_env_td, sizeof(f_env_td), "TMT_C_TRACE_DIR=%s", f_tdir);
+      const char *f_env[] = { f_env_td, NULL };
+      format_test_file_cmd(cfg->test_file_cmd, tf_cov[ti].rel_path, f_cmd, sizeof(f_cmd));
+
+      tmt_proc_result tres;
+      tmt_runner_exec(f_cmd, abs_proj, f_env, cfg->baseline_timeout_sec, cfg->kill_grace_sec, cfg->network_none, &tres);
+      total_bsec += tres.elapsed_sec;
+      if (tres.exit_code != 0 || tres.timed_out) {
+        stats->baseline_failed = true;
+        snprintf(stats->baseline_error, sizeof(stats->baseline_error),
+                 "baseline test file '%s' failed (exit=%d, timed_out=%d): %s",
+                 tf_cov[ti].rel_path, tres.exit_code, tres.timed_out ? 1 : 0, tres.stderr_tail);
+        free(tf_cov);
+        trace_summary_free(&base_ts);
+        tmt_site_list_free(&sites);
+        if (temp_workdir) rm_rf_dir(workdir);
+        return 1;
+      }
+      trace_summary fts;
+      if (trace_summary_init_full(&fts) != 0) {
+        stats->baseline_failed = true;
+        snprintf(stats->baseline_error, sizeof(stats->baseline_error), "out of memory allocating per-file trace slots");
+        free(tf_cov);
+        trace_summary_free(&base_ts);
+        tmt_site_list_free(&sites);
+        if (temp_workdir) rm_rf_dir(workdir);
+        return 1;
+      }
+      collect_trace_dir(f_tdir, manifest_bid, tres.stderr_tail, &fts);
+      base_ts.start_count += fts.start_count;
+      base_ts.expected_build_starts += fts.expected_build_starts;
+      base_ts.done_count += fts.done_count;
+      if (fts.any_missing_done) base_ts.any_missing_done = true;
+      if (fts.any_corrupt_done) base_ts.any_corrupt_done = true;
+      if (fts.any_error_marker) base_ts.any_error_marker = true;
+      if (fts.any_overflow_or_reentrant) base_ts.any_overflow_or_reentrant = true;
+      for (uint32_t sid = 0; sid < TMT_RT_MAX_SITES; sid++) {
+        if (fts.slots[sid].reached || fts.slots[sid].count > 0) {
+          tfc_set_bit(&tf_cov[ti], sid);
+          tmt_rt_slot_merge(&base_ts.slots[sid], &fts.slots[sid]);
+        }
+      }
+      trace_summary_free(&fts);
+      rm_rf_dir(f_tdir);
+    }
+    stats->baseline_sec = total_bsec;
+  } else {
+    char base_tdir[1280];
+    snprintf(base_tdir, sizeof(base_tdir), "%s/trace-baseline", workdir);
+    tmt_mkdir_p(base_tdir);
+    char env_tdir[1400];
+    snprintf(env_tdir, sizeof(env_tdir), "TMT_C_TRACE_DIR=%s", base_tdir);
+    const char *base_env[] = { env_tdir, NULL };
+
+    tmt_proc_result tres;
+    tmt_runner_exec(cfg->test_cmd, abs_proj, base_env, cfg->baseline_timeout_sec, cfg->kill_grace_sec, cfg->network_none, &tres);
+    stats->baseline_sec = tres.elapsed_sec;
+
+    if (tres.exit_code != 0 || tres.timed_out) {
+      stats->baseline_failed = true;
+      snprintf(stats->baseline_error, sizeof(stats->baseline_error),
+               "baseline test suite failed (exit=%d, timed_out=%d): %s",
+               tres.exit_code, tres.timed_out ? 1 : 0, tres.stderr_tail);
+      free(tf_cov);
+      trace_summary_free(&base_ts);
+      if (temp_workdir) rm_rf_dir(workdir);
+      tmt_site_list_free(&sites);
+      return 1;
+    }
+
+    collect_trace_dir(base_tdir, manifest_bid, tres.stderr_tail, &base_ts);
+  }
 
   bool has_probe_sites = false;
   for (size_t i = 0; i < mutants->count; i++) {
@@ -1520,6 +1764,7 @@ int tmt_run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_stat
     compute_stats(mutants, stats);
     stats->total_sec = tmt_now_sec() - t_start;
     trace_summary_free(&base_ts);
+    free(tf_cov);
     tmt_site_list_free(&sites);
     if (temp_workdir) rm_rf_dir(workdir);
     return 3;
@@ -1541,6 +1786,7 @@ int tmt_run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_stat
       snprintf(stats->baseline_error, sizeof(stats->baseline_error),
                "checkpoint '%s' fingerprint mismatch (use --checkpoint-reset-on-mismatch to reset)", cfg->checkpoint_path);
       trace_summary_free(&base_ts);
+      free(tf_cov);
       tmt_site_list_free(&sites);
       if (temp_workdir) rm_rf_dir(workdir);
       return 1;
@@ -1598,6 +1844,8 @@ int tmt_run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_stat
     wp.mutant_timeout = mutant_timeout;
     wp.base_ts = &base_ts;
     wp.equiv_rep = equiv_rep;
+    wp.test_files = tf_cov;
+    wp.test_file_count = tf_count;
     wp.mutants = mutants;
     wp.stats = stats;
     pthread_mutex_init(&wp.mu, NULL);
@@ -1743,6 +1991,7 @@ int tmt_run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_stat
   }
 
   trace_summary_free(&base_ts);
+  free(tf_cov);
   tmt_site_list_free(&sites);
   if (temp_workdir) rm_rf_dir(workdir);
 
