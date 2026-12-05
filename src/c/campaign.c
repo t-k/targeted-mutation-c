@@ -2022,7 +2022,7 @@ int tmt_run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_stat
     bool need_fallback_pass = false;
     if (equiv_rep && !stats->interrupted) {
       for (size_t j = 0; j < mutants->count; j++) {
-        if (equiv_rep[j] < 0) continue;
+        if (equiv_rep[j] < 0 || (size_t)equiv_rep[j] == j) continue;
         tmt_mutant *m = &mutants->items[j];
         if (m->verdict != 0) continue;
         const tmt_mutant *rep = &mutants->items[(size_t)equiv_rep[j]];
@@ -2032,12 +2032,12 @@ int tmt_run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_stat
           m->verdict = rep->verdict;
           if (strcmp(rep->evidence, "timeout-killed") == 0) {
             snprintf(m->evidence, sizeof(m->evidence), "timeout-killed");
-            if (rep->timeout_evidence[0]) snprintf(m->timeout_evidence, sizeof(m->timeout_evidence), "%s", rep->timeout_evidence);
+            if (rep->timeout_evidence[0]) memcpy(m->timeout_evidence, rep->timeout_evidence, sizeof(m->timeout_evidence));
           } else {
             snprintf(m->evidence, sizeof(m->evidence), "observed");
           }
-          if (rep->killed_by[0]) snprintf(m->killed_by, sizeof(m->killed_by), "%s", rep->killed_by);
-          if (rep->witness[0] && !m->witness[0]) snprintf(m->witness, sizeof(m->witness), "%s", rep->witness);
+          if (rep->killed_by[0]) memcpy(m->killed_by, rep->killed_by, sizeof(m->killed_by));
+          if (rep->witness[0] && !m->witness[0]) memcpy(m->witness, rep->witness, sizeof(m->witness));
           stats->avoided_replays++;
           tmt_checkpoint_append(cfg->checkpoint_path, ckpt_fp, m);
         } else {
