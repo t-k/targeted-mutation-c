@@ -286,8 +286,7 @@ static bool line_in_ranges(const scan_ctx *ctx, uint32_t line) {
   const char *rel = strip_dot_slash(ctx->rel_path);
   for (int i = 0; i < ctx->opts->line_range_count; i++) {
     const tmt_line_range *r = &ctx->opts->line_ranges[i];
-    const char *rp = strip_dot_slash(r->path);
-    if (strcmp(rp, rel) == 0 || tmt_glob_match(rp, rel)) {
+    if (tmt_path_matches_pattern(ctx->opts->project_root, r->path, rel)) {
       if (line >= r->first && line <= r->last) return true;
     }
   }
@@ -496,13 +495,14 @@ static enum CXChildVisitResult ast_visit(CXCursor cursor, CXCursor parent, CXCli
       g_lc.getExpansionLocation(start_loc, &exp_file, &line, &col, &s_off);
       g_lc.getExpansionLocation(g_lc.getRangeEnd(range), NULL, NULL, NULL, &e_off);
 
-      if (exp_file && line_in_ranges(ctx, line) && s_off < e_off && e_off <= ctx->src_len) {
+      if (exp_file && s_off < e_off && e_off <= ctx->src_len) {
+        bool in_scope = line_in_ranges(ctx, line);
         const char *op_str = cmp_op ? tmt_op_symbol(cmp_op) :
                              (bk == CXBinaryOperator_LAnd ? "&&" :
                               bk == CXBinaryOperator_LOr ? "||" : NULL);
         uint32_t op_s = 0, op_e = 0;
         if (!verify_tokens_non_macro(ctx, range, op_str, &op_s, &op_e)) {
-          ctx->out->skipped_macro++;
+          if (in_scope) ctx->out->skipped_macro++;
         } else {
           child_pair cp = { .count = 0 };
           g_lc.visitChildren(cursor, collect_two_children, &cp);
@@ -517,9 +517,12 @@ static enum CXChildVisitResult ast_visit(CXCursor cursor, CXCursor parent, CXCli
               loc_in_file_offset(g_lc.getRangeEnd(rr), exp_file, &re, NULL, NULL) &&
               s_off <= ls && ls < le && le <= op_s && op_s < op_e && op_e <= rs && rs < re && re <= e_off;
             if (!bounds_ok) {
-              ctx->out->skipped_macro++;
+              if (in_scope) ctx->out->skipped_macro++;
               return CXChildVisit_Recurse;
             }
+
+            uint32_t occ = ++ctx->fn_occ_counter;
+            if (!in_scope) return CXChildVisit_Recurse;
 
             tmt_site site;
             memset(&site, 0, sizeof(site));
@@ -533,7 +536,7 @@ static enum CXChildVisitResult ast_visit(CXCursor cursor, CXCursor parent, CXCli
             site.rhs_end_off = re;
             site.line = line;
             site.col = col;
-            site.occurrence = ++ctx->fn_occ_counter;
+            site.occurrence = occ;
             snprintf(site.file, sizeof(site.file), "%s", ctx->rel_path);
             snprintf(site.enclosing_fn, sizeof(site.enclosing_fn), "%s", ctx->current_fn);
             size_t elen = e_off - s_off;
@@ -606,25 +609,28 @@ static enum CXChildVisitResult ast_visit(CXCursor cursor, CXCursor parent, CXCli
     unsigned line = 0, col = 0, s_off = 0, e_off = 0;
     g_lc.getSpellingLocation(start_loc, NULL, &line, &col, &s_off);
     g_lc.getSpellingLocation(g_lc.getRangeEnd(range), NULL, NULL, NULL, &e_off);
-    if (line_in_ranges(ctx, line) && s_off < e_off && e_off <= ctx->src_len &&
+    if (s_off < e_off && e_off <= ctx->src_len &&
         verify_tokens_non_macro(ctx, range, NULL, NULL, NULL)) {
-      tmt_site site;
-      memset(&site, 0, sizeof(site));
-      site.rule = TMT_RULE_LOOP_CONTROL;
-      site.op = (kind == CXCursor_BreakStmt) ? 1u : 2u;
-      site.start_off = s_off;
-      site.end_off = e_off;
-      site.line = line;
-      site.col = col;
-      site.occurrence = ++ctx->fn_occ_counter;
-      site.probe_eligible = 0;
-      snprintf(site.file, sizeof(site.file), "%s", ctx->rel_path);
-      snprintf(site.enclosing_fn, sizeof(site.enclosing_fn), "%s", ctx->current_fn);
-      snprintf(site.expr_text, sizeof(site.expr_text), "%s", kind == CXCursor_BreakStmt ? "break" : "continue");
-      if (check_inline_ignore(ctx->src, ctx->src_len, s_off, site.rule, site.ignore_reason)) {
-        site.ignored = 1;
+      uint32_t occ = ++ctx->fn_occ_counter;
+      if (line_in_ranges(ctx, line)) {
+        tmt_site site;
+        memset(&site, 0, sizeof(site));
+        site.rule = TMT_RULE_LOOP_CONTROL;
+        site.op = (kind == CXCursor_BreakStmt) ? 1u : 2u;
+        site.start_off = s_off;
+        site.end_off = e_off;
+        site.line = line;
+        site.col = col;
+        site.occurrence = occ;
+        site.probe_eligible = 0;
+        snprintf(site.file, sizeof(site.file), "%s", ctx->rel_path);
+        snprintf(site.enclosing_fn, sizeof(site.enclosing_fn), "%s", ctx->current_fn);
+        snprintf(site.expr_text, sizeof(site.expr_text), "%s", kind == CXCursor_BreakStmt ? "break" : "continue");
+        if (check_inline_ignore(ctx->src, ctx->src_len, s_off, site.rule, site.ignore_reason)) {
+          site.ignored = 1;
+        }
+        tmt_site_list_push(ctx->out, &site);
       }
-      tmt_site_list_push(ctx->out, &site);
     }
   }
 

@@ -216,6 +216,7 @@ typedef struct tmt_stats_s {
   uint32_t total_mutants;
   uint32_t killed;
   uint32_t survived;
+  uint32_t reached_evidence;
   uint32_t reported_gaps;
   uint32_t suppressed_gaps;
   uint32_t unreached;
@@ -256,6 +257,7 @@ uint64_t tmt_fnv1a64(const void *data, size_t len);
 void tmt_sanitize_terminal(const char *in, char *out, size_t out_cap);
 int tmt_edit_distance(const char *a, const char *b);
 bool tmt_glob_match(const char *pattern, const char *text);
+bool tmt_path_matches_pattern(const char *abs_proj, const char *raw_pat, const char *rel_path);
 const char *tmt_rule_name(uint32_t rule);
 uint32_t tmt_rule_from_name(const char *name);
 const char *tmt_verdict_name(uint32_t verdict);

@@ -63,8 +63,28 @@ jobs:
           path: dist/targeted-mutation-c-*.tar.gz
           retention-days: 1
 
+  verify-tla:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4.4.0
+        with:
+          persist-credentials: false
+
+      - name: Download and verify tla2tools.jar
+        run: |
+          mkdir -p "$RUNNER_TEMP/tla"
+          curl -fsSL -o "$RUNNER_TEMP/tla/tla2tools.jar" \
+            https://github.com/tlaplus/tlaplus/releases/download/v1.8.0/tla2tools.jar
+          echo "05d7411488abe0abaa2a9f6c8cbb2a1cfa5003e25775b3b8e4c80999bb32f63e  $RUNNER_TEMP/tla/tla2tools.jar" | sha256sum -c -
+          printf '#!/bin/sh\nexec java -XX:+UseParallelGC -jar "%s/tla/tla2tools.jar" "$@"\n' "$RUNNER_TEMP" > "$RUNNER_TEMP/tla/tla2tools"
+          chmod +x "$RUNNER_TEMP/tla/tla2tools"
+
+      - name: Run TLA+ model checks
+        run: TLA2TOOLS_EXE="$RUNNER_TEMP/tla/tla2tools" make verify-tla
+
   publish:
-    needs: package
+    needs: [package, verify-tla]
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:

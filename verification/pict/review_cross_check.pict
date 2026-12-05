@@ -1,0 +1,10 @@
+# Pairwise test matrix for TypeScript review cross-check fixes (A, B, C, E, F, G, H, L)
+ScopeKind:      unscoped, literal_meta, glob_pattern, lines_partial
+DirLocation:    root_excluded, nested_same_name, normal
+CheckpointEv:   clean, fixture_changed, version_changed
+RunnerOutcome:  pass, test_fail, cmd_not_found_127, timeout, interrupted_copy
+RequireReached: false, true
+
+IF [ScopeKind] = "literal_meta" THEN [DirLocation] = "normal";
+IF [ScopeKind] = "lines_partial" THEN [DirLocation] = "normal";
+IF [RunnerOutcome] = "interrupted_copy" THEN [CheckpointEv] = "clean";

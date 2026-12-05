@@ -30,6 +30,7 @@ void tmt_runner_install_signal_handlers(void) {
   sa.sa_flags = 0; /* no SA_RESTART so wait/poll wakes cleanly */
   sigaction(SIGINT, &sa, NULL);
   sigaction(SIGTERM, &sa, NULL);
+  signal(SIGCHLD, SIG_DFL);
   signal(SIGPIPE, SIG_IGN);
 }
 
@@ -198,13 +199,21 @@ int tmt_runner_exec(const char *cmd, const char *cwd, const char *const *extra_e
       }
     }
 
-    pid_t wp = waitpid(pid, &status, WNOHANG);
-    if (wp == pid) {
-      reaped = true;
+    /* Detect child exit without reaping first so its PID/PGID cannot be reused before group SIGKILL */
+    siginfo_t si;
+    memset(&si, 0, sizeof(si));
+    int wid = waitid(P_PID, (id_t)pid, &si, WEXITED | WNOHANG | WNOWAIT);
+    if (wid == 0 && si.si_pid == pid) {
       if (sent_term || g_interrupted_sig != 0) {
-        /* Ensure no orphan grandchildren survive in the process group */
+        /* Ensure no orphan grandchildren survive in the process group while PGID is still valid */
         kill(-pid, SIGKILL);
       }
+      while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
+      reaped = true;
+      break;
+    } else if (wid < 0 && errno == ECHILD) {
+      /* Child was already reaped externally; do not signal a potentially reused PGID */
+      reaped = true;
       break;
     }
 

@@ -1,0 +1,13 @@
+ScopeKind	DirLocation	CheckpointEv	RunnerOutcome	RequireReached
+unscoped	nested_same_name	clean	test_fail	false
+unscoped	root_excluded	clean	pass	false
+literal_meta	normal	clean	test_fail	false
+glob_pattern	normal	clean	test_fail	false
+lines_partial	normal	clean	pass	false
+unscoped	normal	fixture_changed	test_fail	false
+unscoped	normal	version_changed	test_fail	false
+unscoped	normal	clean	cmd_not_found_127	false
+unscoped	normal	clean	pass	true
+unscoped	normal	clean	test_fail	true
+unscoped	normal	clean	timeout	false
+unscoped	normal	clean	interrupted_copy	false

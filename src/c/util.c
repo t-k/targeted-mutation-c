@@ -1,4 +1,5 @@
 #define _POSIX_C_SOURCE 200809L
+#define _XOPEN_SOURCE 700
 
 #include "tmt_internal.h"
 
@@ -6,6 +7,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <inttypes.h>
+#include <limits.h>
 #include <stdarg.h>
 #include <stdlib.h>
 #include <string.h>
@@ -238,11 +240,94 @@ void tmt_sha256_hex(const uint8_t *data, size_t len, char out[65]) {
 }
 
 int tmt_sha256_file_hex(const char *path, char out[65]) {
-  size_t len = 0;
-  char *buf = tmt_read_file(path, &len);
-  if (!buf) return -1;
-  tmt_sha256_hex((const uint8_t *)buf, len, out);
-  free(buf);
+  static const char hex[] = "0123456789abcdef";
+  int fd = open(path, O_RDONLY);
+  if (fd < 0) return -1;
+  uint8_t buf[65536];
+  uint8_t digest[32];
+#ifdef __APPLE__
+  CC_SHA256_CTX ctx;
+  CC_SHA256_Init(&ctx);
+  for (;;) {
+    ssize_t n = read(fd, buf, sizeof(buf));
+    if (n > 0) {
+      CC_SHA256_Update(&ctx, buf, (CC_LONG)n);
+    } else if (n == 0) {
+      break;
+    } else if (errno == EINTR) {
+      continue;
+    } else {
+      close(fd);
+      return -1;
+    }
+  }
+  close(fd);
+  CC_SHA256_Final(digest, &ctx);
+#else
+  uint32_t st[8] = {
+    0x6a09e667,0xbb67ae85,0x3c6ef372,0xa54ff53a,
+    0x510e527f,0x9b05688c,0x1f83d9ab,0x5be0cd19
+  };
+  uint8_t tail[64];
+  size_t tail_len = 0;
+  uint64_t total = 0;
+  for (;;) {
+    ssize_t n = read(fd, buf, sizeof(buf));
+    if (n > 0) {
+      size_t off = 0, un = (size_t)n;
+      total += (uint64_t)un;
+      if (tail_len > 0) {
+        size_t need = 64 - tail_len;
+        size_t take = un < need ? un : need;
+        memcpy(tail + tail_len, buf, take);
+        tail_len += take;
+        off += take;
+        if (tail_len == 64) {
+          sha256_transform(st, tail);
+          tail_len = 0;
+        }
+      }
+      while (off + 64 <= un) {
+        sha256_transform(st, buf + off);
+        off += 64;
+      }
+      if (off < un) {
+        tail_len = un - off;
+        memcpy(tail, buf + off, tail_len);
+      }
+    } else if (n == 0) {
+      break;
+    } else if (errno == EINTR) {
+      continue;
+    } else {
+      close(fd);
+      return -1;
+    }
+  }
+  close(fd);
+  uint8_t pad[128];
+  memset(pad, 0, sizeof(pad));
+  if (tail_len > 0) memcpy(pad, tail, tail_len);
+  pad[tail_len] = 0x80;
+  size_t pad_len = (tail_len < 56) ? 64 : 128;
+  uint64_t bit_len = total * 8ULL;
+  for (int i = 0; i < 8; i++) {
+    pad[pad_len - 1 - i] = (uint8_t)(bit_len >> (i * 8));
+  }
+  sha256_transform(st, pad);
+  if (pad_len == 128) sha256_transform(st, pad + 64);
+  for (int i = 0; i < 8; i++) {
+    digest[i * 4] = (uint8_t)(st[i] >> 24);
+    digest[i * 4 + 1] = (uint8_t)(st[i] >> 16);
+    digest[i * 4 + 2] = (uint8_t)(st[i] >> 8);
+    digest[i * 4 + 3] = (uint8_t)st[i];
+  }
+#endif
+  for (int i = 0; i < 32; i++) {
+    out[i * 2] = hex[digest[i] >> 4];
+    out[i * 2 + 1] = hex[digest[i] & 0x0f];
+  }
+  out[64] = '\0';
   return 0;
 }
 
@@ -341,6 +426,56 @@ static bool glob_rec(const char *p, const char *t) {
 
 bool tmt_glob_match(const char *pattern, const char *text) {
   return glob_rec(pattern, text);
+}
+
+static const char *util_strip_dot_slash(const char *p) {
+  while (p[0] == '.' && p[1] == '/') p += 2;
+  return p;
+}
+
+bool tmt_path_matches_pattern(const char *abs_proj, const char *raw_pat, const char *rel_path) {
+  if (!raw_pat || !raw_pat[0] || !rel_path) return false;
+  const char *pat = util_strip_dot_slash(raw_pat);
+  const char *rel = util_strip_dot_slash(rel_path);
+
+  if (abs_proj && abs_proj[0]) {
+    char cand[PATH_MAX];
+    int n = (raw_pat[0] == '/')
+              ? snprintf(cand, sizeof(cand), "%s", raw_pat)
+              : snprintf(cand, sizeof(cand), "%s/%s", abs_proj, pat);
+    if (n > 0 && (size_t)n < sizeof(cand)) {
+      struct stat st;
+      if (stat(cand, &st) == 0) {
+        char resolved[PATH_MAX];
+        if (!realpath(cand, resolved)) return false;
+        size_t rlen = strlen(abs_proj);
+        if (strncmp(resolved, abs_proj, rlen) != 0 ||
+            (resolved[rlen] != '/' && resolved[rlen] != '\0')) {
+          return false;
+        }
+        const char *lit_rel = resolved + rlen;
+        if (*lit_rel == '/') lit_rel++;
+        if (S_ISREG(st.st_mode)) {
+          return strcmp(lit_rel, rel) == 0;
+        }
+        if (S_ISDIR(st.st_mode)) {
+          if (!lit_rel[0]) return true;
+          size_t llen = strlen(lit_rel);
+          return strcmp(lit_rel, rel) == 0 ||
+                 (strncmp(rel, lit_rel, llen) == 0 && rel[llen] == '/');
+        }
+        return false;
+      }
+    }
+  }
+
+  if (strcmp(pat, rel) == 0 || tmt_glob_match(pat, rel)) return true;
+  size_t plen = strlen(pat);
+  if (plen > 0 && strncmp(rel, pat, plen) == 0 &&
+      (pat[plen - 1] == '/' || rel[plen] == '/')) {
+    return true;
+  }
+  return false;
 }
 
 const char *tmt_rule_name(uint32_t rule) {

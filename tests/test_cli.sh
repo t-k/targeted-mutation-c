@@ -579,4 +579,336 @@ assert len(fn) == 1 and fn[0]["evidence"] == "replayed", fn
 print(f"[cli] Phase 1-3 optimizations + --test-file-cmd + --jobs auto + --audit 10 verified (avoided={s['avoided_replays']}).")
 PY
 
+# --- TS 0.11.6 cross-check regression tests (A, B, C, E, F, G, H, L) ---
+
+# A: nested src/node_modules/core.c must be discovered; root node_modules/ must be skipped
+DIR_A="$TMPDIR_TEST/case_a"
+mkdir -p "$DIR_A/src/node_modules" "$DIR_A/node_modules"
+cat > "$DIR_A/src/node_modules/core.c" <<'EOF'
+#include <assert.h>
+int core_ok(int x) { return x >= 10; }
+int main(void) { assert(core_ok(10) == 1); assert(core_ok(9) == 0); return 0; }
+EOF
+cat > "$DIR_A/node_modules/ignored.c" <<'EOF'
+int root_ignored(int x) { return x >= 99; }
+EOF
+"$TMTC" analyze \
+  --dir "$DIR_A" \
+  --source-only \
+  --build-cmd '$CC -std=c11 src/node_modules/core.c -o core_bin' \
+  --test-cmd './core_bin' \
+  --format json > "$DIR_A/out.json"
+python3 - "$DIR_A/out.json" <<'PY'
+import json, sys
+r = json.load(open(sys.argv[1]))
+files = sorted(set(f["file"] for f in r["findings"]))
+assert files == ["src/node_modules/core.c"], f"Unexpected files: {files}"
+assert r["summary"]["killed"] >= 1, r["summary"]
+print("[cli] Cross-check A (nested node_modules discovery) verified.")
+PY
+
+# B: checkpoint fingerprint invalidates when fixture (.fixtures/age.txt) changes
+DIR_B="$TMPDIR_TEST/case_b"
+mkdir -p "$DIR_B/.fixtures"
+printf '18\n' > "$DIR_B/.fixtures/age.txt"
+cat > "$DIR_B/fix_age.c" <<'EOF'
+#include <assert.h>
+#include <stdio.h>
+int is_adult(int x) { return x >= 18; }
+int main(void) {
+  FILE *f = fopen(".fixtures/age.txt", "r");
+  int v = 0;
+  if (!f || fscanf(f, "%d", &v) != 1) return 1;
+  fclose(f);
+  int expected = (v == 18) ? 1 : 0;
+  assert(is_adult(v) == expected);
+  assert(is_adult(17) == 0);
+  assert(is_adult(30) == 1);
+  return 0;
+}
+EOF
+"$TMTC" analyze \
+  --dir "$DIR_B" \
+  --lines "fix_age.c:3" \
+  --build-cmd '$CC -std=c11 fix_age.c -o fix_bin' \
+  --test-cmd './fix_bin' \
+  --checkpoint "$DIR_B/ckpt.jsonl" \
+  --format json > "$TMPDIR_TEST/case_b_run1.json"
+# Re-run unchanged: checkpoint must load cleanly (exit 0)
+"$TMTC" analyze \
+  --dir "$DIR_B" \
+  --lines "fix_age.c:3" \
+  --build-cmd '$CC -std=c11 fix_age.c -o fix_bin' \
+  --test-cmd './fix_bin' \
+  --checkpoint "$DIR_B/ckpt.jsonl" \
+  --format json > "$TMPDIR_TEST/case_b_run2.json"
+# Re-run from parent cwd with relative --dir and relative --checkpoint: must load cleanly (exit 0)
+(cd "$TMPDIR_TEST" && "$TMTC" analyze \
+  --dir "case_b" \
+  --lines "fix_age.c:3" \
+  --build-cmd '$CC -std=c11 fix_age.c -o fix_bin' \
+  --test-cmd './fix_bin' \
+  --checkpoint "case_b/ckpt.jsonl" \
+  --format json > "$TMPDIR_TEST/case_b_run2_rel.json")
+# Changing --timeout must invalidate checkpoint (exit 1)
+set +e
+"$TMTC" analyze \
+  --dir "$DIR_B" \
+  --lines "fix_age.c:3" \
+  --build-cmd '$CC -std=c11 fix_age.c -o fix_bin' \
+  --test-cmd './fix_bin' \
+  --timeout 15 \
+  --checkpoint "$DIR_B/ckpt.jsonl" \
+  --format json > "$TMPDIR_TEST/case_b_run_to.json" 2>"$TMPDIR_TEST/case_b_run_to.err"
+RC_B_TO=$?
+set -e
+test "$RC_B_TO" -eq 1
+# Mutate fixture from 18 to 17 -> checkpoint fingerprint MUST mismatch (exit 1)
+printf '17\n' > "$DIR_B/.fixtures/age.txt"
+set +e
+"$TMTC" analyze \
+  --dir "$DIR_B" \
+  --lines "fix_age.c:3" \
+  --build-cmd '$CC -std=c11 fix_age.c -o fix_bin' \
+  --test-cmd './fix_bin' \
+  --checkpoint "$DIR_B/ckpt.jsonl" \
+  --format json > "$TMPDIR_TEST/case_b_run3.json" 2>"$TMPDIR_TEST/case_b_run3.err"
+RC_B_MISMATCH=$?
+set -e
+test "$RC_B_MISMATCH" -eq 1
+# With --checkpoint-reset-on-mismatch, it re-evaluates and detects the surviving gap (exit 2)
+set +e
+"$TMTC" analyze \
+  --dir "$DIR_B" \
+  --lines "fix_age.c:3" \
+  --build-cmd '$CC -std=c11 fix_age.c -o fix_bin' \
+  --test-cmd './fix_bin' \
+  --checkpoint "$DIR_B/ckpt.jsonl" \
+  --checkpoint-reset-on-mismatch \
+  --format json > "$TMPDIR_TEST/case_b_run4.json"
+RC_B_RESET=$?
+set -e
+test "$RC_B_RESET" -eq 2
+echo "[cli] Cross-check B (checkpoint fixture invalidation) verified."
+
+# C: partial --lines scope must preserve full-function occurrence numbering for baseline IDs
+DIR_C="$TMPDIR_TEST/case_c"
+mkdir -p "$DIR_C"
+cat > "$DIR_C/dup.c" <<'EOF'
+#include <assert.h>
+int check_age(int x) {
+  int a = (x >= 18);
+  return a;
+}
+int main(void) { assert(check_age(30) == 1); assert(check_age(10) == 0); return 0; }
+EOF
+set +e
+"$TMTC" analyze \
+  --dir "$DIR_C" \
+  --include "dup.c" \
+  --build-cmd '$CC -std=c11 dup.c -o dup_bin' \
+  --test-cmd './dup_bin' \
+  --write-baseline "$DIR_C/base.tsv" \
+  --format json > "$DIR_C/base.json"
+RC_C1=$?
+set -e
+test "$RC_C1" -eq 2
+# Add a second identical comparison in the same function (line 4), then analyze ONLY line 4
+cat > "$DIR_C/dup.c" <<'EOF'
+#include <assert.h>
+int check_age(int x) {
+  int a = (x >= 18);
+  int b = (x >= 18);
+  return a & b;
+}
+int main(void) { assert(check_age(30) == 1); assert(check_age(10) == 0); return 0; }
+EOF
+set +e
+"$TMTC" analyze \
+  --dir "$DIR_C" \
+  --lines "dup.c:4" \
+  --build-cmd '$CC -std=c11 dup.c -o dup_bin' \
+  --test-cmd './dup_bin' \
+  --baseline "$DIR_C/base.tsv" \
+  --format json > "$DIR_C/partial.json"
+RC_C2=$?
+set -e
+test "$RC_C2" -eq 2
+python3 - "$DIR_C/partial.json" <<'PY'
+import json, sys
+r = json.load(open(sys.argv[1]))
+s = r["summary"]
+assert s["survivor_breakdown"]["suppressed"] == 0, f"Second occurrence inherited first suppression: {r}"
+assert s["survivor_breakdown"]["reported"] >= 1, r
+print("[cli] Cross-check C (partial-scope baseline occurrence stability) verified.")
+PY
+
+# E: existing literal file with glob metacharacter ('src/case?.c') must not match 'src/case1.c'
+DIR_E="$TMPDIR_TEST/case_e"
+mkdir -p "$DIR_E/src"
+cat > "$DIR_E/src/case?.c" <<'EOF'
+int f_q(int x) { return x >= 10; }
+EOF
+cat > "$DIR_E/src/case1.c" <<'EOF'
+int f_1(int x) { return x >= 20; }
+EOF
+"$TMTC" list --dir "$DIR_E" 'src/case?.c' --format json > "$DIR_E/list_inc.json"
+"$TMTC" list --dir "$DIR_E" --exclude 'src/case?.c' --format json > "$DIR_E/list_exc.json"
+python3 - "$DIR_E/list_inc.json" "$DIR_E/list_exc.json" <<'PY'
+import json, sys
+inc = json.load(open(sys.argv[1]))
+exc = json.load(open(sys.argv[2]))
+inc_files = sorted(set(f["file"] for f in inc["findings"]))
+exc_files = sorted(set(f["file"] for f in exc["findings"]))
+assert inc_files == ["src/case?.c"], f"Expected only literal file, got {inc_files}"
+assert exc_files == ["src/case1.c"], f"Expected only case1.c after excluding literal, got {exc_files}"
+print("[cli] Cross-check E (literal path with glob metacharacters) verified.")
+PY
+
+# G: --source-only with harness in excluded .worktree/ (exit 127 in isolated trial) must report incomplete (exit 3)
+DIR_G="$TMPDIR_TEST/case_g"
+mkdir -p "$DIR_G/.worktree"
+cat > "$DIR_G/app.c" <<'EOF'
+#include <assert.h>
+int f(int x) { return x >= 5; }
+int main(void) { assert(f(5) == 1); assert(f(4) == 0); return 0; }
+EOF
+cat > "$DIR_G/.worktree/run-tests" <<'EOF'
+#!/bin/sh
+./app_bin
+EOF
+chmod +x "$DIR_G/.worktree/run-tests"
+set +e
+"$TMTC" analyze \
+  --dir "$DIR_G" \
+  --source-only \
+  --include "app.c" \
+  --build-cmd '$CC -std=c11 app.c -o app_bin' \
+  --test-cmd './.worktree/run-tests' \
+  --format json > "$DIR_G/out.json"
+RC_G=$?
+set -e
+test "$RC_G" -eq 3
+python3 - "$DIR_G/out.json" <<'PY'
+import json, sys
+r = json.load(open(sys.argv[1]))
+assert r["evaluation"] == "incomplete", r
+assert r["summary"]["incomplete"] >= 1 and r["summary"]["killed"] == 0, r["summary"]
+print("[cli] Cross-check G (exit 127 infrastructure failure -> incomplete/exit 3) verified.")
+PY
+
+# H: --source-only --require-reached must fail when function is unexercised (even if baseline-suppressed)
+DIR_H="$TMPDIR_TEST/case_h"
+mkdir -p "$DIR_H"
+cat > "$DIR_H/dead.c" <<'EOF'
+int unused_fn(int x) { return x >= 10; }
+int main(void) { return 0; }
+EOF
+set +e
+"$TMTC" analyze \
+  --dir "$DIR_H" \
+  --source-only \
+  --include "dead.c" \
+  --build-cmd '$CC -std=c11 dead.c -o dead_bin' \
+  --test-cmd './dead_bin' \
+  --write-baseline "$DIR_H/base.tsv" \
+  --format json > "$DIR_H/run1.json"
+RC_H1=$?
+set -e
+test "$RC_H1" -eq 2
+set +e
+"$TMTC" analyze \
+  --dir "$DIR_H" \
+  --source-only \
+  --include "dead.c" \
+  --build-cmd '$CC -std=c11 dead.c -o dead_bin' \
+  --test-cmd './dead_bin' \
+  --baseline "$DIR_H/base.tsv" \
+  --require-reached \
+  --format json > "$DIR_H/run2.json"
+RC_H2=$?
+set -e
+test "$RC_H2" -eq 1
+# Also verify --source-only --timeout-as-killed --require-reached fails when trial times out without reaching target
+DIR_H_TO="$TMPDIR_TEST/case_h_to"
+mkdir -p "$DIR_H_TO"
+cat > "$DIR_H_TO/dead.c" <<'EOF'
+int unused_fn(int x) { return x >= 10; }
+int main(void) { return 0; }
+EOF
+cat > "$DIR_H_TO/run_to.sh" <<'EOF'
+#!/bin/sh
+if [ ! -f "$1" ]; then
+  ./dead_bin
+  rc=$?
+  touch "$1"
+  exit $rc
+fi
+sleep 5
+EOF
+chmod +x "$DIR_H_TO/run_to.sh"
+set +e
+"$TMTC" analyze \
+  --dir "$DIR_H_TO" \
+  --source-only \
+  --include "dead.c" \
+  --build-cmd '$CC -std=c11 dead.c -o dead_bin' \
+  --test-cmd "./run_to.sh '$DIR_H_TO/.b_done'" \
+  --timeout 0.4 \
+  --timeout-as-killed \
+  --require-reached \
+  --format json > "$DIR_H_TO/run.json"
+RC_H_TO=$?
+set -e
+test "$RC_H_TO" -eq 1
+echo "[cli] Cross-check H (--source-only --require-reached rejects unexercised & source-timeout-killed -> exit 1) verified."
+
+# F & L: SIGTERM during trial writes partial report promptly with exit 143
+DIR_L="$TMPDIR_TEST/case_l"
+mkdir -p "$DIR_L"
+cat > "$DIR_L/slow.c" <<'EOF'
+int f(int x) { return x >= 10; }
+int main(void) { return 0; }
+EOF
+cat > "$DIR_L/run_slow.sh" <<'EOF'
+#!/bin/sh
+if [ ! -f "$1" ]; then
+  ./slow_bin
+  rc=$?
+  touch "$1"
+  exit $rc
+fi
+touch "$2"
+sleep 10
+./slow_bin
+EOF
+chmod +x "$DIR_L/run_slow.sh"
+"$TMTC" analyze \
+  --dir "$DIR_L" \
+  --source-only \
+  --include "slow.c" \
+  --build-cmd '$CC -std=c11 slow.c -o slow_bin' \
+  --test-cmd "./run_slow.sh '$DIR_L/.baseline_done' '$DIR_L/.trial_started'" \
+  --json-out "$DIR_L/partial.json" \
+  >/dev/null 2>&1 &
+TMT_PID=$!
+# Wait until trial actually starts before sending SIGTERM
+for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30; do
+  [ -f "$DIR_L/.trial_started" ] && break
+  sleep 0.1
+done
+test -f "$DIR_L/.trial_started"
+kill -TERM "$TMT_PID" 2>/dev/null || true
+set +e
+wait "$TMT_PID"
+RC_L=$?
+set -e
+test "$RC_L" -eq 143
+python3 - "$DIR_L/partial.json" <<'PY'
+import json, sys
+r = json.load(open(sys.argv[1]))
+assert r["evaluation"] == "interrupted" and r["summary"]["interrupted"] is True, r
+print("[cli] Cross-check F & L (SIGTERM partial report + exit 143) verified.")
+PY
+
 echo "test_cli: ALL PASSED"

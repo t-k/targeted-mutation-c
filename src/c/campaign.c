@@ -8,6 +8,7 @@
 
 #include <dirent.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <inttypes.h>
 #include <libgen.h>
 #include <limits.h>
@@ -462,6 +463,7 @@ static void compute_stats(const tmt_mutant_list *mutants, tmt_stats *stats) {
   stats->total_mutants = (uint32_t)mutants->count;
   stats->killed = 0;
   stats->survived = 0;
+  stats->reached_evidence = 0;
   stats->reported_gaps = 0;
   stats->suppressed_gaps = 0;
   stats->unreached = 0;
@@ -475,13 +477,23 @@ static void compute_stats(const tmt_mutant_list *mutants, tmt_stats *stats) {
     switch (m->verdict) {
       case TMT_V_KILLED:
         stats->killed++;
+        /* Source-replay timeout-killed has empty timeout_evidence (no proof target code was reached) */
+        if (!(strcmp(m->evidence, "timeout-killed") == 0 && m->timeout_evidence[0] == '\0')) {
+          stats->reached_evidence++;
+        }
         break;
       case TMT_V_INPUT_GAP:
       case TMT_V_ASSERTION_GAP:
-      case TMT_V_SOURCE_SURVIVOR:
       case TMT_V_PROBED_SURVIVOR:
-      case TMT_V_UNTESTED_CHANGE:
       case TMT_V_WEAKENED_TEST:
+        stats->survived++;
+        stats->reached_evidence++;
+        if (m->suppressed) stats->suppressed_gaps++;
+        else stats->reported_gaps++;
+        break;
+      case TMT_V_SOURCE_SURVIVOR:
+      case TMT_V_UNTESTED_CHANGE:
+        /* Source-replay survivors do not prove the target code was executed */
         stats->survived++;
         if (m->suppressed) stats->suppressed_gaps++;
         else stats->reported_gaps++;
@@ -584,23 +596,26 @@ static bool is_empty_since_sentinel(const tmt_config *cfg) {
   return cfg->include_count == 1 && strcmp(cfg->include_globs[0], "__tmt_empty_since_diff__") == 0;
 }
 
-static bool matches_exclude(const tmt_config *cfg, const char *rel_path) {
-  for (int i = 0; i < cfg->exclude_count; i++) {
-    if (tmt_glob_match(strip_dot_slash(cfg->exclude_globs[i]), rel_path)) return true;
+static bool should_skip_dir_at(const char *cur_dir, const char *name, int depth) {
+  (void)cur_dir;
+  if (depth == 0) {
+    return strcmp(name, ".git") == 0 || strcmp(name, ".worktree") == 0 ||
+           strcmp(name, ".tmt-c-work") == 0 || strcmp(name, "node_modules") == 0;
   }
   return false;
 }
 
-static bool matches_any_pattern(const char *const *patterns, int n_patterns, const char *rel_path) {
+static bool matches_exclude(const tmt_config *cfg, const char *abs_proj, const char *rel_path) {
+  for (int i = 0; i < cfg->exclude_count; i++) {
+    if (tmt_path_matches_pattern(abs_proj, cfg->exclude_globs[i], rel_path)) return true;
+  }
+  return false;
+}
+
+static bool matches_any_pattern(const char *abs_proj, const char *const *patterns, int n_patterns, const char *rel_path) {
   if (n_patterns == 0) return true;
   for (int i = 0; i < n_patterns; i++) {
-    const char *pat = strip_dot_slash(patterns[i]);
-    if (strcmp(pat, rel_path) == 0 || tmt_glob_match(pat, rel_path)) return true;
-    size_t plen = strlen(pat);
-    if (plen > 0 && strncmp(rel_path, pat, plen) == 0 &&
-        (pat[plen - 1] == '/' || rel_path[plen] == '/')) {
-      return true;
-    }
+    if (tmt_path_matches_pattern(abs_proj, patterns[i], rel_path)) return true;
   }
   return false;
 }
@@ -620,7 +635,6 @@ static bool path_under_proj(const char *abs_path, const char *abs_proj, char rel
 static void normalize_line_ranges(tmt_config *cfg, const char *abs_proj) {
   for (int i = 0; i < cfg->line_range_count; i++) {
     tmt_line_range *r = &cfg->line_ranges[i];
-    if (is_glob_pattern(r->path)) continue;
     char cand[PATH_MAX];
     if (r->path[0] == '/') snprintf(cand, sizeof(cand), "%s", r->path);
     else snprintf(cand, sizeof(cand), "%s/%s", abs_proj, strip_dot_slash(r->path));
@@ -628,7 +642,7 @@ static void normalize_line_ranges(tmt_config *cfg, const char *abs_proj) {
     char rel[512];
     if (realpath(cand, resolved) && path_under_proj(resolved, abs_proj, rel)) {
       snprintf(r->path, sizeof(r->path), "%s", rel);
-    } else {
+    } else if (!is_glob_pattern(r->path)) {
       const char *stripped = strip_dot_slash(r->path);
       if (stripped != r->path) {
         memmove(r->path, stripped, strlen(stripped) + 1);
@@ -648,8 +662,7 @@ static int walk_project_files(const tmt_config *cfg, const char *abs_proj, const
   while (rc == 0 && (de = readdir(d)) != NULL) {
     const char *name = de->d_name;
     if (strcmp(name, ".") == 0 || strcmp(name, "..") == 0) continue;
-    if (strcmp(name, ".git") == 0 || strcmp(name, ".worktree") == 0 ||
-        strcmp(name, ".tmt-c-work") == 0 || strcmp(name, "node_modules") == 0) continue;
+    if (should_skip_dir_at(cur_dir, name, depth)) continue;
     char full[PATH_MAX];
     int fn = snprintf(full, sizeof(full), "%s/%s", cur_dir, name);
     if (fn <= 0 || (size_t)fn >= sizeof(full)) continue;
@@ -662,8 +675,8 @@ static int walk_project_files(const tmt_config *cfg, const char *abs_proj, const
       char rel[512];
       if (!realpath(full, resolved) || !path_under_proj(resolved, abs_proj, rel)) continue;
       if (!is_c_or_header_ext(rel, ext_mode)) continue;
-      if (matches_exclude(cfg, rel)) continue;
-      if (matches_any_pattern(patterns, n_patterns, rel)) {
+      if (matches_exclude(cfg, abs_proj, rel)) continue;
+      if (matches_any_pattern(abs_proj, patterns, n_patterns, rel)) {
         rc = tfl_push_unique(out, resolved, rel);
       }
     }
@@ -692,37 +705,38 @@ static int collect_target_files(const tmt_config *cfg, const char *abs_proj,
   bool need_walk = (n_patterns == 0);
   for (int i = 0; i < n_patterns; i++) {
     const char *pat = patterns[i];
-    if (is_glob_pattern(pat)) {
-      need_walk = true;
-      continue;
-    }
     char cand[PATH_MAX];
     if (pat[0] == '/') snprintf(cand, sizeof(cand), "%s", pat);
     else snprintf(cand, sizeof(cand), "%s/%s", abs_proj, strip_dot_slash(pat));
     struct stat st;
-    if (stat(cand, &st) != 0) continue;
-    if (S_ISDIR(st.st_mode)) {
-      char resolved[PATH_MAX];
-      size_t rlen = strlen(abs_proj);
-      if (!realpath(cand, resolved) || strncmp(resolved, abs_proj, rlen) != 0 ||
-          (resolved[rlen] != '/' && resolved[rlen] != '\0')) {
-        if (out_rejected_outside) *out_rejected_outside = true;
-        continue;
-      }
-      need_walk = true;
-    } else if (S_ISREG(st.st_mode)) {
-      char resolved[PATH_MAX];
-      char rel[512];
-      if (!realpath(cand, resolved) || !path_under_proj(resolved, abs_proj, rel)) {
-        if (out_rejected_outside) *out_rejected_outside = true;
-        continue;
-      }
-      if (is_c_or_header_ext(rel, ext_mode) && !matches_exclude(cfg, rel)) {
-        if (tfl_push_unique(out, resolved, rel) != 0) {
-          tfl_free(out);
-          return -1;
+    if (stat(cand, &st) == 0) {
+      if (S_ISDIR(st.st_mode)) {
+        char resolved[PATH_MAX];
+        size_t rlen = strlen(abs_proj);
+        if (!realpath(cand, resolved) || strncmp(resolved, abs_proj, rlen) != 0 ||
+            (resolved[rlen] != '/' && resolved[rlen] != '\0')) {
+          if (out_rejected_outside) *out_rejected_outside = true;
+          continue;
+        }
+        need_walk = true;
+      } else if (S_ISREG(st.st_mode)) {
+        char resolved[PATH_MAX];
+        char rel[512];
+        if (!realpath(cand, resolved) || !path_under_proj(resolved, abs_proj, rel)) {
+          if (out_rejected_outside) *out_rejected_outside = true;
+          continue;
+        }
+        if (is_c_or_header_ext(rel, ext_mode) && !matches_exclude(cfg, abs_proj, rel)) {
+          if (tfl_push_unique(out, resolved, rel) != 0) {
+            tfl_free(out);
+            return -1;
+          }
         }
       }
+      continue;
+    }
+    if (is_glob_pattern(pat)) {
+      need_walk = true;
     }
   }
 
@@ -878,8 +892,7 @@ static int walk_test_files(const char *abs_proj, const char *cur_dir, const char
   while (rc == 0 && (de = readdir(d)) != NULL) {
     const char *name = de->d_name;
     if (strcmp(name, ".") == 0 || strcmp(name, "..") == 0) continue;
-    if (strcmp(name, ".git") == 0 || strcmp(name, ".worktree") == 0 ||
-        strcmp(name, ".tmt-c-work") == 0 || strcmp(name, "node_modules") == 0) continue;
+    if (should_skip_dir_at(cur_dir, name, depth)) continue;
     char full[PATH_MAX];
     int fn = snprintf(full, sizeof(full), "%s/%s", cur_dir, name);
     if (fn <= 0 || (size_t)fn >= sizeof(full)) continue;
@@ -890,13 +903,151 @@ static int walk_test_files(const char *abs_proj, const char *cur_dir, const char
     } else if (S_ISREG(st.st_mode)) {
       char resolved[PATH_MAX], rel[512];
       if (!realpath(full, resolved) || !path_under_proj(resolved, abs_proj, rel)) continue;
-      if (tmt_glob_match(strip_dot_slash(glob_pat), rel)) {
+      if (tmt_path_matches_pattern(abs_proj, glob_pat, rel)) {
         rc = tfl_push_unique(out, resolved, rel);
       }
     }
   }
   closedir(d);
   return rc;
+}
+
+static bool is_build_artifact_file(const char *abs_path) {
+  int fd = open(abs_path, O_RDONLY);
+  if (fd < 0) return false;
+  unsigned char hdr[4] = {0};
+  ssize_t n = read(fd, hdr, sizeof(hdr));
+  close(fd);
+  if (n < 4) return false;
+  /* ELF magic (instrumented binaries embed per-build random build_id) */
+  if (hdr[0] == 0x7f && hdr[1] == 'E' && hdr[2] == 'L' && hdr[3] == 'F') return true;
+  /* Mach-O / Fat Mach-O magic (non-deterministic UUID/codesign + build_id) */
+  uint32_t m = ((uint32_t)hdr[0] << 24) | ((uint32_t)hdr[1] << 16) |
+               ((uint32_t)hdr[2] << 8) | (uint32_t)hdr[3];
+  if (m == 0xfeedfaceu || m == 0xcefaedfeu || m == 0xfeedfacfu ||
+      m == 0xcffaedfeu || m == 0xcafebabeu || m == 0xbebafecau) {
+    return true;
+  }
+  return false;
+}
+
+static bool path_matches_resolved_target(const char *abs_file, const char *target) {
+  size_t tlen = strlen(target);
+  if (strcmp(abs_file, target) == 0) return true;
+  if (tlen > 0 && strncmp(abs_file, target, tlen) == 0 && abs_file[tlen] == '/') return true;
+  return false;
+}
+
+static bool path_matches_output_cfg(const tmt_config *cfg, const char *abs_proj,
+                                    const char *workdir, const char *abs_file) {
+  char cwd[PATH_MAX];
+  bool have_cwd = (getcwd(cwd, sizeof(cwd)) != NULL);
+  const char *outs[] = {
+    cfg->checkpoint_path, cfg->out_path, cfg->json_out, cfg->jsonl_out,
+    cfg->sarif_out, cfg->markdown_out, cfg->html_out, cfg->write_baseline_path,
+    cfg->emit_todos_path, workdir
+  };
+  for (size_t i = 0; i < sizeof(outs) / sizeof(outs[0]); i++) {
+    const char *p = outs[i];
+    if (!p || !p[0]) continue;
+    char res[PATH_MAX];
+    if (realpath(p, res) && path_matches_resolved_target(abs_file, res)) return true;
+    char cand[PATH_MAX];
+    if (p[0] == '/') {
+      snprintf(cand, sizeof(cand), "%s", p);
+      if (path_matches_resolved_target(abs_file, cand)) return true;
+    } else {
+      if (have_cwd) {
+        snprintf(cand, sizeof(cand), "%s/%s", cwd, strip_dot_slash(p));
+        if (realpath(cand, res) ? path_matches_resolved_target(abs_file, res)
+                                : path_matches_resolved_target(abs_file, cand)) return true;
+      }
+      snprintf(cand, sizeof(cand), "%s/%s", abs_proj, strip_dot_slash(p));
+      if (realpath(cand, res) ? path_matches_resolved_target(abs_file, res)
+                              : path_matches_resolved_target(abs_file, cand)) return true;
+    }
+  }
+  return false;
+}
+
+static int walk_checkpoint_inputs(const tmt_config *cfg, const char *abs_proj, const char *workdir,
+                                  const char *cur_dir, int depth, target_file_list *out) {
+  if (depth > 32) return 0;
+  DIR *d = opendir(cur_dir);
+  if (!d) return 0;
+  struct dirent *de;
+  int rc = 0;
+  while (rc == 0 && (de = readdir(d)) != NULL) {
+    const char *name = de->d_name;
+    if (strcmp(name, ".") == 0 || strcmp(name, "..") == 0) continue;
+    if (depth == 0 && (strcmp(name, ".git") == 0 || strcmp(name, ".worktree") == 0 ||
+                       strcmp(name, ".tmt-c-work") == 0)) continue;
+    if (has_suffix(name, ".dSYM")) continue;
+    char full[PATH_MAX];
+    int fn = snprintf(full, sizeof(full), "%s/%s", cur_dir, name);
+    if (fn <= 0 || (size_t)fn >= sizeof(full)) continue;
+    struct stat st;
+    if (lstat(full, &st) != 0) continue;
+    if (S_ISDIR(st.st_mode)) {
+      if (path_matches_output_cfg(cfg, abs_proj, workdir, full)) continue;
+      rc = walk_checkpoint_inputs(cfg, abs_proj, workdir, full, depth + 1, out);
+    } else if (S_ISLNK(st.st_mode)) {
+      char rel[512];
+      if (!path_under_proj(full, abs_proj, rel)) continue;
+      if (path_matches_output_cfg(cfg, abs_proj, workdir, full)) continue;
+      rc = tfl_push_unique(out, full, rel);
+    } else if (S_ISREG(st.st_mode)) {
+      char resolved[PATH_MAX], rel[512];
+      if (!realpath(full, resolved) || !path_under_proj(resolved, abs_proj, rel)) continue;
+      if (path_matches_output_cfg(cfg, abs_proj, workdir, resolved)) continue;
+      if (is_build_artifact_file(resolved)) continue;
+      rc = tfl_push_unique(out, resolved, rel);
+    }
+  }
+  closedir(d);
+  return rc;
+}
+
+static void compute_project_content_digest(const tmt_config *cfg, const char *abs_proj,
+                                           const char *workdir, char out_hex[65]) {
+  target_file_list files = {0};
+  walk_checkpoint_inputs(cfg, abs_proj, workdir, abs_proj, 0, &files);
+  if (files.count > 1) {
+    qsort(files.items, files.count, sizeof(target_file), cmp_target_file);
+  }
+  tmt_strbuf sb;
+  sb_init(&sb);
+  for (size_t i = 0; i < files.count; i++) {
+    struct stat lst;
+    if (lstat(files.items[i].abs_path, &lst) == 0 && S_ISLNK(lst.st_mode)) {
+      char link_target[PATH_MAX];
+      ssize_t ln = readlink(files.items[i].abs_path, link_target, sizeof(link_target) - 1);
+      if (ln < 0) ln = 0;
+      link_target[ln] = '\0';
+      struct stat tst;
+      char fhex[65] = "dangling";
+      if (stat(files.items[i].abs_path, &tst) == 0) {
+        if (S_ISREG(tst.st_mode)) {
+          if (tmt_sha256_file_hex(files.items[i].abs_path, fhex) != 0) {
+            snprintf(fhex, sizeof(fhex), "unreadable");
+          }
+        } else if (S_ISDIR(tst.st_mode)) {
+          snprintf(fhex, sizeof(fhex), "dir");
+        } else {
+          snprintf(fhex, sizeof(fhex), "other");
+        }
+      }
+      sb_appendf(&sb, "L:%s->%s=%s\n", files.items[i].rel_path, link_target, fhex);
+    } else {
+      char fhex[65];
+      if (tmt_sha256_file_hex(files.items[i].abs_path, fhex) == 0) {
+        sb_appendf(&sb, "F:%s=%s\n", files.items[i].rel_path, fhex);
+      }
+    }
+  }
+  tmt_sha256_hex((const uint8_t *)(sb.data ? sb.data : ""), sb.len, out_hex);
+  sb_free(&sb);
+  tfl_free(&files);
 }
 
 typedef struct worker_pool_s {
@@ -1880,12 +2031,19 @@ int tmt_run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_stat
     return 3;
   }
 
-  /* 4. Apply checkpoint with full fingerprint (test_cmd + test_file_cmd + test_files + build_cmd + profile + timeout policy + sites) */
+  /* 4. Apply checkpoint with full fingerprint (tool version + project inputs + commands + options + sites) */
+  char proj_digest[65];
+  compute_project_content_digest(cfg, abs_proj, workdir, proj_digest);
   tmt_strbuf fp_in;
   sb_init(&fp_in);
-  sb_appendf(&fp_in, "%s|%s|%s|%s|%d|%d|%d",
+  sb_appendf(&fp_in, "v=%s|abi=%u|proj=%s|%s|%s|%s|%s|%d|%d|%d|%d|%d|%d|%d|to=%.6g|bto=%.6g|blto=%.6g|kg=%.6g|%s",
+             TMT_VERSION, TMT_RT_ABI_VERSION, proj_digest,
              cfg->build_cmd, cfg->test_cmd, cfg->test_file_cmd, cfg->test_files_glob,
-             use_test_files ? 1 : 0, cfg->profile, cfg->timeout_as_killed ? 1 : 0);
+             use_test_files ? 1 : 0, cfg->profile, cfg->timeout_as_killed ? 1 : 0,
+             cfg->deterministic ? 1 : 0, cfg->verify_survivors ? 1 : 0,
+             cfg->verify_unreached ? 1 : 0, cfg->network_none ? 1 : 0,
+             cfg->timeout_sec, cfg->baseline_timeout_sec, cfg->build_timeout_sec,
+             cfg->kill_grace_sec, cfg->since_rev);
   for (size_t ti = 0; ti < tf_count; ti++) {
     sb_appendf(&fp_in, "|TF:%s", tf_cov[ti].rel_path);
   }
@@ -2128,7 +2286,7 @@ int tmt_run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_stat
   if (temp_workdir) rm_rf_dir(workdir);
 
   bool empty_or_gate = (cfg->fail_on_empty && stats->total_mutants == 0) ||
-                       (cfg->require_reached && (stats->killed + stats->survived == 0));
+                       (cfg->require_reached && stats->reached_evidence == 0);
   double denom = (double)(stats->killed + stats->survived);
   bool below_min = (cfg->min_score >= 0.0 && denom > 0.0 && (100.0 * (double)stats->killed / denom) < cfg->min_score);
 

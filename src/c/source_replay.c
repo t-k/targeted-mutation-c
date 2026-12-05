@@ -10,6 +10,8 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
+#include <poll.h>
+#include <signal.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
@@ -69,14 +71,51 @@ static char *exec_capture_argv(char *const *argv, size_t *out_len, int *out_exit
   return sb.data ? sb.data : strdup("");
 }
 
+static int wait_cp_child(pid_t pid) {
+  int status = 0;
+  bool sent_term = false;
+  double term_at = 0.0;
+  for (;;) {
+    siginfo_t si;
+    memset(&si, 0, sizeof(si));
+    int wid = waitid(P_PID, (id_t)pid, &si, WEXITED | WNOHANG | WNOWAIT);
+    if (wid == 0 && si.si_pid == pid) {
+      if (sent_term || tmt_runner_interrupted(NULL)) {
+        kill(-pid, SIGKILL);
+      }
+      while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
+      if (tmt_runner_interrupted(NULL)) return -1;
+      return (WIFEXITED(status) && WEXITSTATUS(status) == 0) ? 0 : -1;
+    } else if (wid < 0 && errno == ECHILD) {
+      return -1;
+    }
+    if (tmt_runner_interrupted(NULL)) {
+      double now = tmt_now_sec();
+      if (!sent_term) {
+        kill(-pid, SIGTERM);
+        sent_term = true;
+        term_at = now;
+      } else if ((now - term_at) >= 0.1) {
+        kill(-pid, SIGKILL);
+        while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
+        return -1;
+      }
+    }
+    poll(NULL, 0, 20);
+  }
+}
+
 static int run_cp(const char *src, const char *dst) {
+  if (tmt_runner_interrupted(NULL)) return -1;
 #ifdef __APPLE__
   /* Zero-fork APFS CoW clonefile(2) syscall preserving symlinks (CLONE_NOFOLLOW) */
   if (clonefile(src, dst, CLONE_NOFOLLOW) == 0) return 0;
+  if (tmt_runner_interrupted(NULL)) return -1;
 #endif
   pid_t pid = fork();
   if (pid < 0) return -1;
   if (pid == 0) {
+    setpgid(0, 0);
     int devnull = open("/dev/null", O_WRONLY);
     if (devnull >= 0) { dup2(devnull, STDERR_FILENO); close(devnull); }
 #ifdef __APPLE__
@@ -86,18 +125,19 @@ static int run_cp(const char *src, const char *dst) {
 #endif
     _exit(127);
   }
-  int status = 0;
-  while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
-  if (WIFEXITED(status) && WEXITSTATUS(status) == 0) return 0;
+  setpgid(pid, pid);
+  if (wait_cp_child(pid) == 0) return 0;
+  if (tmt_runner_interrupted(NULL)) return -1;
 
   pid = fork();
   if (pid < 0) return -1;
   if (pid == 0) {
+    setpgid(0, 0);
     execl("/bin/cp", "cp", "-R", src, dst, (char *)NULL);
     _exit(127);
   }
-  while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
-  return (WIFEXITED(status) && WEXITSTATUS(status) == 0) ? 0 : -1;
+  setpgid(pid, pid);
+  return wait_cp_child(pid);
 }
 
 static int clone_project_isolated(const char *abs_proj, const char *iso_dir) {
@@ -106,6 +146,7 @@ static int clone_project_isolated(const char *abs_proj, const char *iso_dir) {
   struct dirent *de;
   int rc = 0;
   while ((de = readdir(d)) != NULL) {
+    if (tmt_runner_interrupted(NULL)) { rc = -1; break; }
     const char *name = de->d_name;
     if (strcmp(name, ".") == 0 || strcmp(name, "..") == 0) continue;
     if (strcmp(name, ".tmt-c-work") == 0 || strcmp(name, ".worktree") == 0 || strcmp(name, ".git") == 0) continue;
@@ -338,6 +379,13 @@ int tmt_source_replay_mutant(const tmt_config *cfg, const char *abs_proj, const 
     snprintf(out_detail, 256, "failed to spawn isolated build");
     return -1;
   }
+  if (bres.term_sig == 0 && (bres.exit_code == 126 || bres.exit_code == 127)) {
+    iso_rm_rf(iso_dir);
+    *out_verdict = TMT_V_ERROR;
+    snprintf(out_evidence, 32, "source-replay");
+    snprintf(out_detail, 256, "isolated build command failed to execute (exit=%d)", bres.exit_code);
+    return -1;
+  }
   if (bres.exit_code != 0 || bres.timed_out) {
     iso_rm_rf(iso_dir);
     *out_verdict = TMT_V_NON_VIABLE;
@@ -365,6 +413,10 @@ int tmt_source_replay_mutant(const tmt_config *cfg, const char *abs_proj, const 
       *out_verdict = TMT_V_TIMEOUT;
       snprintf(out_evidence, 32, "source-replay");
     }
+  } else if (tres.term_sig == 0 && (tres.exit_code == 126 || tres.exit_code == 127)) {
+    *out_verdict = TMT_V_ERROR;
+    snprintf(out_evidence, 32, "source-replay");
+    snprintf(out_detail, 256, "isolated test command failed to execute (exit=%d)", tres.exit_code);
   } else if (tres.exit_code != 0 || tres.term_sig != 0) {
     *out_verdict = TMT_V_KILLED;
     snprintf(out_evidence, 32, tres.term_sig != 0 ? "replayed-crash" : "source-replay");
