@@ -5,13 +5,18 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
+#include <pthread.h>
 #include <signal.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#ifdef __APPLE__
+#include <sys/event.h>
+#endif
 
 static volatile sig_atomic_t g_interrupted_sig = 0;
+static pthread_mutex_t g_spawn_mu = PTHREAD_MUTEX_INITIALIZER;
 
 static void sig_handler(int sig) {
   g_interrupted_sig = sig;
@@ -84,16 +89,22 @@ int tmt_runner_exec(const char *cmd, const char *cwd, const char *const *extra_e
     return -1;
   }
 
+  /* Serialize pipe()+FD_CLOEXEC+fork() so concurrent worker threads never leak pipe FDs */
+  pthread_mutex_lock(&g_spawn_mu);
   int err_pipe[2];
   if (pipe(err_pipe) != 0) {
+    pthread_mutex_unlock(&g_spawn_mu);
     free(child_envp);
     out->spawn_failed = true;
     return -1;
   }
+  fcntl(err_pipe[0], F_SETFD, FD_CLOEXEC);
+  fcntl(err_pipe[1], F_SETFD, FD_CLOEXEC);
   fcntl(err_pipe[0], F_SETFL, O_NONBLOCK);
 
   pid_t pid = fork();
   if (pid < 0) {
+    pthread_mutex_unlock(&g_spawn_mu);
     free(child_envp);
     close(err_pipe[0]);
     close(err_pipe[1]);
@@ -132,32 +143,58 @@ int tmt_runner_exec(const char *cmd, const char *cwd, const char *const *extra_e
     }
   }
 
+  close(err_pipe[1]);
+  pthread_mutex_unlock(&g_spawn_mu);
   free(child_envp);
   setpgid(pid, pid);
-  close(err_pipe[1]);
+
+  int kq = -1;
+#ifdef __APPLE__
+  kq = kqueue();
+  if (kq >= 0) {
+    fcntl(kq, F_SETFD, FD_CLOEXEC);
+    struct kevent kev;
+    EV_SET(&kev, pid, EVFILT_PROC, EV_ADD | EV_ONESHOT, NOTE_EXIT, 0, NULL);
+    if (kevent(kq, &kev, 1, NULL, 0, NULL) < 0) {
+      close(kq);
+      kq = -1;
+    }
+  }
+#endif
 
   size_t err_len = 0;
+  bool err_eof = false;
   bool sent_term = false;
   double term_sent_at = 0.0;
   int status = 0;
   bool reaped = false;
 
   while (!reaped) {
-    /* Drain stderr pipe */
-    char buf[512];
-    ssize_t r = read(err_pipe[0], buf, sizeof(buf));
-    if (r > 0) {
-      if (err_len + (size_t)r < sizeof(out->stderr_tail)) {
-        memcpy(out->stderr_tail + err_len, buf, (size_t)r);
-        err_len += (size_t)r;
-        out->stderr_tail[err_len] = '\0';
+    /* Drain stderr pipe while open */
+    while (!err_eof) {
+      char buf[512];
+      ssize_t r = read(err_pipe[0], buf, sizeof(buf));
+      if (r > 0) {
+        if (err_len + (size_t)r < sizeof(out->stderr_tail)) {
+          memcpy(out->stderr_tail + err_len, buf, (size_t)r);
+          err_len += (size_t)r;
+          out->stderr_tail[err_len] = '\0';
+        } else {
+          size_t keep = sizeof(out->stderr_tail) - 1;
+          size_t take = (size_t)r > keep ? keep : (size_t)r;
+          memmove(out->stderr_tail, out->stderr_tail + take, keep - take);
+          memcpy(out->stderr_tail + (keep - take), buf + ((size_t)r - take), take);
+          out->stderr_tail[keep] = '\0';
+          err_len = keep;
+        }
+      } else if (r == 0) {
+        err_eof = true;
+        close(err_pipe[0]);
+        err_pipe[0] = -1;
+        break;
       } else {
-        size_t keep = sizeof(out->stderr_tail) - 1;
-        size_t take = (size_t)r > keep ? keep : (size_t)r;
-        memmove(out->stderr_tail, out->stderr_tail + take, keep - take);
-        memcpy(out->stderr_tail + (keep - take), buf + ((size_t)r - take), take);
-        out->stderr_tail[keep] = '\0';
-        err_len = keep;
+        if (errno == EINTR) continue;
+        break; /* EAGAIN / EWOULDBLOCK */
       }
     }
 
@@ -186,22 +223,42 @@ int tmt_runner_exec(const char *cmd, const char *cwd, const char *const *extra_e
       break;
     }
 
-    struct pollfd pfd = { .fd = err_pipe[0], .events = POLLIN };
-    poll(&pfd, 1, 20);
+    int wait_ms = 20;
+    if (!err_eof) {
+      struct pollfd pfds[2];
+      nfds_t nfds = 0;
+      pfds[nfds].fd = err_pipe[0];
+      pfds[nfds].events = POLLIN;
+      nfds++;
+      if (kq >= 0) {
+        pfds[nfds].fd = kq;
+        pfds[nfds].events = POLLIN;
+        nfds++;
+      }
+      poll(pfds, nfds, wait_ms);
+    } else if (kq >= 0) {
+      struct pollfd pfd = { .fd = kq, .events = POLLIN };
+      poll(&pfd, 1, wait_ms);
+    } else {
+      poll(NULL, 0, wait_ms);
+    }
   }
 
   /* Drain any remaining stderr */
-  for (;;) {
-    char buf[256];
-    ssize_t r = read(err_pipe[0], buf, sizeof(buf));
-    if (r <= 0) break;
-    if (err_len + (size_t)r < sizeof(out->stderr_tail)) {
-      memcpy(out->stderr_tail + err_len, buf, (size_t)r);
-      err_len += (size_t)r;
-      out->stderr_tail[err_len] = '\0';
+  if (!err_eof && err_pipe[0] >= 0) {
+    for (;;) {
+      char buf[256];
+      ssize_t r = read(err_pipe[0], buf, sizeof(buf));
+      if (r <= 0) break;
+      if (err_len + (size_t)r < sizeof(out->stderr_tail)) {
+        memcpy(out->stderr_tail + err_len, buf, (size_t)r);
+        err_len += (size_t)r;
+        out->stderr_tail[err_len] = '\0';
+      }
     }
+    close(err_pipe[0]);
   }
-  close(err_pipe[0]);
+  if (kq >= 0) close(kq);
 
   out->elapsed_sec = tmt_now_sec() - t0;
   if (out->timed_out && !out->forced_kill) {

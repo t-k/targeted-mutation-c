@@ -355,15 +355,23 @@ void tmt_expand_site_mutants(const tmt_site *s, uint64_t build_id, int profile,
       }
     } else if (!s->rhs_is_const && s->op >= TMT_OP_LT && s->op <= TMT_OP_GE &&
                s->dom >= TMT_DOM_I32 && s->dom <= TMT_DOM_U64 && probe) {
-      /* Variable RHS margin: real C expressions matching probe semantics */
+      /* Variable RHS margin: cast RHS to the exact common comparison type T so probe & source match */
       size_t lhs_len = (s->op_end_off >= s->start_off) ? (s->op_end_off - s->start_off) : 0;
       size_t roff = (s->rhs_start_off >= s->start_off) ? (s->rhs_start_off - s->start_off) : 0;
       size_t rlen = (s->rhs_end_off >= s->rhs_start_off) ? (s->rhs_end_off - s->rhs_start_off) : 0;
       size_t elen = strlen(s->expr_text);
+      const char *cast_ty = (s->dom == TMT_DOM_I32) ? "int32_t" :
+                            (s->dom == TMT_DOM_U32) ? "uint32_t" :
+                            (s->dom == TMT_DOM_I64) ? "int64_t" : "uint64_t";
+      const char *one_lit = (s->dom == TMT_DOM_I32) ? "1" :
+                            (s->dom == TMT_DOM_U32) ? "1U" :
+                            (s->dom == TMT_DOM_I64) ? "1LL" : "1ULL";
       if (lhs_len <= elen && roff + rlen <= elen && rlen > 0) {
-        snprintf(repl, sizeof(repl), "%.*s ((%.*s) - 1)", (int)lhs_len, s->expr_text, (int)rlen, s->expr_text + roff);
+        snprintf(repl, sizeof(repl), "%.*s ((%s)(%.*s) - %s)",
+                 (int)lhs_len, s->expr_text, cast_ty, (int)rlen, s->expr_text + roff, one_lit);
         push_mutant(out, s, build_id, TMT_RULE_CMP_MARGIN, 1u, 0, repl, "variable RHS margin -1", true);
-        snprintf(repl, sizeof(repl), "%.*s ((%.*s) + 1)", (int)lhs_len, s->expr_text, (int)rlen, s->expr_text + roff);
+        snprintf(repl, sizeof(repl), "%.*s ((%s)(%.*s) + %s)",
+                 (int)lhs_len, s->expr_text, cast_ty, (int)rlen, s->expr_text + roff, one_lit);
         push_mutant(out, s, build_id, TMT_RULE_CMP_MARGIN, 2u, 0, repl, "variable RHS margin +1", true);
       }
     }

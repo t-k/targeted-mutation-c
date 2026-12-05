@@ -1,0 +1,11 @@
+Mode	SiteRange	Threads	Fork	ExitPath	Reentry
+baseline	in_bounds	single	no_fork	normal_exit	none
+replay_selected	in_bounds	single	no_fork	normal_exit	none
+replay_unselected	in_bounds	single	no_fork	normal_exit	none
+replay_selected	in_bounds	single	no_fork	crash_signal	none
+replay_selected	in_bounds	single	no_fork	timeout_kill	none
+replay_selected	in_bounds	single	no_fork	corrupt_done	none
+replay_selected	in_bounds	multi	no_fork	normal_exit	none
+baseline	in_bounds	multi	after_fork	normal_exit	none
+baseline	out_of_bounds	single	no_fork	normal_exit	none
+replay_selected	in_bounds	single	no_fork	normal_exit	signal_reentrant

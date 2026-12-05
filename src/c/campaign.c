@@ -19,7 +19,10 @@
 #include <unistd.h>
 
 typedef struct trace_summary_s {
-  tmt_rt_slot *slots; /* TMT_RT_MAX_SITES */
+  tmt_rt_slot *slots; /* TMT_RT_MAX_SITES (NULL in single-target replay mode) */
+  uint32_t target_site_id;
+  tmt_rt_slot target_slot;
+  bool single_target;
   int start_count;
   int expected_build_starts;
   int done_count;
@@ -31,9 +34,17 @@ typedef struct trace_summary_s {
   bool any_diverged_event;
 } trace_summary;
 
-static void trace_summary_init(trace_summary *ts) {
+static int trace_summary_init_full(trace_summary *ts) {
   memset(ts, 0, sizeof(*ts));
   ts->slots = (tmt_rt_slot *)calloc(TMT_RT_MAX_SITES, sizeof(tmt_rt_slot));
+  if (!ts->slots) return -1;
+  return 0;
+}
+
+static void trace_summary_init_target(trace_summary *ts, uint32_t target_site_id) {
+  memset(ts, 0, sizeof(*ts));
+  ts->single_target = true;
+  ts->target_site_id = target_site_id;
 }
 
 static void trace_summary_free(trace_summary *ts) {
@@ -61,7 +72,13 @@ static void rm_rf_dir(const char *dir) {
   rmdir(dir);
 }
 
-/* Parse a single .done file, verify HDR, build_id, FNV-1a checksum, no trailing bytes, and merge via PAL kernel */
+typedef struct staged_slot_s {
+  uint32_t sid;
+  tmt_rt_slot slot;
+} staged_slot;
+
+/* Parse a single .done file, verify HDR, build_id, FNV-1a checksum, no trailing bytes,
+   and merge via PAL kernel ONLY after full checksum verification passes. */
 static bool parse_and_merge_done(const char *path, uint64_t expected_build_id, trace_summary *ts) {
   size_t len = 0;
   char *buf = tmt_read_file(path, &len);
@@ -72,6 +89,13 @@ static bool parse_and_merge_done(const char *path, uint64_t expected_build_id, t
   bool got_hdr = false;
   bool got_end = false;
   bool ok = true;
+  bool file_overflow_or_reentrant = false;
+
+  staged_slot *staged = NULL;
+  size_t staged_count = 0, staged_cap = 0;
+  tmt_rt_slot staged_target;
+  memset(&staged_target, 0, sizeof(staged_target));
+  bool has_staged_target = false;
 
   char *line = buf;
   while (line && *line) {
@@ -83,12 +107,13 @@ static bool parse_and_merge_done(const char *path, uint64_t expected_build_id, t
       break;
     }
     if (strncmp(line, "END\t", 4) == 0) {
+      if (nl) *nl = '\0'; /* NUL-terminate so sscanf is O(line_len), not O(remaining_buf) */
       unsigned long long cnt = 0, hhex = 0, ovf = 0, reent = 0;
       unsigned sf = 0;
       if (sscanf(line + 4, "%llu\t%llx\t%llu\t%llu\t%u", &cnt, &hhex, &ovf, &reent, &sf) == 5) {
         got_end = true;
         if (cnt != count_seen || hhex != hash) ok = false;
-        if (ovf > 0 || reent > 0 || sf > 0) ts->any_overflow_or_reentrant = true;
+        if (ovf > 0 || reent > 0 || sf > 0) file_overflow_or_reentrant = true;
       } else {
         ok = false;
       }
@@ -96,11 +121,12 @@ static bool parse_and_merge_done(const char *path, uint64_t expected_build_id, t
       continue;
     }
 
-    /* Update checksum over raw line including '\n' */
+    /* Update checksum over raw line including '\n' BEFORE NUL-terminating */
     for (size_t i = 0; i < lbytes; i++) {
       hash ^= (uint64_t)(unsigned char)line[i];
       hash *= 1099511628211ULL;
     }
+    if (nl) *nl = '\0';
 
     if (strncmp(line, "HDR\t", 4) == 0) {
       unsigned abi = 0, inv = 0;
@@ -148,7 +174,23 @@ static bool parse_and_merge_done(const char *path, uint64_t expected_build_id, t
               ok = false;
             }
           }
-          tmt_rt_slot_merge(&ts->slots[sid], &s);
+          if (ts->single_target) {
+            if (sid == ts->target_site_id) {
+              tmt_rt_slot_merge(&staged_target, &s);
+              has_staged_target = true;
+            }
+          } else if (ts->slots) {
+            if (staged_count >= staged_cap) {
+              size_t ncap = staged_cap ? staged_cap * 2 : 64;
+              staged_slot *p = (staged_slot *)realloc(staged, ncap * sizeof(staged_slot));
+              if (!p) { ok = false; break; }
+              staged = p;
+              staged_cap = ncap;
+            }
+            staged[staged_count].sid = sid;
+            staged[staged_count].slot = s;
+            staged_count++;
+          }
           count_seen++;
         }
       } else {
@@ -160,8 +202,21 @@ static bool parse_and_merge_done(const char *path, uint64_t expected_build_id, t
     line = nl ? nl + 1 : NULL;
   }
 
+  bool valid = got_hdr && got_end && ok;
+  if (valid) {
+    if (file_overflow_or_reentrant) ts->any_overflow_or_reentrant = true;
+    if (ts->single_target) {
+      if (has_staged_target) tmt_rt_slot_merge(&ts->target_slot, &staged_target);
+    } else if (ts->slots) {
+      for (size_t i = 0; i < staged_count; i++) {
+        tmt_rt_slot_merge(&ts->slots[staged[i].sid], &staged[i].slot);
+      }
+    }
+  }
+
+  free(staged);
   free(buf);
-  return got_hdr && got_end && ok;
+  return valid;
 }
 
 static bool verify_event_bytes(const char *path, const char expected[2]) {
@@ -911,13 +966,13 @@ static void *eval_worker_fn(void *arg) {
     }
 
     trace_summary ts;
-    trace_summary_init(&ts);
+    trace_summary_init_target(&ts, m->site_id);
     collect_trace_dir(trial_dir, wp->manifest_bid, r.stderr_tail, &ts);
 
     bool is_cmp_rule = (m->rule >= TMT_RULE_CMP_BOUNDARY && m->rule <= TMT_RULE_CMP_MARGIN);
-    bool slot_diverged = (m->site_id < TMT_RT_MAX_SITES && ts.slots[m->site_id].diverged != 0) || ts.any_diverged_event;
-    bool slot_reached = (m->site_id < TMT_RT_MAX_SITES && ts.slots[m->site_id].reached != 0) || ts.any_reached_event;
-    bool slot_overflow = (m->site_id < TMT_RT_MAX_SITES && ts.slots[m->site_id].overflow_hit != 0);
+    bool slot_diverged = (ts.target_slot.diverged != 0) || ts.any_diverged_event;
+    bool slot_reached = (ts.target_slot.reached != 0) || ts.any_reached_event;
+    bool slot_overflow = (ts.target_slot.overflow_hit != 0);
 
     bool inc_to = false, inc_grace = false, inc_force = false;
     if (ts.any_error_marker || ts.any_corrupt_done || ts.any_overflow_or_reentrant || ts.expected_build_starts == 0) {
@@ -970,13 +1025,19 @@ static void *eval_worker_fn(void *arg) {
         tmt_runner_exec(wp->cfg->test_cmd, wp->abs_proj, ctrl_env, wp->mutant_timeout, wp->cfg->kill_grace_sec, wp->cfg->network_none, &ctrl_r);
         tmt_runner_exec(wp->cfg->test_cmd, wp->abs_proj, recheck_env, wp->mutant_timeout, wp->cfg->kill_grace_sec, wp->cfg->network_none, &mut_r2);
         trace_summary ts2;
-        trace_summary_init(&ts2);
+        trace_summary_init_target(&ts2, m->site_id);
         collect_trace_dir(recheck_dir, wp->manifest_bid, mut_r2.stderr_tail, &ts2);
-        bool r2_reached = (m->site_id < TMT_RT_MAX_SITES && ts2.slots[m->site_id].reached != 0) || ts2.any_reached_event;
+        bool r2_corrupt = ts2.any_error_marker || ts2.any_corrupt_done ||
+                          ts2.any_overflow_or_reentrant || ts2.expected_build_starts == 0;
+        bool r2_reached = !r2_corrupt && ((ts2.target_slot.reached != 0) || ts2.any_reached_event);
         trace_summary_free(&ts2);
         rm_rf_dir(recheck_dir);
 
-        if (ctrl_r.exit_code == 0 && !ctrl_r.timed_out && (mut_r2.term_sig != 0 || mut_r2.exit_code != 0) && r2_reached) {
+        if (r2_corrupt) {
+          m->verdict = TMT_V_ERROR;
+          snprintf(m->evidence, sizeof(m->evidence), "replayed");
+          snprintf(m->detail, sizeof(m->detail), "trace integrity failure during serial recheck");
+        } else if (ctrl_r.exit_code == 0 && !ctrl_r.timed_out && (mut_r2.term_sig != 0 || mut_r2.exit_code != 0) && r2_reached) {
           m->verdict = TMT_V_KILLED;
           snprintf(m->evidence, sizeof(m->evidence), mut_r2.term_sig != 0 ? "replayed-crash" : "replayed");
           snprintf(m->killed_by, sizeof(m->killed_by), "%s (confirmed)", wp->cfg->test_cmd);
@@ -1421,7 +1482,13 @@ int tmt_run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_stat
   }
 
   trace_summary base_ts;
-  trace_summary_init(&base_ts);
+  if (trace_summary_init_full(&base_ts) != 0) {
+    stats->baseline_failed = true;
+    snprintf(stats->baseline_error, sizeof(stats->baseline_error), "out of memory allocating baseline trace slots");
+    if (temp_workdir) rm_rf_dir(workdir);
+    tmt_site_list_free(&sites);
+    return 1;
+  }
   collect_trace_dir(base_tdir, manifest_bid, tres.stderr_tail, &base_ts);
 
   bool has_probe_sites = false;

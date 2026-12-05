@@ -1,0 +1,10 @@
+# PICT model for optimized runtime fast-path, trace integrity, and pruning
+Mode: baseline, replay_selected, replay_unselected, control_off
+SiteRange: in_bounds, out_of_bounds
+Threads: single, multi
+Fork: no_fork, after_fork
+ExitPath: normal_exit, crash_signal, timeout_kill, corrupt_done
+Reentry: none, signal_reentrant
+
+IF [Mode] = "control_off" THEN [ExitPath] <> "corrupt_done";
+IF [Mode] = "baseline" THEN [SiteRange] <> "out_of_bounds" OR [ExitPath] = "normal_exit";

@@ -9,4 +9,7 @@ fi
 "$tla" -deadlock -workers auto -cleanup \
   -config verification/tla/CampaignState.cfg \
   verification/tla/CampaignState.tla
-echo "TLA+ CampaignState verified successfully."
+"$tla" -deadlock -workers auto -cleanup \
+  -config verification/tla/RuntimePublish.cfg \
+  verification/tla/RuntimePublish.tla
+echo "TLA+ CampaignState and RuntimePublish verified successfully."
