@@ -545,8 +545,7 @@ static bool tfl_contains(const target_file_list *list, const char *rel_path) {
   return false;
 }
 
-static int tfl_push_unique(target_file_list *list, const char *abs_path, const char *rel_path) {
-  if (tfl_contains(list, rel_path)) return 0;
+static int tfl_push_raw(target_file_list *list, const char *abs_path, const char *rel_path) {
   if (list->count >= list->cap) {
     size_t ncap = list->cap ? list->cap * 2 : 16;
     target_file *p = (target_file *)realloc(list->items, ncap * sizeof(target_file));
@@ -558,6 +557,11 @@ static int tfl_push_unique(target_file_list *list, const char *abs_path, const c
   snprintf(list->items[list->count].rel_path, sizeof(list->items[list->count].rel_path), "%s", rel_path);
   list->count++;
   return 0;
+}
+
+static int tfl_push_unique(target_file_list *list, const char *abs_path, const char *rel_path) {
+  if (tfl_contains(list, rel_path)) return 0;
+  return tfl_push_raw(list, abs_path, rel_path);
 }
 
 static int cmp_target_file(const void *a, const void *b) {
@@ -938,7 +942,7 @@ static bool path_matches_resolved_target(const char *abs_file, const char *targe
   return false;
 }
 
-static bool path_matches_output_cfg(const tmt_config *cfg, const char *abs_proj,
+static bool path_matches_output_cfg(const tmt_config *cfg,
                                     const char *workdir, const char *abs_file) {
   char cwd[PATH_MAX];
   bool have_cwd = (getcwd(cwd, sizeof(cwd)) != NULL);
@@ -956,13 +960,8 @@ static bool path_matches_output_cfg(const tmt_config *cfg, const char *abs_proj,
     if (p[0] == '/') {
       snprintf(cand, sizeof(cand), "%s", p);
       if (path_matches_resolved_target(abs_file, cand)) return true;
-    } else {
-      if (have_cwd) {
-        snprintf(cand, sizeof(cand), "%s/%s", cwd, strip_dot_slash(p));
-        if (realpath(cand, res) ? path_matches_resolved_target(abs_file, res)
-                                : path_matches_resolved_target(abs_file, cand)) return true;
-      }
-      snprintf(cand, sizeof(cand), "%s/%s", abs_proj, strip_dot_slash(p));
+    } else if (have_cwd) {
+      snprintf(cand, sizeof(cand), "%s/%s", cwd, strip_dot_slash(p));
       if (realpath(cand, res) ? path_matches_resolved_target(abs_file, res)
                               : path_matches_resolved_target(abs_file, cand)) return true;
     }
@@ -970,9 +969,35 @@ static bool path_matches_output_cfg(const tmt_config *cfg, const char *abs_proj,
   return false;
 }
 
-static int walk_checkpoint_inputs(const tmt_config *cfg, const char *abs_proj, const char *workdir,
-                                  const char *cur_dir, int depth, target_file_list *out) {
+typedef struct visited_dirs_s {
+  char (*dirs)[PATH_MAX];
+  size_t count;
+  size_t cap;
+} visited_dirs;
+
+static bool vd_seen_or_add(visited_dirs *vd, const char *real_dir) {
+  for (size_t i = 0; i < vd->count; i++) {
+    if (strcmp(vd->dirs[i], real_dir) == 0) return true;
+  }
+  if (vd->count >= vd->cap) {
+    size_t ncap = vd->cap ? vd->cap * 2 : 16;
+    char (*p)[PATH_MAX] = (char (*)[PATH_MAX])realloc(vd->dirs, ncap * sizeof(*p));
+    if (!p) return true;
+    vd->dirs = p;
+    vd->cap = ncap;
+  }
+  snprintf(vd->dirs[vd->count++], PATH_MAX, "%s", real_dir);
+  return false;
+}
+
+static int walk_checkpoint_inputs(const tmt_config *cfg, const char *workdir,
+                                  const char *cur_dir, const char *rel_prefix,
+                                  int depth, visited_dirs *vd, target_file_list *out) {
   if (depth > 32) return 0;
+  char real_cur[PATH_MAX];
+  if (realpath(cur_dir, real_cur)) {
+    if (vd_seen_or_add(vd, real_cur)) return 0;
+  }
   DIR *d = opendir(cur_dir);
   if (!d) return 0;
   struct dirent *de;
@@ -986,22 +1011,28 @@ static int walk_checkpoint_inputs(const tmt_config *cfg, const char *abs_proj, c
     char full[PATH_MAX];
     int fn = snprintf(full, sizeof(full), "%s/%s", cur_dir, name);
     if (fn <= 0 || (size_t)fn >= sizeof(full)) continue;
+    char rel[512];
+    int rn = rel_prefix[0] ? snprintf(rel, sizeof(rel), "%s/%s", rel_prefix, name)
+                           : snprintf(rel, sizeof(rel), "%s", name);
+    if (rn <= 0 || (size_t)rn >= sizeof(rel)) continue;
     struct stat st;
     if (lstat(full, &st) != 0) continue;
     if (S_ISDIR(st.st_mode)) {
-      if (path_matches_output_cfg(cfg, abs_proj, workdir, full)) continue;
-      rc = walk_checkpoint_inputs(cfg, abs_proj, workdir, full, depth + 1, out);
+      if (path_matches_output_cfg(cfg, workdir, full)) continue;
+      rc = walk_checkpoint_inputs(cfg, workdir, full, rel, depth + 1, vd, out);
     } else if (S_ISLNK(st.st_mode)) {
-      char rel[512];
-      if (!path_under_proj(full, abs_proj, rel)) continue;
-      if (path_matches_output_cfg(cfg, abs_proj, workdir, full)) continue;
-      rc = tfl_push_unique(out, full, rel);
+      if (path_matches_output_cfg(cfg, workdir, full)) continue;
+      rc = tfl_push_raw(out, full, rel);
+      struct stat tst;
+      if (rc == 0 && stat(full, &tst) == 0 && S_ISDIR(tst.st_mode)) {
+        rc = walk_checkpoint_inputs(cfg, workdir, full, rel, depth + 1, vd, out);
+      }
     } else if (S_ISREG(st.st_mode)) {
-      char resolved[PATH_MAX], rel[512];
-      if (!realpath(full, resolved) || !path_under_proj(resolved, abs_proj, rel)) continue;
-      if (path_matches_output_cfg(cfg, abs_proj, workdir, resolved)) continue;
-      if (is_build_artifact_file(resolved)) continue;
-      rc = tfl_push_unique(out, resolved, rel);
+      char resolved[PATH_MAX];
+      const char *eff = realpath(full, resolved) ? resolved : full;
+      if (path_matches_output_cfg(cfg, workdir, eff)) continue;
+      if (is_build_artifact_file(eff)) continue;
+      rc = tfl_push_raw(out, eff, rel);
     }
   }
   closedir(d);
@@ -1011,7 +1042,9 @@ static int walk_checkpoint_inputs(const tmt_config *cfg, const char *abs_proj, c
 static void compute_project_content_digest(const tmt_config *cfg, const char *abs_proj,
                                            const char *workdir, char out_hex[65]) {
   target_file_list files = {0};
-  walk_checkpoint_inputs(cfg, abs_proj, workdir, abs_proj, 0, &files);
+  visited_dirs vd = {0};
+  walk_checkpoint_inputs(cfg, workdir, abs_proj, "", 0, &vd, &files);
+  free(vd.dirs);
   if (files.count > 1) {
     qsort(files.items, files.count, sizeof(target_file), cmp_target_file);
   }
@@ -1563,10 +1596,10 @@ int tmt_run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_stat
     fprintf(stderr, "[tmtc] building %s target...\n", is_source_only ? "baseline" : "instrumented");
   }
   tmt_proc_result bres;
-  tmt_runner_exec(cfg->build_cmd, abs_proj, is_source_only ? build_env_plain : build_env_inst,
-                  cfg->build_timeout_sec, cfg->kill_grace_sec, false, &bres);
+  int brc = tmt_runner_exec(cfg->build_cmd, abs_proj, is_source_only ? build_env_plain : build_env_inst,
+                            cfg->build_timeout_sec, cfg->kill_grace_sec, false, &bres);
   stats->baseline_build_sec = bres.elapsed_sec;
-  if (bres.exit_code != 0 || bres.timed_out) {
+  if (brc != 0 || bres.spawn_failed || bres.exit_code != 0 || bres.timed_out) {
     stats->baseline_failed = true;
     snprintf(stats->baseline_error, sizeof(stats->baseline_error),
              "%s build failed (exit=%d): %s",
@@ -2031,29 +2064,30 @@ int tmt_run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_stat
     return 3;
   }
 
-  /* 4. Apply checkpoint with full fingerprint (tool version + project inputs + commands + options + sites) */
-  char proj_digest[65];
-  compute_project_content_digest(cfg, abs_proj, workdir, proj_digest);
-  tmt_strbuf fp_in;
-  sb_init(&fp_in);
-  sb_appendf(&fp_in, "v=%s|abi=%u|proj=%s|%s|%s|%s|%s|%d|%d|%d|%d|%d|%d|%d|to=%.6g|bto=%.6g|blto=%.6g|kg=%.6g|%s",
-             TMT_VERSION, TMT_RT_ABI_VERSION, proj_digest,
-             cfg->build_cmd, cfg->test_cmd, cfg->test_file_cmd, cfg->test_files_glob,
-             use_test_files ? 1 : 0, cfg->profile, cfg->timeout_as_killed ? 1 : 0,
-             cfg->deterministic ? 1 : 0, cfg->verify_survivors ? 1 : 0,
-             cfg->verify_unreached ? 1 : 0, cfg->network_none ? 1 : 0,
-             cfg->timeout_sec, cfg->baseline_timeout_sec, cfg->build_timeout_sec,
-             cfg->kill_grace_sec, cfg->since_rev);
-  for (size_t ti = 0; ti < tf_count; ti++) {
-    sb_appendf(&fp_in, "|TF:%s", tf_cov[ti].rel_path);
-  }
-  for (size_t i = 0; i < mutants->count; i++) {
-    sb_appendf(&fp_in, "|%s:%u", mutants->items[i].id, mutants->items[i].line);
-  }
-  char ckpt_fp[65];
-  tmt_sha256_hex((const uint8_t *)fp_in.data, fp_in.len, ckpt_fp);
-  sb_free(&fp_in);
+  /* 4. Apply checkpoint with full fingerprint (only when --checkpoint is configured) */
+  char ckpt_fp[65] = {0};
   if (cfg->checkpoint_path[0]) {
+    char proj_digest[65];
+    compute_project_content_digest(cfg, abs_proj, workdir, proj_digest);
+    tmt_strbuf fp_in;
+    sb_init(&fp_in);
+    sb_appendf(&fp_in, "v=%s|abi=%u|proj=%s|%s|%s|%s|%s|%d|%d|%d|%d|%d|%d|%d|to=%.6g|bto=%.6g|blto=%.6g|kg=%.6g|%s",
+               TMT_VERSION, TMT_RT_ABI_VERSION, proj_digest,
+               cfg->build_cmd, cfg->test_cmd, cfg->test_file_cmd, cfg->test_files_glob,
+               use_test_files ? 1 : 0, cfg->profile, cfg->timeout_as_killed ? 1 : 0,
+               cfg->deterministic ? 1 : 0, cfg->verify_survivors ? 1 : 0,
+               cfg->verify_unreached ? 1 : 0, cfg->network_none ? 1 : 0,
+               cfg->timeout_sec, cfg->baseline_timeout_sec, cfg->build_timeout_sec,
+               cfg->kill_grace_sec, cfg->since_rev);
+    for (size_t ti = 0; ti < tf_count; ti++) {
+      sb_appendf(&fp_in, "|TF:%s", tf_cov[ti].rel_path);
+    }
+    for (size_t i = 0; i < mutants->count; i++) {
+      sb_appendf(&fp_in, "|%s:%u", mutants->items[i].id, mutants->items[i].line);
+    }
+    tmt_sha256_hex((const uint8_t *)fp_in.data, fp_in.len, ckpt_fp);
+    sb_free(&fp_in);
+
     if (tmt_checkpoint_load(cfg->checkpoint_path, ckpt_fp, mutants, cfg->checkpoint_reset_on_mismatch) != 0) {
       stats->baseline_failed = true;
       snprintf(stats->baseline_error, sizeof(stats->baseline_error),

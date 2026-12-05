@@ -169,6 +169,7 @@ int tmt_runner_exec(const char *cmd, const char *cwd, const char *const *extra_e
   double term_sent_at = 0.0;
   int status = 0;
   bool reaped = false;
+  bool status_valid = false;
 
   while (!reaped) {
     /* Drain stderr pipe with bounded chunks per iteration so waitpid/timeout are never starved */
@@ -208,11 +209,14 @@ int tmt_runner_exec(const char *cmd, const char *cwd, const char *const *extra_e
         /* Ensure no orphan grandchildren survive in the process group while PGID is still valid */
         kill(-pid, SIGKILL);
       }
-      while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
+      pid_t wr;
+      while ((wr = waitpid(pid, &status, 0)) < 0 && errno == EINTR) {}
+      status_valid = (wr == pid);
       reaped = true;
       break;
     } else if (wid < 0 && errno == ECHILD) {
-      /* Child was already reaped externally; do not signal a potentially reused PGID */
+      /* Child was already reaped externally; exit status is unknown, do not signal PGID */
+      status_valid = false;
       reaped = true;
       break;
     }
@@ -227,7 +231,9 @@ int tmt_runner_exec(const char *cmd, const char *cwd, const char *const *extra_e
     } else if (sent_term && (now - term_sent_at) >= (kill_grace_sec > 0.0 ? kill_grace_sec : 0.1)) {
       kill(-pid, SIGKILL);
       out->forced_kill = true;
-      while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
+      pid_t wr;
+      while ((wr = waitpid(pid, &status, 0)) < 0 && errno == EINTR) {}
+      status_valid = (wr == pid);
       reaped = true;
       break;
     }
@@ -270,6 +276,11 @@ int tmt_runner_exec(const char *cmd, const char *cwd, const char *const *extra_e
   if (kq >= 0) close(kq);
 
   out->elapsed_sec = tmt_now_sec() - t0;
+  if (!status_valid) {
+    out->spawn_failed = true;
+    out->exit_code = -1;
+    return -1;
+  }
   if (out->timed_out && !out->forced_kill) {
     out->grace_exited = true;
   }

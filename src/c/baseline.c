@@ -128,15 +128,19 @@ int tmt_checkpoint_load(const char *path, const char *expected_fp,
       }
       matched_fp = true;
     } else if (matched_fp && strncmp(line, "RES\t", 4) == 0) {
-      char id[32] = {0}, ev[32] = {0}, wit[128] = {0};
+      char id[32] = {0}, ev[32] = {0}, wit[128] = {0}, to_ev[16] = {0};
       unsigned v = 0;
-      if (sscanf(line + 4, "%31[^\t]\t%u\t%31[^\t]\t%127[^\n]", id, &v, ev, wit) >= 3) {
+      int nf = sscanf(line + 4, "%31[^\t]\t%u\t%31[^\t]\t%127[^\t\n]\t%15[^\t\n]", id, &v, ev, wit, to_ev);
+      if (nf >= 3) {
         for (size_t i = 0; i < mutants->count; i++) {
           if (strcmp(mutants->items[i].id, id) == 0) {
             mutants->items[i].verdict = (uint32_t)v;
             snprintf(mutants->items[i].evidence, sizeof(mutants->items[i].evidence), "%s", ev);
-            if (wit[0] && strcmp(wit, "-") != 0) {
+            if (nf >= 4 && wit[0] && strcmp(wit, "-") != 0) {
               snprintf(mutants->items[i].witness, sizeof(mutants->items[i].witness), "%s", wit);
+            }
+            if (nf >= 5 && to_ev[0] && strcmp(to_ev, "-") != 0) {
+              snprintf(mutants->items[i].timeout_evidence, sizeof(mutants->items[i].timeout_evidence), "%s", to_ev);
             }
             break;
           }
@@ -158,10 +162,11 @@ int tmt_checkpoint_append(const char *path, const char *fp, const tmt_mutant *m)
   tmt_strbuf sb;
   sb_init(&sb);
   if (need_hdr) sb_appendf(&sb, "FP\t%s\n", fp);
-  sb_appendf(&sb, "RES\t%s\t%u\t%s\t%s\n",
+  sb_appendf(&sb, "RES\t%s\t%u\t%s\t%s\t%s\n",
              m->id, m->verdict,
              m->evidence[0] ? m->evidence : "replayed",
-             m->witness[0] ? m->witness : "-");
+             m->witness[0] ? m->witness : "-",
+             m->timeout_evidence[0] ? m->timeout_evidence : "-");
   ssize_t w = write(fd, sb.data, sb.len);
   (void)w;
   sb_free(&sb);

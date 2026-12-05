@@ -844,7 +844,7 @@ if [ ! -f "$1" ]; then
   touch "$1"
   exit $rc
 fi
-sleep 5
+sleep 8
 EOF
 chmod +x "$DIR_H_TO/run_to.sh"
 set +e
@@ -854,13 +854,19 @@ set +e
   --include "dead.c" \
   --build-cmd '$CC -std=c11 dead.c -o dead_bin' \
   --test-cmd "./run_to.sh '$DIR_H_TO/.b_done'" \
-  --timeout 0.4 \
+  --timeout 5 \
   --timeout-as-killed \
   --require-reached \
+  --jobs 4 \
   --format json > "$DIR_H_TO/run.json"
 RC_H_TO=$?
 set -e
 test "$RC_H_TO" -eq 1
+python3 - "$DIR_H_TO/run.json" <<'PY'
+import json, sys
+r = json.load(open(sys.argv[1]))
+assert all(f["verdict"] == "killed" and f["evidence"] == "timeout-killed" for f in r["findings"]), r["findings"]
+PY
 echo "[cli] Cross-check H (--source-only --require-reached rejects unexercised & source-timeout-killed -> exit 1) verified."
 
 # F & L: SIGTERM during trial writes partial report promptly with exit 143
