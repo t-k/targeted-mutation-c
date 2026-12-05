@@ -276,11 +276,18 @@ static uint32_t classify_common_domain(CXCursor lhs, CXCursor rhs, bool *is_unsi
   return 0;
 }
 
+static const char *strip_dot_slash(const char *p) {
+  while (p[0] == '.' && p[1] == '/') p += 2;
+  return p;
+}
+
 static bool line_in_ranges(const scan_ctx *ctx, uint32_t line) {
   if (ctx->opts->line_range_count <= 0) return true;
+  const char *rel = strip_dot_slash(ctx->rel_path);
   for (int i = 0; i < ctx->opts->line_range_count; i++) {
     const tmt_line_range *r = &ctx->opts->line_ranges[i];
-    if (strcmp(r->path, ctx->rel_path) == 0 || tmt_glob_match(r->path, ctx->rel_path)) {
+    const char *rp = strip_dot_slash(r->path);
+    if (strcmp(rp, rel) == 0 || tmt_glob_match(rp, rel)) {
       if (line >= r->first && line <= r->last) return true;
     }
   }
@@ -645,6 +652,11 @@ int tmt_ast_scan_file(const char *abs_path, const char *rel_path,
 
   /* Augment libclang args with system SDK & resource headers when not explicitly provided */
   const char **eff_args = (const char **)calloc((size_t)cc_argc + 8, sizeof(const char *));
+  if (!eff_args) {
+    g_lc.disposeIndex(idx);
+    free(src);
+    return -1;
+  }
   int eff_argc = 0;
   bool has_sysroot = false;
   for (int i = 0; i < cc_argc; i++) {

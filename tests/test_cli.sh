@@ -228,4 +228,295 @@ assert any(f["verdict"] == "untested-change" and f["rule"] == "pr-revert" for f 
 print("[cli] --since HEAD --undo-changes -> untested-change verified.")
 PY
 
+# 5. Verify header-only analyze, --source-only independence, zero-site diagnostics, and ETA (PICT 15 rows)
+HDR_DIR_TEST=$(mktemp -d)
+trap 'rm -rf "$TMPDIR_TEST" "$GIT_DIR_TEST" "$HDR_DIR_TEST"' EXIT
+mkdir -p "$HDR_DIR_TEST/inc" "$HDR_DIR_TEST/src"
+cat > "$HDR_DIR_TEST/inc/order.h" <<'EOF'
+#ifndef ORDER_H
+#define ORDER_H
+static inline int in_window(int x) {
+  return x >= 10;
+}
+#endif
+EOF
+cat > "$HDR_DIR_TEST/src/driver.c" <<'EOF'
+#include <assert.h>
+#include "order.h"
+
+static int helper_lt(int y) {
+  return y < 5;
+}
+
+int main(void) {
+  assert(in_window(9) == 0);
+  assert(in_window(12) == 1);
+  assert(helper_lt(4) == 1);
+  assert(helper_lt(5) == 0);
+  assert(helper_lt(6) == 0);
+  return 0;
+}
+EOF
+
+# Verify list works with positional, glob, and --lines-only on header
+"$TMTC" list --dir "$HDR_DIR_TEST" --format json inc/order.h | python3 -c 'import json,sys; r=json.load(sys.stdin); assert r["summary"]["sites"]==1 and r["summary"]["mutants_total"]>=3, r'
+"$TMTC" list --dir "$HDR_DIR_TEST" --format json --include 'inc/*.h' | python3 -c 'import json,sys; r=json.load(sys.stdin); assert r["summary"]["sites"]==1, r'
+"$TMTC" list --dir "$HDR_DIR_TEST" --format json --lines inc/order.h:3-5 | python3 -c 'import json,sys; r=json.load(sys.stdin); assert r["summary"]["sites"]==1, r'
+echo "[cli] list on header (positional / glob / --lines) verified."
+
+REAL_CC_FOR_TEST="${CC:-cc}"
+if [ "$(uname)" = "Darwin" ]; then
+  REAL_CC_FOR_TEST="/usr/bin/clang"
+fi
+
+python3 - "$TMTC" "$HDR_DIR_TEST" "$REAL_CC_FOR_TEST" "verification/pict/header_and_analyze.tsv" <<'PY'
+import csv, json, subprocess, sys
+
+tmtc, proj, real_cc, pict_path = sys.argv[1:5]
+with open(pict_path, newline="") as f:
+    rows = list(csv.DictReader(f, delimiter="\t"))
+
+assert len(rows) == 17, f"Expected 17 PICT rows, got {len(rows)}"
+
+for idx, row in enumerate(rows, 1):
+    tk = row["TargetKind"]
+    ts = row["TargetSpec"]
+    prof = row["Profile"]
+    bcc = row["BuildCC"]
+    quiet = row["Quiet"]
+
+    build_cmd = (
+        "$CC -std=c11 -Iinc src/driver.c -o app_bin"
+        if bcc == "USES_CC"
+        else f"{real_cc} -std=c11 -Iinc src/driver.c -o app_bin"
+    )
+    cmd = [
+        tmtc, "analyze",
+        "--dir", proj,
+        "--build-cmd", build_cmd,
+        "--test-cmd", "./app_bin",
+        "--format", "json",
+    ]
+    if prof == "SOURCE_ONLY":
+        cmd.append("--source-only")
+    if quiet == "YES":
+        cmd.append("--quiet")
+
+    if tk == "HEADER_ONLY":
+        if ts == "POSITIONAL":
+            cmd.append("inc/order.h")
+        elif ts == "INCLUDE_GLOB":
+            cmd += ["--include", "inc/*.h"]
+        elif ts == "LINES_ONLY":
+            cmd += ["--lines", "inc/order.h:3-5"]
+        elif ts == "INCLUDE_AND_LINES":
+            cmd += ["--lines", "inc/order.h:3-5", "inc/order.h"]
+    elif tk == "C_ONLY":
+        if ts == "POSITIONAL":
+            cmd.append("src/driver.c")
+        elif ts == "INCLUDE_GLOB":
+            cmd += ["--include", "src/*.c"]
+        elif ts == "LINES_ONLY":
+            cmd += ["--lines", "src/driver.c:4-6"]
+        elif ts == "INCLUDE_AND_LINES":
+            cmd += ["--lines", "src/driver.c:4-6", "src/driver.c"]
+    elif tk == "MIXED_C_AND_H":
+        if ts == "POSITIONAL":
+            cmd += ["inc/order.h", "src/driver.c"]
+        elif ts == "INCLUDE_GLOB":
+            cmd += ["--include", "inc/*.h", "--include", "src/*.c"]
+    elif tk == "NONEXISTENT":
+        if ts == "POSITIONAL":
+            cmd.append("inc/does_not_exist.h")
+        elif ts == "INCLUDE_GLOB":
+            cmd += ["--include", "inc/nope_*.h"]
+        elif ts == "LINES_ONLY":
+            cmd += ["--lines", "inc/does_not_exist.h:1-5"]
+        elif ts == "INCLUDE_AND_LINES":
+            cmd += ["--lines", "inc/does_not_exist.h:1-5", "inc/does_not_exist.h"]
+
+    proc = subprocess.run(cmd, capture_output=True, text=True)
+    rep = json.loads(proc.stdout)
+    s = rep["summary"]
+
+    if tk == "NONEXISTENT":
+        assert proc.returncode == 1, (idx, row, proc.returncode, rep)
+        assert rep["evaluation"] == "baseline-failed", (idx, row, rep)
+        assert "matched" in rep.get("error", ""), (idx, row, rep)
+    elif tk in ("C_ONLY", "MIXED_C_AND_H") and prof == "TARGETED" and bcc == "IGNORES_CC":
+        assert proc.returncode == 1, (idx, row, proc.returncode, rep)
+        assert rep["evaluation"] == "baseline-failed", (idx, row, rep)
+        assert "tmt-cc" in rep.get("error", ""), (idx, row, rep)
+    elif tk == "HEADER_ONLY":
+        assert proc.returncode == 2, (idx, row, proc.returncode, rep)
+        assert s["sites"] == 1 and s["source_replays"] >= 3, (idx, row, s)
+        assert s["killed"] >= 1 and s["survived"] >= 1 and s["incomplete"] == 0, (idx, row, s)
+        if quiet == "NO":
+            assert "est. ~" in proc.stderr and "baseline build=" in proc.stderr, (idx, row, proc.stderr)
+        else:
+            assert "est. ~" not in proc.stderr, (idx, row, proc.stderr)
+    elif tk == "C_ONLY":
+        assert proc.returncode == 0, (idx, row, proc.returncode, rep)
+        assert s["sites"] == 1 and s["killed"] >= 3 and s["survived"] == 0 and s["incomplete"] == 0, (idx, row, s)
+        if prof == "SOURCE_ONLY":
+            assert s["source_replays"] >= 3 and s["probe_replays"] == 0, (idx, row, s)
+            if quiet == "NO":
+                assert "est. ~" in proc.stderr, (idx, row, proc.stderr)
+            else:
+                assert "est. ~" not in proc.stderr, (idx, row, proc.stderr)
+    elif tk == "MIXED_C_AND_H":
+        assert proc.returncode == 2, (idx, row, proc.returncode, rep)
+        assert s["sites"] == 2 and s["incomplete"] == 0, (idx, row, s)
+        assert s["source_replays"] >= 3, (idx, row, s)
+        if prof == "TARGETED" and bcc == "USES_CC":
+            assert s["probe_replays"] >= 1, (idx, row, s)
+        if quiet == "NO":
+            assert "est. ~" in proc.stderr, (idx, row, proc.stderr)
+        else:
+            assert "est. ~" not in proc.stderr, (idx, row, proc.stderr)
+
+print(f"[cli] PICT header/analyze matrix: {len(rows)}/{len(rows)} rows verified.")
+PY
+
+# 5b. Verify path normalization (--lines abs/./..), outside-project rejection (../ & symlink), and --include-headers attribution
+OUTSIDE_HDR=$(mktemp -d)
+trap 'rm -rf "$TMPDIR_TEST" "$GIT_DIR_TEST" "$HDR_DIR_TEST" "$OUTSIDE_HDR"' EXIT
+cat > "$OUTSIDE_HDR/ext.h" <<'EOF'
+static inline int ext_fn(int v) { return v > 1; }
+EOF
+ln -s "$OUTSIDE_HDR/ext.h" "$HDR_DIR_TEST/inc/sym_ext.h"
+
+python3 - "$TMTC" "$HDR_DIR_TEST" "$OUTSIDE_HDR/ext.h" <<'PY'
+import json, os, subprocess, sys
+
+tmtc, proj, ext_h = sys.argv[1:4]
+abs_order = os.path.realpath(os.path.join(proj, "inc/order.h"))
+
+# Relative, ./, .., and absolute --lines must yield identical sites and mutant IDs
+id_sets = []
+for spec in [
+    "inc/order.h:3-5",
+    "./inc/order.h:3-5",
+    "inc/../inc/order.h:3-5",
+    f"{abs_order}:3-5",
+]:
+    p = subprocess.run(
+        [tmtc, "list", "--dir", proj, "--format", "json", "--lines", spec, "inc/order.h"],
+        capture_output=True, text=True, check=True,
+    )
+    r = json.loads(p.stdout)
+    assert r["summary"]["sites"] == 1, (spec, r)
+    id_sets.append(sorted(f["id"] for f in r["findings"]))
+assert all(s == id_sets[0] for s in id_sets), id_sets
+
+# Reject outside paths (absolute, relative .., and symlink pointing outside)
+for bad in [ext_h, "../" + os.path.basename(os.path.dirname(ext_h)) + "/ext.h", "inc/sym_ext.h"]:
+    p = subprocess.run(
+        [tmtc, "analyze", "--dir", proj, "--source-only",
+         "--build-cmd", "$CC -std=c11 -Iinc src/driver.c -o app_bin",
+         "--test-cmd", "./app_bin", "--format", "json", bad],
+        capture_output=True, text=True,
+    )
+    assert p.returncode == 1, (bad, p.returncode, p.stdout)
+    r = json.loads(p.stdout)
+    assert "escapes project root" in r.get("error", ""), (bad, r)
+
+print("[cli] --lines path normalization & outside-project rejection verified.")
+PY
+rm -f "$HDR_DIR_TEST/inc/sym_ext.h"
+
+# Verify --include-headers attributes child header sites to child header, not parent
+cat > "$HDR_DIR_TEST/inc/child.h" <<'EOF'
+#ifndef CHILD_H
+#define CHILD_H
+static inline int child_gt(int a) { return a > 3; }
+#endif
+EOF
+cat > "$HDR_DIR_TEST/inc/parent.h" <<'EOF'
+#ifndef PARENT_H
+#define PARENT_H
+#include "child.h"
+static inline int parent_lt(int a) { return child_gt(a) && a < 9; }
+#endif
+EOF
+"$TMTC" list --dir "$HDR_DIR_TEST" --include-headers --format json --include 'inc/parent.h' --include 'inc/child.h' > "$HDR_DIR_TEST/inc_hdr.json"
+python3 - "$HDR_DIR_TEST/inc_hdr.json" <<'PY'
+import json, sys
+r = json.load(open(sys.argv[1]))
+files_by_expr = {f["original"]: f["file"] for f in r["findings"]}
+assert files_by_expr.get("a > 3") == "inc/child.h", files_by_expr
+assert files_by_expr.get("a < 9") == "inc/parent.h", files_by_expr
+print("[cli] --include-headers per-file attribution verified.")
+PY
+
+# 6. Verify --since HEAD detects header-only git diff (including non-ASCII filename)
+GIT_HDR_TEST=$(mktemp -d)
+trap 'rm -rf "$TMPDIR_TEST" "$GIT_DIR_TEST" "$HDR_DIR_TEST" "$OUTSIDE_HDR" "$GIT_HDR_TEST"' EXIT
+git -C "$GIT_HDR_TEST" init -q
+git -C "$GIT_HDR_TEST" config user.email "test@example.com"
+git -C "$GIT_HDR_TEST" config user.name "Test"
+git -C "$GIT_HDR_TEST" config commit.gpgsign false
+cat > "$GIT_HDR_TEST/calc.h" <<'EOF'
+static inline int clamp_h(int x) {
+  if (x < 0) return 0;
+  return x;
+}
+EOF
+cat > "$GIT_HDR_TEST/境界.h" <<'EOF'
+static inline int jp_clamp(int x) {
+  if (x < 1) return 1;
+  return x;
+}
+EOF
+cat > "$GIT_HDR_TEST/main.c" <<'EOF'
+#include <assert.h>
+#include "calc.h"
+#include "境界.h"
+int main(void) {
+  assert(clamp_h(-1) == 0);
+  assert(clamp_h(0) == 0);
+  assert(clamp_h(5) == 5);
+  assert(jp_clamp(0) == 1);
+  assert(jp_clamp(2) == 2);
+  return 0;
+}
+EOF
+git -C "$GIT_HDR_TEST" add calc.h 境界.h main.c
+git -C "$GIT_HDR_TEST" commit -q -m "base"
+
+cat > "$GIT_HDR_TEST/calc.h" <<'EOF'
+static inline int clamp_h(int x) {
+  if (x < 0) return 0;
+  if (x > 50) return 50;
+  return x;
+}
+EOF
+cat > "$GIT_HDR_TEST/境界.h" <<'EOF'
+static inline int jp_clamp(int x) {
+  if (x < 1) return 1;
+  if (x > 99) return 99;
+  return x;
+}
+EOF
+
+set +e
+"$TMTC" analyze \
+  --dir "$GIT_HDR_TEST" \
+  --since HEAD \
+  --undo-changes \
+  --build-cmd '$CC -std=c11 main.c -o hdr_bin' \
+  --test-cmd './hdr_bin' \
+  --format json > "$GIT_HDR_TEST/hdr_pr.json"
+RC_HPR=$?
+set -e
+test "$RC_HPR" -eq 2
+python3 - "$GIT_HDR_TEST/hdr_pr.json" <<'PY'
+import json, sys
+r = json.load(open(sys.argv[1]))
+assert any(f["file"] == "calc.h" and f["verdict"] == "source-survivor" for f in r["findings"]), r["findings"]
+assert any(f["file"] == "calc.h" and f["verdict"] == "untested-change" for f in r["findings"]), r["findings"]
+assert any(f["file"] == "境界.h" and f["verdict"] == "source-survivor" for f in r["findings"]), r["findings"]
+print("[cli] --since HEAD --undo-changes on header-only diff (incl. non-ASCII) verified.")
+PY
+
 echo "test_cli: ALL PASSED"

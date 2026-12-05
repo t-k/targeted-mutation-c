@@ -9,7 +9,7 @@
 #include "Custard.h"
 #include "tmt_c_rt.h"
 
-#define TMT_VERSION "0.1.0"
+#define TMT_VERSION "0.1.1"
 
 /* Verdict codes (mirror TmtCTypes.fst) */
 #define TMT_V_KILLED             1u
@@ -234,6 +234,7 @@ typedef struct tmt_stats_s {
   uint32_t interrupted_code;
   bool baseline_failed;
   char baseline_error[512];
+  double baseline_build_sec;
   double baseline_sec;
   double total_sec;
 } tmt_stats;

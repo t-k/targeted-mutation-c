@@ -1,0 +1,9 @@
+# PICT model for header-only / source-only analyze, zero-site diagnostics, and ETA output
+TargetKind: HEADER_ONLY, C_ONLY, MIXED_C_AND_H, NONEXISTENT
+TargetSpec: POSITIONAL, INCLUDE_GLOB, LINES_ONLY, INCLUDE_AND_LINES
+Profile: TARGETED, SOURCE_ONLY
+BuildCC: USES_CC, IGNORES_CC
+Quiet: NO, YES
+
+# MIXED_C_AND_H uses glob or multiple includes, not a single --lines-only file
+IF [TargetKind] = "MIXED_C_AND_H" THEN [TargetSpec] IN {"POSITIONAL", "INCLUDE_GLOB"};

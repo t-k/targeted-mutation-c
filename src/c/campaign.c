@@ -9,6 +9,7 @@
 #include <dirent.h>
 #include <errno.h>
 #include <inttypes.h>
+#include <libgen.h>
 #include <limits.h>
 #include <pthread.h>
 #include <stdlib.h>
@@ -235,15 +236,17 @@ static void collect_trace_dir(const char *tdir, uint64_t expected_build_id,
   closedir(d);
 }
 
-/* Load finalized link-time manifests from <workdir>/manifests/ */
-static int load_manifests(const char *workdir, uint64_t *out_build_id,
-                          tmt_site_list *out_sites, bool *out_mismatch) {
+/* Load finalized link-time manifests matching expected_build_id from <workdir>/manifests/ */
+static int load_manifests(const char *workdir, uint64_t expected_build_id,
+                          uint64_t *out_build_id, tmt_site_list *out_sites,
+                          bool *out_mismatch, int *out_manifest_count) {
+  if (out_manifest_count) *out_manifest_count = 0;
   char mdir[1024];
   snprintf(mdir, sizeof(mdir), "%s/manifests", workdir);
   DIR *d = opendir(mdir);
   if (!d) return -1;
 
-  *out_build_id = 0;
+  *out_build_id = expected_build_id;
   *out_mismatch = false;
   struct dirent *de;
   while ((de = readdir(d)) != NULL) {
@@ -254,15 +257,24 @@ static int load_manifests(const char *workdir, uint64_t *out_build_id,
     size_t len = 0;
     char *buf = tmt_read_file(mpath, &len);
     if (!buf) continue;
+    bool valid_manifest = false;
+    bool file_mismatch = false;
+    uint64_t file_bid = 0;
+    tmt_site_list file_sites = {0};
     char *line = buf;
     while (line && *line) {
       char *eol = strchr(line, '\n');
       if (eol) *eol = '\0';
       if (strncmp(line, "MANIFEST\t", 9) == 0) {
         unsigned long long bid = 0;
-        if (sscanf(line + 9, "%llx", &bid) == 1 && bid != 0) *out_build_id = bid;
+        if (sscanf(line + 9, "%llx", &bid) == 1 && bid != 0) {
+          file_bid = (uint64_t)bid;
+          if (expected_build_id == 0 || file_bid == expected_build_id) {
+            valid_manifest = true;
+          }
+        }
       } else if (strncmp(line, "MISMATCH\t", 9) == 0) {
-        *out_mismatch = true;
+        file_mismatch = true;
       } else if (strncmp(line, "SITE\t", 5) == 0) {
         tmt_site s;
         memset(&s, 0, sizeof(s));
@@ -294,16 +306,24 @@ static int load_manifests(const char *workdir, uint64_t *out_build_id,
             s.ignored = 1;
             snprintf(s.ignore_reason, sizeof(s.ignore_reason), "%s", ign);
           }
-          /* Deduplicate by site_id across multiple manifests */
-          bool dup = false;
-          for (size_t k = 0; k < out_sites->count; k++) {
-            if (out_sites->items[k].site_id == s.site_id) { dup = true; break; }
-          }
-          if (!dup) tmt_site_list_push(out_sites, &s);
+          tmt_site_list_push(&file_sites, &s);
         }
       }
       line = eol ? eol + 1 : NULL;
     }
+    if (valid_manifest) {
+      *out_build_id = file_bid;
+      if (file_mismatch) *out_mismatch = true;
+      for (size_t j = 0; j < file_sites.count; j++) {
+        bool dup = false;
+        for (size_t k = 0; k < out_sites->count; k++) {
+          if (out_sites->items[k].site_id == file_sites.items[j].site_id) { dup = true; break; }
+        }
+        if (!dup) tmt_site_list_push(out_sites, &file_sites.items[j]);
+      }
+      if (out_manifest_count) (*out_manifest_count)++;
+    }
+    tmt_site_list_free(&file_sites);
     free(buf);
   }
   closedir(d);
@@ -418,40 +438,319 @@ static void compute_stats(const tmt_mutant_list *mutants, tmt_stats *stats) {
   }
 }
 
-int tmt_run_list(const tmt_config *cfg, tmt_mutant_list *mutants, tmt_stats *stats) {
+#define COLLECT_ALL_C_AND_H  1
+#define COLLECT_HEADERS_ONLY 2
+#define COLLECT_C_ONLY       3
+
+typedef struct target_file_s {
+  char abs_path[PATH_MAX];
+  char rel_path[512];
+} target_file;
+
+typedef struct target_file_list_s {
+  target_file *items;
+  size_t count;
+  size_t cap;
+} target_file_list;
+
+static void tfl_free(target_file_list *list) {
+  free(list->items);
+  memset(list, 0, sizeof(*list));
+}
+
+static bool tfl_contains(const target_file_list *list, const char *rel_path) {
+  for (size_t i = 0; i < list->count; i++) {
+    if (strcmp(list->items[i].rel_path, rel_path) == 0) return true;
+  }
+  return false;
+}
+
+static int tfl_push_unique(target_file_list *list, const char *abs_path, const char *rel_path) {
+  if (tfl_contains(list, rel_path)) return 0;
+  if (list->count >= list->cap) {
+    size_t ncap = list->cap ? list->cap * 2 : 16;
+    target_file *p = (target_file *)realloc(list->items, ncap * sizeof(target_file));
+    if (!p) return -1;
+    list->items = p;
+    list->cap = ncap;
+  }
+  snprintf(list->items[list->count].abs_path, sizeof(list->items[list->count].abs_path), "%s", abs_path);
+  snprintf(list->items[list->count].rel_path, sizeof(list->items[list->count].rel_path), "%s", rel_path);
+  list->count++;
+  return 0;
+}
+
+static int cmp_target_file(const void *a, const void *b) {
+  const target_file *fa = (const target_file *)a;
+  const target_file *fb = (const target_file *)b;
+  return strcmp(fa->rel_path, fb->rel_path);
+}
+
+static const char *strip_dot_slash(const char *p) {
+  while (p[0] == '.' && p[1] == '/') p += 2;
+  return p;
+}
+
+static bool has_suffix(const char *s, const char *suf) {
+  size_t ls = strlen(s), lf = strlen(suf);
+  return ls > lf && strcmp(s + ls - lf, suf) == 0;
+}
+
+static bool is_header_ext(const char *path) {
+  return has_suffix(path, ".h") || has_suffix(path, ".hh") ||
+         has_suffix(path, ".hpp") || has_suffix(path, ".hxx") ||
+         has_suffix(path, ".inl") || has_suffix(path, ".inc");
+}
+
+static bool is_c_or_header_ext(const char *path, int ext_mode) {
+  if (ext_mode == COLLECT_HEADERS_ONLY) return is_header_ext(path);
+  if (ext_mode == COLLECT_C_ONLY) return has_suffix(path, ".c");
+  return has_suffix(path, ".c") || is_header_ext(path);
+}
+
+static bool is_glob_pattern(const char *p) {
+  return strchr(p, '*') != NULL || strchr(p, '?') != NULL || strchr(p, '[') != NULL;
+}
+
+static bool is_empty_since_sentinel(const tmt_config *cfg) {
+  return cfg->include_count == 1 && strcmp(cfg->include_globs[0], "__tmt_empty_since_diff__") == 0;
+}
+
+static bool matches_exclude(const tmt_config *cfg, const char *rel_path) {
+  for (int i = 0; i < cfg->exclude_count; i++) {
+    if (tmt_glob_match(strip_dot_slash(cfg->exclude_globs[i]), rel_path)) return true;
+  }
+  return false;
+}
+
+static bool matches_any_pattern(const char *const *patterns, int n_patterns, const char *rel_path) {
+  if (n_patterns == 0) return true;
+  for (int i = 0; i < n_patterns; i++) {
+    const char *pat = strip_dot_slash(patterns[i]);
+    if (strcmp(pat, rel_path) == 0 || tmt_glob_match(pat, rel_path)) return true;
+    size_t plen = strlen(pat);
+    if (plen > 0 && strncmp(rel_path, pat, plen) == 0 &&
+        (pat[plen - 1] == '/' || rel_path[plen] == '/')) {
+      return true;
+    }
+  }
+  return false;
+}
+
+static bool path_under_proj(const char *abs_path, const char *abs_proj, char rel_out[512]) {
+  size_t rlen = strlen(abs_proj);
+  if (strncmp(abs_path, abs_proj, rlen) != 0) return false;
+  if (abs_path[rlen] != '/' && abs_path[rlen] != '\0') return false;
+  const char *rel = abs_path + rlen;
+  if (*rel == '/') rel++;
+  if (!rel[0]) return false;
+  snprintf(rel_out, 512, "%s", rel);
+  return true;
+}
+
+/* Normalize literal paths in --lines to project-relative paths matching realpath() */
+static void normalize_line_ranges(tmt_config *cfg, const char *abs_proj) {
+  for (int i = 0; i < cfg->line_range_count; i++) {
+    tmt_line_range *r = &cfg->line_ranges[i];
+    if (is_glob_pattern(r->path)) continue;
+    char cand[PATH_MAX];
+    if (r->path[0] == '/') snprintf(cand, sizeof(cand), "%s", r->path);
+    else snprintf(cand, sizeof(cand), "%s/%s", abs_proj, strip_dot_slash(r->path));
+    char resolved[PATH_MAX];
+    char rel[512];
+    if (realpath(cand, resolved) && path_under_proj(resolved, abs_proj, rel)) {
+      snprintf(r->path, sizeof(r->path), "%s", rel);
+    } else {
+      const char *stripped = strip_dot_slash(r->path);
+      if (stripped != r->path) {
+        memmove(r->path, stripped, strlen(stripped) + 1);
+      }
+    }
+  }
+}
+
+static int walk_project_files(const tmt_config *cfg, const char *abs_proj, const char *cur_dir,
+                              const char *const *patterns, int n_patterns, int ext_mode,
+                              int depth, target_file_list *out) {
+  if (depth > 32) return 0;
+  DIR *d = opendir(cur_dir);
+  if (!d) return 0;
+  struct dirent *de;
+  int rc = 0;
+  while (rc == 0 && (de = readdir(d)) != NULL) {
+    const char *name = de->d_name;
+    if (strcmp(name, ".") == 0 || strcmp(name, "..") == 0) continue;
+    if (strcmp(name, ".git") == 0 || strcmp(name, ".worktree") == 0 ||
+        strcmp(name, ".tmt-c-work") == 0 || strcmp(name, "node_modules") == 0) continue;
+    char full[PATH_MAX];
+    int fn = snprintf(full, sizeof(full), "%s/%s", cur_dir, name);
+    if (fn <= 0 || (size_t)fn >= sizeof(full)) continue;
+    struct stat st;
+    if (lstat(full, &st) != 0) continue;
+    if (S_ISDIR(st.st_mode)) {
+      rc = walk_project_files(cfg, abs_proj, full, patterns, n_patterns, ext_mode, depth + 1, out);
+    } else if (S_ISREG(st.st_mode)) {
+      char resolved[PATH_MAX];
+      char rel[512];
+      if (!realpath(full, resolved) || !path_under_proj(resolved, abs_proj, rel)) continue;
+      if (!is_c_or_header_ext(rel, ext_mode)) continue;
+      if (matches_exclude(cfg, rel)) continue;
+      if (matches_any_pattern(patterns, n_patterns, rel)) {
+        rc = tfl_push_unique(out, resolved, rel);
+      }
+    }
+  }
+  closedir(d);
+  return rc;
+}
+
+static int collect_target_files(const tmt_config *cfg, const char *abs_proj,
+                                int ext_mode, target_file_list *out, bool *out_rejected_outside) {
+  memset(out, 0, sizeof(*out));
+  if (out_rejected_outside) *out_rejected_outside = false;
+  const char *patterns[48];
+  int n_patterns = 0;
+
+  if (cfg->include_count > 0) {
+    for (int i = 0; i < cfg->include_count && n_patterns < 48; i++) {
+      patterns[n_patterns++] = cfg->include_globs[i];
+    }
+  } else if (cfg->line_range_count > 0) {
+    for (int i = 0; i < cfg->line_range_count && n_patterns < 48; i++) {
+      patterns[n_patterns++] = cfg->line_ranges[i].path;
+    }
+  }
+
+  bool need_walk = (n_patterns == 0);
+  for (int i = 0; i < n_patterns; i++) {
+    const char *pat = patterns[i];
+    if (is_glob_pattern(pat)) {
+      need_walk = true;
+      continue;
+    }
+    char cand[PATH_MAX];
+    if (pat[0] == '/') snprintf(cand, sizeof(cand), "%s", pat);
+    else snprintf(cand, sizeof(cand), "%s/%s", abs_proj, strip_dot_slash(pat));
+    struct stat st;
+    if (stat(cand, &st) != 0) continue;
+    if (S_ISDIR(st.st_mode)) {
+      char resolved[PATH_MAX];
+      size_t rlen = strlen(abs_proj);
+      if (!realpath(cand, resolved) || strncmp(resolved, abs_proj, rlen) != 0 ||
+          (resolved[rlen] != '/' && resolved[rlen] != '\0')) {
+        if (out_rejected_outside) *out_rejected_outside = true;
+        continue;
+      }
+      need_walk = true;
+    } else if (S_ISREG(st.st_mode)) {
+      char resolved[PATH_MAX];
+      char rel[512];
+      if (!realpath(cand, resolved) || !path_under_proj(resolved, abs_proj, rel)) {
+        if (out_rejected_outside) *out_rejected_outside = true;
+        continue;
+      }
+      if (is_c_or_header_ext(rel, ext_mode) && !matches_exclude(cfg, rel)) {
+        if (tfl_push_unique(out, resolved, rel) != 0) {
+          tfl_free(out);
+          return -1;
+        }
+      }
+    }
+  }
+
+  if (need_walk) {
+    if (walk_project_files(cfg, abs_proj, abs_proj, patterns, n_patterns, ext_mode, 0, out) != 0) {
+      tfl_free(out);
+      return -1;
+    }
+  }
+  if (out->count > 1) {
+    qsort(out->items, out->count, sizeof(target_file), cmp_target_file);
+  }
+  return 0;
+}
+
+static int scan_single_file_direct(const char *abs_proj, const char *abs_path, const char *rel_path,
+                                   const tmt_scan_opts *sopts, tmt_site_list *out) {
+  char dir_copy[PATH_MAX];
+  snprintf(dir_copy, sizeof(dir_copy), "%s", abs_path);
+  char *orig_dir = dirname(dir_copy);
+  const char *cc_args[] = { "-iquote", orig_dir, "-I", abs_proj };
+  return tmt_ast_scan_file(abs_path, rel_path, cc_args, 4, sopts, out);
+}
+
+static void format_duration_eta(double sec, char *out, size_t cap) {
+  if (sec < 0.0) sec = 0.0;
+  if (sec < 60.0) {
+    snprintf(out, cap, "%.1fs", sec);
+  } else if (sec < 3600.0) {
+    int mins = (int)(sec / 60.0);
+    int rem = (int)(sec - (double)mins * 60.0 + 0.5);
+    if (rem >= 60) { mins++; rem = 0; }
+    snprintf(out, cap, "%dm%02ds", mins, rem);
+  } else {
+    int hrs = (int)(sec / 3600.0);
+    int mins = (int)((sec - (double)hrs * 3600.0) / 60.0 + 0.5);
+    if (mins >= 60) { hrs++; mins = 0; }
+    snprintf(out, cap, "%dh%02dm", hrs, mins);
+  }
+}
+
+int tmt_run_list(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_stats *stats) {
   memset(stats, 0, sizeof(*stats));
+  tmt_config eff_cfg = *cfg_in;
+  const tmt_config *cfg = &eff_cfg;
   char abs_proj[PATH_MAX];
   if (!realpath(cfg->project_dir, abs_proj)) {
+    stats->baseline_failed = true;
     snprintf(stats->baseline_error, sizeof(stats->baseline_error), "project dir not found: %s", cfg->project_dir);
     return 1;
   }
+  normalize_line_ranges(&eff_cfg, abs_proj);
 
-  /* Scan all matched .c files directly with libclang */
+  /* Scan each matched .c / header file individually as main file (never cross-attribute included headers) */
   tmt_scan_opts sopts = {
     .project_root = abs_proj,
     .profile = cfg->profile,
-    .include_headers = cfg->include_headers,
+    .include_headers = false,
     .line_ranges = cfg->line_ranges,
     .line_range_count = cfg->line_range_count
   };
 
-  for (int i = 0; i < cfg->include_count; i++) {
-    char fpath[1280];
-    if (cfg->include_globs[i][0] == '/') snprintf(fpath, sizeof(fpath), "%s", cfg->include_globs[i]);
-    else snprintf(fpath, sizeof(fpath), "%s/%s", abs_proj, cfg->include_globs[i]);
-    struct stat st;
-    if (stat(fpath, &st) == 0 && S_ISREG(st.st_mode)) {
-      tmt_site_list sites;
-      if (tmt_ast_scan_file(fpath, cfg->include_globs[i], NULL, 0, &sopts, &sites) == 0) {
-        stats->total_sites += (uint32_t)sites.count;
-        for (size_t k = 0; k < sites.count; k++) {
-          sites.items[k].site_id = (uint32_t)k;
-          tmt_expand_site_mutants(&sites.items[k], 0, cfg->profile, mutants);
-        }
-      }
-      tmt_site_list_free(&sites);
-    }
+  target_file_list files;
+  bool rejected_outside = false;
+  if (collect_target_files(cfg, abs_proj, COLLECT_ALL_C_AND_H, &files, &rejected_outside) != 0) {
+    stats->baseline_failed = true;
+    snprintf(stats->baseline_error, sizeof(stats->baseline_error), "out of memory collecting target files");
+    return 1;
   }
+  if (rejected_outside) {
+    tfl_free(&files);
+    stats->baseline_failed = true;
+    snprintf(stats->baseline_error, sizeof(stats->baseline_error), "target path escapes project root '%s'", abs_proj);
+    return 1;
+  }
+  for (size_t i = 0; i < files.count; i++) {
+    tmt_site_list sites;
+    if (scan_single_file_direct(abs_proj, files.items[i].abs_path, files.items[i].rel_path, &sopts, &sites) != 0) {
+      stats->baseline_failed = true;
+      snprintf(stats->baseline_error, sizeof(stats->baseline_error), "failed to parse '%s' with libclang", files.items[i].rel_path);
+      tmt_site_list_free(&sites);
+      tfl_free(&files);
+      return 1;
+    }
+    if (sites.parse_errors > 0 && !cfg->quiet) {
+      fprintf(stderr, "[tmtc] warning: '%s' had %u libclang parse diagnostic(s) during direct scan\n",
+              files.items[i].rel_path, sites.parse_errors);
+    }
+    stats->total_sites += (uint32_t)sites.count;
+    for (size_t k = 0; k < sites.count; k++) {
+      sites.items[k].site_id = (uint32_t)k;
+      tmt_expand_site_mutants(&sites.items[k], 0, cfg->profile, mutants);
+    }
+    tmt_site_list_free(&sites);
+  }
+  tfl_free(&files);
   stats->total_mutants = (uint32_t)mutants->count;
   return 0;
 }
@@ -758,6 +1057,7 @@ int tmt_run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_stat
       return 1;
     }
   }
+  normalize_line_ranges(&eff_cfg, abs_proj);
 
   char bin_dir[1024], rt_dir[1024];
   find_self_dirs(bin_dir, rt_dir);
@@ -779,7 +1079,9 @@ int tmt_run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_stat
     temp_workdir = true;
   }
 
-  /* 1. Instrumented build via CC=tmt-cc / CXX=tmt-cxx */
+  /* 1. Build target (instrumented via CC=tmt-cc, or plain CC for --source-only) */
+  bool empty_since = is_empty_since_sentinel(cfg);
+  bool is_source_only = (cfg->profile == TMT_PROFILE_SOURCE_ONLY);
   uint64_t build_id = tmt_fnv1a64(abs_proj, strlen(abs_proj)) ^ (uint64_t)getpid() ^ ((uint64_t)time(NULL) << 16);
   if (build_id == 0) build_id = 1ULL;
 
@@ -787,8 +1089,22 @@ int tmt_run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_stat
   char env_inc[2048] = "TMT_INCLUDE_GLOBS=";
   char env_exc[2048] = "TMT_EXCLUDE_GLOBS=";
   char env_lines[2048] = "TMT_LINE_RANGES=";
-  snprintf(env_cc, sizeof(env_cc), "CC=%s/tmt-cc", bin_dir);
-  snprintf(env_cxx, sizeof(env_cxx), "CXX=%s/tmt-cxx", bin_dir);
+  const char *real_cc = getenv("TMT_REAL_CC");
+  const char *real_cxx = getenv("TMT_REAL_CXX");
+#ifdef __APPLE__
+  if (!real_cc || !real_cc[0]) real_cc = "/usr/bin/clang";
+  if (!real_cxx || !real_cxx[0]) real_cxx = "/usr/bin/clang++";
+#else
+  if (!real_cc || !real_cc[0]) real_cc = "cc";
+  if (!real_cxx || !real_cxx[0]) real_cxx = "c++";
+#endif
+  if (is_source_only) {
+    snprintf(env_cc, sizeof(env_cc), "CC=%s", real_cc);
+    snprintf(env_cxx, sizeof(env_cxx), "CXX=%s", real_cxx);
+  } else {
+    snprintf(env_cc, sizeof(env_cc), "CC=%s/tmt-cc", bin_dir);
+    snprintf(env_cxx, sizeof(env_cxx), "CXX=%s/tmt-cxx", bin_dir);
+  }
   snprintf(env_wd, sizeof(env_wd), "TMT_WORK_DIR=%s", workdir);
   snprintf(env_pr, sizeof(env_pr), "TMT_PROJECT_ROOT=%s", abs_proj);
   snprintf(env_rt, sizeof(env_rt), "TMT_RUNTIME_DIR=%s", rt_dir);
@@ -810,31 +1126,170 @@ int tmt_run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_stat
     strncat(env_lines, seg, sizeof(env_lines) - strlen(env_lines) - 1);
   }
 
-  const char *build_env[] = {
+  const char *build_env_inst[] = {
     env_cc, env_cxx, env_wd, env_pr, env_rt, env_bid, env_prof, env_inc, env_exc, env_lines, NULL
+  };
+  const char *build_env_plain[] = {
+    env_cc, env_cxx, NULL
   };
 
   if (cfg->progress && !cfg->quiet) {
-    fprintf(stderr, "[tmtc] building instrumented target...\n");
+    fprintf(stderr, "[tmtc] building %s target...\n", is_source_only ? "baseline" : "instrumented");
   }
   tmt_proc_result bres;
-  tmt_runner_exec(cfg->build_cmd, abs_proj, build_env, cfg->build_timeout_sec, cfg->kill_grace_sec, false, &bres);
+  tmt_runner_exec(cfg->build_cmd, abs_proj, is_source_only ? build_env_plain : build_env_inst,
+                  cfg->build_timeout_sec, cfg->kill_grace_sec, false, &bres);
+  stats->baseline_build_sec = bres.elapsed_sec;
   if (bres.exit_code != 0 || bres.timed_out) {
     stats->baseline_failed = true;
     snprintf(stats->baseline_error, sizeof(stats->baseline_error),
-             "instrumented build failed (exit=%d): %s", bres.exit_code, bres.stderr_tail);
+             "%s build failed (exit=%d): %s",
+             is_source_only ? "baseline" : "instrumented", bres.exit_code, bres.stderr_tail);
+    tmt_mutant_list_free(&undo_mutants);
     if (temp_workdir) rm_rf_dir(workdir);
     return 1;
   }
 
-  /* 2. Load finalized link-time manifests */
+  /* 2. Collect sites from link-time manifests and/or direct AST scan (headers & --source-only) */
   tmt_site_list sites = {0};
   uint64_t manifest_bid = build_id;
   bool obj_mismatch = false;
-  load_manifests(workdir, &manifest_bid, &sites, &obj_mismatch);
+  int manifest_count = 0;
+  size_t direct_files_scanned = 0;
+  bool rejected_outside = false;
+
+  /* Direct scan parses each file individually as main file (never cross-attribute included headers) */
+  tmt_scan_opts direct_sopts = {
+    .project_root = abs_proj,
+    .profile = cfg->profile,
+    .include_headers = false,
+    .line_ranges = cfg->line_ranges,
+    .line_range_count = cfg->line_range_count
+  };
+
+  if (is_source_only) {
+    if (!empty_since) {
+      target_file_list tfiles;
+      if (collect_target_files(cfg, abs_proj, COLLECT_ALL_C_AND_H, &tfiles, &rejected_outside) != 0) {
+        stats->baseline_failed = true;
+        snprintf(stats->baseline_error, sizeof(stats->baseline_error), "out of memory collecting target files");
+        tmt_mutant_list_free(&undo_mutants);
+        tmt_site_list_free(&sites);
+        if (temp_workdir) rm_rf_dir(workdir);
+        return 1;
+      }
+      if (rejected_outside) {
+        stats->baseline_failed = true;
+        snprintf(stats->baseline_error, sizeof(stats->baseline_error), "target path escapes project root '%s'", abs_proj);
+        tfl_free(&tfiles);
+        tmt_mutant_list_free(&undo_mutants);
+        tmt_site_list_free(&sites);
+        if (temp_workdir) rm_rf_dir(workdir);
+        return 1;
+      }
+      for (size_t i = 0; i < tfiles.count; i++) {
+        tmt_site_list fsites;
+        int scan_rc = scan_single_file_direct(abs_proj, tfiles.items[i].abs_path, tfiles.items[i].rel_path, &direct_sopts, &fsites);
+        if (scan_rc != 0 || (fsites.count == 0 && fsites.parse_errors > 0)) {
+          stats->baseline_failed = true;
+          snprintf(stats->baseline_error, sizeof(stats->baseline_error),
+                   "failed to parse '%s' with libclang (parse_errors=%u)",
+                   tfiles.items[i].rel_path, fsites.parse_errors);
+          tmt_site_list_free(&fsites);
+          tfl_free(&tfiles);
+          tmt_mutant_list_free(&undo_mutants);
+          tmt_site_list_free(&sites);
+          if (temp_workdir) rm_rf_dir(workdir);
+          return 1;
+        }
+        if (fsites.parse_errors > 0 && !cfg->quiet) {
+          fprintf(stderr, "[tmtc] warning: '%s' had %u libclang parse diagnostic(s) during direct scan (results may be partial)\n",
+                  tfiles.items[i].rel_path, fsites.parse_errors);
+        }
+        direct_files_scanned++;
+        for (size_t k = 0; k < fsites.count; k++) {
+          fsites.items[k].site_id = TMT_RT_MAX_SITES;
+          fsites.items[k].probe_eligible = 0;
+          if (tmt_site_list_push(&sites, &fsites.items[k]) != 0) {
+            stats->baseline_failed = true;
+            snprintf(stats->baseline_error, sizeof(stats->baseline_error), "out of memory storing mutation sites");
+            tmt_site_list_free(&fsites);
+            tfl_free(&tfiles);
+            tmt_mutant_list_free(&undo_mutants);
+            tmt_site_list_free(&sites);
+            if (temp_workdir) rm_rf_dir(workdir);
+            return 1;
+          }
+        }
+        tmt_site_list_free(&fsites);
+      }
+      tfl_free(&tfiles);
+    }
+  } else {
+    load_manifests(workdir, build_id, &manifest_bid, &sites, &obj_mismatch, &manifest_count);
+    /* Directly scan explicitly targeted headers (or all project headers with --include-headers) for source-replay */
+    if (!empty_since && (cfg->include_count > 0 || cfg->line_range_count > 0 || cfg->include_headers)) {
+      target_file_list hfiles;
+      if (collect_target_files(cfg, abs_proj, COLLECT_HEADERS_ONLY, &hfiles, &rejected_outside) != 0) {
+        stats->baseline_failed = true;
+        snprintf(stats->baseline_error, sizeof(stats->baseline_error), "out of memory collecting target headers");
+        tmt_mutant_list_free(&undo_mutants);
+        tmt_site_list_free(&sites);
+        if (temp_workdir) rm_rf_dir(workdir);
+        return 1;
+      }
+      if (rejected_outside) {
+        stats->baseline_failed = true;
+        snprintf(stats->baseline_error, sizeof(stats->baseline_error), "target path escapes project root '%s'", abs_proj);
+        tfl_free(&hfiles);
+        tmt_mutant_list_free(&undo_mutants);
+        tmt_site_list_free(&sites);
+        if (temp_workdir) rm_rf_dir(workdir);
+        return 1;
+      }
+      for (size_t i = 0; i < hfiles.count; i++) {
+        tmt_site_list hsites;
+        int scan_rc = scan_single_file_direct(abs_proj, hfiles.items[i].abs_path, hfiles.items[i].rel_path, &direct_sopts, &hsites);
+        if (scan_rc != 0 || (hsites.count == 0 && hsites.parse_errors > 0)) {
+          stats->baseline_failed = true;
+          snprintf(stats->baseline_error, sizeof(stats->baseline_error),
+                   "failed to parse header '%s' with libclang (parse_errors=%u)",
+                   hfiles.items[i].rel_path, hsites.parse_errors);
+          tmt_site_list_free(&hsites);
+          tfl_free(&hfiles);
+          tmt_mutant_list_free(&undo_mutants);
+          tmt_site_list_free(&sites);
+          if (temp_workdir) rm_rf_dir(workdir);
+          return 1;
+        }
+        if (hsites.parse_errors > 0 && !cfg->quiet) {
+          fprintf(stderr, "[tmtc] warning: '%s' had %u libclang parse diagnostic(s) during direct scan (results may be partial)\n",
+                  hfiles.items[i].rel_path, hsites.parse_errors);
+        }
+        direct_files_scanned++;
+        for (size_t k = 0; k < hsites.count; k++) {
+          hsites.items[k].site_id = TMT_RT_MAX_SITES;
+          hsites.items[k].probe_eligible = 0;
+          if (tmt_site_list_push(&sites, &hsites.items[k]) != 0) {
+            stats->baseline_failed = true;
+            snprintf(stats->baseline_error, sizeof(stats->baseline_error), "out of memory storing header mutation sites");
+            tmt_site_list_free(&hsites);
+            tfl_free(&hfiles);
+            tmt_mutant_list_free(&undo_mutants);
+            tmt_site_list_free(&sites);
+            if (temp_workdir) rm_rf_dir(workdir);
+            return 1;
+          }
+        }
+        tmt_site_list_free(&hsites);
+      }
+      tfl_free(&hfiles);
+    }
+  }
   stats->total_sites = (uint32_t)sites.count;
 
   /* Expand sites into mutants respecting rule/candidate/shard filters */
+  size_t undo_count_before = undo_mutants.count;
   tmt_mutant_list all_mutants = {0};
   for (size_t i = 0; i < sites.count; i++) {
     tmt_expand_site_mutants(&sites.items[i], manifest_bid, cfg->profile, &all_mutants);
@@ -852,11 +1307,14 @@ int tmt_run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_stat
   }
   tmt_mutant_list_free(&all_mutants);
 
-  /* Detect instrumentation failures logged by tmt-cc */
-  char ifail_path[1280];
-  snprintf(ifail_path, sizeof(ifail_path), "%s/inst-failures.log", workdir);
-  struct stat ifst;
-  bool has_inst_failures = (stat(ifail_path, &ifst) == 0 && ifst.st_size > 0);
+  /* Detect instrumentation failures logged by tmt-cc (only relevant when tmt-cc was used) */
+  bool has_inst_failures = false;
+  if (!is_source_only) {
+    char ifail_path[1280];
+    snprintf(ifail_path, sizeof(ifail_path), "%s/inst-failures.log", workdir);
+    struct stat ifst;
+    has_inst_failures = (stat(ifail_path, &ifst) == 0 && ifst.st_size > 0);
+  }
 
   if (obj_mismatch || has_inst_failures) {
     if (mutants->count == 0) {
@@ -872,6 +1330,68 @@ int tmt_run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_stat
     if (temp_workdir) rm_rf_dir(workdir);
     tmt_site_list_free(&sites);
     return 3;
+  }
+
+  /* 2b. Diagnose missing C instrumentation (even when mixed with headers) and unmatched target patterns */
+  if (!empty_since) {
+    if (!is_source_only && manifest_count == 0) {
+      target_file_list cfiles;
+      bool c_outside = false;
+      if (collect_target_files(cfg, abs_proj, COLLECT_C_ONLY, &cfiles, &c_outside) != 0) {
+        stats->baseline_failed = true;
+        snprintf(stats->baseline_error, sizeof(stats->baseline_error), "out of memory checking C targets");
+        if (temp_workdir) rm_rf_dir(workdir);
+        tmt_site_list_free(&sites);
+        return 1;
+      }
+      size_t matched_c = cfiles.count;
+      tfl_free(&cfiles);
+      if (c_outside) {
+        stats->baseline_failed = true;
+        snprintf(stats->baseline_error, sizeof(stats->baseline_error), "target path escapes project root '%s'", abs_proj);
+        if (temp_workdir) rm_rf_dir(workdir);
+        tmt_site_list_free(&sites);
+        return 1;
+      }
+      if (matched_c > 0 || (direct_files_scanned == 0 && sites.count == 0 && undo_count_before == 0 &&
+                            cfg->include_count == 0 && cfg->line_range_count == 0)) {
+        stats->baseline_failed = true;
+        snprintf(stats->baseline_error, sizeof(stats->baseline_error),
+                 "no instrumented build artifacts recorded by tmt-cc (build command may ignore CC/CXX or skipped rebuild; try a clean build or --source-only)");
+        if (temp_workdir) rm_rf_dir(workdir);
+        tmt_site_list_free(&sites);
+        return 1;
+      }
+    }
+    if (sites.count == 0 && undo_count_before == 0 &&
+        (cfg->include_count > 0 || cfg->line_range_count > 0) && direct_files_scanned == 0) {
+      target_file_list any_files;
+      bool any_outside = false;
+      if (collect_target_files(cfg, abs_proj, COLLECT_ALL_C_AND_H, &any_files, &any_outside) != 0) {
+        stats->baseline_failed = true;
+        snprintf(stats->baseline_error, sizeof(stats->baseline_error), "out of memory checking target patterns");
+        if (temp_workdir) rm_rf_dir(workdir);
+        tmt_site_list_free(&sites);
+        return 1;
+      }
+      size_t matched_any = any_files.count;
+      tfl_free(&any_files);
+      if (any_outside) {
+        stats->baseline_failed = true;
+        snprintf(stats->baseline_error, sizeof(stats->baseline_error), "target path escapes project root '%s'", abs_proj);
+        if (temp_workdir) rm_rf_dir(workdir);
+        tmt_site_list_free(&sites);
+        return 1;
+      }
+      if (matched_any == 0) {
+        stats->baseline_failed = true;
+        snprintf(stats->baseline_error, sizeof(stats->baseline_error),
+                 "no target C/header files matched --include / --lines patterns");
+        if (temp_workdir) rm_rf_dir(workdir);
+        tmt_site_list_free(&sites);
+        return 1;
+      }
+    }
   }
 
   /* 3. Baseline run with full trace completion verification */
@@ -976,6 +1496,32 @@ int tmt_run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_stat
     if (njobs < 1) njobs = 1;
     if (njobs > 32) njobs = 32;
     if ((size_t)njobs > mutants->count) njobs = (int)mutants->count;
+
+    size_t pending_source = 0, pending_probe = 0;
+    for (size_t j = 0; j < mutants->count; j++) {
+      const tmt_mutant *m = &mutants->items[j];
+      if (m->verdict != 0) continue;
+      if (!m->probe_eligible || is_source_only || m->rule == TMT_RULE_PR_REVERT) pending_source++;
+      else pending_probe++;
+    }
+    size_t pending_total = pending_source + pending_probe;
+    if (pending_total > 0 && !cfg->quiet && (pending_source > 0 || cfg->progress)) {
+      double est_sec = ((double)pending_source * (stats->baseline_build_sec + stats->baseline_sec) +
+                        (double)pending_probe * stats->baseline_sec) / (double)njobs;
+      char eta_buf[64];
+      format_duration_eta(est_sec, eta_buf, sizeof(eta_buf));
+      if (pending_source > 0) {
+        fprintf(stderr,
+                "[tmtc] evaluating %zu mutant(s) (%zu source-replay, %zu probe, jobs=%d, baseline build=%.2fs, test=%.2fs, est. ~%s)...\n",
+                pending_total, pending_source, pending_probe, njobs,
+                stats->baseline_build_sec, stats->baseline_sec, eta_buf);
+      } else {
+        fprintf(stderr,
+                "[tmtc] evaluating %zu mutant(s) (%zu probe, jobs=%d, baseline build=%.2fs, test=%.2fs, est. ~%s)...\n",
+                pending_total, pending_probe, njobs,
+                stats->baseline_build_sec, stats->baseline_sec, eta_buf);
+      }
+    }
 
     if (njobs == 1) {
       eval_worker_fn(&wp);

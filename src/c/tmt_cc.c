@@ -107,8 +107,10 @@ static bool path_in_scope(const char *abs_path, const char *project_root,
                           const char *inc_env, const char *exc_env, char rel_out[512]) {
   size_t rlen = strlen(project_root);
   if (strncmp(abs_path, project_root, rlen) != 0) return false;
+  if (abs_path[rlen] != '/' && abs_path[rlen] != '\0') return false;
   const char *rel = abs_path + rlen;
   if (*rel == '/') rel++;
+  if (!rel[0]) return false;
   snprintf(rel_out, 512, "%s", rel);
 
   if (exc_env && exc_env[0]) {

@@ -132,7 +132,7 @@ int tmt_git_apply_since(tmt_config *cfg, const char *abs_proj,
   snprintf(cfg->since_rev, sizeof(cfg->since_rev), "%s", resolved);
   free(resolved);
 
-  char *diff_argv[] = { "git", "-C", (char *)abs_proj, "diff", "-U0", "--no-color", cfg->since_rev, "--", "*.c", NULL };
+  char *diff_argv[] = { "git", "-C", (char *)abs_proj, "-c", "core.quotepath=false", "diff", "-U0", "--no-color", cfg->since_rev, "--", "*.c", "*.h", NULL };
   size_t dlen = 0;
   char *diff_out = exec_capture_argv(diff_argv, &dlen, &ec);
   if (!diff_out || ec != 0) {
@@ -199,8 +199,8 @@ int tmt_git_apply_since(tmt_config *cfg, const char *abs_proj,
   }
   free(diff_out);
 
-  /* Also include untracked .c files with full-file line range */
-  char *untracked_argv[] = { "git", "-C", (char *)abs_proj, "ls-files", "--others", "--exclude-standard", "--", "*.c", NULL };
+  /* Also include untracked .c and .h files with full-file line range */
+  char *untracked_argv[] = { "git", "-C", (char *)abs_proj, "-c", "core.quotepath=false", "ls-files", "--others", "--exclude-standard", "--", "*.c", "*.h", NULL };
   char *ut_out = exec_capture_argv(untracked_argv, NULL, &ec);
   if (ut_out && ec == 0) {
     char *ul = ut_out;
@@ -255,6 +255,26 @@ int tmt_source_replay_mutant(const tmt_config *cfg, const char *abs_proj, const 
   char target_path[1536];
   snprintf(target_path, sizeof(target_path), "%s/%s", iso_dir, m->file);
 
+  /* Verify target path stays strictly inside iso_dir and is a regular file (no .. or symlink escape) */
+  char abs_iso[PATH_MAX], abs_target[PATH_MAX];
+  struct stat tst;
+  if (!realpath(iso_dir, abs_iso) || lstat(target_path, &tst) != 0 || !S_ISREG(tst.st_mode) ||
+      !realpath(target_path, abs_target)) {
+    iso_rm_rf(iso_dir);
+    *out_verdict = TMT_V_ERROR;
+    snprintf(out_evidence, 32, "source-replay");
+    snprintf(out_detail, 256, "target path is missing or not a regular file inside isolated workspace");
+    return -1;
+  }
+  size_t isolen = strlen(abs_iso);
+  if (strncmp(abs_target, abs_iso, isolen) != 0 || abs_target[isolen] != '/') {
+    iso_rm_rf(iso_dir);
+    *out_verdict = TMT_V_ERROR;
+    snprintf(out_evidence, 32, "source-replay");
+    snprintf(out_detail, 256, "target path escapes isolated workspace");
+    return -1;
+  }
+
   int patch_rc = -1;
   if (m->rule == TMT_RULE_PR_REVERT) {
     char spec[768];
@@ -264,17 +284,17 @@ int tmt_source_replay_mutant(const tmt_config *cfg, const char *abs_proj, const 
     int ec = 0;
     char *old_src = exec_capture_argv(show_argv, &old_len, &ec);
     if (old_src && ec == 0) {
-      patch_rc = tmt_write_file_atomic(target_path, old_src, old_len);
+      patch_rc = tmt_write_file_atomic(abs_target, old_src, old_len);
     }
     free(old_src);
   } else {
     size_t slen = 0;
-    char *src = tmt_read_file(target_path, &slen);
+    char *src = tmt_read_file(abs_target, &slen);
     if (src) {
       char *mut_src = NULL;
       size_t mut_len = 0;
       if (tmt_apply_single_source_mutant(src, slen, m, &mut_src, &mut_len) == 0) {
-        patch_rc = tmt_write_file_atomic(target_path, mut_src, mut_len);
+        patch_rc = tmt_write_file_atomic(abs_target, mut_src, mut_len);
         free(mut_src);
       }
       free(src);
@@ -290,16 +310,18 @@ int tmt_source_replay_mutant(const tmt_config *cfg, const char *abs_proj, const 
   }
 
   const char *real_cc = getenv("TMT_REAL_CC");
-  if (!real_cc || !real_cc[0]) {
+  const char *real_cxx = getenv("TMT_REAL_CXX");
 #ifdef __APPLE__
-    real_cc = "/usr/bin/clang";
+  if (!real_cc || !real_cc[0]) real_cc = "/usr/bin/clang";
+  if (!real_cxx || !real_cxx[0]) real_cxx = "/usr/bin/clang++";
 #else
-    real_cc = "cc";
+  if (!real_cc || !real_cc[0]) real_cc = "cc";
+  if (!real_cxx || !real_cxx[0]) real_cxx = "c++";
 #endif
-  }
-  char env_cc[512];
+  char env_cc[512], env_cxx[512];
   snprintf(env_cc, sizeof(env_cc), "CC=%s", real_cc);
-  const char *benv[] = { env_cc, NULL };
+  snprintf(env_cxx, sizeof(env_cxx), "CXX=%s", real_cxx);
+  const char *benv[] = { env_cc, env_cxx, NULL };
 
   tmt_proc_result bres;
   if (tmt_runner_exec(cfg->build_cmd, iso_dir, benv, cfg->build_timeout_sec, cfg->kill_grace_sec, false, &bres) != 0 || bres.spawn_failed) {
