@@ -1,0 +1,13 @@
+Phase	RootExit	ChildRole	ChildProbe	Deterministic
+baseline	normal_done	no_fork	none	off
+baseline	normal_done	fork_sigkill	none	on
+baseline	normal_done	fork_exec_or_uexit	reached_only	on
+baseline	normal_done	fork_normal_done	reached_only	on
+baseline	missing_done	no_fork	none	on
+baseline	corrupt_done	fork_sigkill	none	on
+replay_pass	normal_done	fork_sigkill	none	on
+replay_pass	normal_done	fork_sigkill	reached_only	on
+replay_pass	normal_done	fork_sigkill	diverged	on
+replay_pass	normal_done	fork_exec_or_uexit	margin_overflow	on
+replay_pass	missing_done	no_fork	none	on
+replay_fail	normal_done	fork_sigkill	diverged	on

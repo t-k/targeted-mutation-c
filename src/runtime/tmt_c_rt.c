@@ -34,6 +34,8 @@ typedef struct tmt_rt_state_s {
   uint8_t flushed;
   uint8_t reached_emitted;
   uint8_t diverged_emitted;
+  uint8_t overflow_emitted;
+  uint8_t is_fork_child;
   char trace_dir[1024];
   char instance_id[128];
   tmt_rt_mutant_spec mutant;
@@ -207,17 +209,28 @@ int tmt_rt_parse_mutant_spec(const char *env, tmt_rt_mutant_spec *out) {
   return 1;
 }
 
-static void write_all_fd(int fd, const void *buf, size_t len) {
+static int write_all_fd(int fd, const void *buf, size_t len) {
   const uint8_t *p = (const uint8_t *)buf;
   size_t off = 0;
   while (off < len) {
     ssize_t n = write(fd, p + off, len - off);
     if (n < 0) {
       if (errno == EINTR) continue;
-      break;
+      return -1;
     }
+    if (n == 0) return -1;
     off += (size_t)n;
   }
+  return 0;
+}
+
+static int format_start_body(char *body, size_t cap) {
+  return snprintf(body, cap, "ABI %u\nBUILD %016llx\nSITES %u\nPID %ld\nFORKED %u\n",
+                  TMT_RT_ABI_VERSION,
+                  (unsigned long long)g_rt.build_id,
+                  g_rt.expected_sites,
+                  (long)g_rt.owner_pid,
+                  (unsigned)g_rt.is_fork_child);
 }
 
 static void emit_start_file_locked(void) {
@@ -260,26 +273,68 @@ static void emit_start_file_locked(void) {
   }
 
   char body[256];
-  int blen = snprintf(body, sizeof(body), "ABI %u\nBUILD %016llx\nSITES %u\nPID %ld\n",
-                      TMT_RT_ABI_VERSION,
-                      (unsigned long long)g_rt.build_id,
-                      g_rt.expected_sites,
-                      (long)g_rt.owner_pid);
-  if (blen > 0) {
-    write_all_fd(fd, body, (size_t)blen);
+  int blen = format_start_body(body, sizeof(body));
+  int wrc = (blen > 0 && (size_t)blen < sizeof(body)) ? write_all_fd(fd, body, (size_t)blen) : -1;
+  int crc = close(fd);
+  if (wrc != 0 || crc != 0) {
+    g_rt.start_failed = 1;
+    char msg_buf[256];
+    int mlen = snprintf(msg_buf, sizeof(msg_buf),
+                        "[TMT_RT_ERR] start_write_failed build=%016llx pid=%ld errno=%d\n",
+                        (unsigned long long)g_rt.build_id, (long)g_rt.owner_pid, errno);
+    if (mlen > 0) {
+      size_t n = (size_t)mlen < sizeof(msg_buf) ? (size_t)mlen : sizeof(msg_buf) - 1;
+      (void)write_all_fd(STDERR_FILENO, msg_buf, n);
+    }
+    char fail_path[1280];
+    int fn = snprintf(fail_path, sizeof(fail_path), "%s/err-%ld-%lx.fail",
+                      g_rt.trace_dir, (long)g_rt.owner_pid, (unsigned long)addr);
+    if (fn > 0 && (size_t)fn < sizeof(fail_path)) {
+      int ffd = open(fail_path, O_CREAT | O_WRONLY | O_TRUNC, 0600);
+      if (ffd >= 0) {
+        const char msg[] = "START_WRITE_FAILED\n";
+        (void)write_all_fd(ffd, msg, sizeof(msg) - 1);
+        close(ffd);
+      }
+    }
   }
-  close(fd);
 }
 
-static void emit_event_file(const char *suffix, const char *payload, size_t plen) {
-  if (!g_rt.trace_dir[0] || !g_rt.instance_id[0]) return;
+static int emit_event_file_locked(const char *suffix, const char *payload, size_t plen) {
+  if (!g_rt.trace_dir[0] || !g_rt.instance_id[0]) return -1;
   char path[1280];
   int pn = snprintf(path, sizeof(path), "%s/ev-%s.%s", g_rt.trace_dir, g_rt.instance_id, suffix);
-  if (pn <= 0 || (size_t)pn >= sizeof(path)) return;
+  if (pn <= 0 || (size_t)pn >= sizeof(path)) return -1;
   int fd = open(path, O_CREAT | O_WRONLY | O_TRUNC, 0600);
-  if (fd >= 0) {
-    write_all_fd(fd, payload, plen);
-    close(fd);
+  if (fd < 0) return -1;
+  int wrc = write_all_fd(fd, payload, plen);
+  int crc = close(fd);
+  if (wrc != 0 || crc != 0) return -1;
+  return 0;
+}
+
+static void emit_event_error_locked(const char *suffix) {
+  g_rt.start_failed = 1;
+  char msg_buf[256];
+  int mlen = snprintf(msg_buf, sizeof(msg_buf),
+                      "[TMT_RT_ERR] event_failed suffix=%s build=%016llx pid=%ld errno=%d\n",
+                      suffix, (unsigned long long)g_rt.build_id, (long)g_rt.owner_pid, errno);
+  if (mlen > 0) {
+    size_t n = (size_t)mlen < sizeof(msg_buf) ? (size_t)mlen : sizeof(msg_buf) - 1;
+    (void)write_all_fd(STDERR_FILENO, msg_buf, n);
+  }
+  if (g_rt.trace_dir[0]) {
+    char fail_path[1280];
+    int fn = snprintf(fail_path, sizeof(fail_path), "%s/err-%ld-%lx-ev.fail",
+                      g_rt.trace_dir, (long)g_rt.owner_pid, (unsigned long)(uintptr_t)&g_rt);
+    if (fn > 0 && (size_t)fn < sizeof(fail_path)) {
+      int ffd = open(fail_path, O_CREAT | O_WRONLY | O_TRUNC, 0600);
+      if (ffd >= 0) {
+        const char msg[] = "EVENT_FAILED\n";
+        (void)write_all_fd(ffd, msg, sizeof(msg) - 1);
+        close(ffd);
+      }
+    }
   }
 }
 
@@ -433,6 +488,8 @@ static void tmt_rt_atfork_child(void) {
   g_rt.flushed = 0;
   g_rt.reached_emitted = 0;
   g_rt.diverged_emitted = 0;
+  g_rt.overflow_emitted = 0;
+  g_rt.is_fork_child = 1;
   g_rt.instance_id[0] = '\0';
   emit_start_file_locked();
 }
@@ -506,9 +563,7 @@ void tmt_rt_register_build(uint64_t build_id, uint32_t site_count) {
         int fd = open(path, O_WRONLY | O_TRUNC, 0600);
         if (fd >= 0) {
           char body[256];
-          int blen = snprintf(body, sizeof(body), "ABI %u\nBUILD %016llx\nSITES %u\nPID %ld\n",
-                              TMT_RT_ABI_VERSION, (unsigned long long)g_rt.build_id,
-                              g_rt.expected_sites, (long)g_rt.owner_pid);
+          int blen = format_start_body(body, sizeof(body));
           if (blen > 0) write_all_fd(fd, body, (size_t)blen);
           close(fd);
         }
@@ -563,8 +618,10 @@ static inline void record_replay_target(uint32_t site_id, uint32_t dom, uint32_t
                        (have & need) == need, 1)) {
     return;
   }
-  int emit_r = 0, emit_d = 0;
   bool post_flush = false;
+  uint8_t published = 0u;
+  int old_cancel = PTHREAD_CANCEL_ENABLE;
+  (void)pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &old_cancel);
   pthread_mutex_lock(&g_rt.mu);
   if (g_rt.flushed) {
     post_flush = true;
@@ -580,19 +637,41 @@ static inline void record_replay_target(uint32_t site_id, uint32_t dom, uint32_t
   } else {
     g_rt.overflow_sites++;
   }
-  if (!g_rt.reached_emitted) {
-    g_rt.reached_emitted = 1;
-    emit_r = 1;
-  }
-  if (did_diverge && !g_rt.diverged_emitted) {
-    g_rt.diverged_emitted = 1;
-    emit_d = 1;
+  /* Persist event files synchronously under mutex (with thread cancellation disabled)
+     BEFORE publishing fast flags, so no concurrent thread can return from probe and
+     _exit/exec before disk write finishes, and cancellation cannot leak g_rt.mu. */
+  if (!post_flush && g_rt.trace_dir[0]) {
+    if (!g_rt.reached_emitted) {
+      if (emit_event_file_locked("reached", "R\n", 2) == 0) {
+        g_rt.reached_emitted = 1;
+      } else {
+        emit_event_error_locked("reached");
+      }
+    }
+    if (did_diverge && !g_rt.diverged_emitted) {
+      if (emit_event_file_locked("diverged", "D\n", 2) == 0) {
+        g_rt.diverged_emitted = 1;
+      } else {
+        emit_event_error_locked("diverged");
+      }
+    }
+    if (overflow_hit && !g_rt.overflow_emitted) {
+      if (emit_event_file_locked("overflow", "O\n", 2) == 0) {
+        g_rt.overflow_emitted = 1;
+      } else {
+        emit_event_error_locked("overflow");
+      }
+    }
+    if (g_rt.reached_emitted) published |= 1u;
+    if (g_rt.diverged_emitted) published |= 2u;
+    if (g_rt.overflow_emitted) published |= 4u;
+  } else if (!post_flush) {
+    published = need;
   }
   pthread_mutex_unlock(&g_rt.mu);
   if (post_flush) emit_post_flush_error();
-  if (emit_r) emit_event_file("reached", "R\n", 2);
-  if (emit_d) emit_event_file("diverged", "D\n", 2);
-  atomic_fetch_or_explicit(&g_rt.target_flags_fast, need, memory_order_release);
+  (void)pthread_setcancelstate(old_cancel, NULL);
+  if (published) atomic_fetch_or_explicit(&g_rt.target_flags_fast, published, memory_order_release);
 }
 
 static inline void record_baseline_u64(uint32_t site_id, uint32_t dom, uint32_t op,

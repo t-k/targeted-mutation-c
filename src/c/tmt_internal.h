@@ -312,6 +312,7 @@ typedef struct tmt_proc_result_s {
   bool grace_exited;
   bool forced_kill;
   bool spawn_failed;
+  bool saw_rt_err;
   double elapsed_sec;
   char stderr_tail[1024];
 } tmt_proc_result;

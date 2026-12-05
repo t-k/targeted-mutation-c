@@ -7,6 +7,7 @@
 
 #include "Custard.h"
 #include "tmt_c_rt.h"
+#include "tmt_trace_policy.h"
 
 static int eval_u64_ref(uint32_t op, uint64_t x, uint64_t k) {
   switch (op) {
@@ -337,6 +338,78 @@ static void test_pict_fastpath_table(const char *path) {
   printf("PICT fastpath matrix: %d/20 rows verified.\n", rows);
 }
 
+static void test_pict_fork_child_trace_table(const char *path) {
+  FILE *fp = fopen(path, "r");
+  assert(fp != NULL);
+  char line[512];
+  assert(fgets(line, sizeof(line), fp) != NULL); /* header */
+  int rows = 0;
+  while (fgets(line, sizeof(line), fp)) {
+    if (line[0] == '\n' || line[0] == '\0') continue;
+    char phase[64], root_exit[64], child_role[64], child_probe[64], det[64];
+    if (sscanf(line, "%63[^\t]\t%63[^\t]\t%63[^\t]\t%63[^\t]\t%63[^\r\n]",
+               phase, root_exit, child_role, child_probe, det) != 5) continue;
+    bool root_missing = (strcmp(root_exit, "missing_done") == 0);
+    bool root_corrupt = (strcmp(root_exit, "corrupt_done") == 0);
+    bool child_normal = (strcmp(child_role, "fork_normal_done") == 0);
+    bool child_missing_done = (strcmp(child_role, "fork_sigkill") == 0 ||
+                               strcmp(child_role, "fork_exec_or_uexit") == 0);
+    bool slot_overflow = (strcmp(child_probe, "margin_overflow") == 0);
+    bool det_on = (strcmp(det, "on") == 0);
+    int expected_starts = 1 + ((child_normal || child_missing_done) ? 1 : 0);
+    int done_count = (root_missing ? 0 : 1) + (child_normal ? 1 : 0);
+
+    if (strcmp(phase, "baseline") == 0) {
+      bool base_inc = tmt_baseline_is_incomplete(
+          false, true, expected_starts, done_count,
+          root_missing, root_corrupt, false, false);
+      bool shortcuts = tmt_baseline_shortcuts_allowed(base_inc, child_missing_done);
+      if (root_missing || root_corrupt) {
+        assert(base_inc);
+        assert(!shortcuts);
+      } else {
+        assert(!base_inc);
+        assert(shortcuts == !child_missing_done);
+        /* Deterministic shortcut only active when shortcuts && det_on */
+        if (child_missing_done) assert(!(shortcuts && det_on));
+      }
+    } else if (strcmp(phase, "replay_pass") == 0) {
+      tmt_replay_pre_action act = tmt_replay_classify_pre(
+          false, root_corrupt, false, expected_starts,
+          false, 0, 0, root_missing, done_count,
+          slot_overflow, slot_overflow);
+      if (root_corrupt) {
+        assert(act == TMT_RPRE_INTEGRITY_ERROR);
+      } else if (root_missing) {
+        /* Root missing .done on passing trial MUST win even if child hit margin_overflow */
+        assert(act == TMT_RPRE_MISSING_DONE_PASS);
+      } else if (slot_overflow) {
+        assert(act == TMT_RPRE_NON_VIABLE);
+      } else {
+        assert(act == TMT_RPRE_CONTINUE);
+      }
+    } else {
+      assert(strcmp(phase, "replay_fail") == 0);
+      tmt_replay_pre_action act = tmt_replay_classify_pre(
+          false, root_corrupt, false, expected_starts,
+          false, 0, 1, root_missing, done_count,
+          slot_overflow, slot_overflow);
+      if (root_corrupt) {
+        assert(act == TMT_RPRE_INTEGRITY_ERROR);
+      } else if (slot_overflow) {
+        assert(act == TMT_RPRE_NON_VIABLE);
+      } else {
+        /* Failing trial does not require root .done */
+        assert(act == TMT_RPRE_CONTINUE);
+      }
+    }
+    rows++;
+  }
+  fclose(fp);
+  assert(rows == 21);
+  printf("PICT fork-child trace matrix: %d/21 rows verified.\n", rows);
+}
+
 int main(void) {
   test_types_and_exit_codes();
   test_rank_and_parse();
@@ -346,6 +419,7 @@ int main(void) {
   test_equiv_boundary_threshold_and_order_mask();
   test_pict_table("verification/pict/interval_and_verdict.tsv");
   test_pict_fastpath_table("verification/pict/runtime_fastpath.tsv");
+  test_pict_fork_child_trace_table("verification/pict/fork_child_trace.tsv");
   printf("test_core: ALL PASSED\n");
   return 0;
 }

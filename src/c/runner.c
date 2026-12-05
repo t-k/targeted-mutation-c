@@ -78,6 +78,23 @@ static char **build_child_envp(const char *const *extra_env) {
   return envp;
 }
 
+/* Sticky streaming scan for "[TMT_RT_ERR]" across chunk boundaries so later stderr cannot evict it */
+static void scan_stderr_rt_err(const char *buf, size_t n, size_t *pos, bool *saw) {
+  static const char pat[] = "[TMT_RT_ERR]";
+  const size_t plen = sizeof(pat) - 1;
+  if (*saw) return;
+  size_t p = *pos;
+  for (size_t i = 0; i < n; i++) {
+    if (buf[i] == pat[p]) {
+      p++;
+      if (p == plen) { *saw = true; *pos = 0; return; }
+    } else {
+      p = (buf[i] == pat[0]) ? 1 : 0;
+    }
+  }
+  *pos = p;
+}
+
 int tmt_runner_exec(const char *cmd, const char *cwd, const char *const *extra_env,
                     double timeout_sec, double kill_grace_sec, bool network_none,
                     tmt_proc_result *out) {
@@ -164,6 +181,7 @@ int tmt_runner_exec(const char *cmd, const char *cwd, const char *const *extra_e
 #endif
 
   size_t err_len = 0;
+  size_t rt_err_pos = 0;
   bool err_eof = false;
   bool sent_term = false;
   double term_sent_at = 0.0;
@@ -177,6 +195,7 @@ int tmt_runner_exec(const char *cmd, const char *cwd, const char *const *extra_e
       char buf[512];
       ssize_t r = read(err_pipe[0], buf, sizeof(buf));
       if (r > 0) {
+        scan_stderr_rt_err(buf, (size_t)r, &rt_err_pos, &out->saw_rt_err);
         if (err_len + (size_t)r < sizeof(out->stderr_tail)) {
           memcpy(out->stderr_tail + err_len, buf, (size_t)r);
           err_len += (size_t)r;
@@ -259,16 +278,28 @@ int tmt_runner_exec(const char *cmd, const char *cwd, const char *const *extra_e
     }
   }
 
-  /* Drain bounded remaining stderr so orphan grandchildren cannot block parent */
+  /* Drain remaining buffered stderr until EAGAIN/EOF (capped at 1 MiB so orphan writers cannot starve parent) */
   if (!err_eof && err_pipe[0] >= 0) {
-    for (int chunk = 0; chunk < 64; chunk++) {
+    for (int chunk = 0; chunk < 4096; chunk++) {
       char buf[256];
       ssize_t r = read(err_pipe[0], buf, sizeof(buf));
-      if (r <= 0) break;
+      if (r < 0) {
+        if (errno == EINTR) continue;
+        break; /* EAGAIN / EWOULDBLOCK */
+      }
+      if (r == 0) break;
+      scan_stderr_rt_err(buf, (size_t)r, &rt_err_pos, &out->saw_rt_err);
       if (err_len + (size_t)r < sizeof(out->stderr_tail)) {
         memcpy(out->stderr_tail + err_len, buf, (size_t)r);
         err_len += (size_t)r;
         out->stderr_tail[err_len] = '\0';
+      } else {
+        size_t keep = sizeof(out->stderr_tail) - 1;
+        size_t take = (size_t)r > keep ? keep : (size_t)r;
+        memmove(out->stderr_tail, out->stderr_tail + take, keep - take);
+        memcpy(out->stderr_tail + (keep - take), buf + ((size_t)r - take), take);
+        out->stderr_tail[keep] = '\0';
+        err_len = keep;
       }
     }
     close(err_pipe[0]);

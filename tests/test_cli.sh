@@ -917,4 +917,202 @@ assert r["evaluation"] == "interrupted" and r["summary"]["interrupted"] is True,
 print("[cli] Cross-check F & L (SIGTERM partial report + exit 143) verified.")
 PY
 
+# S11 / O15: fork() + SIGKILL / _exit() / normal exit() / root _exit() trace soundness
+DIR_FK="$TMPDIR_TEST/case_fork_sigkill"
+mkdir -p "$DIR_FK"
+cat > "$DIR_FK/lib.c" <<'EOF'
+#include <limits.h>
+int check_ge(int x) { return x >= 10; }
+int child_only_killed(int x) { return x >= 10; }
+int child_only_gap(int x) { return x >= 10; }
+int child_sigkill_gap(int x) { return x >= 10; }
+int child_exec_gap(int x) { return x >= 10; }
+int child_margin_ovf(int x, int rhs) { return x < rhs; }
+EOF
+cat > "$DIR_FK/test_main.c" <<'EOF'
+#define _POSIX_C_SOURCE 200809L
+#include <assert.h>
+#include <limits.h>
+#include <signal.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+int check_ge(int x);
+int child_only_killed(int x);
+int child_only_gap(int x);
+int child_sigkill_gap(int x);
+int child_exec_gap(int x);
+int child_margin_ovf(int x, int rhs);
+
+int main(void) {
+  /* 1. Fork child, execute probe, synchronize via pipe, then kill with SIGKILL */
+  int pfd[2];
+  assert(pipe(pfd) == 0);
+  pid_t p1 = fork();
+  assert(p1 >= 0);
+  if (p1 == 0) {
+    close(pfd[0]);
+    (void)child_sigkill_gap(5);
+    char b = '1';
+    assert(write(pfd[1], &b, 1) == 1);
+    close(pfd[1]);
+    pause();
+    _exit(0);
+  }
+  close(pfd[1]);
+  char ack = 0;
+  assert(read(pfd[0], &ack, 1) == 1);
+  close(pfd[0]);
+  kill(p1, SIGKILL);
+  int st1 = 0;
+  assert(waitpid(p1, &st1, 0) == p1);
+  assert(WIFSIGNALED(st1) && WTERMSIG(st1) == SIGKILL);
+
+  /* 2. Fork child that executes instrumented sites + CMP_MARGIN endpoint and exits via _exit */
+  pid_t p2 = fork();
+  assert(p2 >= 0);
+  if (p2 == 0) {
+    int ok = (child_only_killed(9) == 0 && child_only_killed(10) == 1 && child_only_killed(11) == 1);
+    (void)child_only_gap(5); /* reached with x=5 only, result unchecked */
+    (void)child_margin_ovf(0, INT_MAX);
+    _exit(ok ? 0 : 1);
+  }
+  int st2 = 0;
+  assert(waitpid(p2, &st2, 0) == p2);
+  assert(WIFEXITED(st2) && WEXITSTATUS(st2) == 0);
+
+  /* 3. Fork child that executes instrumented site and calls execl(/usr/bin/true) */
+  pid_t p3 = fork();
+  assert(p3 >= 0);
+  if (p3 == 0) {
+    (void)child_exec_gap(5);
+    execl("/usr/bin/true", "true", (char *)NULL);
+    execl("/bin/true", "true", (char *)NULL);
+    _exit(127);
+  }
+  int st3 = 0;
+  assert(waitpid(p3, &st3, 0) == p3);
+  assert(WIFEXITED(st3) && WEXITSTATUS(st3) == 0);
+
+  /* 4. Parent exercises check_ge fully */
+  assert(check_ge(9) == 0);
+  assert(check_ge(10) == 1);
+  assert(check_ge(11) == 1);
+  return 0;
+}
+EOF
+set +e
+"$TMTC" analyze \
+  --dir "$DIR_FK" \
+  --include "lib.c" \
+  --deterministic \
+  --build-cmd '$CC -std=c11 lib.c test_main.c -o fork_sigkill_bin' \
+  --test-cmd './fork_sigkill_bin' \
+  --format json > "$DIR_FK/run.json" 2> "$DIR_FK/run.err"
+RC_FK=$?
+set -e
+test "$RC_FK" -eq 2
+python3 - "$DIR_FK/run.json" "$DIR_FK/run.err" <<'PY'
+import json, sys
+r = json.load(open(sys.argv[1]))
+err = open(sys.argv[2]).read()
+assert r["summary"]["incomplete"] == 0, r["summary"]
+assert "disabling baseline shortcuts" in err, err
+by_fn = {}
+for f in r["findings"]:
+    by_fn.setdefault(f["fn"], []).append(f)
+# check_ge: all 4 mutants killed
+assert len(by_fn["check_ge"]) == 4 and all(f["verdict"] == "killed" for f in by_fn["check_ge"]), by_fn["check_ge"]
+# child_only_killed: executed ONLY in forked child that called _exit(0), MUST be killed (not unreached!)
+assert len(by_fn["child_only_killed"]) == 4 and all(f["verdict"] == "killed" for f in by_fn["child_only_killed"]), by_fn["child_only_killed"]
+# child_only_gap, child_sigkill_gap, child_exec_gap: x=5 only -> >= to > is input-gap, >= to < is assertion-gap
+for fn_name in ("child_only_gap", "child_sigkill_gap", "child_exec_gap"):
+    gv = {f["replacement"]: f["verdict"] for f in by_fn[fn_name]}
+    assert gv.get("x > 10") == "input-gap", (fn_name, gv)
+    assert gv.get("x < 10") == "assertion-gap", (fn_name, gv)
+# child_margin_ovf: rhs == INT_MAX hits +1 margin overflow in forked child -> non-viable
+ovf_verdicts = [f["verdict"] for f in by_fn["child_margin_ovf"] if f["rule"] == "comparison-margin" and "+ 1" in f["replacement"]]
+assert ovf_verdicts == ["non-viable"], by_fn["child_margin_ovf"]
+print("[cli] S11 fork()+SIGKILL/_exit()/exec()+CMP_MARGIN overflow soundness verified.")
+PY
+
+# S11: fork() + normal exit(0) keeps baseline shortcuts active (avoided_replays > 0)
+DIR_FKN="$TMPDIR_TEST/case_fork_normal"
+mkdir -p "$DIR_FKN"
+cat > "$DIR_FKN/lib.c" <<'EOF'
+int fn_gap(int x) { return x >= 10; }
+EOF
+cat > "$DIR_FKN/test_main.c" <<'EOF'
+#define _POSIX_C_SOURCE 200809L
+#include <assert.h>
+#include <stdlib.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+int fn_gap(int x);
+
+int main(void) {
+  pid_t p = fork();
+  assert(p >= 0);
+  if (p == 0) {
+    assert(fn_gap(5) == 0);
+    assert(fn_gap(15) == 1);
+    exit(0);
+  }
+  int st = 0;
+  assert(waitpid(p, &st, 0) == p);
+  assert(WIFEXITED(st) && WEXITSTATUS(st) == 0);
+  return 0;
+}
+EOF
+set +e
+"$TMTC" analyze \
+  --dir "$DIR_FKN" \
+  --include "lib.c" \
+  --deterministic \
+  --build-cmd '$CC -std=c11 lib.c test_main.c -o fork_normal_bin' \
+  --test-cmd './fork_normal_bin' \
+  --format json > "$DIR_FKN/run.json"
+RC_FKN=$?
+set -e
+test "$RC_FKN" -eq 2
+python3 - "$DIR_FKN/run.json" <<'PY'
+import json, sys
+r = json.load(open(sys.argv[1]))
+assert r["summary"]["incomplete"] == 0, r["summary"]
+assert r["summary"]["avoided_replays"] > 0, r["summary"]
+verdicts = {f["replacement"]: f["verdict"] for f in r["findings"]}
+assert verdicts.get("x > 10") == "input-gap", verdicts
+assert verdicts.get("x < 10") == "killed", verdicts
+print("[cli] S11 fork()+normal exit(0) preserves child observations & baseline shortcuts.")
+PY
+
+# S11: root process calling _exit(0) (missing root .done) MUST still be rejected as incomplete (exit 3)
+DIR_RU="$TMPDIR_TEST/case_root_uexit"
+mkdir -p "$DIR_RU"
+cat > "$DIR_RU/root_uexit.c" <<'EOF'
+#include <unistd.h>
+int check(int x) { return x >= 10; }
+int main(void) {
+  (void)check(10);
+  _exit(0);
+}
+EOF
+set +e
+"$TMTC" analyze \
+  --dir "$DIR_RU" \
+  --include "root_uexit.c" \
+  --build-cmd '$CC -std=c11 root_uexit.c -o root_uexit_bin' \
+  --test-cmd './root_uexit_bin' \
+  --format json > "$DIR_RU/run.json"
+RC_RU=$?
+set -e
+test "$RC_RU" -eq 3
+python3 - "$DIR_RU/run.json" <<'PY'
+import json, sys
+r = json.load(open(sys.argv[1]))
+assert r["summary"]["incomplete"] > 0, r["summary"]
+print("[cli] S11 root _exit(0) missing .done still rejected as incomplete (exit 3).")
+PY
+
 echo "test_cli: ALL PASSED"

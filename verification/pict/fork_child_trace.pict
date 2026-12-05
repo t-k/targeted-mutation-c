@@ -1,0 +1,9 @@
+# PICT model for fork-child trace lifecycle and soundness
+Phase: baseline, replay_pass, replay_fail
+RootExit: normal_done, missing_done, corrupt_done
+ChildRole: no_fork, fork_normal_done, fork_sigkill, fork_exec_or_uexit
+ChildProbe: none, reached_only, diverged, margin_overflow
+Deterministic: off, on
+
+IF [ChildRole] = "no_fork" THEN [ChildProbe] = "none";
+IF [Phase] = "baseline" THEN [ChildProbe] IN {"none", "reached_only"};

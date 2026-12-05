@@ -25,7 +25,7 @@ build/tmt_c_rt_core.o: src/runtime/tmt_c_rt_core.c src/runtime/tmt_c_rt.h
 	@mkdir -p build
 	$(CC) $(CFLAGS) -c src/runtime/tmt_c_rt_core.c -o $@
 
-build/%.o: src/c/%.c src/c/tmt_internal.h src/generated/Custard.h src/runtime/tmt_c_rt.h
+build/%.o: src/c/%.c src/c/tmt_internal.h src/c/tmt_trace_policy.h src/generated/Custard.h src/runtime/tmt_c_rt.h
 	@mkdir -p build
 	$(CC) $(CFLAGS) -c $< -o $@
 
@@ -41,9 +41,9 @@ build/tmt-cc: build/targeted-mutation-c
 build/tmt-cxx: build/targeted-mutation-c
 	ln -sf targeted-mutation-c $@
 
-build/test_core: tests/test_core.c src/runtime/tmt_c_rt_core.c src/runtime/tmt_c_rt.c build/Custard.o
+build/test_core: tests/test_core.c src/c/tmt_trace_policy.h src/runtime/tmt_c_rt_core.c src/runtime/tmt_c_rt.c build/Custard.o
 	@mkdir -p build
-	$(CC) $(CFLAGS) $^ -lm -lpthread -o $@
+	$(CC) $(CFLAGS) tests/test_core.c src/runtime/tmt_c_rt_core.c src/runtime/tmt_c_rt.c build/Custard.o -lm -lpthread -o $@
 
 verify-fstar:
 	sh scripts/verify-fstar.sh

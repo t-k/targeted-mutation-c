@@ -15,4 +15,7 @@ fi
 "$tla" -deadlock -workers auto -cleanup \
   -config verification/tla/RunnerLifecycle.cfg \
   verification/tla/RunnerLifecycle.tla
-echo "TLA+ CampaignState, RuntimePublish, and RunnerLifecycle verified successfully."
+"$tla" -deadlock -workers auto -cleanup \
+  -config verification/tla/ForkTraceSoundness.cfg \
+  verification/tla/ForkTraceSoundness.tla
+echo "TLA+ CampaignState, RuntimePublish, RunnerLifecycle, and ForkTraceSoundness verified successfully."

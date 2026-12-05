@@ -5,6 +5,7 @@
 #endif
 
 #include "tmt_internal.h"
+#include "tmt_trace_policy.h"
 
 #include <dirent.h>
 #include <errno.h>
@@ -28,11 +29,14 @@ typedef struct trace_summary_s {
   int expected_build_starts;
   int done_count;
   bool any_missing_done;
+  bool any_missing_fork_done;
+  int missing_fork_done_count;
   bool any_corrupt_done;
   bool any_error_marker;
   bool any_overflow_or_reentrant;
   bool any_reached_event;
   bool any_diverged_event;
+  bool any_overflow_event;
 } trace_summary;
 
 static int trace_summary_init_full(trace_summary *ts) {
@@ -233,18 +237,22 @@ static bool parse_and_merge_done(const char *path, uint64_t expected_build_id, t
   return valid;
 }
 
-static bool verify_event_bytes(const char *path, const char expected[2]) {
+static int check_event_file(const char *path, const char expected[2]) {
+  struct stat st;
+  if (stat(path, &st) != 0) {
+    return (errno == ENOENT) ? 0 : -1; /* absent only on ENOENT; I/O or perm errors are integrity errors */
+  }
   size_t len = 0;
   char *buf = tmt_read_file(path, &len);
-  if (!buf) return false;
+  if (!buf) return -1; /* present but unreadable/corrupt */
   bool ok = (len == 2 && buf[0] == expected[0] && buf[1] == expected[1]);
   free(buf);
-  return ok;
+  return ok ? 1 : -1;
 }
 
 static void collect_trace_dir(const char *tdir, uint64_t expected_build_id,
-                              const char *stderr_tail, trace_summary *ts) {
-  if (stderr_tail && strstr(stderr_tail, "[TMT_RT_ERR]") != NULL) {
+                              const char *stderr_tail, bool saw_rt_err, trace_summary *ts) {
+  if (saw_rt_err || (stderr_tail && strstr(stderr_tail, "[TMT_RT_ERR]") != NULL)) {
     ts->any_error_marker = true;
   }
   DIR *d = opendir(tdir);
@@ -263,14 +271,24 @@ static void collect_trace_dir(const char *tdir, uint64_t expected_build_id,
       size_t slen = 0;
       char *sbuf = tmt_read_file(spath, &slen);
       bool matches_build = false;
+      bool is_fork_child = false;
       if (sbuf) {
-        char expect_str[64];
-        snprintf(expect_str, sizeof(expect_str), "BUILD %016" PRIx64, expected_build_id);
-        if (expected_build_id == 0 || strstr(sbuf, expect_str) != NULL) {
-          matches_build = true;
-          ts->expected_build_starts++;
+        if (strstr(sbuf, "BUILD ") == NULL) {
+          ts->any_corrupt_done = true;
+        } else {
+          char expect_str[64];
+          snprintf(expect_str, sizeof(expect_str), "BUILD %016" PRIx64, expected_build_id);
+          if (expected_build_id == 0 || strstr(sbuf, expect_str) != NULL) {
+            matches_build = true;
+            ts->expected_build_starts++;
+          }
+          if (strstr(sbuf, "\nFORKED 1\n") != NULL || strncmp(sbuf, "FORKED 1\n", 9) == 0) {
+            is_fork_child = true;
+          }
         }
         free(sbuf);
+      } else {
+        ts->any_corrupt_done = true;
       }
 
       /* Extract load instance id <pid>-<addr>-<seq> */
@@ -290,15 +308,28 @@ static void collect_trace_dir(const char *tdir, uint64_t expected_build_id,
           if (!parse_and_merge_done(dpath, expected_build_id, ts)) {
             ts->any_corrupt_done = true;
           }
+        } else if (errno != ENOENT) {
+          ts->any_corrupt_done = true;
+        } else if (is_fork_child) {
+          ts->any_missing_fork_done = true;
+          ts->missing_fork_done_count++;
         } else {
           ts->any_missing_done = true;
         }
 
-        char rpath[1280], dvpath[1280];
+        char rpath[1280], dvpath[1280], ovpath[1280];
         snprintf(rpath, sizeof(rpath), "%s/ev-%s.reached", tdir, inst);
         snprintf(dvpath, sizeof(dvpath), "%s/ev-%s.diverged", tdir, inst);
-        if (verify_event_bytes(rpath, "R\n")) ts->any_reached_event = true;
-        if (verify_event_bytes(dvpath, "D\n")) ts->any_diverged_event = true;
+        snprintf(ovpath, sizeof(ovpath), "%s/ev-%s.overflow", tdir, inst);
+        int ev_r = check_event_file(rpath, "R\n");
+        int ev_d = check_event_file(dvpath, "D\n");
+        int ev_o = check_event_file(ovpath, "O\n");
+        if (ev_r == 1) ts->any_reached_event = true;
+        else if (ev_r < 0) ts->any_corrupt_done = true;
+        if (ev_d == 1) ts->any_diverged_event = true;
+        else if (ev_d < 0) ts->any_corrupt_done = true;
+        if (ev_o == 1) ts->any_overflow_event = true;
+        else if (ev_o < 0) ts->any_corrupt_done = true;
       }
     }
   }
@@ -843,6 +874,7 @@ int tmt_run_list(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_stats *
 
 typedef struct test_file_cov_s {
   char rel_path[512];
+  bool has_missing_fork_done;
   uint8_t reached_bits[(TMT_RT_MAX_SITES + 7u) / 8u];
 } test_file_cov;
 
@@ -1149,9 +1181,10 @@ static void *eval_worker_fn(void *arg) {
       continue;
     }
 
+    bool shortcuts_ok = tmt_baseline_shortcuts_allowed(false, wp->base_ts->any_missing_fork_done);
     const tmt_rt_slot *bslot = (m->site_id < TMT_RT_MAX_SITES) ? &wp->base_ts->slots[m->site_id] : NULL;
     if (!bslot || (!bslot->reached && bslot->count == 0)) {
-      if (!wp->cfg->verify_unreached) {
+      if (!wp->cfg->verify_unreached && shortcuts_ok) {
         m->verdict = TMT_V_UNREACHED;
         snprintf(m->evidence, sizeof(m->evidence), "observed");
         pthread_mutex_lock(&wp->mu);
@@ -1163,7 +1196,7 @@ static void *eval_worker_fn(void *arg) {
 
     /* F* verified interval / order-mask analysis (int + float/double) */
     bool provable_input_gap = false;
-    if (bslot && bslot->reached &&
+    if (shortcuts_ok && bslot && bslot->reached &&
         ((m->dom >= TMT_DOM_I32 && m->dom <= TMT_DOM_U64) ||
          m->dom == TMT_DOM_F64 || m->dom == TMT_DOM_F32)) {
       if (m->rule == TMT_RULE_CMP_BOUNDARY || m->rule == TMT_RULE_CMP_NEGATION) {
@@ -1237,7 +1270,7 @@ static void *eval_worker_fn(void *arg) {
       }
       n_runs = 0;
       for (size_t ti = 0; ti < wp->test_file_count; ti++) {
-        if (tfc_has_bit(&wp->test_files[ti], m->site_id)) {
+        if (tfc_has_bit(&wp->test_files[ti], m->site_id) || wp->test_files[ti].has_missing_fork_done) {
           tf_indices[n_runs++] = ti;
         }
       }
@@ -1256,6 +1289,7 @@ static void *eval_worker_fn(void *arg) {
       }
     }
 
+    bool is_cmp_rule = (m->rule >= TMT_RULE_CMP_BOUNDARY && m->rule <= TMT_RULE_CMP_MARGIN);
     bool any_slot_diverged = false;
     bool any_slot_reached = false;
     bool any_missing_done = false;
@@ -1320,22 +1354,31 @@ static void *eval_worker_fn(void *arg) {
 
       trace_summary ts;
       trace_summary_init_target(&ts, m->site_id);
-      collect_trace_dir(trial_dir, wp->manifest_bid, r.stderr_tail, &ts);
+      collect_trace_dir(trial_dir, wp->manifest_bid, r.stderr_tail, r.saw_rt_err, &ts);
 
-      bool is_cmp_rule = (m->rule >= TMT_RULE_CMP_BOUNDARY && m->rule <= TMT_RULE_CMP_MARGIN);
       bool slot_diverged = (ts.target_slot.diverged != 0) || ts.any_diverged_event;
       bool slot_reached = (ts.target_slot.reached != 0) || ts.any_reached_event;
-      bool slot_overflow = (ts.target_slot.overflow_hit != 0);
+      bool slot_overflow = (ts.target_slot.overflow_hit != 0) || ts.any_overflow_event;
       if (slot_diverged) any_slot_diverged = true;
       if (slot_reached) any_slot_reached = true;
-      if (ts.any_missing_done) any_missing_done = true;
+      if (ts.any_missing_done || ts.done_count == 0) any_missing_done = true;
 
-      if (ts.any_error_marker || ts.any_corrupt_done || ts.any_overflow_or_reentrant || ts.expected_build_starts == 0) {
+      tmt_replay_pre_action pre = tmt_replay_classify_pre(
+          ts.any_error_marker, ts.any_corrupt_done, ts.any_overflow_or_reentrant,
+          ts.expected_build_starts, r.timed_out, r.term_sig, r.exit_code,
+          ts.any_missing_done, ts.done_count, slot_overflow,
+          m->rule == TMT_RULE_CMP_MARGIN);
+      if (pre == TMT_RPRE_INTEGRITY_ERROR) {
         m->verdict = TMT_V_ERROR;
         snprintf(m->evidence, sizeof(m->evidence), "replayed");
         snprintf(m->detail, sizeof(m->detail), "trace integrity failure during trial");
         finalized = true;
-      } else if (slot_overflow && m->rule == TMT_RULE_CMP_MARGIN) {
+      } else if (pre == TMT_RPRE_MISSING_DONE_PASS) {
+        m->verdict = TMT_V_ERROR;
+        snprintf(m->evidence, sizeof(m->evidence), "replayed");
+        snprintf(m->detail, sizeof(m->detail), "missing .done trace on passing trial");
+        finalized = true;
+      } else if (pre == TMT_RPRE_NON_VIABLE) {
         m->verdict = TMT_V_NON_VIABLE;
         snprintf(m->evidence, sizeof(m->evidence), "replayed");
         snprintf(m->detail, sizeof(m->detail), "variable RHS reached domain endpoint");
@@ -1390,7 +1433,7 @@ static void *eval_worker_fn(void *arg) {
           int mrc = tmt_runner_exec(cmd_str, wp->abs_proj, recheck_env, wp->mutant_timeout, wp->cfg->kill_grace_sec, wp->cfg->network_none, &mut_r2);
           trace_summary ts2;
           trace_summary_init_target(&ts2, m->site_id);
-          collect_trace_dir(recheck_dir, wp->manifest_bid, mut_r2.stderr_tail, &ts2);
+          collect_trace_dir(recheck_dir, wp->manifest_bid, mut_r2.stderr_tail, mut_r2.saw_rt_err, &ts2);
           bool r2_corrupt = (crc != 0 || ctrl_r.spawn_failed || mrc != 0 || mut_r2.spawn_failed) ||
                             ts2.any_error_marker || ts2.any_corrupt_done ||
                             ts2.any_overflow_or_reentrant || ts2.expected_build_starts == 0;
@@ -1431,7 +1474,7 @@ static void *eval_worker_fn(void *arg) {
           snprintf(m->detail, sizeof(m->detail), "abnormal exit without proven divergence");
           finalized = true;
         }
-      } else if (ts.any_missing_done) {
+      } else if (ts.any_missing_done || ts.done_count == 0) {
         m->verdict = TMT_V_ERROR;
         snprintf(m->evidence, sizeof(m->evidence), "replayed");
         snprintf(m->detail, sizeof(m->detail), "missing .done trace on passing trial");
@@ -1450,7 +1493,7 @@ static void *eval_worker_fn(void *arg) {
         m->verdict = TMT_V_ERROR;
         snprintf(m->evidence, sizeof(m->evidence), "replayed");
         snprintf(m->detail, sizeof(m->detail), "missing .done trace on passing trial");
-      } else if (provable_input_gap && !any_slot_diverged) {
+      } else if ((provable_input_gap || (is_cmp_rule && any_slot_reached)) && !any_slot_diverged) {
         m->verdict = TMT_V_INPUT_GAP;
         snprintf(m->evidence, sizeof(m->evidence), "replayed");
       } else if (any_slot_diverged) {
@@ -1969,15 +2012,20 @@ int tmt_run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_stat
         if (temp_workdir) rm_rf_dir(workdir);
         return 1;
       }
-      collect_trace_dir(f_tdir, manifest_bid, tres.stderr_tail, &fts);
+      collect_trace_dir(f_tdir, manifest_bid, tres.stderr_tail, tres.saw_rt_err, &fts);
       base_ts.start_count += fts.start_count;
       base_ts.expected_build_starts += fts.expected_build_starts;
       base_ts.done_count += fts.done_count;
-      if (fts.expected_build_starts == 0) {
-        /* A test file that did not load the instrumented build cannot prove unreached/input-gap */
+      if (fts.expected_build_starts == 0 || fts.done_count == 0) {
+        /* A test file that did not complete an instrumented build trace cannot prove unreached/input-gap */
         base_ts.any_missing_done = true;
       }
       if (fts.any_missing_done) base_ts.any_missing_done = true;
+      if (fts.any_missing_fork_done) {
+        base_ts.any_missing_fork_done = true;
+        base_ts.missing_fork_done_count += fts.missing_fork_done_count;
+        tf_cov[ti].has_missing_fork_done = true;
+      }
       if (fts.any_corrupt_done) base_ts.any_corrupt_done = true;
       if (fts.any_error_marker) base_ts.any_error_marker = true;
       if (fts.any_overflow_or_reentrant) base_ts.any_overflow_or_reentrant = true;
@@ -2032,17 +2080,18 @@ int tmt_run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_stat
       return 1;
     }
 
-    collect_trace_dir(base_tdir, manifest_bid, tres.stderr_tail, &base_ts);
+    collect_trace_dir(base_tdir, manifest_bid, tres.stderr_tail, tres.saw_rt_err, &base_ts);
   }
 
   bool has_probe_sites = false;
   for (size_t i = 0; i < mutants->count; i++) {
     if (mutants->items[i].probe_eligible) { has_probe_sites = true; break; }
   }
-  bool baseline_trace_incomplete =
-    (cfg->profile != TMT_PROFILE_SOURCE_ONLY && has_probe_sites && base_ts.expected_build_starts == 0) ||
-    base_ts.any_missing_done || base_ts.any_corrupt_done ||
-    base_ts.any_error_marker || base_ts.any_overflow_or_reentrant;
+  bool baseline_trace_incomplete = tmt_baseline_is_incomplete(
+      cfg->profile == TMT_PROFILE_SOURCE_ONLY, has_probe_sites,
+      base_ts.expected_build_starts, base_ts.done_count,
+      base_ts.any_missing_done, base_ts.any_corrupt_done,
+      base_ts.any_error_marker, base_ts.any_overflow_or_reentrant);
 
   if (baseline_trace_incomplete) {
     for (size_t i = 0; i < mutants->count; i++) {
@@ -2064,6 +2113,13 @@ int tmt_run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_stat
     return 3;
   }
 
+  if (base_ts.any_missing_fork_done && !cfg->quiet) {
+    fprintf(stderr,
+            "[tmtc] note: %d forked child trace(s) exited without .done (e.g. exec/_exit/SIGKILL); "
+            "disabling baseline shortcuts and replaying probe mutants\n",
+            base_ts.missing_fork_done_count);
+  }
+
   /* 4. Apply checkpoint with full fingerprint (only when --checkpoint is configured) */
   char ckpt_fp[65] = {0};
   if (cfg->checkpoint_path[0]) {
@@ -2071,16 +2127,17 @@ int tmt_run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_stat
     compute_project_content_digest(cfg, abs_proj, workdir, proj_digest);
     tmt_strbuf fp_in;
     sb_init(&fp_in);
-    sb_appendf(&fp_in, "v=%s|abi=%u|proj=%s|%s|%s|%s|%s|%d|%d|%d|%d|%d|%d|%d|to=%.6g|bto=%.6g|blto=%.6g|kg=%.6g|%s",
+    sb_appendf(&fp_in, "v=%s|abi=%u|proj=%s|%s|%s|%s|%s|%d|%d|%d|%d|%d|%d|%d|%d|to=%.6g|bto=%.6g|blto=%.6g|kg=%.6g|%s",
                TMT_VERSION, TMT_RT_ABI_VERSION, proj_digest,
                cfg->build_cmd, cfg->test_cmd, cfg->test_file_cmd, cfg->test_files_glob,
                use_test_files ? 1 : 0, cfg->profile, cfg->timeout_as_killed ? 1 : 0,
                cfg->deterministic ? 1 : 0, cfg->verify_survivors ? 1 : 0,
                cfg->verify_unreached ? 1 : 0, cfg->network_none ? 1 : 0,
+               base_ts.any_missing_fork_done ? 1 : 0,
                cfg->timeout_sec, cfg->baseline_timeout_sec, cfg->build_timeout_sec,
                cfg->kill_grace_sec, cfg->since_rev);
     for (size_t ti = 0; ti < tf_count; ti++) {
-      sb_appendf(&fp_in, "|TF:%s", tf_cov[ti].rel_path);
+      sb_appendf(&fp_in, "|TF:%s:%d", tf_cov[ti].rel_path, tf_cov[ti].has_missing_fork_done ? 1 : 0);
     }
     for (size_t i = 0; i < mutants->count; i++) {
       sb_appendf(&fp_in, "|%s:%u", mutants->items[i].id, mutants->items[i].line);
@@ -2109,7 +2166,8 @@ int tmt_run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_stat
        for constant integer comparisons, one INT_THRESHOLD (+/-1) is mathematically
        identical on every input to the site's CMP_BOUNDARY flip. */
     int *equiv_rep = NULL;
-    if (cfg->deterministic && !cfg->verify_survivors && !is_source_only) {
+    if (cfg->deterministic && !cfg->verify_survivors && !is_source_only &&
+        tmt_baseline_shortcuts_allowed(false, base_ts.any_missing_fork_done)) {
       equiv_rep = (int *)malloc(mutants->count * sizeof(int));
       int *boundary_by_site = (int *)malloc(TMT_RT_MAX_SITES * sizeof(int));
       if (equiv_rep && boundary_by_site) {
