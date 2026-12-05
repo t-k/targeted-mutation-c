@@ -837,18 +837,18 @@ static bool tfc_has_bit(const test_file_cov *tfc, uint32_t sid) {
   return (tfc->reached_bits[sid >> 3] & (uint8_t)(1u << (sid & 7u))) != 0;
 }
 
-/* Format test_file_cmd safely via $TMT_TEST_FILE env var, respecting single/double quote state and multiple {file} placeholders */
+/* Format test_file_cmd safely via ${TMT_TEST_FILE} env var, respecting single/double quote state and multiple {file} placeholders */
 static void format_test_file_cmd(const char *tmpl, char *out, size_t cap) {
   if (strstr(tmpl, "{file}") == NULL) {
-    snprintf(out, cap, "%s \"$TMT_TEST_FILE\"", tmpl);
+    snprintf(out, cap, "%s \"${TMT_TEST_FILE}\"", tmpl);
     return;
   }
   size_t w = 0;
   char quote = 0;
   for (const char *p = tmpl; *p && w + 1 < cap; ) {
     if (strncmp(p, "{file}", 6) == 0) {
-      const char *rep = (quote == '\'') ? "'\"$TMT_TEST_FILE\"'" :
-                        (quote == '"')  ? "$TMT_TEST_FILE" : "\"$TMT_TEST_FILE\"";
+      const char *rep = (quote == '\'') ? "'\"${TMT_TEST_FILE}\"'" :
+                        (quote == '"')  ? "${TMT_TEST_FILE}" : "\"${TMT_TEST_FILE}\"";
       size_t rlen = strlen(rep);
       if (w + rlen >= cap) rlen = cap - 1 - w;
       memcpy(out + w, rep, rlen);
@@ -1218,6 +1218,19 @@ static void *eval_worker_fn(void *arg) {
             m->verdict = TMT_V_ERROR;
             snprintf(m->evidence, sizeof(m->evidence), "replayed");
             snprintf(m->detail, sizeof(m->detail), "trace integrity or spawn failure during serial recheck");
+          } else if (mut_r2.timed_out) {
+            inc_to = true;
+            inc_grace = mut_r2.grace_exited;
+            inc_force = mut_r2.forced_kill;
+            if (wp->cfg->timeout_as_killed && ctrl_r.exit_code == 0 && !ctrl_r.timed_out && r2_reached) {
+              m->verdict = TMT_V_KILLED;
+              snprintf(m->evidence, sizeof(m->evidence), "timeout-killed");
+              snprintf(m->timeout_evidence, sizeof(m->timeout_evidence), "reached");
+              snprintf(m->killed_by, sizeof(m->killed_by), "%s (confirmed)", run_label);
+            } else {
+              m->verdict = TMT_V_TIMEOUT;
+              snprintf(m->evidence, sizeof(m->evidence), "replayed");
+            }
           } else if (ctrl_r.exit_code == 0 && !ctrl_r.timed_out && (mut_r2.term_sig != 0 || mut_r2.exit_code != 0) && r2_reached) {
             m->verdict = TMT_V_KILLED;
             snprintf(m->evidence, sizeof(m->evidence), mut_r2.term_sig != 0 ? "replayed-crash" : "replayed");
@@ -1776,6 +1789,10 @@ int tmt_run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_stat
       base_ts.start_count += fts.start_count;
       base_ts.expected_build_starts += fts.expected_build_starts;
       base_ts.done_count += fts.done_count;
+      if (fts.expected_build_starts == 0) {
+        /* A test file that did not load the instrumented build cannot prove unreached/input-gap */
+        base_ts.any_missing_done = true;
+      }
       if (fts.any_missing_done) base_ts.any_missing_done = true;
       if (fts.any_corrupt_done) base_ts.any_corrupt_done = true;
       if (fts.any_error_marker) base_ts.any_error_marker = true;

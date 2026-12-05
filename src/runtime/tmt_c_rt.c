@@ -559,7 +559,8 @@ static inline void record_replay_target(uint32_t site_id, uint32_t dom, uint32_t
                                         int did_diverge, uint8_t overflow_hit) {
   uint8_t need = 1u | (did_diverge ? 2u : 0u) | (overflow_hit ? 4u : 0u);
   uint8_t have = atomic_load_explicit(&g_rt.target_flags_fast, memory_order_acquire);
-  if (__builtin_expect((have & need) == need, 1)) {
+  if (__builtin_expect(!atomic_load_explicit(&g_rt_flushed_atomic, memory_order_acquire) &&
+                       (have & need) == need, 1)) {
     return;
   }
   int emit_r = 0, emit_d = 0;

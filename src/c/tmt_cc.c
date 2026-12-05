@@ -304,10 +304,11 @@ static int ensure_runtime_archive(const char *real_cc, const char *workdir,
   sb_free(&key);
   abi_hex[24] = '\0';
 
-  /* Prefer persistent cross-run cache dir when all runtime hashes succeeded, else workdir/rt */
+  /* Prefer persistent cross-run cache dir when runtime hashes succeeded and no override env mutates target */
+  const char *env_ccc_override = getenv("CCC_OVERRIDE_OPTIONS");
   char dir[1024];
   dir[0] = '\0';
-  if (hashes_ok) {
+  if (hashes_ok && (!env_ccc_override || !env_ccc_override[0])) {
     const char *xdg = getenv("XDG_CACHE_HOME");
     const char *home = getenv("HOME");
     if (xdg && xdg[0]) {
