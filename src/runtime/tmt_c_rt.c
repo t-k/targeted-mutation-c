@@ -563,8 +563,11 @@ static inline void record_replay_target(uint32_t site_id, uint32_t dom, uint32_t
     return;
   }
   int emit_r = 0, emit_d = 0;
+  bool post_flush = false;
   pthread_mutex_lock(&g_rt.mu);
-  if (site_id < TMT_RT_MAX_SITES) {
+  if (g_rt.flushed) {
+    post_flush = true;
+  } else if (site_id < TMT_RT_MAX_SITES) {
     tmt_rt_slot *s = &g_rt.slots[site_id];
     s->reached = 1;
     if (s->count == 0) s->count = 1;
@@ -585,6 +588,7 @@ static inline void record_replay_target(uint32_t site_id, uint32_t dom, uint32_t
     emit_d = 1;
   }
   pthread_mutex_unlock(&g_rt.mu);
+  if (post_flush) emit_post_flush_error();
   if (emit_r) emit_event_file("reached", "R\n", 2);
   if (emit_d) emit_event_file("diverged", "D\n", 2);
   atomic_fetch_or_explicit(&g_rt.target_flags_fast, need, memory_order_release);
@@ -835,8 +839,11 @@ int tmt_rt_cmp_f64(uint32_t site_id, double lhs, double rhs, uint32_t op) {
   else if (lhs == rhs) mask = TMT_MASK_EQ;
   else mask = TMT_MASK_ABOVE;
 
+  bool post_flush = false;
   pthread_mutex_lock(&g_rt.mu);
-  if (site_id < TMT_RT_MAX_SITES) {
+  if (g_rt.flushed) {
+    post_flush = true;
+  } else if (site_id < TMT_RT_MAX_SITES) {
     tmt_rt_slot *s = &g_rt.slots[site_id];
     s->reached = 1;
     if (s->count < UINT64_MAX) s->count++;
@@ -849,6 +856,7 @@ int tmt_rt_cmp_f64(uint32_t site_id, double lhs, double rhs, uint32_t op) {
     g_rt.overflow_sites++;
   }
   pthread_mutex_unlock(&g_rt.mu);
+  if (post_flush) emit_post_flush_error();
   tmt_rt_in_probe = 0;
   return orig;
 }
@@ -881,8 +889,11 @@ int tmt_rt_cmp_ptr(uint32_t site_id, const void *lhs, const void *rhs, uint32_t 
     return res;
   }
 
+  bool post_flush = false;
   pthread_mutex_lock(&g_rt.mu);
-  if (site_id < TMT_RT_MAX_SITES) {
+  if (g_rt.flushed) {
+    post_flush = true;
+  } else if (site_id < TMT_RT_MAX_SITES) {
     tmt_rt_slot *s = &g_rt.slots[site_id];
     s->reached = 1;
     if (s->count < UINT64_MAX) s->count++;
@@ -895,6 +906,7 @@ int tmt_rt_cmp_ptr(uint32_t site_id, const void *lhs, const void *rhs, uint32_t 
     g_rt.overflow_sites++;
   }
   pthread_mutex_unlock(&g_rt.mu);
+  if (post_flush) emit_post_flush_error();
   tmt_rt_in_probe = 0;
   return orig;
 }
@@ -923,8 +935,11 @@ uint32_t tmt_rt_logic_mode(uint32_t site_id) {
     return 0u;
   }
 
+  bool post_flush = false;
   pthread_mutex_lock(&g_rt.mu);
-  if (site_id < TMT_RT_MAX_SITES) {
+  if (g_rt.flushed) {
+    post_flush = true;
+  } else if (site_id < TMT_RT_MAX_SITES) {
     tmt_rt_slot *s = &g_rt.slots[site_id];
     s->reached = 1;
     if (s->count < UINT64_MAX) s->count++;
@@ -933,6 +948,7 @@ uint32_t tmt_rt_logic_mode(uint32_t site_id) {
     g_rt.overflow_sites++;
   }
   pthread_mutex_unlock(&g_rt.mu);
+  if (post_flush) emit_post_flush_error();
   tmt_rt_in_probe = 0;
   return 0u;
 }

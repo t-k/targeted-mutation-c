@@ -18,7 +18,7 @@
   - **TLA+ & PICT** (`verification/tla/`, `verification/pict/`): Model-checked campaign worker/checkpoint/interrupt state machine and 60-case PICT combinatorial matrix.
 - **Exact C11 semantics**: Respects C11 §6.3.1.8 usual arithmetic conversions, preserves short-circuit evaluation and evaluation counts on `&&`/`||`, skips macro-expanded operators and `volatile`/`_Atomic` side-effect expressions safely, and emits exact width-typed threshold literals (`INT64_C(...)`, `UINT32_C(...)`, etc.).
 - **Build- and test-runner agnostic**: Works with native binaries, CUnit/Unity/Catch2, Node.js N-API addons (`node --test`), or Python C extensions via `--build-cmd` and `--test-cmd`.
-- **Series-parity workflow**: `analyze`, `list`, `explain`, `--deterministic`, `--full`, `--source-only`, `--lines`, `--include`/`--exclude`, `--baseline`/`--write-baseline`, `--checkpoint`, `--shard`, `--network none`, `--timeout-as-killed`, `--emit-todos`, and 6 report formats (`text`, `json`, `jsonl`, `sarif`, `markdown` + `--markdown-summary`, `html`).
+- **Series-parity workflow**: `analyze`, `list`, `explain`, `--deterministic`, `--full`, `--source-only`, `--lines`, `--include`/`--exclude`, `--baseline`/`--write-baseline`, `--checkpoint`, `--shard`, `--jobs auto`, `--test-file-cmd`/`--test-files` (selective per-file replay with fail-fast kill; assumes independent test files), `--network none`, `--timeout-as-killed`, `--emit-todos`, and 6 report formats (`text`, `json`, `jsonl`, `sarif`, `markdown` + `--markdown-summary`, `html`).
 
 ## Quick Start
 

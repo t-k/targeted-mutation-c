@@ -30,13 +30,15 @@ VARIABLES
   post_flush_obs,
   (* Ground truth of all values observed by threads before flush *)
   observed_pre_flush,
+  (* Ground truth of whether any thread observed a value after flush *)
+  saw_post_flush,
   (* Per-thread PC and pending value *)
   pc,
   pending_val
 
 vars == <<has_below, max_below, has_eq, has_above, min_above,
           lock_holder, flushed, post_flush_obs, observed_pre_flush,
-          pc, pending_val>>
+          saw_post_flush, pc, pending_val>>
 
 K == 2  (* threshold *)
 
@@ -50,6 +52,7 @@ TypeOK ==
   /\ flushed \in BOOLEAN
   /\ post_flush_obs \in BOOLEAN
   /\ observed_pre_flush \subseteq Values
+  /\ saw_post_flush \in BOOLEAN
   /\ pc \in [Threads -> {"idle", "check_fast", "locked_write_val", "locked_pub_flag", "done"}]
   /\ pending_val \in [Threads -> Values]
 
@@ -63,6 +66,7 @@ Init ==
   /\ flushed = FALSE
   /\ post_flush_obs = FALSE
   /\ observed_pre_flush = {}
+  /\ saw_post_flush = FALSE
   /\ pc = [t \in Threads |-> "idle"]
   /\ pending_val = [t \in Threads |-> K]
 
@@ -78,7 +82,7 @@ StartObs(t, v) ==
   /\ pc' = [pc EXCEPT ![t] = "check_fast"]
   /\ pending_val' = [pending_val EXCEPT ![t] = v]
   /\ UNCHANGED <<has_below, max_below, has_eq, has_above, min_above,
-                 lock_holder, flushed, post_flush_obs, observed_pre_flush>>
+                 lock_holder, flushed, post_flush_obs, observed_pre_flush, saw_post_flush>>
 
 (* Lock-free fast-path: if already subsumed and not flushed, skip lock *)
 FastSkip(t) ==
@@ -88,7 +92,7 @@ FastSkip(t) ==
   /\ observed_pre_flush' = observed_pre_flush \cup {pending_val[t]}
   /\ pc' = [pc EXCEPT ![t] = "done"]
   /\ UNCHANGED <<has_below, max_below, has_eq, has_above, min_above,
-                 lock_holder, flushed, post_flush_obs, pending_val>>
+                 lock_holder, flushed, post_flush_obs, saw_post_flush, pending_val>>
 
 (* Slow path: acquire lock *)
 AcquireLock(t) ==
@@ -98,7 +102,7 @@ AcquireLock(t) ==
   /\ lock_holder' = t
   /\ pc' = [pc EXCEPT ![t] = "locked_write_val"]
   /\ UNCHANGED <<has_below, max_below, has_eq, has_above, min_above,
-                 flushed, post_flush_obs, observed_pre_flush, pending_val>>
+                 flushed, post_flush_obs, observed_pre_flush, saw_post_flush, pending_val>>
 
 (* Under lock: write payload value FIRST before publishing flag (release order) *)
 WriteVal(t) ==
@@ -107,12 +111,13 @@ WriteVal(t) ==
   /\ LET v == pending_val[t] IN
      IF flushed THEN
        /\ post_flush_obs' = TRUE
+       /\ saw_post_flush' = TRUE
        /\ UNCHANGED <<has_below, max_below, has_eq, has_above, min_above, observed_pre_flush>>
      ELSE
        /\ observed_pre_flush' = observed_pre_flush \cup {v}
        /\ max_below' = IF v < K /\ (~has_below \/ v > max_below) THEN v ELSE max_below
        /\ min_above' = IF v > K /\ (~has_above \/ v < min_above) THEN v ELSE min_above
-       /\ UNCHANGED <<has_below, has_eq, has_above, post_flush_obs>>
+       /\ UNCHANGED <<has_below, has_eq, has_above, post_flush_obs, saw_post_flush>>
   /\ pc' = [pc EXCEPT ![t] = "locked_pub_flag"]
   /\ UNCHANGED <<lock_holder, flushed, pending_val>>
 
@@ -129,7 +134,7 @@ PublishAndUnlock(t) ==
        /\ UNCHANGED <<has_below, has_eq, has_above>>
   /\ lock_holder' = 0
   /\ pc' = [pc EXCEPT ![t] = "done"]
-  /\ UNCHANGED <<max_below, min_above, flushed, post_flush_obs, observed_pre_flush, pending_val>>
+  /\ UNCHANGED <<max_below, min_above, flushed, post_flush_obs, observed_pre_flush, saw_post_flush, pending_val>>
 
 (* Flush acquires lock, marks flushed = TRUE, releases lock *)
 Flush ==
@@ -137,12 +142,29 @@ Flush ==
   /\ lock_holder = 0
   /\ flushed' = TRUE
   /\ UNCHANGED <<has_below, max_below, has_eq, has_above, min_above,
-                 lock_holder, post_flush_obs, observed_pre_flush, pc, pending_val>>
+                 lock_holder, post_flush_obs, observed_pre_flush, saw_post_flush, pc, pending_val>>
+
+(* Fork child resets slot/flush state under atfork prepare/child lock *)
+ForkChildReset ==
+  /\ lock_holder = 0
+  /\ \A t \in Threads : pc[t] \in {"idle", "done"}
+  /\ has_below' = FALSE
+  /\ max_below' = 0
+  /\ has_eq' = FALSE
+  /\ has_above' = FALSE
+  /\ min_above' = 99
+  /\ flushed' = FALSE
+  /\ post_flush_obs' = FALSE
+  /\ observed_pre_flush' = {}
+  /\ saw_post_flush' = FALSE
+  /\ pc' = [t \in Threads |-> "idle"]
+  /\ UNCHANGED <<lock_holder, pending_val>>
 
 Next ==
   \/ (\E t \in Threads, v \in Values : StartObs(t, v))
   \/ (\E t \in Threads : FastSkip(t) \/ AcquireLock(t) \/ WriteVal(t) \/ PublishAndUnlock(t))
   \/ Flush
+  \/ ForkChildReset
 
 Spec == Init /\ [][Next]_vars
 
@@ -158,5 +180,9 @@ FlushSound ==
       /\ (v < K => (has_below /\ v <= max_below))
       /\ (v = K => has_eq)
       /\ (v > K => (has_above /\ min_above <= v))
+
+(* Safety Invariant 3: Any post-flush observation is always flagged via post_flush_obs *)
+PostFlushDetected ==
+  saw_post_flush => post_flush_obs
 
 =============================================================================

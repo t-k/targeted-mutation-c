@@ -302,6 +302,41 @@ static void test_equiv_boundary_threshold_and_order_mask(void) {
   }
 }
 
+static void test_pict_fastpath_table(const char *path) {
+  FILE *fp = fopen(path, "r");
+  assert(fp != NULL);
+  char line[512];
+  assert(fgets(line, sizeof(line), fp) != NULL); /* header */
+  int rows = 0;
+  while (fgets(line, sizeof(line), fp)) {
+    if (line[0] == '\n' || line[0] == '\0') continue;
+    char mode[64], srange[64], threads[64], fork_m[64], exit_p[64], reentry[64];
+    if (sscanf(line, "%63[^\t]\t%63[^\t]\t%63[^\t]\t%63[^\t]\t%63[^\t]\t%63[^\r\n]",
+               mode, srange, threads, fork_m, exit_p, reentry) != 6) continue;
+    uint32_t sid = (strcmp(srange, "in_bounds") == 0) ? 0u : TMT_RT_MAX_SITES;
+    /* Exercise fast gate + runtime entry consistency across all PICT combinations */
+    if (strcmp(mode, "control_off") == 0) {
+      __atomic_store_n(&tmt_rt_fast_active_site, TMT_RT_FAST_OFF, __ATOMIC_RELEASE);
+      assert(tmt_rt_gate_i32(sid, 3, 5, TMT_OP_LT) == 1);
+      assert(tmt_rt_gate_i32(sid, 5, 5, TMT_OP_LT) == 0);
+    } else if (strcmp(mode, "replay_unselected") == 0) {
+      __atomic_store_n(&tmt_rt_fast_active_site, 42u, __ATOMIC_RELEASE);
+      assert(tmt_rt_gate_i32(sid, 3, 5, TMT_OP_LT) == 1);
+      assert(tmt_rt_gate_u32(sid, 10u, 5u, TMT_OP_GT) == 1);
+    } else {
+      __atomic_store_n(&tmt_rt_fast_active_site, TMT_RT_FAST_SLOWPATH, __ATOMIC_RELEASE);
+      assert(tmt_rt_gate_i32(sid, 3, 5, TMT_OP_LT) == 1);
+      assert(tmt_rt_gate_f64(sid, 1.0, 2.0, TMT_OP_LT) == 1);
+      assert(tmt_rt_gate_ptr(sid, (const void *)1, (const void *)1, TMT_OP_EQ) == 1);
+    }
+    rows++;
+  }
+  fclose(fp);
+  __atomic_store_n(&tmt_rt_fast_active_site, TMT_RT_FAST_SLOWPATH, __ATOMIC_RELEASE);
+  assert(rows == 20);
+  printf("PICT fastpath matrix: %d/20 rows verified.\n", rows);
+}
+
 int main(void) {
   test_types_and_exit_codes();
   test_rank_and_parse();
@@ -310,6 +345,7 @@ int main(void) {
   test_pulse_patch();
   test_equiv_boundary_threshold_and_order_mask();
   test_pict_table("verification/pict/interval_and_verdict.tsv");
+  test_pict_fastpath_table("verification/pict/runtime_fastpath.tsv");
   printf("test_core: ALL PASSED\n");
   return 0;
 }

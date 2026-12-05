@@ -837,18 +837,35 @@ static bool tfc_has_bit(const test_file_cov *tfc, uint32_t sid) {
   return (tfc->reached_bits[sid >> 3] & (uint8_t)(1u << (sid & 7u))) != 0;
 }
 
-/* Format test_file_cmd safely via $TMT_TEST_FILE env var (never injects filename into shell syntax) */
+/* Format test_file_cmd safely via $TMT_TEST_FILE env var, respecting single/double quote state and multiple {file} placeholders */
 static void format_test_file_cmd(const char *tmpl, char *out, size_t cap) {
-  const char *ph = strstr(tmpl, "{file}");
-  if (ph) {
-    size_t pre = (size_t)(ph - tmpl);
-    /* If already inside double quotes ("{file}"), emit $TMT_TEST_FILE; otherwise "$TMT_TEST_FILE" */
-    bool in_dquote = (pre > 0 && tmpl[pre - 1] == '"' && ph[6] == '"');
-    snprintf(out, cap, "%.*s%s%s", (int)pre, tmpl,
-             in_dquote ? "$TMT_TEST_FILE" : "\"$TMT_TEST_FILE\"", ph + 6);
-  } else {
+  if (strstr(tmpl, "{file}") == NULL) {
     snprintf(out, cap, "%s \"$TMT_TEST_FILE\"", tmpl);
+    return;
   }
+  size_t w = 0;
+  char quote = 0;
+  for (const char *p = tmpl; *p && w + 1 < cap; ) {
+    if (strncmp(p, "{file}", 6) == 0) {
+      const char *rep = (quote == '\'') ? "'\"$TMT_TEST_FILE\"'" :
+                        (quote == '"')  ? "$TMT_TEST_FILE" : "\"$TMT_TEST_FILE\"";
+      size_t rlen = strlen(rep);
+      if (w + rlen >= cap) rlen = cap - 1 - w;
+      memcpy(out + w, rep, rlen);
+      w += rlen;
+      p += 6;
+      continue;
+    }
+    if (*p == '\\' && quote != '\'' && p[1]) {
+      if (w + 2 < cap) { out[w++] = p[0]; out[w++] = p[1]; }
+      p += 2;
+      continue;
+    }
+    if (!quote && (*p == '\'' || *p == '"')) quote = *p;
+    else if (quote && *p == quote) quote = 0;
+    out[w++] = *p++;
+  }
+  out[w] = '\0';
 }
 
 static int walk_test_files(const char *abs_proj, const char *cur_dir, const char *glob_pat,
@@ -1094,7 +1111,7 @@ static void *eval_worker_fn(void *arg) {
       trial_env[tenv_n] = NULL;
 
       tmt_proc_result r;
-      tmt_runner_exec(cmd_str, wp->abs_proj, trial_env, wp->mutant_timeout, wp->cfg->kill_grace_sec, wp->cfg->network_none, &r);
+      int exec_rc = tmt_runner_exec(cmd_str, wp->abs_proj, trial_env, wp->mutant_timeout, wp->cfg->kill_grace_sec, wp->cfg->network_none, &r);
       total_dur += r.elapsed_sec;
 
       if (tmt_runner_interrupted(&sig_code)) {
@@ -1106,6 +1123,15 @@ static void *eval_worker_fn(void *arg) {
         m->verdict = TMT_V_UNEVALUATED;
         pthread_mutex_unlock(&wp->mu);
         goto worker_done;
+      }
+
+      if (exec_rc != 0 || r.spawn_failed) {
+        rm_rf_dir(trial_dir);
+        m->verdict = TMT_V_ERROR;
+        snprintf(m->evidence, sizeof(m->evidence), "replayed");
+        snprintf(m->detail, sizeof(m->detail), "failed to spawn test command during trial");
+        finalized = true;
+        break;
       }
 
       trace_summary ts;
@@ -1139,8 +1165,8 @@ static void *eval_worker_fn(void *arg) {
           if (!ok_kill) {
             tmt_proc_result ctrl_r;
             const char *ctrl_env[2] = { env_tf[0] ? env_tf : NULL, NULL };
-            tmt_runner_exec(cmd_str, wp->abs_proj, ctrl_env, wp->mutant_timeout, wp->cfg->kill_grace_sec, wp->cfg->network_none, &ctrl_r);
-            ok_kill = (ctrl_r.exit_code == 0 && !ctrl_r.timed_out);
+            int crc = tmt_runner_exec(cmd_str, wp->abs_proj, ctrl_env, wp->mutant_timeout, wp->cfg->kill_grace_sec, wp->cfg->network_none, &ctrl_r);
+            ok_kill = (crc == 0 && !ctrl_r.spawn_failed && ctrl_r.exit_code == 0 && !ctrl_r.timed_out);
           }
           if (ok_kill) {
             m->verdict = TMT_V_KILLED;
@@ -1176,12 +1202,13 @@ static void *eval_worker_fn(void *arg) {
           recheck_env[renv_n] = NULL;
           tmt_proc_result ctrl_r, mut_r2;
           const char *ctrl_env[2] = { env_tf[0] ? env_tf : NULL, NULL };
-          tmt_runner_exec(cmd_str, wp->abs_proj, ctrl_env, wp->mutant_timeout, wp->cfg->kill_grace_sec, wp->cfg->network_none, &ctrl_r);
-          tmt_runner_exec(cmd_str, wp->abs_proj, recheck_env, wp->mutant_timeout, wp->cfg->kill_grace_sec, wp->cfg->network_none, &mut_r2);
+          int crc = tmt_runner_exec(cmd_str, wp->abs_proj, ctrl_env, wp->mutant_timeout, wp->cfg->kill_grace_sec, wp->cfg->network_none, &ctrl_r);
+          int mrc = tmt_runner_exec(cmd_str, wp->abs_proj, recheck_env, wp->mutant_timeout, wp->cfg->kill_grace_sec, wp->cfg->network_none, &mut_r2);
           trace_summary ts2;
           trace_summary_init_target(&ts2, m->site_id);
           collect_trace_dir(recheck_dir, wp->manifest_bid, mut_r2.stderr_tail, &ts2);
-          bool r2_corrupt = ts2.any_error_marker || ts2.any_corrupt_done ||
+          bool r2_corrupt = (crc != 0 || ctrl_r.spawn_failed || mrc != 0 || mut_r2.spawn_failed) ||
+                            ts2.any_error_marker || ts2.any_corrupt_done ||
                             ts2.any_overflow_or_reentrant || ts2.expected_build_starts == 0;
           bool r2_reached = !r2_corrupt && ((ts2.target_slot.reached != 0) || ts2.any_reached_event);
           trace_summary_free(&ts2);
@@ -1190,7 +1217,7 @@ static void *eval_worker_fn(void *arg) {
           if (r2_corrupt) {
             m->verdict = TMT_V_ERROR;
             snprintf(m->evidence, sizeof(m->evidence), "replayed");
-            snprintf(m->detail, sizeof(m->detail), "trace integrity failure during serial recheck");
+            snprintf(m->detail, sizeof(m->detail), "trace integrity or spawn failure during serial recheck");
           } else if (ctrl_r.exit_code == 0 && !ctrl_r.timed_out && (mut_r2.term_sig != 0 || mut_r2.exit_code != 0) && r2_reached) {
             m->verdict = TMT_V_KILLED;
             snprintf(m->evidence, sizeof(m->evidence), mut_r2.term_sig != 0 ? "replayed-crash" : "replayed");
@@ -1207,6 +1234,11 @@ static void *eval_worker_fn(void *arg) {
           snprintf(m->detail, sizeof(m->detail), "abnormal exit without proven divergence");
           finalized = true;
         }
+      } else if (ts.any_missing_done) {
+        m->verdict = TMT_V_ERROR;
+        snprintf(m->evidence, sizeof(m->evidence), "replayed");
+        snprintf(m->detail, sizeof(m->detail), "missing .done trace on passing trial");
+        finalized = true;
       }
 
       trace_summary_free(&ts);
@@ -1717,9 +1749,9 @@ int tmt_run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_stat
       format_test_file_cmd(cfg->test_file_cmd, f_cmd, sizeof(f_cmd));
 
       tmt_proc_result tres;
-      tmt_runner_exec(f_cmd, abs_proj, f_env, cfg->baseline_timeout_sec, cfg->kill_grace_sec, cfg->network_none, &tres);
+      int trc = tmt_runner_exec(f_cmd, abs_proj, f_env, cfg->baseline_timeout_sec, cfg->kill_grace_sec, cfg->network_none, &tres);
       total_bsec += tres.elapsed_sec;
-      if (tres.exit_code != 0 || tres.timed_out) {
+      if (trc != 0 || tres.spawn_failed || tres.exit_code != 0 || tres.timed_out) {
         stats->baseline_failed = true;
         snprintf(stats->baseline_error, sizeof(stats->baseline_error),
                  "baseline test file '%s' failed (exit=%d, timed_out=%d): %s",
@@ -1762,8 +1794,8 @@ int tmt_run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_stat
     if ((any_source_replay_needed || cfg->audit_count > 0) && cfg->test_cmd[0]) {
       const char *ctrl_env[] = { NULL };
       tmt_proc_result full_tres;
-      tmt_runner_exec(cfg->test_cmd, abs_proj, ctrl_env, cfg->baseline_timeout_sec, cfg->kill_grace_sec, cfg->network_none, &full_tres);
-      if (full_tres.exit_code != 0 || full_tres.timed_out) {
+      int ftrc = tmt_runner_exec(cfg->test_cmd, abs_proj, ctrl_env, cfg->baseline_timeout_sec, cfg->kill_grace_sec, cfg->network_none, &full_tres);
+      if (ftrc != 0 || full_tres.spawn_failed || full_tres.exit_code != 0 || full_tres.timed_out) {
         stats->baseline_failed = true;
         snprintf(stats->baseline_error, sizeof(stats->baseline_error),
                  "baseline --test-cmd failed (exit=%d, timed_out=%d): %s",
@@ -1784,10 +1816,10 @@ int tmt_run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_stat
     const char *base_env[] = { env_tdir, NULL };
 
     tmt_proc_result tres;
-    tmt_runner_exec(cfg->test_cmd, abs_proj, base_env, cfg->baseline_timeout_sec, cfg->kill_grace_sec, cfg->network_none, &tres);
+    int trc = tmt_runner_exec(cfg->test_cmd, abs_proj, base_env, cfg->baseline_timeout_sec, cfg->kill_grace_sec, cfg->network_none, &tres);
     stats->baseline_sec = tres.elapsed_sec;
 
-    if (tres.exit_code != 0 || tres.timed_out) {
+    if (trc != 0 || tres.spawn_failed || tres.exit_code != 0 || tres.timed_out) {
       stats->baseline_failed = true;
       snprintf(stats->baseline_error, sizeof(stats->baseline_error),
                "baseline test suite failed (exit=%d, timed_out=%d): %s",

@@ -282,9 +282,19 @@ static int ensure_runtime_archive(const char *real_cc, const char *workdir,
   char cc_ident[PATH_MAX + 64];
   identify_compiler_binary(real_cc, cc_ident);
 
+  const char *env_mac_tgt = getenv("MACOSX_DEPLOYMENT_TARGET");
+  const char *env_ios_tgt = getenv("IPHONEOS_DEPLOYMENT_TARGET");
+  const char *env_sdkroot = getenv("SDKROOT");
+  const char *env_devdir  = getenv("DEVELOPER_DIR");
+
   tmt_strbuf key;
   sb_init(&key);
-  sb_appendf(&key, "v3|%s|%s|%s|%s|%s", cc_ident, hdr_sha, pal_sha, core_sha, rt_sha);
+  sb_appendf(&key, "v4|%s|%s|%s|%s|%s|%s|%s|%s|%s",
+             cc_ident, hdr_sha, pal_sha, core_sha, rt_sha,
+             env_mac_tgt ? env_mac_tgt : "",
+             env_ios_tgt ? env_ios_tgt : "",
+             env_sdkroot ? env_sdkroot : "",
+             env_devdir ? env_devdir : "");
   for (int i = 0; i < abi_flags->count; i++) {
     sb_append(&key, "|", 1);
     sb_append_str(&key, abi_flags->items[i]);
