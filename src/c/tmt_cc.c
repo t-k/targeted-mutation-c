@@ -234,23 +234,57 @@ static void write_obj_sidecar(const char *workdir, const char *obj_path,
   append_expected_obj(workdir, key_path);
 }
 
+/* Resolve compiler executable identity (realpath + size + mtime) without spawning a process */
+static void identify_compiler_binary(const char *cc_name, char out[PATH_MAX + 64]) {
+  char resolved[PATH_MAX] = {0};
+  if (strchr(cc_name, '/') != NULL) {
+    if (!realpath(cc_name, resolved)) snprintf(resolved, sizeof(resolved), "%s", cc_name);
+  } else {
+    const char *path_env = getenv("PATH");
+    if (path_env) {
+      char path_copy[4096];
+      snprintf(path_copy, sizeof(path_copy), "%s", path_env);
+      for (char *dir = strtok(path_copy, ":"); dir; dir = strtok(NULL, ":")) {
+        char cand[PATH_MAX];
+        int n = snprintf(cand, sizeof(cand), "%s/%s", dir, cc_name);
+        if (n > 0 && (size_t)n < sizeof(cand) && access(cand, X_OK) == 0) {
+          if (!realpath(cand, resolved)) snprintf(resolved, sizeof(resolved), "%s", cand);
+          break;
+        }
+      }
+    }
+    if (!resolved[0]) snprintf(resolved, sizeof(resolved), "%s", cc_name);
+  }
+  struct stat cst;
+  if (stat(resolved, &cst) == 0) {
+    snprintf(out, PATH_MAX + 64, "%s|%lld|%lld", resolved, (long long)cst.st_size, (long long)cst.st_mtime);
+  } else {
+    snprintf(out, PATH_MAX + 64, "%s|unknown", resolved);
+  }
+}
+
 /* Build and persistently cache target-ABI runtime archive libtmt_c_rt.a with -fvisibility=hidden */
 static int ensure_runtime_archive(const char *real_cc, const char *workdir,
                                   const char *rt_dir, const arg_vec *abi_flags,
                                   char out_archive[1024]) {
-  char hdr_src[1024], core_src[1024], rt_src[1024];
+  char hdr_src[1024], pal_src[1024], core_src[1024], rt_src[1024];
   snprintf(hdr_src, sizeof(hdr_src), "%s/tmt_c_rt.h", rt_dir);
+  snprintf(pal_src, sizeof(pal_src), "%s/pal.h", rt_dir);
   snprintf(core_src, sizeof(core_src), "%s/tmt_c_rt_core.c", rt_dir);
   snprintf(rt_src, sizeof(rt_src), "%s/tmt_c_rt.c", rt_dir);
 
-  char hdr_sha[65] = {0}, core_sha[65] = {0}, rt_sha[65] = {0};
-  tmt_sha256_file_hex(hdr_src, hdr_sha);
-  tmt_sha256_file_hex(core_src, core_sha);
-  tmt_sha256_file_hex(rt_src, rt_sha);
+  char hdr_sha[65] = {0}, pal_sha[65] = {0}, core_sha[65] = {0}, rt_sha[65] = {0};
+  bool hashes_ok = (tmt_sha256_file_hex(hdr_src, hdr_sha) == 0 &&
+                    tmt_sha256_file_hex(pal_src, pal_sha) == 0 &&
+                    tmt_sha256_file_hex(core_src, core_sha) == 0 &&
+                    tmt_sha256_file_hex(rt_src, rt_sha) == 0);
+
+  char cc_ident[PATH_MAX + 64];
+  identify_compiler_binary(real_cc, cc_ident);
 
   tmt_strbuf key;
   sb_init(&key);
-  sb_appendf(&key, "v2|%s|%s|%s|%s", real_cc, hdr_sha, core_sha, rt_sha);
+  sb_appendf(&key, "v3|%s|%s|%s|%s|%s", cc_ident, hdr_sha, pal_sha, core_sha, rt_sha);
   for (int i = 0; i < abi_flags->count; i++) {
     sb_append(&key, "|", 1);
     sb_append_str(&key, abi_flags->items[i]);
@@ -260,15 +294,17 @@ static int ensure_runtime_archive(const char *real_cc, const char *workdir,
   sb_free(&key);
   abi_hex[24] = '\0';
 
-  /* Prefer persistent cross-run cache dir, fall back to workdir/rt */
+  /* Prefer persistent cross-run cache dir when all runtime hashes succeeded, else workdir/rt */
   char dir[1024];
   dir[0] = '\0';
-  const char *xdg = getenv("XDG_CACHE_HOME");
-  const char *home = getenv("HOME");
-  if (xdg && xdg[0]) {
-    snprintf(dir, sizeof(dir), "%s/targeted-mutation-c/rt/%s", xdg, abi_hex);
-  } else if (home && home[0]) {
-    snprintf(dir, sizeof(dir), "%s/.cache/targeted-mutation-c/rt/%s", home, abi_hex);
+  if (hashes_ok) {
+    const char *xdg = getenv("XDG_CACHE_HOME");
+    const char *home = getenv("HOME");
+    if (xdg && xdg[0]) {
+      snprintf(dir, sizeof(dir), "%s/targeted-mutation-c/rt/%s", xdg, abi_hex);
+    } else if (home && home[0]) {
+      snprintf(dir, sizeof(dir), "%s/.cache/targeted-mutation-c/rt/%s", home, abi_hex);
+    }
   }
   if (!dir[0] || tmt_mkdir_p(dir) != 0) {
     snprintf(dir, sizeof(dir), "%s/rt/%s", workdir, abi_hex);
@@ -327,8 +363,14 @@ static int ensure_runtime_archive(const char *real_cc, const char *workdir,
     av_push(&ar, rt_o);
     rc = run_argv_sync(ar.items);
     av_free(&ar);
-    if (rc == 0) rename(tmp_a, out_archive);
-    else unlink(tmp_a);
+    if (rc == 0) {
+      if (rename(tmp_a, out_archive) != 0) {
+        unlink(tmp_a);
+        rc = -1;
+      }
+    } else {
+      unlink(tmp_a);
+    }
   }
   unlink(core_o);
   unlink(rt_o);

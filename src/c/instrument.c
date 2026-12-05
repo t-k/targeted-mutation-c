@@ -379,9 +379,9 @@ void tmt_expand_site_mutants(const tmt_site *s, uint64_t build_id, int profile,
       size_t roff = (s->rhs_start_off >= s->start_off) ? (s->rhs_start_off - s->start_off) : 0;
       size_t rlen = (s->rhs_end_off >= s->rhs_start_off) ? (s->rhs_end_off - s->rhs_start_off) : 0;
       size_t elen = strlen(s->expr_text);
-      const char *cast_ty = (s->dom == TMT_DOM_I32) ? "int32_t" :
-                            (s->dom == TMT_DOM_U32) ? "uint32_t" :
-                            (s->dom == TMT_DOM_I64) ? "int64_t" : "uint64_t";
+      const char *cast_ty = (s->dom == TMT_DOM_I32) ? "int" :
+                            (s->dom == TMT_DOM_U32) ? "unsigned int" :
+                            (s->dom == TMT_DOM_I64) ? "long long" : "unsigned long long";
       const char *one_lit = (s->dom == TMT_DOM_I32) ? "1" :
                             (s->dom == TMT_DOM_U32) ? "1U" :
                             (s->dom == TMT_DOM_I64) ? "1LL" : "1ULL";

@@ -71,8 +71,8 @@ static char *exec_capture_argv(char *const *argv, size_t *out_len, int *out_exit
 
 static int run_cp(const char *src, const char *dst) {
 #ifdef __APPLE__
-  /* Zero-fork APFS CoW clonefile(2) syscall: O(1) directory/file clone */
-  if (clonefile(src, dst, 0) == 0) return 0;
+  /* Zero-fork APFS CoW clonefile(2) syscall preserving symlinks (CLONE_NOFOLLOW) */
+  if (clonefile(src, dst, CLONE_NOFOLLOW) == 0) return 0;
 #endif
   pid_t pid = fork();
   if (pid < 0) return -1;

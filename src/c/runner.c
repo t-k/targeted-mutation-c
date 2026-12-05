@@ -170,8 +170,8 @@ int tmt_runner_exec(const char *cmd, const char *cwd, const char *const *extra_e
   bool reaped = false;
 
   while (!reaped) {
-    /* Drain stderr pipe while open */
-    while (!err_eof) {
+    /* Drain stderr pipe with bounded chunks per iteration so waitpid/timeout are never starved */
+    for (int chunk = 0; chunk < 16 && !err_eof; chunk++) {
       char buf[512];
       ssize_t r = read(err_pipe[0], buf, sizeof(buf));
       if (r > 0) {
@@ -244,9 +244,9 @@ int tmt_runner_exec(const char *cmd, const char *cwd, const char *const *extra_e
     }
   }
 
-  /* Drain any remaining stderr */
+  /* Drain bounded remaining stderr so orphan grandchildren cannot block parent */
   if (!err_eof && err_pipe[0] >= 0) {
-    for (;;) {
+    for (int chunk = 0; chunk < 64; chunk++) {
       char buf[256];
       ssize_t r = read(err_pipe[0], buf, sizeof(buf));
       if (r <= 0) break;

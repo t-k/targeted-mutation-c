@@ -454,22 +454,23 @@ static void tmt_rt_init_once(void) {
   if (g_rt.mutant.invalid) {
     atomic_store_explicit(&g_rt_mode, TMT_MODE_INVALID, memory_order_relaxed);
     atomic_store_explicit(&g_rt_active_site, TMT_RT_MAX_SITES, memory_order_relaxed);
-    tmt_rt_fast_active_site = TMT_RT_FAST_SLOWPATH;
+    __atomic_store_n(&tmt_rt_fast_active_site, TMT_RT_FAST_SLOWPATH, __ATOMIC_RELEASE);
   } else if (g_rt.mutant.active) {
     atomic_store_explicit(&g_rt_mode, TMT_MODE_REPLAY, memory_order_relaxed);
     atomic_store_explicit(&g_rt_active_site, g_rt.mutant.site_id, memory_order_relaxed);
-    tmt_rt_fast_active_site = (g_rt.mutant.site_id < TMT_RT_MAX_SITES)
-                                ? g_rt.mutant.site_id : TMT_RT_FAST_SLOWPATH;
+    __atomic_store_n(&tmt_rt_fast_active_site,
+                     (g_rt.mutant.site_id < TMT_RT_MAX_SITES) ? g_rt.mutant.site_id : TMT_RT_FAST_SLOWPATH,
+                     __ATOMIC_RELEASE);
   } else if (g_rt.trace_dir[0]) {
     atomic_store_explicit(&g_rt_mode, TMT_MODE_BASELINE, memory_order_relaxed);
     atomic_store_explicit(&g_rt_active_site, TMT_RT_MAX_SITES, memory_order_relaxed);
-    tmt_rt_fast_active_site = TMT_RT_FAST_SLOWPATH;
+    __atomic_store_n(&tmt_rt_fast_active_site, TMT_RT_FAST_SLOWPATH, __ATOMIC_RELEASE);
     tmt_fast_obs *arr = (tmt_fast_obs *)calloc(TMT_RT_MAX_SITES, sizeof(tmt_fast_obs));
     if (arr) atomic_store_explicit(&g_fast_obs, arr, memory_order_release);
   } else {
     atomic_store_explicit(&g_rt_mode, TMT_MODE_CONTROL, memory_order_relaxed);
     atomic_store_explicit(&g_rt_active_site, TMT_RT_MAX_SITES, memory_order_relaxed);
-    tmt_rt_fast_active_site = TMT_RT_FAST_OFF;
+    __atomic_store_n(&tmt_rt_fast_active_site, TMT_RT_FAST_OFF, __ATOMIC_RELEASE);
   }
   pthread_atfork(tmt_rt_atfork_prepare, tmt_rt_atfork_parent, tmt_rt_atfork_child);
   atexit(tmt_rt_flush);
@@ -524,9 +525,34 @@ static int mutant_matches(uint32_t site_id) {
 }
 
 static void note_site_overflow(void) {
+  if (tmt_rt_in_probe) {
+    atomic_fetch_add_explicit(&g_rt.reentrant_skipped, 1ULL, memory_order_relaxed);
+    return;
+  }
+  tmt_rt_in_probe = 1;
   pthread_mutex_lock(&g_rt.mu);
   g_rt.overflow_sites++;
   pthread_mutex_unlock(&g_rt.mu);
+  tmt_rt_in_probe = 0;
+}
+
+static void emit_post_flush_error(void) {
+  if (atomic_exchange_explicit(&g_rt.post_flush_obs, 1u, memory_order_acq_rel) != 0u) return;
+  fprintf(stderr, "[TMT_RT_ERR] post_flush_obs build=%016llx pid=%ld\n",
+          (unsigned long long)g_rt.build_id, (long)g_rt.owner_pid);
+  if (g_rt.trace_dir[0]) {
+    char fail_path[1280];
+    int fn = snprintf(fail_path, sizeof(fail_path), "%s/err-%ld-%lx-postflush.fail",
+                      g_rt.trace_dir, (long)g_rt.owner_pid, (unsigned long)(uintptr_t)&g_rt);
+    if (fn > 0 && (size_t)fn < sizeof(fail_path)) {
+      int ffd = open(fail_path, O_CREAT | O_WRONLY | O_TRUNC, 0600);
+      if (ffd >= 0) {
+        const char msg[] = "POST_FLUSH_OBS\n";
+        write_all_fd(ffd, msg, sizeof(msg) - 1);
+        close(ffd);
+      }
+    }
+  }
 }
 
 static inline void record_replay_target(uint32_t site_id, uint32_t dom, uint32_t op,
@@ -569,9 +595,10 @@ static inline void record_baseline_u64(uint32_t site_id, uint32_t dom, uint32_t 
   if (__builtin_expect(fast_obs_u64_subsumed(site_id, lrank, rrank), 1)) {
     return;
   }
+  bool post_flush = false;
   pthread_mutex_lock(&g_rt.mu);
   if (g_rt.flushed) {
-    atomic_store_explicit(&g_rt.post_flush_obs, 1u, memory_order_relaxed);
+    post_flush = true;
   } else if (site_id < TMT_RT_MAX_SITES) {
     tmt_rt_slot *s = &g_rt.slots[site_id];
     tmt_rt_slot_record_u64(s, dom, op, lrank, rrank);
@@ -581,6 +608,7 @@ static inline void record_baseline_u64(uint32_t site_id, uint32_t dom, uint32_t 
     g_rt.overflow_sites++;
   }
   pthread_mutex_unlock(&g_rt.mu);
+  if (post_flush) emit_post_flush_error();
 }
 
 int tmt_rt_cmp_i32(uint32_t site_id, int32_t lhs, int32_t rhs, uint32_t op) {

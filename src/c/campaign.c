@@ -97,27 +97,36 @@ static bool parse_and_merge_done(const char *path, uint64_t expected_build_id, t
   memset(&staged_target, 0, sizeof(staged_target));
   bool has_staged_target = false;
 
+  /* Reject embedded NUL bytes anywhere in the trace file */
+  if (memchr(buf, '\0', len) != NULL) {
+    free(buf);
+    return false;
+  }
+
+  char *end_ptr = buf + len;
   char *line = buf;
-  while (line && *line) {
-    char *nl = strchr(line, '\n');
-    size_t lbytes = nl ? (size_t)(nl - line + 1) : strlen(line);
+  while (line && line < end_ptr) {
+    char *nl = (char *)memchr(line, '\n', (size_t)(end_ptr - line));
+    size_t lbytes = nl ? (size_t)(nl - line + 1) : (size_t)(end_ptr - line);
     if (got_end) {
       /* Trailing data after END is corruption */
       ok = false;
       break;
     }
-    if (strncmp(line, "END\t", 4) == 0) {
+    if (lbytes >= 4 && strncmp(line, "END\t", 4) == 0) {
       if (nl) *nl = '\0'; /* NUL-terminate so sscanf is O(line_len), not O(remaining_buf) */
       unsigned long long cnt = 0, hhex = 0, ovf = 0, reent = 0;
       unsigned sf = 0;
-      if (sscanf(line + 4, "%llu\t%llx\t%llu\t%llu\t%u", &cnt, &hhex, &ovf, &reent, &sf) == 5) {
+      int consumed = 0;
+      if (sscanf(line + 4, "%llu\t%llx\t%llu\t%llu\t%u%n", &cnt, &hhex, &ovf, &reent, &sf, &consumed) == 5 &&
+          line[4 + consumed] == '\0') {
         got_end = true;
         if (cnt != count_seen || hhex != hash) ok = false;
         if (ovf > 0 || reent > 0 || sf > 0) file_overflow_or_reentrant = true;
       } else {
         ok = false;
       }
-      line = nl ? nl + 1 : NULL;
+      line = nl ? nl + 1 : end_ptr;
       continue;
     }
 
@@ -131,7 +140,9 @@ static bool parse_and_merge_done(const char *path, uint64_t expected_build_id, t
     if (strncmp(line, "HDR\t", 4) == 0) {
       unsigned abi = 0, inv = 0;
       unsigned long long bid = 0;
-      if (sscanf(line + 4, "%u\t%llx\t%u", &abi, &bid, &inv) != 3 ||
+      int consumed = 0;
+      if (sscanf(line + 4, "%u\t%llx\t%u%n", &abi, &bid, &inv, &consumed) != 3 ||
+          line[4 + consumed] != '\0' ||
           abi != TMT_RT_ABI_VERSION || inv != 0 ||
           (expected_build_id != 0 && bid != expected_build_id)) {
         ok = false;
@@ -141,8 +152,10 @@ static bool parse_and_merge_done(const char *path, uint64_t expected_build_id, t
     } else if (strncmp(line, "S\t", 2) == 0) {
       unsigned sid = 0, dom = 0, op = 0, mask = 0, hb = 0, he = 0, ha = 0, rc = 0, ovh = 0, rch = 0, div = 0;
       unsigned long long cnt = 0, mb = 0, ma = 0, lr = 0;
-      if (sscanf(line + 2, "%u\t%u\t%u\t%llu\t%u\t%u\t%llx\t%u\t%u\t%llx\t%u\t%llx\t%u\t%u\t%u",
-                 &sid, &dom, &op, &cnt, &mask, &hb, &mb, &he, &ha, &ma, &rc, &lr, &ovh, &rch, &div) == 15) {
+      int consumed = 0;
+      if (sscanf(line + 2, "%u\t%u\t%u\t%llu\t%u\t%u\t%llx\t%u\t%u\t%llx\t%u\t%llx\t%u\t%u\t%u%n",
+                 &sid, &dom, &op, &cnt, &mask, &hb, &mb, &he, &ha, &ma, &rc, &lr, &ovh, &rch, &div, &consumed) == 15 &&
+          line[2 + consumed] == '\0') {
         if (sid >= TMT_RT_MAX_SITES) {
           ok = false;
         } else {
@@ -824,28 +837,17 @@ static bool tfc_has_bit(const test_file_cov *tfc, uint32_t sid) {
   return (tfc->reached_bits[sid >> 3] & (uint8_t)(1u << (sid & 7u))) != 0;
 }
 
-/* Format test_file_cmd by shell-quoting rel_path into {file} (or appending if no {file}) */
-static void format_test_file_cmd(const char *tmpl, const char *rel_path, char *out, size_t cap) {
-  char quoted[1024];
-  size_t q = 0;
-  quoted[q++] = '\'';
-  for (const char *p = rel_path; *p && q + 5 < sizeof(quoted); p++) {
-    if (*p == '\'') {
-      memcpy(quoted + q, "'\\''", 4);
-      q += 4;
-    } else {
-      quoted[q++] = *p;
-    }
-  }
-  quoted[q++] = '\'';
-  quoted[q] = '\0';
-
+/* Format test_file_cmd safely via $TMT_TEST_FILE env var (never injects filename into shell syntax) */
+static void format_test_file_cmd(const char *tmpl, char *out, size_t cap) {
   const char *ph = strstr(tmpl, "{file}");
   if (ph) {
     size_t pre = (size_t)(ph - tmpl);
-    snprintf(out, cap, "%.*s%s%s", (int)pre, tmpl, quoted, ph + 6);
+    /* If already inside double quotes ("{file}"), emit $TMT_TEST_FILE; otherwise "$TMT_TEST_FILE" */
+    bool in_dquote = (pre > 0 && tmpl[pre - 1] == '"' && ph[6] == '"');
+    snprintf(out, cap, "%.*s%s%s", (int)pre, tmpl,
+             in_dquote ? "$TMT_TEST_FILE" : "\"$TMT_TEST_FILE\"", ph + 6);
   } else {
-    snprintf(out, cap, "%s %s", tmpl, quoted);
+    snprintf(out, cap, "%s \"$TMT_TEST_FILE\"", tmpl);
   }
 }
 
@@ -1039,13 +1041,17 @@ static void *eval_worker_fn(void *arg) {
         }
       }
       if (n_runs == 0) {
-        if (tf_indices != tf_indices_stack) free(tf_indices);
-        m->verdict = TMT_V_UNREACHED;
-        snprintf(m->evidence, sizeof(m->evidence), "observed");
-        pthread_mutex_lock(&wp->mu);
-        tmt_checkpoint_append(wp->cfg->checkpoint_path, wp->ckpt_fp, m);
-        pthread_mutex_unlock(&wp->mu);
-        continue;
+        if (wp->cfg->verify_unreached) {
+          for (size_t ti = 0; ti < wp->test_file_count; ti++) tf_indices[n_runs++] = ti;
+        } else {
+          if (tf_indices != tf_indices_stack) free(tf_indices);
+          m->verdict = TMT_V_UNREACHED;
+          snprintf(m->evidence, sizeof(m->evidence), "observed");
+          pthread_mutex_lock(&wp->mu);
+          tmt_checkpoint_append(wp->cfg->checkpoint_path, wp->ckpt_fp, m);
+          pthread_mutex_unlock(&wp->mu);
+          continue;
+        }
       }
     }
 
@@ -1063,11 +1069,13 @@ static void *eval_worker_fn(void *arg) {
 
     for (size_t ri = 0; ri < n_runs && !finalized; ri++) {
       char run_cmd[2048];
+      char env_tf[768] = {0};
       const char *cmd_str = wp->cfg->test_cmd;
       const char *run_label = wp->cfg->test_cmd;
       if (use_tf) {
         const test_file_cov *tf = &wp->test_files[tf_indices[ri]];
-        format_test_file_cmd(wp->cfg->test_file_cmd, tf->rel_path, run_cmd, sizeof(run_cmd));
+        format_test_file_cmd(wp->cfg->test_file_cmd, run_cmd, sizeof(run_cmd));
+        snprintf(env_tf, sizeof(env_tf), "TMT_TEST_FILE=%s", tf->rel_path);
         cmd_str = run_cmd;
         run_label = tf->rel_path;
       }
@@ -1078,7 +1086,12 @@ static void *eval_worker_fn(void *arg) {
 
       char env_td[1400];
       snprintf(env_td, sizeof(env_td), "TMT_C_TRACE_DIR=%s", trial_dir);
-      const char *trial_env[] = { env_td, env_mut, NULL };
+      const char *trial_env[4];
+      int tenv_n = 0;
+      trial_env[tenv_n++] = env_td;
+      trial_env[tenv_n++] = env_mut;
+      if (env_tf[0]) trial_env[tenv_n++] = env_tf;
+      trial_env[tenv_n] = NULL;
 
       tmt_proc_result r;
       tmt_runner_exec(cmd_str, wp->abs_proj, trial_env, wp->mutant_timeout, wp->cfg->kill_grace_sec, wp->cfg->network_none, &r);
@@ -1125,7 +1138,7 @@ static void *eval_worker_fn(void *arg) {
           bool ok_kill = slot_diverged;
           if (!ok_kill) {
             tmt_proc_result ctrl_r;
-            const char *ctrl_env[] = { NULL };
+            const char *ctrl_env[2] = { env_tf[0] ? env_tf : NULL, NULL };
             tmt_runner_exec(cmd_str, wp->abs_proj, ctrl_env, wp->mutant_timeout, wp->cfg->kill_grace_sec, wp->cfg->network_none, &ctrl_r);
             ok_kill = (ctrl_r.exit_code == 0 && !ctrl_r.timed_out);
           }
@@ -1155,9 +1168,14 @@ static void *eval_worker_fn(void *arg) {
           tmt_mkdir_p(recheck_dir);
           char env_rtd[1400];
           snprintf(env_rtd, sizeof(env_rtd), "TMT_C_TRACE_DIR=%s", recheck_dir);
-          const char *recheck_env[] = { env_rtd, env_mut, NULL };
+          const char *recheck_env[4];
+          int renv_n = 0;
+          recheck_env[renv_n++] = env_rtd;
+          recheck_env[renv_n++] = env_mut;
+          if (env_tf[0]) recheck_env[renv_n++] = env_tf;
+          recheck_env[renv_n] = NULL;
           tmt_proc_result ctrl_r, mut_r2;
-          const char *ctrl_env[] = { NULL };
+          const char *ctrl_env[2] = { env_tf[0] ? env_tf : NULL, NULL };
           tmt_runner_exec(cmd_str, wp->abs_proj, ctrl_env, wp->mutant_timeout, wp->cfg->kill_grace_sec, wp->cfg->network_none, &ctrl_r);
           tmt_runner_exec(cmd_str, wp->abs_proj, recheck_env, wp->mutant_timeout, wp->cfg->kill_grace_sec, wp->cfg->network_none, &mut_r2);
           trace_summary ts2;
@@ -1241,6 +1259,12 @@ int tmt_run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_stat
     stats->baseline_failed = true;
     snprintf(stats->baseline_error, sizeof(stats->baseline_error),
              "analyze requires --build-cmd and --test-cmd (or --test-file-cmd with --test-files / tmt.toml)");
+    return 1;
+  }
+  if (!cfg->test_cmd[0] && (cfg->profile == TMT_PROFILE_SOURCE_ONLY || cfg->audit_count > 0 || cfg->undo_changes)) {
+    stats->baseline_failed = true;
+    snprintf(stats->baseline_error, sizeof(stats->baseline_error),
+             "--source-only, --audit, and --undo-changes require --test-cmd alongside --test-file-cmd");
     return 1;
   }
 
@@ -1600,6 +1624,25 @@ int tmt_run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_stat
     }
   }
 
+  /* Reject source-replay mutants when --test-cmd is omitted (would run empty shell command) */
+  bool any_source_replay_needed = false;
+  for (size_t i = 0; i < mutants->count; i++) {
+    const tmt_mutant *m = &mutants->items[i];
+    if (m->verdict != 0) continue;
+    if (!m->probe_eligible || is_source_only || m->rule == TMT_RULE_PR_REVERT) {
+      any_source_replay_needed = true;
+      break;
+    }
+  }
+  if (any_source_replay_needed && !cfg->test_cmd[0]) {
+    stats->baseline_failed = true;
+    snprintf(stats->baseline_error, sizeof(stats->baseline_error),
+             "source-replay mutants require --test-cmd (cannot evaluate source-replay with --test-file-cmd alone)");
+    if (temp_workdir) rm_rf_dir(workdir);
+    tmt_site_list_free(&sites);
+    return 1;
+  }
+
   /* 3. Baseline run with full trace completion verification */
   trace_summary base_ts;
   if (trace_summary_init_full(&base_ts) != 0) {
@@ -1665,12 +1708,13 @@ int tmt_run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_stat
   if (use_test_files) {
     double total_bsec = 0.0;
     for (size_t ti = 0; ti < tf_count; ti++) {
-      char f_tdir[1280], f_env_td[1400], f_cmd[2048];
+      char f_tdir[1280], f_env_td[1400], f_env_tf[768], f_cmd[2048];
       snprintf(f_tdir, sizeof(f_tdir), "%s/trace-base-tf-%zu", workdir, ti);
       tmt_mkdir_p(f_tdir);
       snprintf(f_env_td, sizeof(f_env_td), "TMT_C_TRACE_DIR=%s", f_tdir);
-      const char *f_env[] = { f_env_td, NULL };
-      format_test_file_cmd(cfg->test_file_cmd, tf_cov[ti].rel_path, f_cmd, sizeof(f_cmd));
+      snprintf(f_env_tf, sizeof(f_env_tf), "TMT_TEST_FILE=%s", tf_cov[ti].rel_path);
+      const char *f_env[] = { f_env_td, f_env_tf, NULL };
+      format_test_file_cmd(cfg->test_file_cmd, f_cmd, sizeof(f_cmd));
 
       tmt_proc_result tres;
       tmt_runner_exec(f_cmd, abs_proj, f_env, cfg->baseline_timeout_sec, cfg->kill_grace_sec, cfg->network_none, &tres);
@@ -1714,6 +1758,23 @@ int tmt_run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_stat
       rm_rf_dir(f_tdir);
     }
     stats->baseline_sec = total_bsec;
+    /* If source-replay or --audit will invoke --test-cmd, verify --test-cmd passes baseline too */
+    if ((any_source_replay_needed || cfg->audit_count > 0) && cfg->test_cmd[0]) {
+      const char *ctrl_env[] = { NULL };
+      tmt_proc_result full_tres;
+      tmt_runner_exec(cfg->test_cmd, abs_proj, ctrl_env, cfg->baseline_timeout_sec, cfg->kill_grace_sec, cfg->network_none, &full_tres);
+      if (full_tres.exit_code != 0 || full_tres.timed_out) {
+        stats->baseline_failed = true;
+        snprintf(stats->baseline_error, sizeof(stats->baseline_error),
+                 "baseline --test-cmd failed (exit=%d, timed_out=%d): %s",
+                 full_tres.exit_code, full_tres.timed_out ? 1 : 0, full_tres.stderr_tail);
+        free(tf_cov);
+        trace_summary_free(&base_ts);
+        tmt_site_list_free(&sites);
+        if (temp_workdir) rm_rf_dir(workdir);
+        return 1;
+      }
+    }
   } else {
     char base_tdir[1280];
     snprintf(base_tdir, sizeof(base_tdir), "%s/trace-baseline", workdir);
@@ -1770,10 +1831,15 @@ int tmt_run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_stat
     return 3;
   }
 
-  /* 4. Apply checkpoint with full fingerprint (test_cmd + build_cmd + profile + timeout policy + sites) */
+  /* 4. Apply checkpoint with full fingerprint (test_cmd + test_file_cmd + test_files + build_cmd + profile + timeout policy + sites) */
   tmt_strbuf fp_in;
   sb_init(&fp_in);
-  sb_appendf(&fp_in, "%s|%s|%d|%d", cfg->build_cmd, cfg->test_cmd, cfg->profile, cfg->timeout_as_killed ? 1 : 0);
+  sb_appendf(&fp_in, "%s|%s|%s|%s|%d|%d|%d",
+             cfg->build_cmd, cfg->test_cmd, cfg->test_file_cmd, cfg->test_files_glob,
+             use_test_files ? 1 : 0, cfg->profile, cfg->timeout_as_killed ? 1 : 0);
+  for (size_t ti = 0; ti < tf_count; ti++) {
+    sb_appendf(&fp_in, "|TF:%s", tf_cov[ti].rel_path);
+  }
   for (size_t i = 0; i < mutants->count; i++) {
     sb_appendf(&fp_in, "|%s:%u", mutants->items[i].id, mutants->items[i].line);
   }
@@ -1804,13 +1870,25 @@ int tmt_run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_stat
     int *equiv_rep = NULL;
     if (cfg->deterministic && !cfg->verify_survivors && !is_source_only) {
       equiv_rep = (int *)malloc(mutants->count * sizeof(int));
-      if (equiv_rep) {
+      int *boundary_by_site = (int *)malloc(TMT_RT_MAX_SITES * sizeof(int));
+      if (equiv_rep && boundary_by_site) {
         for (size_t j = 0; j < mutants->count; j++) equiv_rep[j] = -1;
+        for (size_t s = 0; s < TMT_RT_MAX_SITES; s++) boundary_by_site[s] = -1;
+        for (size_t j = 0; j < mutants->count; j++) {
+          const tmt_mutant *rm = &mutants->items[j];
+          if (rm->rule == TMT_RULE_CMP_BOUNDARY && rm->probe_eligible && rm->site_id < TMT_RT_MAX_SITES) {
+            boundary_by_site[rm->site_id] = (int)j;
+          }
+        }
         for (size_t j = 0; j < mutants->count; j++) {
           const tmt_mutant *m = &mutants->items[j];
           if (m->verdict != 0 || !m->probe_eligible || m->rule != TMT_RULE_INT_THRESHOLD) continue;
           if (m->dom < TMT_DOM_I32 || m->dom > TMT_DOM_U64) continue;
           if (m->site_id >= TMT_RT_MAX_SITES) continue;
+          int ridx = boundary_by_site[m->site_id];
+          if (ridx < 0) continue;
+          const tmt_mutant *rm = &mutants->items[(size_t)ridx];
+          if (rm->orig_op != m->orig_op || rm->dom != m->dom) continue;
           const tmt_rt_slot *bs = &base_ts.slots[m->site_id];
           if (!bs->reached || !bs->rhs_const) continue;
           uint64_t lo_b = 0, hi_b = UINT64_MAX;
@@ -1818,20 +1896,15 @@ int tmt_run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_stat
           else if (m->dom == TMT_DOM_I32) { lo_b = TmtCInterval_i32_min_rank; hi_b = TmtCInterval_i32_max_rank; }
           uint64_t param_rank = (m->dom == TMT_DOM_I32 || m->dom == TMT_DOM_I64)
                                 ? tmt_rt_rank_i64((int64_t)m->param_u64) : m->param_u64;
-          if (!TmtCInterval_is_equiv_threshold_to_boundary_u64(m->orig_op, bs->last_rhs, param_rank, lo_b, hi_b)) {
-            continue;
-          }
-          /* Find matching CMP_BOUNDARY representative for the same site_id */
-          for (size_t r = 0; r < mutants->count; r++) {
-            const tmt_mutant *rm = &mutants->items[r];
-            if (rm->site_id == m->site_id && rm->rule == TMT_RULE_CMP_BOUNDARY &&
-                rm->probe_eligible && rm->orig_op == m->orig_op && rm->dom == m->dom) {
-              equiv_rep[j] = (int)r;
-              break;
-            }
+          if (TmtCInterval_is_equiv_threshold_to_boundary_u64(m->orig_op, bs->last_rhs, param_rank, lo_b, hi_b)) {
+            equiv_rep[j] = ridx;
           }
         }
+      } else {
+        free(equiv_rep);
+        equiv_rep = NULL;
       }
+      free(boundary_by_site);
     }
 
     worker_pool wp;
@@ -1895,7 +1968,9 @@ int tmt_run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_stat
     }
     pthread_mutex_destroy(&wp.mu);
 
-    /* Propagate F*-verified equivalent representative verdicts */
+    /* Propagate F*-verified equivalent representative verdicts (only for semantic outcomes;
+       if representative suffered an operational failure like timeout/error/unstable, evaluate independently) */
+    bool need_fallback_pass = false;
     if (equiv_rep && !stats->interrupted) {
       for (size_t j = 0; j < mutants->count; j++) {
         if (equiv_rep[j] < 0) continue;
@@ -1906,21 +1981,29 @@ int tmt_run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_stat
             rep->verdict == TMT_V_ASSERTION_GAP || rep->verdict == TMT_V_PROBED_SURVIVOR ||
             rep->verdict == TMT_V_UNREACHED) {
           m->verdict = rep->verdict;
-          snprintf(m->evidence, sizeof(m->evidence), "observed");
+          if (strcmp(rep->evidence, "timeout-killed") == 0) {
+            snprintf(m->evidence, sizeof(m->evidence), "timeout-killed");
+            if (rep->timeout_evidence[0]) snprintf(m->timeout_evidence, sizeof(m->timeout_evidence), "%s", rep->timeout_evidence);
+          } else {
+            snprintf(m->evidence, sizeof(m->evidence), "observed");
+          }
           if (rep->killed_by[0]) snprintf(m->killed_by, sizeof(m->killed_by), "%s", rep->killed_by);
           if (rep->witness[0] && !m->witness[0]) snprintf(m->witness, sizeof(m->witness), "%s", rep->witness);
           stats->avoided_replays++;
           tmt_checkpoint_append(cfg->checkpoint_path, ckpt_fp, m);
         } else {
-          /* Representative was error/timeout/unstable: copy conservatively */
-          m->verdict = rep->verdict;
-          snprintf(m->evidence, sizeof(m->evidence), "%s", rep->evidence);
-          if (rep->detail[0]) snprintf(m->detail, sizeof(m->detail), "%s", rep->detail);
-          tmt_checkpoint_append(cfg->checkpoint_path, ckpt_fp, m);
+          need_fallback_pass = true;
         }
       }
     }
     free(equiv_rep);
+    if (need_fallback_pass && !stats->interrupted) {
+      wp.equiv_rep = NULL;
+      wp.next_idx = 0;
+      pthread_mutex_init(&wp.mu, NULL);
+      eval_worker_fn(&wp);
+      pthread_mutex_destroy(&wp.mu);
+    }
 
     if (stats->interrupted) {
       for (size_t j = 0; j < mutants->count; j++) {

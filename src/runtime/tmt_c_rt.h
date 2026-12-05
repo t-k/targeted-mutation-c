@@ -123,8 +123,12 @@ int tmt_rt_parse_mutant_spec(const char *env, tmt_rt_mutant_spec *out);
  */
 extern uint32_t tmt_rt_fast_active_site;
 
+static inline uint32_t tmt_rt_load_fast_site(void) {
+  return __atomic_load_n(&tmt_rt_fast_active_site, __ATOMIC_ACQUIRE);
+}
+
 static inline int tmt_rt_gate_i32(uint32_t site_id, int32_t lhs, int32_t rhs, uint32_t op) {
-  uint32_t act = tmt_rt_fast_active_site;
+  uint32_t act = tmt_rt_load_fast_site();
   if (__builtin_expect(act != TMT_RT_FAST_SLOWPATH && act != site_id && site_id < TMT_RT_MAX_SITES, 1)) {
     switch (op) {
       case TMT_OP_LT: return lhs < rhs ? 1 : 0;
@@ -140,7 +144,7 @@ static inline int tmt_rt_gate_i32(uint32_t site_id, int32_t lhs, int32_t rhs, ui
 }
 
 static inline int tmt_rt_gate_u32(uint32_t site_id, uint32_t lhs, uint32_t rhs, uint32_t op) {
-  uint32_t act = tmt_rt_fast_active_site;
+  uint32_t act = tmt_rt_load_fast_site();
   if (__builtin_expect(act != TMT_RT_FAST_SLOWPATH && act != site_id && site_id < TMT_RT_MAX_SITES, 1)) {
     switch (op) {
       case TMT_OP_LT: return lhs < rhs ? 1 : 0;
@@ -156,7 +160,7 @@ static inline int tmt_rt_gate_u32(uint32_t site_id, uint32_t lhs, uint32_t rhs, 
 }
 
 static inline int tmt_rt_gate_i64(uint32_t site_id, int64_t lhs, int64_t rhs, uint32_t op) {
-  uint32_t act = tmt_rt_fast_active_site;
+  uint32_t act = tmt_rt_load_fast_site();
   if (__builtin_expect(act != TMT_RT_FAST_SLOWPATH && act != site_id && site_id < TMT_RT_MAX_SITES, 1)) {
     switch (op) {
       case TMT_OP_LT: return lhs < rhs ? 1 : 0;
@@ -172,7 +176,7 @@ static inline int tmt_rt_gate_i64(uint32_t site_id, int64_t lhs, int64_t rhs, ui
 }
 
 static inline int tmt_rt_gate_u64(uint32_t site_id, uint64_t lhs, uint64_t rhs, uint32_t op) {
-  uint32_t act = tmt_rt_fast_active_site;
+  uint32_t act = tmt_rt_load_fast_site();
   if (__builtin_expect(act != TMT_RT_FAST_SLOWPATH && act != site_id && site_id < TMT_RT_MAX_SITES, 1)) {
     switch (op) {
       case TMT_OP_LT: return lhs < rhs ? 1 : 0;
@@ -188,7 +192,7 @@ static inline int tmt_rt_gate_u64(uint32_t site_id, uint64_t lhs, uint64_t rhs, 
 }
 
 static inline int tmt_rt_gate_f64(uint32_t site_id, double lhs, double rhs, uint32_t op) {
-  uint32_t act = tmt_rt_fast_active_site;
+  uint32_t act = tmt_rt_load_fast_site();
   if (__builtin_expect(act != TMT_RT_FAST_SLOWPATH && act != site_id && site_id < TMT_RT_MAX_SITES, 1)) {
     switch (op) {
       case TMT_OP_LT: return lhs < rhs ? 1 : 0;
@@ -204,7 +208,7 @@ static inline int tmt_rt_gate_f64(uint32_t site_id, double lhs, double rhs, uint
 }
 
 static inline int tmt_rt_gate_ptr(uint32_t site_id, const void *lhs, const void *rhs, uint32_t op) {
-  uint32_t act = tmt_rt_fast_active_site;
+  uint32_t act = tmt_rt_load_fast_site();
   if (__builtin_expect(act != TMT_RT_FAST_SLOWPATH && act != site_id && site_id < TMT_RT_MAX_SITES, 1)) {
     return (op == TMT_OP_EQ) ? (lhs == rhs ? 1 : 0) : (op == TMT_OP_NE ? (lhs != rhs ? 1 : 0) : 0);
   }
@@ -212,7 +216,7 @@ static inline int tmt_rt_gate_ptr(uint32_t site_id, const void *lhs, const void 
 }
 
 static inline uint32_t tmt_rt_gate_logic_mode(uint32_t site_id) {
-  uint32_t act = tmt_rt_fast_active_site;
+  uint32_t act = tmt_rt_load_fast_site();
   if (__builtin_expect(act != TMT_RT_FAST_SLOWPATH && act != site_id && site_id < TMT_RT_MAX_SITES, 1)) {
     return 0u;
   }
