@@ -9,7 +9,7 @@
 #include "Custard.h"
 #include "tmt_c_rt.h"
 
-#define TMT_VERSION "0.2.1"
+#define TMT_VERSION "0.2.2"
 
 /* Verdict codes (mirror TmtCTypes.fst) */
 #define TMT_V_KILLED             1u
