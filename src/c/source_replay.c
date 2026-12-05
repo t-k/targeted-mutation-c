@@ -15,6 +15,9 @@
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#ifdef __APPLE__
+#include <sys/clonefile.h>
+#endif
 
 static void iso_rm_rf(const char *dir) {
   struct stat dst;
@@ -67,6 +70,10 @@ static char *exec_capture_argv(char *const *argv, size_t *out_len, int *out_exit
 }
 
 static int run_cp(const char *src, const char *dst) {
+#ifdef __APPLE__
+  /* Zero-fork APFS CoW clonefile(2) syscall: O(1) directory/file clone */
+  if (clonefile(src, dst, 0) == 0) return 0;
+#endif
   pid_t pid = fork();
   if (pid < 0) return -1;
   if (pid == 0) {
@@ -75,7 +82,7 @@ static int run_cp(const char *src, const char *dst) {
 #ifdef __APPLE__
     execl("/bin/cp", "cp", "-c", "-R", src, dst, (char *)NULL);
 #else
-    execl("/bin/cp", "cp", "-R", src, dst, (char *)NULL);
+    execl("/bin/cp", "cp", "--reflink=auto", "-R", src, dst, (char *)NULL);
 #endif
     _exit(127);
   }

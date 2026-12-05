@@ -12,6 +12,9 @@
 #include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
+#ifdef __APPLE__
+#include <CommonCrypto/CommonDigest.h>
+#endif
 
 void sb_init(tmt_strbuf *sb) {
   sb->data = NULL;
@@ -138,6 +141,20 @@ int tmt_write_file_atomic(const char *path, const void *data, size_t len) {
   return 0;
 }
 
+#ifdef __APPLE__
+void tmt_sha256(const uint8_t *data, size_t len, uint8_t out[32]) {
+  CC_SHA256_CTX ctx;
+  CC_SHA256_Init(&ctx);
+  size_t off = 0;
+  while (off < len) {
+    size_t chunk = len - off;
+    if (chunk > (size_t)UINT32_MAX) chunk = (size_t)UINT32_MAX;
+    CC_SHA256_Update(&ctx, data + off, (CC_LONG)chunk);
+    off += chunk;
+  }
+  CC_SHA256_Final(out, &ctx);
+}
+#else
 /* Self-contained SHA-256 (FIPS 180-4) */
 static const uint32_t sha256_k[64] = {
   0x428a2f98,0x71374491,0xb5c0fbcf,0xe9b5dba5,0x3956c25b,0x59f111f1,0x923f82a4,0xab1c5ed5,
@@ -207,6 +224,7 @@ void tmt_sha256(const uint8_t *data, size_t len, uint8_t out[32]) {
     out[i * 4 + 3] = (uint8_t)st[i];
   }
 }
+#endif
 
 void tmt_sha256_hex(const uint8_t *data, size_t len, char out[65]) {
   static const char hex[] = "0123456789abcdef";
