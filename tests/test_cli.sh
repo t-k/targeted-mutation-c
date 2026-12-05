@@ -519,4 +519,64 @@ assert any(f["file"] == "境界.h" and f["verdict"] == "source-survivor" for f i
 print("[cli] --since HEAD --undo-changes on header-only diff (incl. non-ASCII) verified.")
 PY
 
+# 7. Verify Phase 1-3 optimizations: F64 pruning (no NaN) vs NaN non-pruning, equiv reuse, --test-file-cmd/--test-files, --jobs auto, and stderr-closed runner
+OPT_DIR_TEST=$(mktemp -d)
+trap 'rm -rf "$TMPDIR_TEST" "$GIT_DIR_TEST" "$HDR_DIR_TEST" "$OUTSIDE_HDR" "$GIT_HDR_TEST" "$OPT_DIR_TEST"' EXIT
+mkdir -p "$OPT_DIR_TEST/tests"
+cat > "$OPT_DIR_TEST/opt.c" <<'EOF'
+#include <math.h>
+#include <stdlib.h>
+int cmp_i(int x) { return x < 10; }
+int cmp_f_clean(double x) { return x < 5.0; }
+int cmp_f_nan(double x) { return x < 5.0; }
+int main(int argc, char **argv) {
+  if (argc > 1 && argv[1][0] == 'i') {
+    if (!cmp_i(9) || cmp_i(10)) return 1;
+    return 0;
+  }
+  if (argc > 1 && argv[1][0] == 'f') {
+    if (!cmp_f_clean(1.0) || cmp_f_clean(9.0)) return 1;
+    if (cmp_f_nan(NAN) || !cmp_f_nan(1.0)) return 1;
+    return 0;
+  }
+  return 0;
+}
+EOF
+echo "i" > "$OPT_DIR_TEST/tests/test_i.t"
+echo "f" > "$OPT_DIR_TEST/tests/test_f.t"
+
+set +e
+"$TMTC" analyze \
+  --dir "$OPT_DIR_TEST" \
+  --include "opt.c" \
+  --build-cmd '$CC -std=c11 -O2 opt.c -lm -o opt_bin' \
+  --test-cmd './opt_bin i && ./opt_bin f' \
+  --test-file-cmd './opt_bin $(cat {file}) 2>/dev/null' \
+  --test-files 'tests/*.t' \
+  --jobs auto \
+  --deterministic \
+  --audit 10 \
+  --format json > "$OPT_DIR_TEST/opt.json"
+RC_OPT=$?
+set -e
+test "$RC_OPT" -eq 2
+python3 - "$OPT_DIR_TEST/opt.json" <<'PY'
+import json, sys
+r = json.load(open(sys.argv[1]))
+assert r["evaluation"] == "complete", r
+s = r["summary"]
+assert s["incomplete"] == 0, s
+assert s["avoided_replays"] >= 2, f"Expected equiv reuse + F64 pruning avoided_replays >= 2, got {s}"
+# cmp_i(x < 10): x <= 10 and x < 11 are killed; x < 11 is reused from x <= 10 with evidence=observed
+ci_thr = [f for f in r["findings"] if f["fn"] == "cmp_i" and f["replacement"] == "x < 11"]
+assert len(ci_thr) == 1 and ci_thr[0]["verdict"] == "killed" and ci_thr[0]["evidence"] == "observed", ci_thr
+# cmp_f_clean(x < 5.0): no NaN, no eq -> x <= 5.0 is input-gap via observed order-mask
+fc = [f for f in r["findings"] if f["fn"] == "cmp_f_clean" and f["rule"] == "comparison-boundary"]
+assert len(fc) == 1 and fc[0]["verdict"] == "input-gap" and fc[0]["evidence"] == "observed", fc
+# cmp_f_nan(x < 5.0): NaN observed -> MUST NOT be pruned (must be replayed!)
+fn = [f for f in r["findings"] if f["fn"] == "cmp_f_nan" and f["rule"] == "comparison-boundary"]
+assert len(fn) == 1 and fn[0]["evidence"] == "replayed", fn
+print(f"[cli] Phase 1-3 optimizations + --test-file-cmd + --jobs auto + --audit 10 verified (avoided={s['avoided_replays']}).")
+PY
+
 echo "test_cli: ALL PASSED"

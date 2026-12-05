@@ -1930,7 +1930,7 @@ int tmt_run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_stat
   }
 
   /* 5b. --audit N: cross-check up to N probe-evaluated mutants against isolated source rebuild */
-  if (cfg->audit_count > 0 && !stats->interrupted && !cfg->report_only) {
+  if (cfg->audit_count > 0 && cfg->test_cmd[0] && !stats->interrupted && !cfg->report_only) {
     int audited = 0;
     for (size_t i = 0; i < mutants->count && audited < cfg->audit_count; i++) {
       uint32_t sig_code = 0;

@@ -264,12 +264,51 @@ static void test_pict_table(const char *path) {
   printf("PICT core matrix: %d/60 rows verified.\n", rows);
 }
 
+static void test_equiv_boundary_threshold_and_order_mask(void) {
+  /* Exhaustive check over 4-bit domain [0, 15] for Theorem 6 (equiv_boundary_threshold) */
+  for (uint32_t op = TMT_OP_LT; op <= TMT_OP_GE; op++) {
+    uint32_t flipped = TmtCTypes_flip_cmp_op(op);
+    for (uint64_t k = 0; k <= 15; k++) {
+      for (uint64_t p = 0; p <= 15; p++) {
+        bool eq = TmtCInterval_is_equiv_threshold_to_boundary_u64(op, k, p, 0ULL, 15ULL);
+        bool all_match = true;
+        for (uint64_t x = 0; x <= 15; x++) {
+          if (eval_u64_ref(flipped, x, k) != eval_u64_ref(op, x, p)) {
+            all_match = false;
+            break;
+          }
+        }
+        if (eq) assert(all_match);
+      }
+    }
+  }
+  /* Endpoint safety: k == hi_b for LT/GE and k == lo_b for LE/GT must never claim equiv */
+  assert(!TmtCInterval_is_equiv_threshold_to_boundary_u64(TMT_OP_LT, UINT64_MAX, 0ULL, 0ULL, UINT64_MAX));
+  assert(!TmtCInterval_is_equiv_threshold_to_boundary_u64(TMT_OP_LE, 0ULL, UINT64_MAX, 0ULL, UINT64_MAX));
+
+  /* Exhaustive 6x6x16 check for Theorem 5 (eval_order_mask_agrees_sound) */
+  for (uint32_t o1 = TMT_OP_LT; o1 <= TMT_OP_NE; o1++) {
+    for (uint32_t o2 = TMT_OP_LT; o2 <= TMT_OP_NE; o2++) {
+      for (uint32_t m = 0; m < 16; m++) {
+        bool ag = TmtCInterval_eval_order_mask_agrees(o1, o2, m);
+        if (m & TMT_MASK_UNORDERED) assert(!ag);
+        if (ag) {
+          if (m & TMT_MASK_BELOW) assert(eval_u64_ref(o1, 1, 5) == eval_u64_ref(o2, 1, 5));
+          if (m & TMT_MASK_EQ)    assert(eval_u64_ref(o1, 5, 5) == eval_u64_ref(o2, 5, 5));
+          if (m & TMT_MASK_ABOVE) assert(eval_u64_ref(o1, 9, 5) == eval_u64_ref(o2, 9, 5));
+        }
+      }
+    }
+  }
+}
+
 int main(void) {
   test_types_and_exit_codes();
   test_rank_and_parse();
   test_exhaustive_8bit_merge_and_soundness();
   test_64bit_endpoints_and_nan();
   test_pulse_patch();
+  test_equiv_boundary_threshold_and_order_mask();
   test_pict_table("verification/pict/interval_and_verdict.tsv");
   printf("test_core: ALL PASSED\n");
   return 0;
