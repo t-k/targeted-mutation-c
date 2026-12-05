@@ -234,13 +234,23 @@ static void write_obj_sidecar(const char *workdir, const char *obj_path,
   append_expected_obj(workdir, key_path);
 }
 
-/* Build and cache target-ABI runtime archive libtmt_c_rt.a with -fvisibility=hidden */
+/* Build and persistently cache target-ABI runtime archive libtmt_c_rt.a with -fvisibility=hidden */
 static int ensure_runtime_archive(const char *real_cc, const char *workdir,
                                   const char *rt_dir, const arg_vec *abi_flags,
                                   char out_archive[1024]) {
+  char hdr_src[1024], core_src[1024], rt_src[1024];
+  snprintf(hdr_src, sizeof(hdr_src), "%s/tmt_c_rt.h", rt_dir);
+  snprintf(core_src, sizeof(core_src), "%s/tmt_c_rt_core.c", rt_dir);
+  snprintf(rt_src, sizeof(rt_src), "%s/tmt_c_rt.c", rt_dir);
+
+  char hdr_sha[65] = {0}, core_sha[65] = {0}, rt_sha[65] = {0};
+  tmt_sha256_file_hex(hdr_src, hdr_sha);
+  tmt_sha256_file_hex(core_src, core_sha);
+  tmt_sha256_file_hex(rt_src, rt_sha);
+
   tmt_strbuf key;
   sb_init(&key);
-  sb_append_str(&key, real_cc);
+  sb_appendf(&key, "v2|%s|%s|%s|%s", real_cc, hdr_sha, core_sha, rt_sha);
   for (int i = 0; i < abi_flags->count; i++) {
     sb_append(&key, "|", 1);
     sb_append_str(&key, abi_flags->items[i]);
@@ -248,29 +258,43 @@ static int ensure_runtime_archive(const char *real_cc, const char *workdir,
   char abi_hex[65];
   tmt_sha256_hex((const uint8_t *)key.data, key.len, abi_hex);
   sb_free(&key);
-  abi_hex[16] = '\0';
+  abi_hex[24] = '\0';
 
+  /* Prefer persistent cross-run cache dir, fall back to workdir/rt */
   char dir[1024];
-  snprintf(dir, sizeof(dir), "%s/rt/%s", workdir, abi_hex);
-  tmt_mkdir_p(dir);
+  dir[0] = '\0';
+  const char *xdg = getenv("XDG_CACHE_HOME");
+  const char *home = getenv("HOME");
+  if (xdg && xdg[0]) {
+    snprintf(dir, sizeof(dir), "%s/targeted-mutation-c/rt/%s", xdg, abi_hex);
+  } else if (home && home[0]) {
+    snprintf(dir, sizeof(dir), "%s/.cache/targeted-mutation-c/rt/%s", home, abi_hex);
+  }
+  if (!dir[0] || tmt_mkdir_p(dir) != 0) {
+    snprintf(dir, sizeof(dir), "%s/rt/%s", workdir, abi_hex);
+    tmt_mkdir_p(dir);
+  }
   snprintf(out_archive, 1024, "%s/libtmt_c_rt.a", dir);
+
+  /* Fast lock-free hit check: archive is published atomically via rename() */
+  struct stat st;
+  if (stat(out_archive, &st) == 0 && st.st_size > 0) {
+    return 0;
+  }
 
   char lock_path[1100];
   snprintf(lock_path, sizeof(lock_path), "%s/build.lock", dir);
   int lfd = open(lock_path, O_CREAT | O_RDWR, 0644);
   if (lfd >= 0) lock_fd(lfd, true);
 
-  struct stat st;
   if (stat(out_archive, &st) == 0 && st.st_size > 0) {
     if (lfd >= 0) { lock_fd(lfd, false); close(lfd); }
     return 0;
   }
 
-  char core_src[1024], rt_src[1024], core_o[1024], rt_o[1024], inc_flag[1100];
-  snprintf(core_src, sizeof(core_src), "%s/tmt_c_rt_core.c", rt_dir);
-  snprintf(rt_src, sizeof(rt_src), "%s/tmt_c_rt.c", rt_dir);
-  snprintf(core_o, sizeof(core_o), "%s/tmt_c_rt_core.o", dir);
-  snprintf(rt_o, sizeof(rt_o), "%s/tmt_c_rt.o", dir);
+  char core_o[1024], rt_o[1024], inc_flag[1100];
+  snprintf(core_o, sizeof(core_o), "%s/tmt_c_rt_core.%ld.o", dir, (long)getpid());
+  snprintf(rt_o, sizeof(rt_o), "%s/tmt_c_rt.%ld.o", dir, (long)getpid());
   snprintf(inc_flag, sizeof(inc_flag), "-I%s", rt_dir);
 
   const char *srcs[2] = { core_src, rt_src };
@@ -306,6 +330,8 @@ static int ensure_runtime_archive(const char *real_cc, const char *workdir,
     if (rc == 0) rename(tmp_a, out_archive);
     else unlink(tmp_a);
   }
+  unlink(core_o);
+  unlink(rt_o);
   if (lfd >= 0) { lock_fd(lfd, false); close(lfd); }
   return rc;
 }

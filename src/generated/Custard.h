@@ -49,13 +49,26 @@ TmtCPatch_validate_and_measure_spans(
   uint32_t out_cap
 );
 
+extern uint32_t TmtCTypes_op_lt;
+
+extern uint32_t TmtCTypes_op_ge;
+
+extern uint32_t TmtCTypes_op_le;
+
+extern uint32_t TmtCTypes_op_gt;
+
+bool
+TmtCInterval_is_equiv_threshold_to_boundary_u64(
+  uint32_t orig_op,
+  uint64_t k_rank,
+  uint64_t param_rank,
+  uint64_t lo_b,
+  uint64_t hi_b
+);
+
 extern uint32_t TmtCInterval_mask_unordered;
 
 extern uint32_t TmtCInterval_mask_below;
-
-extern uint32_t TmtCTypes_op_lt;
-
-extern uint32_t TmtCTypes_op_le;
 
 extern uint32_t TmtCTypes_op_ne;
 
@@ -63,15 +76,11 @@ bool TmtCInterval_op_on_below(uint32_t op);
 
 extern uint32_t TmtCInterval_mask_eq;
 
-extern uint32_t TmtCTypes_op_ge;
-
 extern uint32_t TmtCTypes_op_eq;
 
 bool TmtCInterval_op_on_eq(uint32_t op);
 
 extern uint32_t TmtCInterval_mask_above;
-
-extern uint32_t TmtCTypes_op_gt;
 
 bool TmtCInterval_op_on_above(uint32_t op);
 

@@ -169,13 +169,37 @@ TmtCPatch_validate_and_measure_spans(
   }
 }
 
+uint32_t TmtCTypes_op_lt = 1U;
+
+uint32_t TmtCTypes_op_ge = 4U;
+
+uint32_t TmtCTypes_op_le = 2U;
+
+uint32_t TmtCTypes_op_gt = 3U;
+
+bool
+TmtCInterval_is_equiv_threshold_to_boundary_u64(
+  uint32_t orig_op,
+  uint64_t k_rank,
+  uint64_t param_rank,
+  uint64_t lo_b,
+  uint64_t hi_b
+)
+{
+  return
+    !(k_rank < lo_b || k_rank > hi_b) &&
+      (orig_op == TmtCTypes_op_lt || orig_op == TmtCTypes_op_ge ? k_rank < hi_b &&
+                                                                  param_rank == k_rank + 1ULL
+                                                                : (orig_op == TmtCTypes_op_le ||
+                                                                  orig_op == TmtCTypes_op_gt)
+                                                                &&
+                                                                  k_rank > lo_b &&
+                                                                    param_rank == k_rank - 1ULL);
+}
+
 uint32_t TmtCInterval_mask_unordered = 8U;
 
 uint32_t TmtCInterval_mask_below = 1U;
-
-uint32_t TmtCTypes_op_lt = 1U;
-
-uint32_t TmtCTypes_op_le = 2U;
 
 uint32_t TmtCTypes_op_ne = 6U;
 
@@ -186,8 +210,6 @@ bool TmtCInterval_op_on_below(uint32_t op)
 
 uint32_t TmtCInterval_mask_eq = 2U;
 
-uint32_t TmtCTypes_op_ge = 4U;
-
 uint32_t TmtCTypes_op_eq = 5U;
 
 bool TmtCInterval_op_on_eq(uint32_t op)
@@ -196,8 +218,6 @@ bool TmtCInterval_op_on_eq(uint32_t op)
 }
 
 uint32_t TmtCInterval_mask_above = 4U;
-
-uint32_t TmtCTypes_op_gt = 3U;
 
 bool TmtCInterval_op_on_above(uint32_t op)
 {

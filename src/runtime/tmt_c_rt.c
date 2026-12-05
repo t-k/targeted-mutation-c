@@ -14,14 +14,24 @@
 #include <string.h>
 #include <unistd.h>
 
+#define TMT_MODE_CONTROL  0u
+#define TMT_MODE_BASELINE 1u
+#define TMT_MODE_REPLAY   2u
+#define TMT_MODE_INVALID  3u
+
 typedef struct tmt_rt_state_s {
   pthread_mutex_t mu;
   uint64_t build_id;
   uint32_t expected_sites;
   uint32_t load_seq;
+  uint32_t max_touched_site; /* 1 + max site_id written in slots[] */
   pid_t owner_pid;
   uint64_t overflow_sites;
   _Atomic uint64_t reentrant_skipped;
+  _Atomic uint8_t target_reached_fast;
+  _Atomic uint8_t target_diverged_fast;
+  _Atomic uint8_t target_overflow_fast;
+  _Atomic uint8_t post_flush_obs;
   uint8_t start_failed;
   uint8_t flushed;
   uint8_t reached_emitted;
@@ -37,7 +47,18 @@ static tmt_rt_state g_rt = {
 };
 
 static pthread_once_t g_rt_once = PTHREAD_ONCE_INIT;
+static _Atomic int g_rt_inited = 0;
+static _Atomic uint8_t g_rt_mode = TMT_MODE_CONTROL;
+static _Atomic uint32_t g_rt_active_site = TMT_RT_MAX_SITES;
 static _Thread_local volatile sig_atomic_t tmt_rt_in_probe = 0;
+
+static void tmt_rt_init_once(void);
+
+static inline void tmt_rt_ensure_init(void) {
+  if (__builtin_expect(atomic_load_explicit(&g_rt_inited, memory_order_acquire) == 0, 0)) {
+    pthread_once(&g_rt_once, tmt_rt_init_once);
+  }
+}
 
 static uint64_t fnv1a_update(uint64_t h, const void *data, size_t n) {
   const uint8_t *p = (const uint8_t *)data;
@@ -212,22 +233,37 @@ static void tmt_rt_flush(void) {
   }
   g_rt.flushed = 1;
 
-  /* Snapshot under mutex so PAL-updated slots are consistent during I/O. */
-  tmt_rt_slot *snap = (tmt_rt_slot *)malloc(sizeof(tmt_rt_slot) * TMT_RT_MAX_SITES);
   uint64_t build_id = g_rt.build_id;
   uint64_t overflow_sites = g_rt.overflow_sites;
   uint64_t reentrant_skipped = atomic_load_explicit(&g_rt.reentrant_skipped, memory_order_relaxed);
   uint8_t start_failed = g_rt.start_failed;
   uint8_t invalid_spec = g_rt.mutant.invalid;
+  uint8_t mode = atomic_load_explicit(&g_rt_mode, memory_order_relaxed);
+  uint32_t active_site = atomic_load_explicit(&g_rt_active_site, memory_order_relaxed);
+  uint32_t limit = g_rt.max_touched_site;
+  if (limit > TMT_RT_MAX_SITES) limit = TMT_RT_MAX_SITES;
   char inst[128];
   memcpy(inst, g_rt.instance_id, sizeof(inst));
-  if (snap) {
-    memcpy(snap, g_rt.slots, sizeof(tmt_rt_slot) * TMT_RT_MAX_SITES);
+
+  tmt_rt_slot single_snap;
+  memset(&single_snap, 0, sizeof(single_snap));
+  tmt_rt_slot *snap = NULL;
+  bool use_single = (mode == TMT_MODE_REPLAY);
+
+  if (use_single) {
+    if (active_site < TMT_RT_MAX_SITES) {
+      single_snap = g_rt.slots[active_site];
+    }
+  } else if (limit > 0) {
+    snap = (tmt_rt_slot *)malloc(sizeof(tmt_rt_slot) * (size_t)limit);
+    if (snap) {
+      memcpy(snap, g_rt.slots, sizeof(tmt_rt_slot) * (size_t)limit);
+    }
   }
   pthread_mutex_unlock(&g_rt.mu);
   tmt_rt_in_probe = 0;
 
-  if (!snap || !inst[0]) {
+  if (!inst[0] || (!use_single && limit > 0 && !snap)) {
     free(snap);
     return;
   }
@@ -258,30 +294,40 @@ static void tmt_rt_flush(void) {
     hash = fnv1a_update(hash, line, (size_t)hlen);
   }
 
-  for (uint32_t i = 0; i < TMT_RT_MAX_SITES; i++) {
-    const tmt_rt_slot *s = &snap[i];
-    if (!s->reached && s->count == 0) continue;
-    int len = snprintf(line, sizeof(line),
-      "S\t%u\t%u\t%u\t%llu\t%u\t%u\t%016llx\t%u\t%u\t%016llx\t%u\t%016llx\t%u\t%u\t%u\n",
-      i,
-      s->dom,
-      s->op,
-      (unsigned long long)s->count,
-      s->order_mask,
-      (unsigned)s->has_below,
-      (unsigned long long)s->max_below,
-      (unsigned)s->has_eq,
-      (unsigned)s->has_above,
-      (unsigned long long)s->min_above,
-      (unsigned)s->rhs_const,
-      (unsigned long long)s->last_rhs,
-      (unsigned)s->overflow_hit,
-      (unsigned)s->reached,
-      (unsigned)s->diverged);
-    if (len > 0) {
-      fwrite(line, 1, (size_t)len, fp);
-      hash = fnv1a_update(hash, line, (size_t)len);
-      emitted++;
+  if (use_single) {
+    if (active_site < TMT_RT_MAX_SITES && (single_snap.reached || single_snap.count > 0)) {
+      const tmt_rt_slot *s = &single_snap;
+      int len = snprintf(line, sizeof(line),
+        "S\t%u\t%u\t%u\t%llu\t%u\t%u\t%016llx\t%u\t%u\t%016llx\t%u\t%016llx\t%u\t%u\t%u\n",
+        active_site,
+        s->dom, s->op, (unsigned long long)s->count, s->order_mask,
+        (unsigned)s->has_below, (unsigned long long)s->max_below,
+        (unsigned)s->has_eq, (unsigned)s->has_above, (unsigned long long)s->min_above,
+        (unsigned)s->rhs_const, (unsigned long long)s->last_rhs,
+        (unsigned)s->overflow_hit, (unsigned)s->reached, (unsigned)s->diverged);
+      if (len > 0) {
+        fwrite(line, 1, (size_t)len, fp);
+        hash = fnv1a_update(hash, line, (size_t)len);
+        emitted++;
+      }
+    }
+  } else {
+    for (uint32_t i = 0; i < limit; i++) {
+      const tmt_rt_slot *s = &snap[i];
+      if (!s->reached && s->count == 0) continue;
+      int len = snprintf(line, sizeof(line),
+        "S\t%u\t%u\t%u\t%llu\t%u\t%u\t%016llx\t%u\t%u\t%016llx\t%u\t%016llx\t%u\t%u\t%u\n",
+        i,
+        s->dom, s->op, (unsigned long long)s->count, s->order_mask,
+        (unsigned)s->has_below, (unsigned long long)s->max_below,
+        (unsigned)s->has_eq, (unsigned)s->has_above, (unsigned long long)s->min_above,
+        (unsigned)s->rhs_const, (unsigned long long)s->last_rhs,
+        (unsigned)s->overflow_hit, (unsigned)s->reached, (unsigned)s->diverged);
+      if (len > 0) {
+        fwrite(line, 1, (size_t)len, fp);
+        hash = fnv1a_update(hash, line, (size_t)len);
+        emitted++;
+      }
     }
   }
 
@@ -308,9 +354,18 @@ static void tmt_rt_atfork_child(void) {
   pthread_mutex_unlock(&g_rt.mu);
   pthread_mutex_destroy(&g_rt.mu);
   pthread_mutex_init(&g_rt.mu, NULL);
-  memset(g_rt.slots, 0, sizeof(g_rt.slots));
+  uint32_t clear_n = g_rt.max_touched_site;
+  if (clear_n > TMT_RT_MAX_SITES) clear_n = TMT_RT_MAX_SITES;
+  if (clear_n > 0) {
+    memset(g_rt.slots, 0, sizeof(tmt_rt_slot) * (size_t)clear_n);
+  }
+  g_rt.max_touched_site = 0;
   g_rt.overflow_sites = 0;
   atomic_store_explicit(&g_rt.reentrant_skipped, 0ULL, memory_order_relaxed);
+  atomic_store_explicit(&g_rt.target_reached_fast, 0u, memory_order_relaxed);
+  atomic_store_explicit(&g_rt.target_diverged_fast, 0u, memory_order_relaxed);
+  atomic_store_explicit(&g_rt.target_overflow_fast, 0u, memory_order_relaxed);
+  atomic_store_explicit(&g_rt.post_flush_obs, 0u, memory_order_relaxed);
   g_rt.start_failed = 0;
   g_rt.flushed = 0;
   g_rt.reached_emitted = 0;
@@ -333,6 +388,19 @@ static void tmt_rt_init_once(void) {
       fprintf(stderr, "[TMT_RT_ERR] invalid_mutant_spec=%s\n", mspec);
     }
   }
+  if (g_rt.mutant.invalid) {
+    atomic_store_explicit(&g_rt_mode, TMT_MODE_INVALID, memory_order_relaxed);
+    atomic_store_explicit(&g_rt_active_site, TMT_RT_MAX_SITES, memory_order_relaxed);
+  } else if (g_rt.mutant.active) {
+    atomic_store_explicit(&g_rt_mode, TMT_MODE_REPLAY, memory_order_relaxed);
+    atomic_store_explicit(&g_rt_active_site, g_rt.mutant.site_id, memory_order_relaxed);
+  } else if (g_rt.trace_dir[0]) {
+    atomic_store_explicit(&g_rt_mode, TMT_MODE_BASELINE, memory_order_relaxed);
+    atomic_store_explicit(&g_rt_active_site, TMT_RT_MAX_SITES, memory_order_relaxed);
+  } else {
+    atomic_store_explicit(&g_rt_mode, TMT_MODE_CONTROL, memory_order_relaxed);
+    atomic_store_explicit(&g_rt_active_site, TMT_RT_MAX_SITES, memory_order_relaxed);
+  }
   pthread_atfork(tmt_rt_atfork_prepare, tmt_rt_atfork_parent, tmt_rt_atfork_child);
   atexit(tmt_rt_flush);
   if (g_rt.trace_dir[0]) {
@@ -340,6 +408,7 @@ static void tmt_rt_init_once(void) {
     emit_start_file_locked();
     pthread_mutex_unlock(&g_rt.mu);
   }
+  atomic_store_explicit(&g_rt_inited, 1, memory_order_release);
 }
 
 __attribute__((constructor))
@@ -384,9 +453,34 @@ static int mutant_matches(uint32_t site_id) {
          (g_rt.mutant.build_id == 0 || g_rt.build_id == 0 || g_rt.mutant.build_id == g_rt.build_id);
 }
 
-static void note_active_events(int did_diverge) {
+static void note_site_overflow(void) {
+  pthread_mutex_lock(&g_rt.mu);
+  g_rt.overflow_sites++;
+  pthread_mutex_unlock(&g_rt.mu);
+}
+
+static inline void record_replay_target(uint32_t site_id, uint32_t dom, uint32_t op,
+                                        int did_diverge, uint8_t overflow_hit) {
+  uint8_t r_seen = atomic_load_explicit(&g_rt.target_reached_fast, memory_order_acquire);
+  uint8_t d_seen = atomic_load_explicit(&g_rt.target_diverged_fast, memory_order_acquire);
+  uint8_t o_seen = atomic_load_explicit(&g_rt.target_overflow_fast, memory_order_acquire);
+  if (__builtin_expect(r_seen && (!did_diverge || d_seen) && (!overflow_hit || o_seen), 1)) {
+    return;
+  }
   int emit_r = 0, emit_d = 0;
   pthread_mutex_lock(&g_rt.mu);
+  if (site_id < TMT_RT_MAX_SITES) {
+    tmt_rt_slot *s = &g_rt.slots[site_id];
+    s->reached = 1;
+    if (s->count == 0) s->count = 1;
+    s->dom = dom;
+    s->op = op;
+    if (overflow_hit) s->overflow_hit = 1;
+    if (did_diverge) s->diverged = 1;
+    if (site_id + 1u > g_rt.max_touched_site) g_rt.max_touched_site = site_id + 1u;
+  } else {
+    g_rt.overflow_sites++;
+  }
   if (!g_rt.reached_emitted) {
     g_rt.reached_emitted = 1;
     emit_r = 1;
@@ -398,189 +492,220 @@ static void note_active_events(int did_diverge) {
   pthread_mutex_unlock(&g_rt.mu);
   if (emit_r) emit_event_file("reached", "R\n", 2);
   if (emit_d) emit_event_file("diverged", "D\n", 2);
+  atomic_store_explicit(&g_rt.target_reached_fast, 1u, memory_order_release);
+  if (did_diverge) atomic_store_explicit(&g_rt.target_diverged_fast, 1u, memory_order_release);
+  if (overflow_hit) atomic_store_explicit(&g_rt.target_overflow_fast, 1u, memory_order_release);
 }
 
 int tmt_rt_cmp_i32(uint32_t site_id, int32_t lhs, int32_t rhs, uint32_t op) {
-  pthread_once(&g_rt_once, tmt_rt_init_once);
+  tmt_rt_ensure_init();
   int orig = tmt_rt_eval_cmp_i32_op(op, lhs, rhs);
+  uint8_t mode = atomic_load_explicit(&g_rt_mode, memory_order_relaxed);
+  if (mode == TMT_MODE_CONTROL) return orig;
+  if (__builtin_expect(mode == TMT_MODE_REPLAY && site_id != atomic_load_explicit(&g_rt_active_site, memory_order_relaxed), 1)) {
+    if (__builtin_expect(site_id >= TMT_RT_MAX_SITES, 0)) note_site_overflow();
+    return orig;
+  }
   if (tmt_rt_in_probe) {
     atomic_fetch_add_explicit(&g_rt.reentrant_skipped, 1ULL, memory_order_relaxed);
     return orig;
   }
   tmt_rt_in_probe = 1;
-  uint64_t lrank = tmt_rt_rank_i64((int64_t)lhs);
-  uint64_t rrank = tmt_rt_rank_i64((int64_t)rhs);
-  int res = orig;
-  int is_active = mutant_matches(site_id);
-  uint8_t overflow_hit = 0;
 
-  if (is_active) {
-    uint32_t rule = g_rt.mutant.rule;
-    if (rule == TMT_RULE_CMP_BOUNDARY || rule == TMT_RULE_CMP_NEGATION) {
-      res = tmt_rt_eval_cmp_i32_op(g_rt.mutant.op_or_mode, lhs, rhs);
-    } else if (rule == TMT_RULE_INT_THRESHOLD) {
-      int32_t k = (int32_t)(int64_t)g_rt.mutant.param_u64;
-      res = tmt_rt_eval_cmp_i32_op(op, lhs, k);
-    } else if (rule == TMT_RULE_CMP_MARGIN) {
-      if (g_rt.mutant.op_or_mode == 1u) {
-        if (rhs == INT32_MIN) { overflow_hit = 1; }
-        else { res = tmt_rt_eval_cmp_i32_op(op, lhs, (int32_t)(rhs - 1)); }
-      } else if (g_rt.mutant.op_or_mode == 2u) {
-        if (rhs == INT32_MAX) { overflow_hit = 1; }
-        else { res = tmt_rt_eval_cmp_i32_op(op, lhs, (int32_t)(rhs + 1)); }
+  if (mode == TMT_MODE_REPLAY) {
+    int res = orig;
+    uint8_t overflow_hit = 0;
+    if (mutant_matches(site_id)) {
+      uint32_t rule = g_rt.mutant.rule;
+      if (rule == TMT_RULE_CMP_BOUNDARY || rule == TMT_RULE_CMP_NEGATION) {
+        res = tmt_rt_eval_cmp_i32_op(g_rt.mutant.op_or_mode, lhs, rhs);
+      } else if (rule == TMT_RULE_INT_THRESHOLD) {
+        int32_t k = (int32_t)(int64_t)g_rt.mutant.param_u64;
+        res = tmt_rt_eval_cmp_i32_op(op, lhs, k);
+      } else if (rule == TMT_RULE_CMP_MARGIN) {
+        if (g_rt.mutant.op_or_mode == 1u) {
+          if (rhs == INT32_MIN) { overflow_hit = 1; }
+          else { res = tmt_rt_eval_cmp_i32_op(op, lhs, (int32_t)(rhs - 1)); }
+        } else if (g_rt.mutant.op_or_mode == 2u) {
+          if (rhs == INT32_MAX) { overflow_hit = 1; }
+          else { res = tmt_rt_eval_cmp_i32_op(op, lhs, (int32_t)(rhs + 1)); }
+        }
       }
+      record_replay_target(site_id, TMT_DOM_I32, op, res != orig, overflow_hit);
     }
+    tmt_rt_in_probe = 0;
+    return res;
   }
 
+  uint64_t lrank = tmt_rt_rank_i64((int64_t)lhs);
+  uint64_t rrank = tmt_rt_rank_i64((int64_t)rhs);
   pthread_mutex_lock(&g_rt.mu);
   if (site_id < TMT_RT_MAX_SITES) {
     tmt_rt_slot_record_u64(&g_rt.slots[site_id], TMT_DOM_I32, op, lrank, rrank);
-    if (overflow_hit) g_rt.slots[site_id].overflow_hit = 1;
-    if (is_active && res != orig) g_rt.slots[site_id].diverged = 1;
+    if (site_id + 1u > g_rt.max_touched_site) g_rt.max_touched_site = site_id + 1u;
   } else {
     g_rt.overflow_sites++;
   }
   pthread_mutex_unlock(&g_rt.mu);
-
-  if (is_active) note_active_events(res != orig);
   tmt_rt_in_probe = 0;
-  return res;
+  return orig;
 }
 
 int tmt_rt_cmp_u32(uint32_t site_id, uint32_t lhs, uint32_t rhs, uint32_t op) {
-  pthread_once(&g_rt_once, tmt_rt_init_once);
+  tmt_rt_ensure_init();
   int orig = tmt_rt_eval_cmp_u32_op(op, lhs, rhs);
+  uint8_t mode = atomic_load_explicit(&g_rt_mode, memory_order_relaxed);
+  if (mode == TMT_MODE_CONTROL) return orig;
+  if (__builtin_expect(mode == TMT_MODE_REPLAY && site_id != atomic_load_explicit(&g_rt_active_site, memory_order_relaxed), 1)) {
+    if (__builtin_expect(site_id >= TMT_RT_MAX_SITES, 0)) note_site_overflow();
+    return orig;
+  }
   if (tmt_rt_in_probe) {
     atomic_fetch_add_explicit(&g_rt.reentrant_skipped, 1ULL, memory_order_relaxed);
     return orig;
   }
   tmt_rt_in_probe = 1;
-  int res = orig;
-  int is_active = mutant_matches(site_id);
-  uint8_t overflow_hit = 0;
 
-  if (is_active) {
-    uint32_t rule = g_rt.mutant.rule;
-    if (rule == TMT_RULE_CMP_BOUNDARY || rule == TMT_RULE_CMP_NEGATION) {
-      res = tmt_rt_eval_cmp_u32_op(g_rt.mutant.op_or_mode, lhs, rhs);
-    } else if (rule == TMT_RULE_INT_THRESHOLD) {
-      uint32_t k = (uint32_t)g_rt.mutant.param_u64;
-      res = tmt_rt_eval_cmp_u32_op(op, lhs, k);
-    } else if (rule == TMT_RULE_CMP_MARGIN) {
-      if (g_rt.mutant.op_or_mode == 1u) {
-        if (rhs == 0u) { overflow_hit = 1; }
-        else { res = tmt_rt_eval_cmp_u32_op(op, lhs, rhs - 1u); }
-      } else if (g_rt.mutant.op_or_mode == 2u) {
-        if (rhs == UINT32_MAX) { overflow_hit = 1; }
-        else { res = tmt_rt_eval_cmp_u32_op(op, lhs, rhs + 1u); }
+  if (mode == TMT_MODE_REPLAY) {
+    int res = orig;
+    uint8_t overflow_hit = 0;
+    if (mutant_matches(site_id)) {
+      uint32_t rule = g_rt.mutant.rule;
+      if (rule == TMT_RULE_CMP_BOUNDARY || rule == TMT_RULE_CMP_NEGATION) {
+        res = tmt_rt_eval_cmp_u32_op(g_rt.mutant.op_or_mode, lhs, rhs);
+      } else if (rule == TMT_RULE_INT_THRESHOLD) {
+        uint32_t k = (uint32_t)g_rt.mutant.param_u64;
+        res = tmt_rt_eval_cmp_u32_op(op, lhs, k);
+      } else if (rule == TMT_RULE_CMP_MARGIN) {
+        if (g_rt.mutant.op_or_mode == 1u) {
+          if (rhs == 0u) { overflow_hit = 1; }
+          else { res = tmt_rt_eval_cmp_u32_op(op, lhs, rhs - 1u); }
+        } else if (g_rt.mutant.op_or_mode == 2u) {
+          if (rhs == UINT32_MAX) { overflow_hit = 1; }
+          else { res = tmt_rt_eval_cmp_u32_op(op, lhs, rhs + 1u); }
+        }
       }
+      record_replay_target(site_id, TMT_DOM_U32, op, res != orig, overflow_hit);
     }
+    tmt_rt_in_probe = 0;
+    return res;
   }
 
   pthread_mutex_lock(&g_rt.mu);
   if (site_id < TMT_RT_MAX_SITES) {
     tmt_rt_slot_record_u64(&g_rt.slots[site_id], TMT_DOM_U32, op, (uint64_t)lhs, (uint64_t)rhs);
-    if (overflow_hit) g_rt.slots[site_id].overflow_hit = 1;
-    if (is_active && res != orig) g_rt.slots[site_id].diverged = 1;
+    if (site_id + 1u > g_rt.max_touched_site) g_rt.max_touched_site = site_id + 1u;
   } else {
     g_rt.overflow_sites++;
   }
   pthread_mutex_unlock(&g_rt.mu);
-
-  if (is_active) note_active_events(res != orig);
   tmt_rt_in_probe = 0;
-  return res;
+  return orig;
 }
 
 int tmt_rt_cmp_i64(uint32_t site_id, int64_t lhs, int64_t rhs, uint32_t op) {
-  pthread_once(&g_rt_once, tmt_rt_init_once);
+  tmt_rt_ensure_init();
   int orig = tmt_rt_eval_cmp_i64_op(op, lhs, rhs);
+  uint8_t mode = atomic_load_explicit(&g_rt_mode, memory_order_relaxed);
+  if (mode == TMT_MODE_CONTROL) return orig;
+  if (__builtin_expect(mode == TMT_MODE_REPLAY && site_id != atomic_load_explicit(&g_rt_active_site, memory_order_relaxed), 1)) {
+    if (__builtin_expect(site_id >= TMT_RT_MAX_SITES, 0)) note_site_overflow();
+    return orig;
+  }
   if (tmt_rt_in_probe) {
     atomic_fetch_add_explicit(&g_rt.reentrant_skipped, 1ULL, memory_order_relaxed);
     return orig;
   }
   tmt_rt_in_probe = 1;
-  uint64_t lrank = tmt_rt_rank_i64(lhs);
-  uint64_t rrank = tmt_rt_rank_i64(rhs);
-  int res = orig;
-  int is_active = mutant_matches(site_id);
-  uint8_t overflow_hit = 0;
 
-  if (is_active) {
-    uint32_t rule = g_rt.mutant.rule;
-    if (rule == TMT_RULE_CMP_BOUNDARY || rule == TMT_RULE_CMP_NEGATION) {
-      res = tmt_rt_eval_cmp_i64_op(g_rt.mutant.op_or_mode, lhs, rhs);
-    } else if (rule == TMT_RULE_INT_THRESHOLD) {
-      int64_t k = (int64_t)g_rt.mutant.param_u64;
-      res = tmt_rt_eval_cmp_i64_op(op, lhs, k);
-    } else if (rule == TMT_RULE_CMP_MARGIN) {
-      if (g_rt.mutant.op_or_mode == 1u) {
-        if (rhs == INT64_MIN) { overflow_hit = 1; }
-        else { res = tmt_rt_eval_cmp_i64_op(op, lhs, rhs - 1LL); }
-      } else if (g_rt.mutant.op_or_mode == 2u) {
-        if (rhs == INT64_MAX) { overflow_hit = 1; }
-        else { res = tmt_rt_eval_cmp_i64_op(op, lhs, rhs + 1LL); }
+  if (mode == TMT_MODE_REPLAY) {
+    int res = orig;
+    uint8_t overflow_hit = 0;
+    if (mutant_matches(site_id)) {
+      uint32_t rule = g_rt.mutant.rule;
+      if (rule == TMT_RULE_CMP_BOUNDARY || rule == TMT_RULE_CMP_NEGATION) {
+        res = tmt_rt_eval_cmp_i64_op(g_rt.mutant.op_or_mode, lhs, rhs);
+      } else if (rule == TMT_RULE_INT_THRESHOLD) {
+        int64_t k = (int64_t)g_rt.mutant.param_u64;
+        res = tmt_rt_eval_cmp_i64_op(op, lhs, k);
+      } else if (rule == TMT_RULE_CMP_MARGIN) {
+        if (g_rt.mutant.op_or_mode == 1u) {
+          if (rhs == INT64_MIN) { overflow_hit = 1; }
+          else { res = tmt_rt_eval_cmp_i64_op(op, lhs, rhs - 1LL); }
+        } else if (g_rt.mutant.op_or_mode == 2u) {
+          if (rhs == INT64_MAX) { overflow_hit = 1; }
+          else { res = tmt_rt_eval_cmp_i64_op(op, lhs, rhs + 1LL); }
+        }
       }
+      record_replay_target(site_id, TMT_DOM_I64, op, res != orig, overflow_hit);
     }
+    tmt_rt_in_probe = 0;
+    return res;
   }
 
+  uint64_t lrank = tmt_rt_rank_i64(lhs);
+  uint64_t rrank = tmt_rt_rank_i64(rhs);
   pthread_mutex_lock(&g_rt.mu);
   if (site_id < TMT_RT_MAX_SITES) {
     tmt_rt_slot_record_u64(&g_rt.slots[site_id], TMT_DOM_I64, op, lrank, rrank);
-    if (overflow_hit) g_rt.slots[site_id].overflow_hit = 1;
-    if (is_active && res != orig) g_rt.slots[site_id].diverged = 1;
+    if (site_id + 1u > g_rt.max_touched_site) g_rt.max_touched_site = site_id + 1u;
   } else {
     g_rt.overflow_sites++;
   }
   pthread_mutex_unlock(&g_rt.mu);
-
-  if (is_active) note_active_events(res != orig);
   tmt_rt_in_probe = 0;
-  return res;
+  return orig;
 }
 
 int tmt_rt_cmp_u64(uint32_t site_id, uint64_t lhs, uint64_t rhs, uint32_t op) {
-  pthread_once(&g_rt_once, tmt_rt_init_once);
+  tmt_rt_ensure_init();
   int orig = tmt_rt_eval_cmp_u64_op(op, lhs, rhs);
+  uint8_t mode = atomic_load_explicit(&g_rt_mode, memory_order_relaxed);
+  if (mode == TMT_MODE_CONTROL) return orig;
+  if (__builtin_expect(mode == TMT_MODE_REPLAY && site_id != atomic_load_explicit(&g_rt_active_site, memory_order_relaxed), 1)) {
+    if (__builtin_expect(site_id >= TMT_RT_MAX_SITES, 0)) note_site_overflow();
+    return orig;
+  }
   if (tmt_rt_in_probe) {
     atomic_fetch_add_explicit(&g_rt.reentrant_skipped, 1ULL, memory_order_relaxed);
     return orig;
   }
   tmt_rt_in_probe = 1;
-  int res = orig;
-  int is_active = mutant_matches(site_id);
-  uint8_t overflow_hit = 0;
 
-  if (is_active) {
-    uint32_t rule = g_rt.mutant.rule;
-    if (rule == TMT_RULE_CMP_BOUNDARY || rule == TMT_RULE_CMP_NEGATION) {
-      res = tmt_rt_eval_cmp_u64_op(g_rt.mutant.op_or_mode, lhs, rhs);
-    } else if (rule == TMT_RULE_INT_THRESHOLD) {
-      res = tmt_rt_eval_cmp_u64_op(op, lhs, g_rt.mutant.param_u64);
-    } else if (rule == TMT_RULE_CMP_MARGIN) {
-      if (g_rt.mutant.op_or_mode == 1u) {
-        if (rhs == 0ULL) { overflow_hit = 1; }
-        else { res = tmt_rt_eval_cmp_u64_op(op, lhs, rhs - 1ULL); }
-      } else if (g_rt.mutant.op_or_mode == 2u) {
-        if (rhs == UINT64_MAX) { overflow_hit = 1; }
-        else { res = tmt_rt_eval_cmp_u64_op(op, lhs, rhs + 1ULL); }
+  if (mode == TMT_MODE_REPLAY) {
+    int res = orig;
+    uint8_t overflow_hit = 0;
+    if (mutant_matches(site_id)) {
+      uint32_t rule = g_rt.mutant.rule;
+      if (rule == TMT_RULE_CMP_BOUNDARY || rule == TMT_RULE_CMP_NEGATION) {
+        res = tmt_rt_eval_cmp_u64_op(g_rt.mutant.op_or_mode, lhs, rhs);
+      } else if (rule == TMT_RULE_INT_THRESHOLD) {
+        res = tmt_rt_eval_cmp_u64_op(op, lhs, g_rt.mutant.param_u64);
+      } else if (rule == TMT_RULE_CMP_MARGIN) {
+        if (g_rt.mutant.op_or_mode == 1u) {
+          if (rhs == 0ULL) { overflow_hit = 1; }
+          else { res = tmt_rt_eval_cmp_u64_op(op, lhs, rhs - 1ULL); }
+        } else if (g_rt.mutant.op_or_mode == 2u) {
+          if (rhs == UINT64_MAX) { overflow_hit = 1; }
+          else { res = tmt_rt_eval_cmp_u64_op(op, lhs, rhs + 1ULL); }
+        }
       }
+      record_replay_target(site_id, TMT_DOM_U64, op, res != orig, overflow_hit);
     }
+    tmt_rt_in_probe = 0;
+    return res;
   }
 
   pthread_mutex_lock(&g_rt.mu);
   if (site_id < TMT_RT_MAX_SITES) {
     tmt_rt_slot_record_u64(&g_rt.slots[site_id], TMT_DOM_U64, op, lhs, rhs);
-    if (overflow_hit) g_rt.slots[site_id].overflow_hit = 1;
-    if (is_active && res != orig) g_rt.slots[site_id].diverged = 1;
+    if (site_id + 1u > g_rt.max_touched_site) g_rt.max_touched_site = site_id + 1u;
   } else {
     g_rt.overflow_sites++;
   }
   pthread_mutex_unlock(&g_rt.mu);
-
-  if (is_active) note_active_events(res != orig);
   tmt_rt_in_probe = 0;
-  return res;
+  return orig;
 }
 
 static int eval_f64_op(uint32_t op, double lhs, double rhs) {
@@ -596,17 +721,30 @@ static int eval_f64_op(uint32_t op, double lhs, double rhs) {
 }
 
 int tmt_rt_cmp_f64(uint32_t site_id, double lhs, double rhs, uint32_t op) {
-  pthread_once(&g_rt_once, tmt_rt_init_once);
+  tmt_rt_ensure_init();
   int orig = eval_f64_op(op, lhs, rhs);
+  uint8_t mode = atomic_load_explicit(&g_rt_mode, memory_order_relaxed);
+  if (mode == TMT_MODE_CONTROL) return orig;
+  if (__builtin_expect(mode == TMT_MODE_REPLAY && site_id != atomic_load_explicit(&g_rt_active_site, memory_order_relaxed), 1)) {
+    if (__builtin_expect(site_id >= TMT_RT_MAX_SITES, 0)) note_site_overflow();
+    return orig;
+  }
   if (tmt_rt_in_probe) {
     atomic_fetch_add_explicit(&g_rt.reentrant_skipped, 1ULL, memory_order_relaxed);
     return orig;
   }
   tmt_rt_in_probe = 1;
-  int res = orig;
-  int is_active = mutant_matches(site_id);
-  if (is_active && (g_rt.mutant.rule == TMT_RULE_CMP_BOUNDARY || g_rt.mutant.rule == TMT_RULE_CMP_NEGATION)) {
-    res = eval_f64_op(g_rt.mutant.op_or_mode, lhs, rhs);
+
+  if (mode == TMT_MODE_REPLAY) {
+    int res = orig;
+    if (mutant_matches(site_id)) {
+      if (g_rt.mutant.rule == TMT_RULE_CMP_BOUNDARY || g_rt.mutant.rule == TMT_RULE_CMP_NEGATION) {
+        res = eval_f64_op(g_rt.mutant.op_or_mode, lhs, rhs);
+      }
+      record_replay_target(site_id, TMT_DOM_F64, op, res != orig, 0);
+    }
+    tmt_rt_in_probe = 0;
+    return res;
   }
 
   uint32_t mask = 0;
@@ -624,30 +762,41 @@ int tmt_rt_cmp_f64(uint32_t site_id, double lhs, double rhs, uint32_t op) {
     s->op = op;
     s->order_mask |= mask;
     if (mask == TMT_MASK_EQ) s->has_eq = 1;
-    if (is_active && res != orig) s->diverged = 1;
+    if (site_id + 1u > g_rt.max_touched_site) g_rt.max_touched_site = site_id + 1u;
   } else {
     g_rt.overflow_sites++;
   }
   pthread_mutex_unlock(&g_rt.mu);
-
-  if (is_active) note_active_events(res != orig);
   tmt_rt_in_probe = 0;
-  return res;
+  return orig;
 }
 
 int tmt_rt_cmp_ptr(uint32_t site_id, const void *lhs, const void *rhs, uint32_t op) {
-  pthread_once(&g_rt_once, tmt_rt_init_once);
+  tmt_rt_ensure_init();
   int orig = (op == TMT_OP_EQ) ? (lhs == rhs ? 1 : 0) : (op == TMT_OP_NE ? (lhs != rhs ? 1 : 0) : 0);
+  uint8_t mode = atomic_load_explicit(&g_rt_mode, memory_order_relaxed);
+  if (mode == TMT_MODE_CONTROL) return orig;
+  if (__builtin_expect(mode == TMT_MODE_REPLAY && site_id != atomic_load_explicit(&g_rt_active_site, memory_order_relaxed), 1)) {
+    if (__builtin_expect(site_id >= TMT_RT_MAX_SITES, 0)) note_site_overflow();
+    return orig;
+  }
   if (tmt_rt_in_probe) {
     atomic_fetch_add_explicit(&g_rt.reentrant_skipped, 1ULL, memory_order_relaxed);
     return orig;
   }
   tmt_rt_in_probe = 1;
-  int res = orig;
-  int is_active = mutant_matches(site_id);
-  if (is_active && g_rt.mutant.rule == TMT_RULE_CMP_NEGATION) {
-    uint32_t mop = g_rt.mutant.op_or_mode;
-    res = (mop == TMT_OP_EQ) ? (lhs == rhs ? 1 : 0) : (mop == TMT_OP_NE ? (lhs != rhs ? 1 : 0) : orig);
+
+  if (mode == TMT_MODE_REPLAY) {
+    int res = orig;
+    if (mutant_matches(site_id)) {
+      if (g_rt.mutant.rule == TMT_RULE_CMP_NEGATION) {
+        uint32_t mop = g_rt.mutant.op_or_mode;
+        res = (mop == TMT_OP_EQ) ? (lhs == rhs ? 1 : 0) : (mop == TMT_OP_NE ? (lhs != rhs ? 1 : 0) : orig);
+      }
+      record_replay_target(site_id, TMT_DOM_PTR, op, res != orig, 0);
+    }
+    tmt_rt_in_probe = 0;
+    return res;
   }
 
   pthread_mutex_lock(&g_rt.mu);
@@ -659,39 +808,49 @@ int tmt_rt_cmp_ptr(uint32_t site_id, const void *lhs, const void *rhs, uint32_t 
     s->op = op;
     s->order_mask |= (lhs == rhs) ? TMT_MASK_EQ : TMT_MASK_ABOVE;
     if (lhs == rhs) s->has_eq = 1;
-    if (is_active && res != orig) s->diverged = 1;
+    if (site_id + 1u > g_rt.max_touched_site) g_rt.max_touched_site = site_id + 1u;
   } else {
     g_rt.overflow_sites++;
   }
   pthread_mutex_unlock(&g_rt.mu);
-
-  if (is_active) note_active_events(res != orig);
   tmt_rt_in_probe = 0;
-  return res;
+  return orig;
 }
 
 uint32_t tmt_rt_logic_mode(uint32_t site_id) {
-  pthread_once(&g_rt_once, tmt_rt_init_once);
+  tmt_rt_ensure_init();
+  uint8_t mode = atomic_load_explicit(&g_rt_mode, memory_order_relaxed);
+  if (mode == TMT_MODE_CONTROL) return 0u;
+  if (__builtin_expect(mode == TMT_MODE_REPLAY && site_id != atomic_load_explicit(&g_rt_active_site, memory_order_relaxed), 1)) {
+    if (__builtin_expect(site_id >= TMT_RT_MAX_SITES, 0)) note_site_overflow();
+    return 0u;
+  }
   if (tmt_rt_in_probe) {
     atomic_fetch_add_explicit(&g_rt.reentrant_skipped, 1ULL, memory_order_relaxed);
     return 0u;
   }
   tmt_rt_in_probe = 1;
-  int is_active = mutant_matches(site_id);
+
+  if (mode == TMT_MODE_REPLAY) {
+    if (mutant_matches(site_id)) {
+      record_replay_target(site_id, 0u, 0u, 0, 0);
+      tmt_rt_in_probe = 0;
+      return g_rt.mutant.op_or_mode;
+    }
+    tmt_rt_in_probe = 0;
+    return 0u;
+  }
+
   pthread_mutex_lock(&g_rt.mu);
   if (site_id < TMT_RT_MAX_SITES) {
     tmt_rt_slot *s = &g_rt.slots[site_id];
     s->reached = 1;
     if (s->count < UINT64_MAX) s->count++;
+    if (site_id + 1u > g_rt.max_touched_site) g_rt.max_touched_site = site_id + 1u;
   } else {
     g_rt.overflow_sites++;
   }
   pthread_mutex_unlock(&g_rt.mu);
-  if (is_active) {
-    note_active_events(0);
-    tmt_rt_in_probe = 0;
-    return g_rt.mutant.op_or_mode;
-  }
   tmt_rt_in_probe = 0;
   return 0u;
 }

@@ -11,6 +11,8 @@ typedef struct span_node_s {
   const tmt_site *site;
   uint32_t assigned_id;
   int parent;
+  int first_child;
+  int next_sibling;
 } span_node;
 
 static int cmp_span_node(const void *a, const void *b) {
@@ -98,14 +100,16 @@ static void render_range_with_children(const char *src, uint32_t range_start, ui
                                        const span_node *nodes, size_t n_nodes, int parent_idx,
                                        tmt_strbuf *out) {
   uint32_t cursor = range_start;
-  for (size_t i = 0; i < n_nodes; i++) {
-    if (nodes[i].parent != parent_idx) continue;
-    uint32_t cs = nodes[i].site->start_off;
-    uint32_t ce = nodes[i].site->end_off;
-    if (cs < cursor || ce > range_end) continue;
-    if (cs > cursor) sb_append(out, src + cursor, cs - cursor);
-    render_probe_node(src, nodes, n_nodes, (int)i, out);
-    cursor = ce;
+  int child = (parent_idx >= 0) ? nodes[parent_idx].first_child : -1;
+  while (child >= 0) {
+    uint32_t cs = nodes[child].site->start_off;
+    uint32_t ce = nodes[child].site->end_off;
+    if (cs >= cursor && ce <= range_end) {
+      if (cs > cursor) sb_append(out, src + cursor, cs - cursor);
+      render_probe_node(src, nodes, n_nodes, child, out);
+      cursor = ce;
+    }
+    child = nodes[child].next_sibling;
   }
   if (range_end > cursor) {
     sb_append(out, src + cursor, range_end - cursor);
@@ -130,6 +134,8 @@ int tmt_instrument_source(const char *src, size_t src_len,
       nodes[n_nodes].site = &sites->items[i];
       nodes[n_nodes].assigned_id = base_site_id + (uint32_t)i;
       nodes[n_nodes].parent = -1;
+      nodes[n_nodes].first_child = -1;
+      nodes[n_nodes].next_sibling = -1;
       n_nodes++;
     }
   }
@@ -138,17 +144,30 @@ int tmt_instrument_source(const char *src, size_t src_len,
     qsort(nodes, n_nodes, sizeof(span_node), cmp_span_node);
   }
 
-  /* Build nesting tree; drop partial overlaps defensively */
-  for (size_t i = 0; i < n_nodes; i++) {
-    int best_parent = -1;
-    for (size_t j = 0; j < i; j++) {
-      if (nodes[j].site->start_off <= nodes[i].site->start_off &&
-          nodes[j].site->end_off >= nodes[i].site->end_off) {
-        best_parent = (int)j;
-      }
-    }
-    nodes[i].parent = best_parent;
+  /* Build nesting tree in O(N) using a monotonic containment stack */
+  int *stack = (int *)malloc((n_nodes + 1) * sizeof(int));
+  int *last_child = (int *)malloc((n_nodes + 1) * sizeof(int));
+  if (!stack || !last_child) {
+    free(stack); free(last_child); free(nodes);
+    return -1;
   }
+  for (size_t i = 0; i < n_nodes; i++) last_child[i] = -1;
+  size_t sp = 0;
+  for (size_t i = 0; i < n_nodes; i++) {
+    while (sp > 0 && nodes[stack[sp - 1]].site->end_off < nodes[i].site->end_off) {
+      sp--;
+    }
+    int p = (sp > 0) ? stack[sp - 1] : -1;
+    nodes[i].parent = p;
+    if (p >= 0) {
+      if (nodes[p].first_child < 0) nodes[p].first_child = (int)i;
+      else nodes[last_child[p]].next_sibling = (int)i;
+      last_child[p] = (int)i;
+    }
+    stack[sp++] = (int)i;
+  }
+  free(stack);
+  free(last_child);
 
   /* Collect top-level disjoint spans for Pulse-verified TmtCPatch */
   uint32_t *starts = (uint32_t *)calloc(n_nodes + 1, sizeof(uint32_t));

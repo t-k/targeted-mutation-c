@@ -260,3 +260,65 @@ let unordered_never_prunes (orig_op mut_op mask: U32.t)
   : Lemma (requires U32.logand mask mask_unordered <> 0ul)
           (ensures eval_order_mask_agrees orig_op mut_op mask == false)
   = ()
+
+// Theorem 5 (Soundness of order-mask pruning):
+// If mask contains no unordered bit, includes the order class of (x, k),
+// and eval_order_mask_agrees returns true, then orig_op and mut_op agree on (x, k).
+let order_class_of (x k: int) : U32.t =
+  if x < k then mask_below
+  else if x = k then mask_eq
+  else mask_above
+
+let eval_order_mask_agrees_sound (orig_op mut_op mask: U32.t) (x k: int)
+  : Lemma
+      (requires
+        U32.v orig_op >= 1 /\ U32.v orig_op <= 6 /\
+        U32.v mut_op >= 1 /\ U32.v mut_op <= 6 /\
+        U32.logand mask (order_class_of x k) <> 0ul /\
+        eval_order_mask_agrees orig_op mut_op mask == true)
+      (ensures eval_cmp_spec orig_op x k == eval_cmp_spec mut_op x k)
+  = ()
+
+// Theorem 6 (Exact equivalence between boundary flip and adjacent integer threshold):
+// Over integer domains [lo_b, hi_b], flipping a relational boundary is mathematically
+// identical on EVERY input x to shifting the constant threshold k by +/-1 in one direction:
+//   x <= k  <==>  x < k + 1   (when k < hi_b)
+//   x <  k  <==>  x <= k - 1  (when k > lo_b)
+//   x >= k  <==>  x > k - 1   (when k > lo_b)
+//   x >  k  <==>  x >= k + 1  (when k < hi_b)
+let is_equiv_threshold_to_boundary_u64
+  (orig_op: U32.t) (k_rank param_rank lo_b hi_b: U64.t) : bool =
+  if U64.lt k_rank lo_b || U64.gt k_rank hi_b then false
+  else if orig_op = T.op_lt || orig_op = T.op_ge then
+    U64.lt k_rank hi_b && param_rank = U64.add k_rank 1UL
+  else if orig_op = T.op_le || orig_op = T.op_gt then
+    U64.gt k_rank lo_b && param_rank = U64.sub k_rank 1UL
+  else false
+
+let equiv_boundary_threshold_sound
+  (orig_op: U32.t) (k_rank param_rank lo_b hi_b: U64.t) (x: int)
+  : Lemma
+      (requires is_equiv_threshold_to_boundary_u64 orig_op k_rank param_rank lo_b hi_b == true)
+      (ensures eval_cmp_spec (T.flip_cmp_op orig_op) x (U64.v k_rank) ==
+               eval_cmp_spec orig_op x (U64.v param_rank))
+  = ()
+
+// Theorem 7 (Semilattice laws for observation merging — justifies lock-free subsumption skipping):
+let obs_equiv (a b: obs_u64) : prop =
+  a.has_below == b.has_below /\
+  (a.has_below ==> a.max_below == b.max_below) /\
+  a.has_eq == b.has_eq /\
+  a.has_above == b.has_above /\
+  (a.has_above ==> a.min_above == b.min_above)
+
+let merge_obs_idempotent (a: obs_u64)
+  : Lemma (ensures obs_equiv (merge_obs_u64 a a) a)
+  = ()
+
+let merge_obs_commutative (a b: obs_u64)
+  : Lemma (ensures obs_equiv (merge_obs_u64 a b) (merge_obs_u64 b a))
+  = ()
+
+let merge_obs_associative (a b c: obs_u64)
+  : Lemma (ensures obs_equiv (merge_obs_u64 (merge_obs_u64 a b) c) (merge_obs_u64 a (merge_obs_u64 b c)))
+  = ()

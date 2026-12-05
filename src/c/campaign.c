@@ -818,6 +818,7 @@ typedef struct worker_pool_s {
   uint64_t manifest_bid;
   double mutant_timeout;
   const trace_summary *base_ts;
+  const int *equiv_rep;
   tmt_mutant_list *mutants;
   tmt_stats *stats;
   pthread_mutex_t mu;
@@ -846,6 +847,7 @@ static void *eval_worker_fn(void *arg) {
 
     tmt_mutant *m = &wp->mutants->items[i];
     if (m->verdict != 0) continue;
+    if (wp->equiv_rep && wp->equiv_rep[i] >= 0) continue;
 
     /* Isolated source replay path (--source-only, pr-revert, or non-probe-eligible candidates) */
     if (!m->probe_eligible || wp->cfg->profile == TMT_PROFILE_SOURCE_ONLY || m->rule == TMT_RULE_PR_REVERT) {
@@ -884,19 +886,23 @@ static void *eval_worker_fn(void *arg) {
       }
     }
 
-    /* F* verified interval / order-mask analysis */
+    /* F* verified interval / order-mask analysis (int + float/double) */
     bool provable_input_gap = false;
-    if (bslot && bslot->reached && m->dom >= TMT_DOM_I32 && m->dom <= TMT_DOM_U64) {
+    if (bslot && bslot->reached &&
+        ((m->dom >= TMT_DOM_I32 && m->dom <= TMT_DOM_U64) ||
+         m->dom == TMT_DOM_F64 || m->dom == TMT_DOM_F32)) {
       if (m->rule == TMT_RULE_CMP_BOUNDARY || m->rule == TMT_RULE_CMP_NEGATION) {
         if (TmtCInterval_eval_order_mask_agrees(m->orig_op, m->mut_op_or_mode, bslot->order_mask)) {
           provable_input_gap = true;
-          if (m->rule == TMT_RULE_CMP_BOUNDARY && bslot->rhs_const) {
+          if (m->rule == TMT_RULE_CMP_BOUNDARY && bslot->rhs_const &&
+              m->dom >= TMT_DOM_I32 && m->dom <= TMT_DOM_U64) {
             char vbuf[64];
             format_val_from_rank(m->dom, bslot->last_rhs, vbuf, sizeof(vbuf));
             snprintf(m->witness, sizeof(m->witness), "add input where lhs == %s", vbuf);
           }
         }
-      } else if (m->rule == TMT_RULE_INT_THRESHOLD && bslot->rhs_const) {
+      } else if (m->rule == TMT_RULE_INT_THRESHOLD && bslot->rhs_const &&
+                 m->dom >= TMT_DOM_I32 && m->dom <= TMT_DOM_U64) {
         TmtCInterval_obs_u64 obs = {
           bslot->has_below != 0, bslot->max_below, bslot->has_eq != 0,
           bslot->has_above != 0, bslot->min_above
@@ -1546,6 +1552,42 @@ int tmt_run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_stat
 
   /* 5. Evaluate mutants via parallel worker pool (-j N) */
   if (!cfg->report_only && mutants->count > 0) {
+    /* F*-verified exact equivalence reuse (--deterministic && !verify_survivors):
+       for constant integer comparisons, one INT_THRESHOLD (+/-1) is mathematically
+       identical on every input to the site's CMP_BOUNDARY flip. */
+    int *equiv_rep = NULL;
+    if (cfg->deterministic && !cfg->verify_survivors && !is_source_only) {
+      equiv_rep = (int *)malloc(mutants->count * sizeof(int));
+      if (equiv_rep) {
+        for (size_t j = 0; j < mutants->count; j++) equiv_rep[j] = -1;
+        for (size_t j = 0; j < mutants->count; j++) {
+          const tmt_mutant *m = &mutants->items[j];
+          if (m->verdict != 0 || !m->probe_eligible || m->rule != TMT_RULE_INT_THRESHOLD) continue;
+          if (m->dom < TMT_DOM_I32 || m->dom > TMT_DOM_U64) continue;
+          if (m->site_id >= TMT_RT_MAX_SITES) continue;
+          const tmt_rt_slot *bs = &base_ts.slots[m->site_id];
+          if (!bs->reached || !bs->rhs_const) continue;
+          uint64_t lo_b = 0, hi_b = UINT64_MAX;
+          if (m->dom == TMT_DOM_U32) { lo_b = 0; hi_b = UINT32_MAX; }
+          else if (m->dom == TMT_DOM_I32) { lo_b = TmtCInterval_i32_min_rank; hi_b = TmtCInterval_i32_max_rank; }
+          uint64_t param_rank = (m->dom == TMT_DOM_I32 || m->dom == TMT_DOM_I64)
+                                ? tmt_rt_rank_i64((int64_t)m->param_u64) : m->param_u64;
+          if (!TmtCInterval_is_equiv_threshold_to_boundary_u64(m->orig_op, bs->last_rhs, param_rank, lo_b, hi_b)) {
+            continue;
+          }
+          /* Find matching CMP_BOUNDARY representative for the same site_id */
+          for (size_t r = 0; r < mutants->count; r++) {
+            const tmt_mutant *rm = &mutants->items[r];
+            if (rm->site_id == m->site_id && rm->rule == TMT_RULE_CMP_BOUNDARY &&
+                rm->probe_eligible && rm->orig_op == m->orig_op && rm->dom == m->dom) {
+              equiv_rep[j] = (int)r;
+              break;
+            }
+          }
+        }
+      }
+    }
+
     worker_pool wp;
     memset(&wp, 0, sizeof(wp));
     wp.cfg = cfg;
@@ -1555,6 +1597,7 @@ int tmt_run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_stat
     wp.manifest_bid = manifest_bid;
     wp.mutant_timeout = mutant_timeout;
     wp.base_ts = &base_ts;
+    wp.equiv_rep = equiv_rep;
     wp.mutants = mutants;
     wp.stats = stats;
     pthread_mutex_init(&wp.mu, NULL);
@@ -1568,6 +1611,7 @@ int tmt_run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_stat
     for (size_t j = 0; j < mutants->count; j++) {
       const tmt_mutant *m = &mutants->items[j];
       if (m->verdict != 0) continue;
+      if (equiv_rep && equiv_rep[j] >= 0) continue;
       if (!m->probe_eligible || is_source_only || m->rule == TMT_RULE_PR_REVERT) pending_source++;
       else pending_probe++;
     }
@@ -1602,6 +1646,33 @@ int tmt_run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_stat
       for (int t = 0; t < created; t++) pthread_join(threads[t], NULL);
     }
     pthread_mutex_destroy(&wp.mu);
+
+    /* Propagate F*-verified equivalent representative verdicts */
+    if (equiv_rep && !stats->interrupted) {
+      for (size_t j = 0; j < mutants->count; j++) {
+        if (equiv_rep[j] < 0) continue;
+        tmt_mutant *m = &mutants->items[j];
+        if (m->verdict != 0) continue;
+        const tmt_mutant *rep = &mutants->items[(size_t)equiv_rep[j]];
+        if (rep->verdict == TMT_V_KILLED || rep->verdict == TMT_V_INPUT_GAP ||
+            rep->verdict == TMT_V_ASSERTION_GAP || rep->verdict == TMT_V_PROBED_SURVIVOR ||
+            rep->verdict == TMT_V_UNREACHED) {
+          m->verdict = rep->verdict;
+          snprintf(m->evidence, sizeof(m->evidence), "observed");
+          if (rep->killed_by[0]) snprintf(m->killed_by, sizeof(m->killed_by), "%s", rep->killed_by);
+          if (rep->witness[0] && !m->witness[0]) snprintf(m->witness, sizeof(m->witness), "%s", rep->witness);
+          stats->avoided_replays++;
+          tmt_checkpoint_append(cfg->checkpoint_path, ckpt_fp, m);
+        } else {
+          /* Representative was error/timeout/unstable: copy conservatively */
+          m->verdict = rep->verdict;
+          snprintf(m->evidence, sizeof(m->evidence), "%s", rep->evidence);
+          if (rep->detail[0]) snprintf(m->detail, sizeof(m->detail), "%s", rep->detail);
+          tmt_checkpoint_append(cfg->checkpoint_path, ckpt_fp, m);
+        }
+      }
+    }
+    free(equiv_rep);
 
     if (stats->interrupted) {
       for (size_t j = 0; j < mutants->count; j++) {

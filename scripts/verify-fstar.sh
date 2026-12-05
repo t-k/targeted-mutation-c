@@ -44,6 +44,7 @@ echo "[fstar] extracting KaRaMeL C11 ..."
   --custard_entry TmtCInterval.synthesize_u32 \
   --custard_entry TmtCInterval.synthesize_i32 \
   --custard_entry TmtCInterval.eval_order_mask_agrees \
+  --custard_entry TmtCInterval.is_equiv_threshold_to_boundary_u64 \
   --custard_entry TmtCPatch.validate_and_measure_spans \
   --custard_entry TmtCPatch.apply_spans \
   --custard_entry TmtCCore.core_abi_version \

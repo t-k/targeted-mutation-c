@@ -294,54 +294,51 @@ static bool line_in_ranges(const scan_ctx *ctx, uint32_t line) {
   return false;
 }
 
-/* Check inline // tmt:ignore[...] or block-comment tmt:ignore[...] on line or previous line */
-static bool check_inline_ignore(const char *src, size_t src_len, uint32_t target_line,
+/* Check inline // tmt:ignore[...] or block-comment tmt:ignore[...] on line or previous line in O(line_len) */
+static bool check_inline_ignore(const char *src, size_t src_len, uint32_t s_off,
                                 uint32_t rule, char reason_out[128]) {
   reason_out[0] = '\0';
-  uint32_t cur_line = 1;
-  size_t line_start = 0;
+  if (s_off > src_len) s_off = (uint32_t)src_len;
+  size_t cur_start = s_off;
+  while (cur_start > 0 && src[cur_start - 1] != '\n') cur_start--;
+  size_t cur_end = s_off;
+  while (cur_end < src_len && src[cur_end] != '\n') cur_end++;
+
   size_t prev_start = 0, prev_end = 0;
-  for (size_t i = 0; i <= src_len; i++) {
-    if (i == src_len || src[i] == '\n') {
-      if (cur_line == target_line - 1) {
-        prev_start = line_start;
-        prev_end = i;
-      }
-      if (cur_line == target_line) {
-        size_t spans[2][2] = { { prev_start, prev_end }, { line_start, i } };
-        const char *rname = tmt_rule_name(rule);
-        for (int s = 0; s < 2; s++) {
-          if (spans[s][1] <= spans[s][0]) continue;
-          size_t slen = spans[s][1] - spans[s][0];
-          char buf[1024];
-          if (slen >= sizeof(buf)) slen = sizeof(buf) - 1;
-          memcpy(buf, src + spans[s][0], slen);
-          buf[slen] = '\0';
-          const char *tag = strstr(buf, "tmt:ignore");
-          if (!tag) continue;
-          const char *br = tag + 10;
-          if (*br == '[') {
-            const char *close = strchr(br + 1, ']');
-            if (close) {
-              char rules_buf[256];
-              size_t rlen = (size_t)(close - (br + 1));
-              if (rlen >= sizeof(rules_buf)) rlen = sizeof(rules_buf) - 1;
-              memcpy(rules_buf, br + 1, rlen);
-              rules_buf[rlen] = '\0';
-              if (strstr(rules_buf, rname) != NULL || strcmp(rules_buf, "*") == 0) {
-                snprintf(reason_out, 128, "%s", close + 1);
-                return true;
-              }
-            }
-          } else {
-            snprintf(reason_out, 128, "%s", br);
-            return true;
-          }
+  if (cur_start > 0) {
+    prev_end = cur_start - 1;
+    prev_start = prev_end;
+    while (prev_start > 0 && src[prev_start - 1] != '\n') prev_start--;
+  }
+
+  size_t spans[2][2] = { { prev_start, prev_end }, { cur_start, cur_end } };
+  const char *rname = tmt_rule_name(rule);
+  for (int s = 0; s < 2; s++) {
+    if (spans[s][1] <= spans[s][0]) continue;
+    size_t slen = spans[s][1] - spans[s][0];
+    char buf[1024];
+    if (slen >= sizeof(buf)) slen = sizeof(buf) - 1;
+    memcpy(buf, src + spans[s][0], slen);
+    buf[slen] = '\0';
+    const char *tag = strstr(buf, "tmt:ignore");
+    if (!tag) continue;
+    const char *br = tag + 10;
+    if (*br == '[') {
+      const char *close = strchr(br + 1, ']');
+      if (close) {
+        char rules_buf[256];
+        size_t rlen = (size_t)(close - (br + 1));
+        if (rlen >= sizeof(rules_buf)) rlen = sizeof(rules_buf) - 1;
+        memcpy(rules_buf, br + 1, rlen);
+        rules_buf[rlen] = '\0';
+        if (strstr(rules_buf, rname) != NULL || strcmp(rules_buf, "*") == 0) {
+          snprintf(reason_out, 128, "%s", close + 1);
+          return true;
         }
-        return false;
       }
-      cur_line++;
-      line_start = i + 1;
+    } else {
+      snprintf(reason_out, 128, "%s", br);
+      return true;
     }
   }
   return false;
@@ -578,7 +575,7 @@ static enum CXChildVisitResult ast_visit(CXCursor cursor, CXCursor parent, CXCli
                   }
                   if (ev) g_lc.EvalResult_dispose(ev);
                 }
-                if (check_inline_ignore(ctx->src, ctx->src_len, line, site.rule, site.ignore_reason)) {
+                if (check_inline_ignore(ctx->src, ctx->src_len, s_off, site.rule, site.ignore_reason)) {
                   site.ignored = 1;
                 }
                 tmt_site_list_push(ctx->out, &site);
@@ -587,7 +584,7 @@ static enum CXChildVisitResult ast_visit(CXCursor cursor, CXCursor parent, CXCli
               site.rule = TMT_RULE_LOGICAL_OP;
               site.op = (bk == CXBinaryOperator_LAnd) ? 1u : 2u;
               site.probe_eligible = (ctx->opts->profile == TMT_PROFILE_SOURCE_ONLY) ? 0 : 1;
-              if (check_inline_ignore(ctx->src, ctx->src_len, line, site.rule, site.ignore_reason)) {
+              if (check_inline_ignore(ctx->src, ctx->src_len, s_off, site.rule, site.ignore_reason)) {
                 site.ignored = 1;
               }
               tmt_site_list_push(ctx->out, &site);
@@ -595,7 +592,7 @@ static enum CXChildVisitResult ast_visit(CXCursor cursor, CXCursor parent, CXCli
               site.rule = is_arith ? TMT_RULE_ARITH_OP : TMT_RULE_BITWISE_OP;
               site.op = (uint32_t)bk;
               site.probe_eligible = 0; /* evaluated via isolated source replay */
-              if (check_inline_ignore(ctx->src, ctx->src_len, line, site.rule, site.ignore_reason)) {
+              if (check_inline_ignore(ctx->src, ctx->src_len, s_off, site.rule, site.ignore_reason)) {
                 site.ignored = 1;
               }
               tmt_site_list_push(ctx->out, &site);
@@ -624,7 +621,7 @@ static enum CXChildVisitResult ast_visit(CXCursor cursor, CXCursor parent, CXCli
       snprintf(site.file, sizeof(site.file), "%s", ctx->rel_path);
       snprintf(site.enclosing_fn, sizeof(site.enclosing_fn), "%s", ctx->current_fn);
       snprintf(site.expr_text, sizeof(site.expr_text), "%s", kind == CXCursor_BreakStmt ? "break" : "continue");
-      if (check_inline_ignore(ctx->src, ctx->src_len, line, site.rule, site.ignore_reason)) {
+      if (check_inline_ignore(ctx->src, ctx->src_len, s_off, site.rule, site.ignore_reason)) {
         site.ignored = 1;
       }
       tmt_site_list_push(ctx->out, &site);
