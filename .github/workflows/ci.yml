@@ -72,8 +72,8 @@ jobs:
         run: |
           mkdir -p "$RUNNER_TEMP/tla"
           curl -fsSL -o "$RUNNER_TEMP/tla/tla2tools.jar" \
-            https://github.com/tlaplus/tlaplus/releases/download/v1.8.0/tla2tools.jar
-          echo "05d7411488abe0abaa2a9f6c8cbb2a1cfa5003e25775b3b8e4c80999bb32f63e  $RUNNER_TEMP/tla/tla2tools.jar" | sha256sum -c -
+            https://github.com/tlaplus/tlaplus/releases/download/v1.7.4/tla2tools.jar
+          echo "936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88  $RUNNER_TEMP/tla/tla2tools.jar" | sha256sum -c -
           printf '#!/bin/sh\nexec java -XX:+UseParallelGC -jar "%s/tla/tla2tools.jar" "$@"\n' "$RUNNER_TEMP" > "$RUNNER_TEMP/tla/tla2tools"
           chmod +x "$RUNNER_TEMP/tla/tla2tools"
 
