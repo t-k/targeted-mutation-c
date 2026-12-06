@@ -1,0 +1,6 @@
+# PICT model for CLI target paths/globs vs tmt.toml include/exclude precedence
+Subcommand: ANALYZE, LIST
+ConfigInclude: NONE, SINGLE, MULTI
+CliTarget: NONE, POSITIONAL, FLAG_INCLUDE, BOTH
+ConfigExclude: NONE, SET
+NoConfig: OFF, ON

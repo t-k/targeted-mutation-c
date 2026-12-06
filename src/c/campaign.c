@@ -1588,8 +1588,8 @@ int tmt_run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_stat
   if (build_id == 0) build_id = 1ULL;
 
   char env_cc[1200], env_cxx[1200], env_wd[1200], env_pr[1200], env_rt[1200], env_bid[64], env_prof[32];
-  char env_inc[2048] = "TMT_INCLUDE_GLOBS=";
-  char env_exc[2048] = "TMT_EXCLUDE_GLOBS=";
+  char env_inc[4200] = "TMT_INCLUDE_GLOBS=";
+  char env_exc[4200] = "TMT_EXCLUDE_GLOBS=";
   char env_lines[2048] = "TMT_LINE_RANGES=";
   const char *real_cc = getenv("TMT_REAL_CC");
   const char *real_cxx = getenv("TMT_REAL_CXX");

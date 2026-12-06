@@ -143,7 +143,19 @@ int tmt_config_load_file(tmt_config *cfg, const char *path, char *err, size_t er
     else if (strcmp(k, "test_cmd") == 0) snprintf(cfg->test_cmd, sizeof(cfg->test_cmd), "%s", v);
     else if (strcmp(k, "test_file_cmd") == 0) snprintf(cfg->test_file_cmd, sizeof(cfg->test_file_cmd), "%s", v);
     else if (strcmp(k, "test_files") == 0) snprintf(cfg->test_files_glob, sizeof(cfg->test_files_glob), "%s", v);
-    else if (strcmp(k, "include") == 0 && cfg->include_count < 16) snprintf(cfg->include_globs[cfg->include_count++], 256, "%s", v);
+    else if (strcmp(k, "include") == 0) {
+      if (!v[0]) {
+        snprintf(err, err_cap, "%s:%d: include pattern must not be empty", path, lineno);
+        free(buf);
+        return -1;
+      }
+      if (cfg->include_count >= 16) {
+        snprintf(err, err_cap, "%s:%d: too many include patterns (maximum 16)", path, lineno);
+        free(buf);
+        return -1;
+      }
+      snprintf(cfg->include_globs[cfg->include_count++], 256, "%s", v);
+    }
     else if (strcmp(k, "exclude") == 0 && cfg->exclude_count < 16) snprintf(cfg->exclude_globs[cfg->exclude_count++], 256, "%s", v);
     else if (strcmp(k, "jobs") == 0) cfg->jobs = atoi(v);
     else if (strcmp(k, "timeout") == 0) cfg->timeout_sec = atof(v);
@@ -208,6 +220,7 @@ static int parse_format(const char *s) {
 
 int tmt_cli_parse(int argc, char **argv, tmt_config *cfg, char *err, size_t err_cap) {
   int i = 1;
+  bool cli_has_include = false;
   if (i < argc && argv[i][0] != '-') {
     if (strcmp(argv[i], "analyze") == 0 || strcmp(argv[i], "list") == 0 ||
         strcmp(argv[i], "explain") == 0 || strcmp(argv[i], "baseline") == 0 ||
@@ -246,9 +259,25 @@ int tmt_cli_parse(int argc, char **argv, tmt_config *cfg, char *err, size_t err_
       snprintf(cfg->test_file_cmd, sizeof(cfg->test_file_cmd), "%s", argv[++i]);
     } else if (strcmp(a, "--test-files") == 0 && i + 1 < argc) {
       snprintf(cfg->test_files_glob, sizeof(cfg->test_files_glob), "%s", argv[++i]);
-    } else if (strcmp(a, "--include") == 0 && i + 1 < argc) {
-      if (cfg->include_count < 16) snprintf(cfg->include_globs[cfg->include_count++], 256, "%s", argv[++i]);
-      else i++;
+    } else if (strcmp(a, "--include") == 0) {
+      if (i + 1 >= argc) {
+        snprintf(err, err_cap, "--include requires a non-empty path or glob");
+        return -1;
+      }
+      const char *val = argv[++i];
+      if (!val[0] || val[0] == '-') {
+        snprintf(err, err_cap, "--include requires a non-empty path or glob (got '%s'; prefix './' for leading '-')", val);
+        return -1;
+      }
+      if (!cli_has_include) {
+        cfg->include_count = 0;
+        cli_has_include = true;
+      }
+      if (cfg->include_count >= 16) {
+        snprintf(err, err_cap, "too many include patterns (maximum 16)");
+        return -1;
+      }
+      snprintf(cfg->include_globs[cfg->include_count++], 256, "%s", val);
     } else if (strcmp(a, "--exclude") == 0 && i + 1 < argc) {
       if (cfg->exclude_count < 16) snprintf(cfg->exclude_globs[cfg->exclude_count++], 256, "%s", argv[++i]);
       else i++;
@@ -411,7 +440,19 @@ int tmt_cli_parse(int argc, char **argv, tmt_config *cfg, char *err, size_t err_
     } else {
       if (strcmp(cfg->subcommand, "explain") == 0 && !cfg->explain_target[0]) {
         snprintf(cfg->explain_target, sizeof(cfg->explain_target), "%s", a);
-      } else if (cfg->include_count < 16) {
+      } else {
+        if (!a[0]) {
+          snprintf(err, err_cap, "target path must not be empty");
+          return -1;
+        }
+        if (!cli_has_include) {
+          cfg->include_count = 0;
+          cli_has_include = true;
+        }
+        if (cfg->include_count >= 16) {
+          snprintf(err, err_cap, "too many target paths/includes (maximum 16)");
+          return -1;
+        }
         snprintf(cfg->include_globs[cfg->include_count++], 256, "%s", a);
       }
     }

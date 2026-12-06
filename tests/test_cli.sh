@@ -1115,4 +1115,289 @@ assert r["summary"]["incomplete"] > 0, r["summary"]
 print("[cli] S11 root _exit(0) missing .done still rejected as incomplete (exit 3).")
 PY
 
+# S12: CLI positional [paths...] / --include overrides tmt.toml include (PICT 14 rows + 16-entry cap + --help)
+"$TMTC" --help | grep -q "overrides tmt.toml include"
+
+DIR_S12="$TMPDIR_TEST/case_s12_cli_config"
+mkdir -p "$DIR_S12"
+cat > "$DIR_S12/a.c" <<'EOF'
+int fn_a(int x) { return x >= 10; }
+EOF
+cat > "$DIR_S12/b.c" <<'EOF'
+int fn_b(int x) { return x >= 20; }
+int fn_b2(int x) { return x >= 25; }
+EOF
+cat > "$DIR_S12/c.c" <<'EOF'
+int fn_c(int x) { return x >= 30; }
+EOF
+cat > "$DIR_S12/driver.c" <<'EOF'
+#include <assert.h>
+int fn_a(int x);
+int fn_b(int x);
+int fn_b2(int x);
+int fn_c(int x);
+int main(void) {
+  assert(fn_a(9) == 0);
+  assert(fn_a(10) == 1);
+  assert(fn_a(11) == 1);
+  assert(fn_b(19) == 0);
+  assert(fn_b(20) == 1);
+  assert(fn_b(21) == 1);
+  assert(fn_b2(24) == 0);
+  assert(fn_b2(25) == 1);
+  assert(fn_b2(26) == 1);
+  assert(fn_c(29) == 0);
+  assert(fn_c(30) == 1);
+  assert(fn_c(31) == 1);
+  return 0;
+}
+EOF
+
+python3 - "$TMTC" "$DIR_S12" "verification/pict/cli_config_include.tsv" <<'PY'
+import csv, json, os, subprocess, sys
+
+tmtc, proj, pict_path = sys.argv[1:4]
+with open(pict_path, newline="") as f:
+    rows = list(csv.DictReader(f, delimiter="\t"))
+
+assert len(rows) == 14, f"Expected 14 PICT rows, got {len(rows)}"
+
+build_cmd = "$CC -std=c11 a.c b.c c.c driver.c -o s12_bin"
+test_cmd = "./s12_bin"
+
+for idx, row in enumerate(rows, 1):
+    subcmd = row["Subcommand"]
+    cfg_inc = row["ConfigInclude"]
+    cli_tgt = row["CliTarget"]
+    cfg_exc = row["ConfigExclude"]
+    no_cfg = row["NoConfig"]
+
+    lines = [
+        f'build_cmd = "{build_cmd}"',
+        f'test_cmd = "{test_cmd}"',
+    ]
+    if cfg_inc == "SINGLE":
+        lines.append('include = "a.c"')
+    elif cfg_inc == "MULTI":
+        lines.append('include = "a.c"')
+        lines.append('include = "b.c"')
+    if cfg_exc == "SET":
+        lines.append('exclude = "b.c"')
+    with open(os.path.join(proj, "tmt.toml"), "w") as tf:
+        tf.write("\n".join(lines) + "\n")
+
+    cmd = [tmtc, "analyze" if subcmd == "ANALYZE" else "list", "--dir", proj, "--format", "json"]
+    if subcmd == "ANALYZE":
+        cmd.append("--show-killed")
+    if no_cfg == "ON":
+        cmd.extend(["--no-config", "--build-cmd", build_cmd, "--test-cmd", test_cmd])
+    if cli_tgt == "POSITIONAL":
+        cmd.append("c.c")
+    elif cli_tgt == "FLAG_INCLUDE":
+        cmd.extend(["--include", "c.c"])
+    elif cli_tgt == "BOTH":
+        cmd.extend(["--include", "b.c", "c.c"])
+
+    proc = subprocess.run(cmd, capture_output=True, text=True)
+    assert proc.returncode == 0, f"Row {idx} {row} failed rc={proc.returncode}\nstderr={proc.stderr}\nstdout={proc.stdout}"
+    rep = json.loads(proc.stdout)
+    actual_files = {f["file"] for f in rep["findings"]}
+
+    if cli_tgt == "POSITIONAL":
+        inc_set = {"c.c"}
+    elif cli_tgt == "FLAG_INCLUDE":
+        inc_set = {"c.c"}
+    elif cli_tgt == "BOTH":
+        inc_set = {"b.c", "c.c"}
+    else:
+        if no_cfg == "ON" or cfg_inc == "NONE":
+            inc_set = {"a.c", "b.c", "c.c"}
+        elif cfg_inc == "SINGLE":
+            inc_set = {"a.c"}
+        else:
+            inc_set = {"a.c", "b.c"}
+
+    exc_set = {"b.c"} if (no_cfg == "OFF" and cfg_exc == "SET") else set()
+    expected_files = inc_set - exc_set
+    assert actual_files == expected_files, (
+        f"Row {idx} {row}: expected files {expected_files}, got {actual_files}"
+    )
+
+print(f"[cli] S12 PICT CLI/tmt.toml include matrix: {len(rows)}/{len(rows)} rows verified.")
+
+# Regression: tmt.toml with 16 include entries (array cap) must not drop CLI positional target
+cap_lines = [
+    f'build_cmd = "{build_cmd}"',
+    f'test_cmd = "{test_cmd}"',
+    'include = "a.c"',
+    'include = "b.c"',
+] + [f'include = "dummy_{k}.c"' for k in range(14)]
+with open(os.path.join(proj, "tmt.toml"), "w") as tf:
+    tf.write("\n".join(cap_lines) + "\n")
+
+for sub in ("list", "analyze"):
+    cmd = [tmtc, sub, "--dir", proj, "--format", "json"]
+    if sub == "analyze":
+        cmd.append("--show-killed")
+    cmd.append("c.c")
+    proc = subprocess.run(cmd, capture_output=True, text=True)
+    assert proc.returncode == 0, f"cap regression ({sub}) rc={proc.returncode}\n{proc.stderr}"
+    rep = json.loads(proc.stdout)
+    actual_files = {f["file"] for f in rep["findings"]}
+    assert actual_files == {"c.c"}, f"cap regression ({sub}): expected {{'c.c'}}, got {actual_files}"
+
+# Regression: --lines with tmt.toml include keeps filtering to the specified file/lines
+with open(os.path.join(proj, "tmt.toml"), "w") as tf:
+    tf.write(f'build_cmd = "{build_cmd}"\ntest_cmd = "{test_cmd}"\ninclude = "a.c"\ninclude = "b.c"\n')
+proc = subprocess.run([tmtc, "list", "--dir", proj, "--format", "json", "--lines", "a.c:1-1"], capture_output=True, text=True)
+assert proc.returncode == 0, f"--lines regression rc={proc.returncode}\n{proc.stderr}"
+rep = json.loads(proc.stdout)
+actual_files = {f["file"] for f in rep["findings"]}
+assert actual_files == {"a.c"}, f"--lines regression: expected {{'a.c'}}, got {actual_files}"
+
+# Regression: CLI override with --lines matching vs mismatching target (verifying exact line numbers)
+with open(os.path.join(proj, "tmt.toml"), "w") as tf:
+    tf.write(f'build_cmd = "{build_cmd}"\ntest_cmd = "{test_cmd}"\ninclude = "a.c"\n')
+proc = subprocess.run([tmtc, "list", "--dir", proj, "--format", "json", "b.c", "--lines", "b.c:1-1"], capture_output=True, text=True)
+assert proc.returncode == 0, f"CLI+--lines match rc={proc.returncode}\n{proc.stderr}"
+findings = json.loads(proc.stdout)["findings"]
+assert len(findings) > 0 and {(f["file"], f["line"]) for f in findings} == {("b.c", 1)}, findings
+proc = subprocess.run([tmtc, "list", "--dir", proj, "--format", "json", "b.c", "--lines", "b.c:2-2"], capture_output=True, text=True)
+assert proc.returncode == 0, f"CLI+--lines line 2 rc={proc.returncode}\n{proc.stderr}"
+findings2 = json.loads(proc.stdout)["findings"]
+assert len(findings2) > 0 and {(f["file"], f["line"]) for f in findings2} == {("b.c", 2)}, findings2
+proc = subprocess.run([tmtc, "list", "--dir", proj, "--format", "json", "b.c", "--lines", "a.c:1-1"], capture_output=True, text=True)
+assert proc.returncode == 0, f"CLI+--lines mismatch rc={proc.returncode}\n{proc.stderr}"
+assert json.loads(proc.stdout)["findings"] == []
+
+# Regression: both positional and --include with active tmt.toml (no exclude) preserve both in either order
+for args in (["b.c", "--include", "c.c"], ["--include", "c.c", "b.c"]):
+    proc = subprocess.run([tmtc, "analyze", "--dir", proj, "--show-killed", "--format", "json"] + args, capture_output=True, text=True)
+    assert proc.returncode == 0, f"order {args} rc={proc.returncode}\n{proc.stderr}"
+    actual_files = {f["file"] for f in json.loads(proc.stdout)["findings"]}
+    assert actual_files == {"b.c", "c.c"}, f"order {args}: expected {{'b.c','c.c'}}, got {actual_files}"
+
+# Regression: invalid/empty --include, trailing --include, unknown flag after --include, or empty positional must error (exit 1)
+for sub in ("list", "analyze"):
+    for bad_args, expected_msg in (
+        (["--include", ""], "--include requires a non-empty"),
+        ([""], "target path must not be empty"),
+        (["--include", "--no-config"], "--include requires a non-empty"),
+        (["--include", "--formatt", "json"], "--include requires a non-empty"),
+        (["--include"], "--include requires a non-empty"),
+    ):
+        proc = subprocess.run([tmtc, sub, "--dir", proj, "--format", "json"] + bad_args, capture_output=True, text=True)
+        assert proc.returncode == 1, f"bad_args ({sub} {bad_args}) expected rc=1, got {proc.returncode}"
+        assert expected_msg in proc.stderr, f"bad_args ({sub} {bad_args}) stderr={proc.stderr!r}"
+
+# Regression: empty include or >16 includes in tmt.toml must error with file:line diagnostic
+with open(os.path.join(proj, "tmt.toml"), "w") as tf:
+    tf.write(f'build_cmd = "{build_cmd}"\ntest_cmd = "{test_cmd}"\ninclude = ""\n')
+proc = subprocess.run([tmtc, "list", "--dir", proj, "--format", "json"], capture_output=True, text=True)
+assert proc.returncode == 1 and "tmt.toml:3:" in proc.stderr and "must not be empty" in proc.stderr, proc.stderr
+
+with open(os.path.join(proj, "tmt.toml"), "w") as tf:
+    tf.write(f'build_cmd = "{build_cmd}"\ntest_cmd = "{test_cmd}"\n' + "".join(f'include = "d_{k}.c"\n' for k in range(17)))
+proc = subprocess.run([tmtc, "list", "--dir", proj, "--format", "json"], capture_output=True, text=True)
+assert proc.returncode == 1 and "tmt.toml:19:" in proc.stderr and "maximum 16" in proc.stderr, proc.stderr
+
+# Regression: CLI 16th entry (>2048 bytes total env) is accepted in analyze/list for both include and exclude; 17th entry errors
+with open(os.path.join(proj, "tmt.toml"), "w") as tf:
+    tf.write(f'build_cmd = "{build_cmd}"\ntest_cmd = "{test_cmd}"\ninclude = "a.c"\n')
+sixteen_args = [f"dummy_long_prefix_{k:02d}_" + "x" * 160 + ".c" for k in range(15)] + ["c.c"]
+assert len(":".join(sixteen_args)) > 2048
+for sub in ("list", "analyze"):
+    cmd = [tmtc, sub, "--dir", proj, "--format", "json"]
+    if sub == "analyze":
+        cmd.append("--show-killed")
+    proc = subprocess.run(cmd + sixteen_args, capture_output=True, text=True)
+    assert proc.returncode == 0, f"16-arg ({sub}) rc={proc.returncode}\n{proc.stderr}"
+    assert {f["file"] for f in json.loads(proc.stdout)["findings"]} == {"c.c"}
+
+# Exclude 16th entry (>2048 bytes total env) excludes b.c in analyze
+exc_flags = []
+for k in range(15):
+    exc_flags.extend(["--exclude", f"dummy_exc_prefix_{k:02d}_" + "y" * 160 + ".c"])
+exc_flags.extend(["--exclude", "b.c"])
+proc = subprocess.run([tmtc, "analyze", "--dir", proj, "--show-killed", "--format", "json"] + exc_flags + ["b.c", "c.c"], capture_output=True, text=True)
+assert proc.returncode == 0, f"16-exc rc={proc.returncode}\n{proc.stderr}"
+assert {f["file"] for f in json.loads(proc.stdout)["findings"]} == {"c.c"}
+
+# 17th entry rejected via positional and via --include
+proc = subprocess.run([tmtc, "list", "--dir", proj, "--format", "json"] + sixteen_args + ["b.c"], capture_output=True, text=True)
+assert proc.returncode == 1 and "maximum 16" in proc.stderr, proc.stderr
+proc = subprocess.run([tmtc, "list", "--dir", proj, "--format", "json"] + sixteen_args + ["--include", "b.c"], capture_output=True, text=True)
+assert proc.returncode == 1 and "maximum 16" in proc.stderr, proc.stderr
+
+print("[cli] S12 16-entry (>2048B) cap, empty/flag validation, mixed order, and --lines regressions verified.")
+PY
+
+# S12: --since HEAD with tmt.toml include overridden by CLI positional target (verifying exact diff line + exclusion of changed a.c)
+DIR_S12_GIT="$TMPDIR_TEST/case_s12_git"
+mkdir -p "$DIR_S12_GIT"
+git -C "$DIR_S12_GIT" init -q
+git -C "$DIR_S12_GIT" config user.email "test@example.com"
+git -C "$DIR_S12_GIT" config user.name "Test"
+git -C "$DIR_S12_GIT" config commit.gpgsign false
+cat > "$DIR_S12_GIT/a.c" <<'EOF'
+int fn_a(int x) { return x >= 10; }
+EOF
+cat > "$DIR_S12_GIT/b.c" <<'EOF'
+int fn_b_unchanged(int x) { return x >= 5; }
+int fn_b(int x) {
+  return x;
+}
+EOF
+cat > "$DIR_S12_GIT/driver.c" <<'EOF'
+#include <assert.h>
+int fn_a(int x);
+int fn_b_unchanged(int x);
+int fn_b(int x);
+int main(void) {
+  assert(fn_a(9) == 0);
+  assert(fn_a(10) == 1);
+  assert(fn_a(11) == 1);
+  assert(fn_b_unchanged(4) == 0);
+  assert(fn_b_unchanged(5) == 1);
+  assert(fn_b_unchanged(6) == 1);
+  assert(fn_b(19) == 0);
+  assert(fn_b(25) == 1);
+  return 0;
+}
+EOF
+cat > "$DIR_S12_GIT/tmt.toml" <<'EOF'
+build_cmd = "$CC -std=c11 a.c b.c driver.c -o git_s12_bin"
+test_cmd = "./git_s12_bin"
+include = "a.c"
+EOF
+git -C "$DIR_S12_GIT" add a.c b.c driver.c tmt.toml
+git -C "$DIR_S12_GIT" commit -q -m "base"
+# Modify both a.c (config include) and line 3 of b.c (CLI positional target), keeping line 1 of b.c unchanged
+cat > "$DIR_S12_GIT/a.c" <<'EOF'
+int fn_a(int x) {
+  if (x >= 10) return 1;
+  return 0;
+}
+EOF
+cat > "$DIR_S12_GIT/b.c" <<'EOF'
+int fn_b_unchanged(int x) { return x >= 5; }
+int fn_b(int x) {
+  if (x >= 20) return 1;
+  return 0;
+}
+EOF
+set +e
+"$TMTC" analyze --dir "$DIR_S12_GIT" --since HEAD --show-killed --format json b.c > "$DIR_S12_GIT/run.json"
+RC_S12_GIT=$?
+set -e
+test "$RC_S12_GIT" -eq 2
+python3 - "$DIR_S12_GIT/run.json" <<'PY'
+import json, sys
+r = json.load(open(sys.argv[1]))
+locs = {(f["file"], f["line"]) for f in r["findings"]}
+assert locs == {("b.c", 3)}, f"expected only ('b.c', 3), got {locs}"
+assert any(f["verdict"] == "input-gap" for f in r["findings"]), r["findings"]
+print("[cli] S12 --since HEAD + CLI positional override of tmt.toml include (exact line + a.c excluded) verified.")
+PY
+
 echo "test_cli: ALL PASSED"

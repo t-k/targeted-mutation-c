@@ -20,7 +20,8 @@ static void print_help(void) {
     "  --dir <DIR>                   Project root directory (default: .)\n"
     "  --build-cmd <CMD>             Build command (CC=tmt-cc, CXX=tmt-cxx injected)\n"
     "  --test-cmd <CMD>              Test command\n"
-    "  --include <GLOB>              Include C source glob (repeatable)\n"
+    "  --include <GLOB>              Include C source glob (repeatable, max 16; overrides tmt.toml include)\n"
+    "  [paths...]                    Target files/globs (max 16; overrides tmt.toml include)\n"
     "  --exclude <GLOB>              Exclude C source glob (repeatable)\n"
     "  --lines <PATH:FIRST[-LAST]>   Restrict to line range (repeatable)\n"
     "  --mutators <PROFILE>          targeted | full | conventional | source-only\n"
@@ -101,7 +102,10 @@ int main(int argc, char **argv) {
     return 1;
   }
   /* Overlay CLI arguments onto config-loaded defaults */
-  tmt_cli_parse(argc, argv, &base_cfg, err, sizeof(err));
+  if (tmt_cli_parse(argc, argv, &base_cfg, err, sizeof(err)) != 0) {
+    fprintf(stderr, "targeted-mutation-c: %s\n", err);
+    return 1;
+  }
   cfg = base_cfg;
 
   tmt_mutant_list mutants = {0};

@@ -114,19 +114,23 @@ static bool path_in_scope(const char *abs_path, const char *project_root,
   snprintf(rel_out, 512, "%s", rel);
 
   if (exc_env && exc_env[0]) {
-    char tmp[1024];
-    snprintf(tmp, sizeof(tmp), "%s", exc_env);
+    char *tmp = strdup(exc_env);
+    if (!tmp) return false;
+    bool excluded = false;
     for (char *tok = strtok(tmp, ":"); tok; tok = strtok(NULL, ":")) {
-      if (tmt_path_matches_pattern(project_root, tok, rel)) return false;
+      if (tmt_path_matches_pattern(project_root, tok, rel)) { excluded = true; break; }
     }
+    free(tmp);
+    if (excluded) return false;
   }
   if (inc_env && inc_env[0]) {
-    char tmp[1024];
-    snprintf(tmp, sizeof(tmp), "%s", inc_env);
+    char *tmp = strdup(inc_env);
+    if (!tmp) return false;
     bool matched = false;
     for (char *tok = strtok(tmp, ":"); tok; tok = strtok(NULL, ":")) {
       if (tmt_path_matches_pattern(project_root, tok, rel)) { matched = true; break; }
     }
+    free(tmp);
     if (!matched) return false;
   }
   return true;
