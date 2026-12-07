@@ -39,7 +39,8 @@ static void print_help(void) {
     "  --format <FMT>                text | json | jsonl | sarif | markdown | html\n"
     "  --out <FILE> / --json-out <F> Write report to file\n"
     "  --emit-todos <FILE>           Emit markdown TODO checklist (no overwrite)\n"
-    "  --min-score <PCT>             Fail with exit 2 if score < PCT\n",
+    "  --min-score <PCT>             Fail with exit 2 if score < PCT\n"
+    "  --progress / --quiet          Periodic stderr progress (5s vs default 15s; TMT_PROGRESS_INTERVAL_SEC) / quiet\n",
     TMT_VERSION);
 }
 

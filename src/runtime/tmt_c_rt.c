@@ -1,4 +1,9 @@
 #define _POSIX_C_SOURCE 200809L
+#ifdef __APPLE__
+#define _DARWIN_C_SOURCE
+#else
+#define _DEFAULT_SOURCE
+#endif
 
 #include "tmt_c_rt.h"
 
@@ -12,6 +17,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/file.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 #define TMT_MODE_CONTROL  0u
@@ -36,6 +43,10 @@ typedef struct tmt_rt_state_s {
   uint8_t diverged_emitted;
   uint8_t overflow_emitted;
   uint8_t is_fork_child;
+  uint8_t start_emitted;
+  int status_fd;
+  dev_t status_dev;
+  ino_t status_ino;
   char trace_dir[1024];
   char instance_id[128];
   tmt_rt_mutant_spec mutant;
@@ -43,7 +54,8 @@ typedef struct tmt_rt_state_s {
 } tmt_rt_state;
 
 static tmt_rt_state g_rt = {
-  .mu = PTHREAD_MUTEX_INITIALIZER
+  .mu = PTHREAD_MUTEX_INITIALIZER,
+  .status_fd = -1
 };
 
 static pthread_once_t g_rt_once = PTHREAD_ONCE_INIT;
@@ -51,6 +63,7 @@ static _Atomic int g_rt_inited = 0;
 static _Atomic uint8_t g_rt_mode = TMT_MODE_CONTROL;
 static _Atomic uint32_t g_rt_active_site = TMT_RT_MAX_SITES;
 static _Atomic uint8_t g_rt_flushed_atomic = 0;
+static _Atomic uint8_t g_rt_fork_start_pending = 0;
 static _Thread_local volatile sig_atomic_t tmt_rt_in_probe = 0;
 
 /* Exported to instrumented TUs for Phase 2 inline fast gate (immutable after ctor) */
@@ -81,6 +94,7 @@ static _Atomic(tmt_fast_obs *) g_fast_obs = NULL;
 static inline bool fast_obs_u64_subsumed(uint32_t site_id, uint64_t lrank, uint64_t rrank) {
   if (__builtin_expect(site_id >= TMT_RT_MAX_SITES, 0)) return false;
   if (__builtin_expect(atomic_load_explicit(&g_rt_flushed_atomic, memory_order_acquire) != 0, 0)) return false;
+  if (__builtin_expect(atomic_load_explicit(&g_rt_fork_start_pending, memory_order_acquire) != 0, 0)) return false;
   tmt_fast_obs *arr = atomic_load_explicit(&g_fast_obs, memory_order_acquire);
   if (__builtin_expect(!arr, 0)) return false;
   tmt_fast_obs *fo = &arr[site_id];
@@ -224,6 +238,62 @@ static int write_all_fd(int fd, const void *buf, size_t len) {
   return 0;
 }
 
+static void write_status_marker(const char *msg, size_t len) {
+  int fd = g_rt.status_fd;
+  if (fd < 0) return;
+  /* Duplicate FD first so a concurrent thread closing/reusing the original FD number
+     between fstat() and write() cannot redirect our marker to an unrelated file.
+     Fall back to direct fstat+write only when EMFILE/ENFILE prevents duplication. */
+  int dup_fd = fcntl(fd, F_DUPFD_CLOEXEC, 3);
+  int target_fd = (dup_fd >= 0) ? dup_fd : fd;
+  struct stat st;
+  if (fstat(target_fd, &st) == 0 &&
+      st.st_dev == g_rt.status_dev && st.st_ino == g_rt.status_ino) {
+    (void)write_all_fd(target_fd, msg, len);
+  }
+  if (dup_fd >= 0) close(dup_fd);
+}
+
+static void open_status_fd_locked(void) {
+  if (!g_rt.trace_dir[0] || g_rt.status_fd >= 0) return;
+  char spath[1280];
+  int pn = snprintf(spath, sizeof(spath), "%s/rt-status-%ld-%lx.log",
+                    g_rt.trace_dir, (long)getpid(), (unsigned long)(uintptr_t)&g_rt);
+  if (pn <= 0 || (size_t)pn >= sizeof(spath)) {
+    g_rt.start_failed = 1;
+    return;
+  }
+  int fd = open(spath, O_CREAT | O_WRONLY | O_APPEND | O_CLOEXEC, 0600);
+  if (fd >= 0 && fd <= 2) {
+    int nfd = fcntl(fd, F_DUPFD_CLOEXEC, 3);
+    if (nfd >= 0) {
+      close(fd);
+      fd = nfd;
+    }
+  }
+  if (fd < 0) {
+    g_rt.start_failed = 1;
+    return;
+  }
+  struct stat st;
+  if (fstat(fd, &st) != 0) {
+    close(fd);
+    g_rt.start_failed = 1;
+    return;
+  }
+  /* Hold a shared flock across the root process and any un-exec'd fork children.
+     O_CLOEXEC releases the child's reference on exec(), and process exit releases it on exit/_exit/SIGKILL.
+     If an un-exec'd child is still alive when the parent exits, collect_trace_dir sees EWOULDBLOCK. */
+  if (flock(fd, LOCK_SH | LOCK_NB) != 0) {
+    close(fd);
+    g_rt.start_failed = 1;
+    return;
+  }
+  g_rt.status_fd = fd;
+  g_rt.status_dev = st.st_dev;
+  g_rt.status_ino = st.st_ino;
+}
+
 static int format_start_body(char *body, size_t cap) {
   return snprintf(body, cap, "ABI %u\nBUILD %016llx\nSITES %u\nPID %ld\nFORKED %u\n",
                   TMT_RT_ABI_VERSION,
@@ -256,6 +326,10 @@ static void emit_start_file_locked(void) {
 
   if (fd < 0) {
     g_rt.start_failed = 1;
+    {
+      const char smsg[] = "START_FAILED\n";
+      write_status_marker(smsg, sizeof(smsg) - 1);
+    }
     fprintf(stderr, "[TMT_RT_ERR] start_failed build=%016llx pid=%ld errno=%d\n",
             (unsigned long long)g_rt.build_id, (long)g_rt.owner_pid, errno);
     char fail_path[1280];
@@ -278,6 +352,10 @@ static void emit_start_file_locked(void) {
   int crc = close(fd);
   if (wrc != 0 || crc != 0) {
     g_rt.start_failed = 1;
+    {
+      const char smsg[] = "START_WRITE_FAILED\n";
+      write_status_marker(smsg, sizeof(smsg) - 1);
+    }
     char msg_buf[256];
     int mlen = snprintf(msg_buf, sizeof(msg_buf),
                         "[TMT_RT_ERR] start_write_failed build=%016llx pid=%ld errno=%d\n",
@@ -300,6 +378,14 @@ static void emit_start_file_locked(void) {
   }
 }
 
+/* Caller MUST hold g_rt.mu with thread cancellation disabled until after mutex unlock. */
+static void ensure_fork_start_emitted_locked(void) {
+  if (!g_rt.is_fork_child || g_rt.start_emitted || !g_rt.trace_dir[0]) return;
+  emit_start_file_locked();
+  g_rt.start_emitted = 1;
+  atomic_store_explicit(&g_rt_fork_start_pending, 0u, memory_order_release);
+}
+
 static int emit_event_file_locked(const char *suffix, const char *payload, size_t plen) {
   if (!g_rt.trace_dir[0] || !g_rt.instance_id[0]) return -1;
   char path[1280];
@@ -315,6 +401,10 @@ static int emit_event_file_locked(const char *suffix, const char *payload, size_
 
 static void emit_event_error_locked(const char *suffix) {
   g_rt.start_failed = 1;
+  {
+    const char smsg[] = "EVENT_FAILED\n";
+    write_status_marker(smsg, sizeof(smsg) - 1);
+  }
   char msg_buf[256];
   int mlen = snprintf(msg_buf, sizeof(msg_buf),
                       "[TMT_RT_ERR] event_failed suffix=%s build=%016llx pid=%ld errno=%d\n",
@@ -490,8 +580,13 @@ static void tmt_rt_atfork_child(void) {
   g_rt.diverged_emitted = 0;
   g_rt.overflow_emitted = 0;
   g_rt.is_fork_child = 1;
+  g_rt.start_emitted = 0;
+  g_rt.owner_pid = getpid();
   g_rt.instance_id[0] = '\0';
-  emit_start_file_locked();
+  /* Lazy .start emission: defer creating mod-*.start (FORKED 1) until this child
+     actually reaches an instrumented probe, so fork()+exec()/_exit() helpers that
+     never touch instrumented code do not disable baseline shortcuts. */
+  atomic_store_explicit(&g_rt_fork_start_pending, g_rt.trace_dir[0] ? 1u : 0u, memory_order_relaxed);
 }
 
 static void tmt_rt_init_once(void) {
@@ -533,7 +628,10 @@ static void tmt_rt_init_once(void) {
   atexit(tmt_rt_flush);
   if (g_rt.trace_dir[0]) {
     pthread_mutex_lock(&g_rt.mu);
+    open_status_fd_locked();
     emit_start_file_locked();
+    g_rt.start_emitted = 1;
+    atomic_store_explicit(&g_rt_fork_start_pending, 0u, memory_order_relaxed);
     pthread_mutex_unlock(&g_rt.mu);
   }
   atomic_store_explicit(&g_rt_inited, 1, memory_order_release);
@@ -585,14 +683,22 @@ static void note_site_overflow(void) {
     return;
   }
   tmt_rt_in_probe = 1;
+  int old_cancel = PTHREAD_CANCEL_ENABLE;
+  (void)pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &old_cancel);
   pthread_mutex_lock(&g_rt.mu);
+  if (!g_rt.flushed) ensure_fork_start_emitted_locked();
   g_rt.overflow_sites++;
   pthread_mutex_unlock(&g_rt.mu);
+  (void)pthread_setcancelstate(old_cancel, NULL);
   tmt_rt_in_probe = 0;
 }
 
 static void emit_post_flush_error(void) {
   if (atomic_exchange_explicit(&g_rt.post_flush_obs, 1u, memory_order_acq_rel) != 0u) return;
+  {
+    const char smsg[] = "POST_FLUSH_OBS\n";
+    write_status_marker(smsg, sizeof(smsg) - 1);
+  }
   fprintf(stderr, "[TMT_RT_ERR] post_flush_obs build=%016llx pid=%ld\n",
           (unsigned long long)g_rt.build_id, (long)g_rt.owner_pid);
   if (g_rt.trace_dir[0]) {
@@ -625,17 +731,20 @@ static inline void record_replay_target(uint32_t site_id, uint32_t dom, uint32_t
   pthread_mutex_lock(&g_rt.mu);
   if (g_rt.flushed) {
     post_flush = true;
-  } else if (site_id < TMT_RT_MAX_SITES) {
-    tmt_rt_slot *s = &g_rt.slots[site_id];
-    s->reached = 1;
-    if (s->count == 0) s->count = 1;
-    s->dom = dom;
-    s->op = op;
-    if (overflow_hit) s->overflow_hit = 1;
-    if (did_diverge) s->diverged = 1;
-    if (site_id + 1u > g_rt.max_touched_site) g_rt.max_touched_site = site_id + 1u;
   } else {
-    g_rt.overflow_sites++;
+    ensure_fork_start_emitted_locked();
+    if (site_id < TMT_RT_MAX_SITES) {
+      tmt_rt_slot *s = &g_rt.slots[site_id];
+      s->reached = 1;
+      if (s->count == 0) s->count = 1;
+      s->dom = dom;
+      s->op = op;
+      if (overflow_hit) s->overflow_hit = 1;
+      if (did_diverge) s->diverged = 1;
+      if (site_id + 1u > g_rt.max_touched_site) g_rt.max_touched_site = site_id + 1u;
+    } else {
+      g_rt.overflow_sites++;
+    }
   }
   /* Persist event files synchronously under mutex (with thread cancellation disabled)
      BEFORE publishing fast flags, so no concurrent thread can return from probe and
@@ -680,19 +789,25 @@ static inline void record_baseline_u64(uint32_t site_id, uint32_t dom, uint32_t 
     return;
   }
   bool post_flush = false;
+  int old_cancel = PTHREAD_CANCEL_ENABLE;
+  (void)pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &old_cancel);
   pthread_mutex_lock(&g_rt.mu);
   if (g_rt.flushed) {
     post_flush = true;
-  } else if (site_id < TMT_RT_MAX_SITES) {
-    tmt_rt_slot *s = &g_rt.slots[site_id];
-    tmt_rt_slot_record_u64(s, dom, op, lrank, rrank);
-    fast_obs_u64_publish_locked(site_id, s);
-    if (site_id + 1u > g_rt.max_touched_site) g_rt.max_touched_site = site_id + 1u;
   } else {
-    g_rt.overflow_sites++;
+    ensure_fork_start_emitted_locked();
+    if (site_id < TMT_RT_MAX_SITES) {
+      tmt_rt_slot *s = &g_rt.slots[site_id];
+      tmt_rt_slot_record_u64(s, dom, op, lrank, rrank);
+      fast_obs_u64_publish_locked(site_id, s);
+      if (site_id + 1u > g_rt.max_touched_site) g_rt.max_touched_site = site_id + 1u;
+    } else {
+      g_rt.overflow_sites++;
+    }
   }
   pthread_mutex_unlock(&g_rt.mu);
   if (post_flush) emit_post_flush_error();
+  (void)pthread_setcancelstate(old_cancel, NULL);
 }
 
 int tmt_rt_cmp_i32(uint32_t site_id, int32_t lhs, int32_t rhs, uint32_t op) {
@@ -920,23 +1035,29 @@ int tmt_rt_cmp_f64(uint32_t site_id, double lhs, double rhs, uint32_t op) {
   else mask = TMT_MASK_ABOVE;
 
   bool post_flush = false;
+  int old_cancel = PTHREAD_CANCEL_ENABLE;
+  (void)pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &old_cancel);
   pthread_mutex_lock(&g_rt.mu);
   if (g_rt.flushed) {
     post_flush = true;
-  } else if (site_id < TMT_RT_MAX_SITES) {
-    tmt_rt_slot *s = &g_rt.slots[site_id];
-    s->reached = 1;
-    if (s->count < UINT64_MAX) s->count++;
-    s->dom = TMT_DOM_F64;
-    s->op = op;
-    s->order_mask |= mask;
-    if (mask == TMT_MASK_EQ) s->has_eq = 1;
-    if (site_id + 1u > g_rt.max_touched_site) g_rt.max_touched_site = site_id + 1u;
   } else {
-    g_rt.overflow_sites++;
+    ensure_fork_start_emitted_locked();
+    if (site_id < TMT_RT_MAX_SITES) {
+      tmt_rt_slot *s = &g_rt.slots[site_id];
+      s->reached = 1;
+      if (s->count < UINT64_MAX) s->count++;
+      s->dom = TMT_DOM_F64;
+      s->op = op;
+      s->order_mask |= mask;
+      if (mask == TMT_MASK_EQ) s->has_eq = 1;
+      if (site_id + 1u > g_rt.max_touched_site) g_rt.max_touched_site = site_id + 1u;
+    } else {
+      g_rt.overflow_sites++;
+    }
   }
   pthread_mutex_unlock(&g_rt.mu);
   if (post_flush) emit_post_flush_error();
+  (void)pthread_setcancelstate(old_cancel, NULL);
   tmt_rt_in_probe = 0;
   return orig;
 }
@@ -970,23 +1091,29 @@ int tmt_rt_cmp_ptr(uint32_t site_id, const void *lhs, const void *rhs, uint32_t 
   }
 
   bool post_flush = false;
+  int old_cancel = PTHREAD_CANCEL_ENABLE;
+  (void)pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &old_cancel);
   pthread_mutex_lock(&g_rt.mu);
   if (g_rt.flushed) {
     post_flush = true;
-  } else if (site_id < TMT_RT_MAX_SITES) {
-    tmt_rt_slot *s = &g_rt.slots[site_id];
-    s->reached = 1;
-    if (s->count < UINT64_MAX) s->count++;
-    s->dom = TMT_DOM_PTR;
-    s->op = op;
-    s->order_mask |= (lhs == rhs) ? TMT_MASK_EQ : TMT_MASK_ABOVE;
-    if (lhs == rhs) s->has_eq = 1;
-    if (site_id + 1u > g_rt.max_touched_site) g_rt.max_touched_site = site_id + 1u;
   } else {
-    g_rt.overflow_sites++;
+    ensure_fork_start_emitted_locked();
+    if (site_id < TMT_RT_MAX_SITES) {
+      tmt_rt_slot *s = &g_rt.slots[site_id];
+      s->reached = 1;
+      if (s->count < UINT64_MAX) s->count++;
+      s->dom = TMT_DOM_PTR;
+      s->op = op;
+      s->order_mask |= (lhs == rhs) ? TMT_MASK_EQ : TMT_MASK_ABOVE;
+      if (lhs == rhs) s->has_eq = 1;
+      if (site_id + 1u > g_rt.max_touched_site) g_rt.max_touched_site = site_id + 1u;
+    } else {
+      g_rt.overflow_sites++;
+    }
   }
   pthread_mutex_unlock(&g_rt.mu);
   if (post_flush) emit_post_flush_error();
+  (void)pthread_setcancelstate(old_cancel, NULL);
   tmt_rt_in_probe = 0;
   return orig;
 }
@@ -1016,19 +1143,25 @@ uint32_t tmt_rt_logic_mode(uint32_t site_id) {
   }
 
   bool post_flush = false;
+  int old_cancel = PTHREAD_CANCEL_ENABLE;
+  (void)pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &old_cancel);
   pthread_mutex_lock(&g_rt.mu);
   if (g_rt.flushed) {
     post_flush = true;
-  } else if (site_id < TMT_RT_MAX_SITES) {
-    tmt_rt_slot *s = &g_rt.slots[site_id];
-    s->reached = 1;
-    if (s->count < UINT64_MAX) s->count++;
-    if (site_id + 1u > g_rt.max_touched_site) g_rt.max_touched_site = site_id + 1u;
   } else {
-    g_rt.overflow_sites++;
+    ensure_fork_start_emitted_locked();
+    if (site_id < TMT_RT_MAX_SITES) {
+      tmt_rt_slot *s = &g_rt.slots[site_id];
+      s->reached = 1;
+      if (s->count < UINT64_MAX) s->count++;
+      if (site_id + 1u > g_rt.max_touched_site) g_rt.max_touched_site = site_id + 1u;
+    } else {
+      g_rt.overflow_sites++;
+    }
   }
   pthread_mutex_unlock(&g_rt.mu);
   if (post_flush) emit_post_flush_error();
+  (void)pthread_setcancelstate(old_cancel, NULL);
   tmt_rt_in_probe = 0;
   return 0u;
 }

@@ -1,7 +1,12 @@
 #ifndef TMT_TRACE_POLICY_H
 #define TMT_TRACE_POLICY_H
 
+#include <errno.h>
+#include <math.h>
 #include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdlib.h>
 
 /* Pure trace completeness and replay-trial pre-classification policy shared
  * between campaign.c and test_core.c (PICT fork-child matrix verification). */
@@ -64,6 +69,56 @@ static inline tmt_replay_pre_action tmt_replay_classify_pre(
     return TMT_RPRE_NON_VIABLE;
   }
   return TMT_RPRE_CONTINUE;
+}
+
+#define TMT_PROGRESS_DEFAULT_INTERVAL_SEC 15.0
+#define TMT_PROGRESS_FLAG_INTERVAL_SEC     5.0
+
+/* Resolve periodic progress logging interval from TMT_PROGRESS_INTERVAL_SEC.
+ * - NULL/empty/invalid/non-finite/negative/leading-whitespace -> default (5s with --progress, 15s otherwise)
+ * - explicit "0" / "0.0" -> 0.0 (disabled)
+ * - positive finite (including positive subnormal underflow) -> clamped to [0.05, 3600.0] seconds */
+static inline double tmt_progress_resolve_interval_sec(const char *env_val,
+                                                       bool explicit_progress) {
+  double def = explicit_progress ? TMT_PROGRESS_FLAG_INTERVAL_SEC
+                                 : TMT_PROGRESS_DEFAULT_INTERVAL_SEC;
+  if (!env_val || !env_val[0] || (unsigned char)env_val[0] <= ' ' || env_val[0] == '-') {
+    return def;
+  }
+  errno = 0;
+  char *endp = NULL;
+  double v = strtod(env_val, &endp);
+  if (endp == env_val || *endp != '\0' || !isfinite(v) || signbit(v) || v < 0.0) return def;
+  if (v == 0.0) {
+    /* Distinguish explicit zero ("0"/"0.0") from positive underflow (e.g. "1e-9999", ERANGE) */
+    if (errno == ERANGE) return 0.05;
+    return 0.0;
+  }
+  if (v < 0.05) return 0.05;
+  if (v > 3600.0) return 3600.0;
+  return v;
+}
+
+/* Decide whether to emit a 1-line progress summary on stderr (TTY and non-TTY).
+ * - Never emits when quiet, total == 0, or interval_sec <= 0.
+ * - Emits periodically whenever since_last_sec >= interval_sec (including while
+ *   completed == 0 during a long first trial).
+ * - On completion (completed >= total), emits a final 100% summary if at least one
+ *   periodic line was already emitted (or since_last_sec >= interval_sec), keeping
+ *   short runs completely silent. */
+static inline bool tmt_progress_should_emit(bool quiet,
+                                            bool is_tty,
+                                            size_t completed,
+                                            size_t total,
+                                            double since_last_sec,
+                                            double interval_sec,
+                                            uint64_t emitted_count) {
+  (void)is_tty;
+  if (quiet || total == 0 || interval_sec <= 0.0) return false;
+  if (completed >= total) {
+    return (emitted_count > 0) || (since_last_sec >= interval_sec);
+  }
+  return since_last_sec >= interval_sec;
 }
 
 #endif /* TMT_TRACE_POLICY_H */

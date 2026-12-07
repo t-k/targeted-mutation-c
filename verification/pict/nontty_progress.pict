@@ -1,0 +1,6 @@
+# PICT model for periodic progress logging (TTY and non-TTY stderr)
+Quiet: off, on
+StderrMode: nontty, tty
+ProgressFlag: off, on
+Timing: under_interval, at_interval, final_after_emit, final_no_prior_emit
+IntervalEnv: default, custom_valid, disabled_zero, invalid_str

@@ -1623,4 +1623,299 @@ assert ph.returncode == 0 and "8191 bytes" in ph.stdout, ph.stdout
 print(f"[cli] S13 command length limit PICT matrix ({len(rows)} cases) + edge cases verified.")
 PY
 
+# S14a / O18: fork()+exec()/_exit()/SIGKILL without touching any probe preserves baseline shortcuts
+DIR_FKE="$TMPDIR_TEST/case_fork_exec_noprobe"
+mkdir -p "$DIR_FKE"
+cat > "$DIR_FKE/lib.c" <<'EOF'
+int fn_gap(int x) { return x >= 10; }
+int fn_unreached(int x) { return x >= 20; }
+int fn_killed(int x) { return x >= 5; }
+EOF
+cat > "$DIR_FKE/test_main.c" <<'EOF'
+#define _POSIX_C_SOURCE 200809L
+#include <assert.h>
+#include <signal.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+int fn_gap(int x);
+int fn_unreached(int x);
+int fn_killed(int x);
+
+int main(void) {
+  /* 1. fork() + immediate exec() without touching any instrumented probe (E2E daemon pattern) */
+  pid_t p1 = fork();
+  assert(p1 >= 0);
+  if (p1 == 0) {
+    execl("/usr/bin/true", "true", (char *)NULL);
+    execl("/bin/true", "true", (char *)NULL);
+    _exit(127);
+  }
+  int st1 = 0;
+  assert(waitpid(p1, &st1, 0) == p1);
+  assert(WIFEXITED(st1) && WEXITSTATUS(st1) == 0);
+
+  /* 2. fork() + immediate _exit(0) without touching any probe */
+  pid_t p2 = fork();
+  assert(p2 >= 0);
+  if (p2 == 0) {
+    _exit(0);
+  }
+  int st2 = 0;
+  assert(waitpid(p2, &st2, 0) == p2);
+  assert(WIFEXITED(st2) && WEXITSTATUS(st2) == 0);
+
+  /* 3. fork() + pause() + SIGKILL without touching any probe */
+  int pfd[2];
+  assert(pipe(pfd) == 0);
+  pid_t p3 = fork();
+  assert(p3 >= 0);
+  if (p3 == 0) {
+    close(pfd[0]);
+    char b = '1';
+    assert(write(pfd[1], &b, 1) == 1);
+    close(pfd[1]);
+    pause();
+    _exit(0);
+  }
+  close(pfd[1]);
+  char ack = 0;
+  assert(read(pfd[0], &ack, 1) == 1);
+  close(pfd[0]);
+  kill(p3, SIGKILL);
+  int st3 = 0;
+  assert(waitpid(p3, &st3, 0) == p3);
+  assert(WIFSIGNALED(st3) && WTERMSIG(st3) == SIGKILL);
+
+  /* 4. Parent exercises fn_gap (input-gap on x==10) and fn_killed (all killed); fn_unreached untouched */
+  assert(fn_gap(5) == 0);
+  assert(fn_gap(15) == 1);
+  assert(fn_killed(4) == 0);
+  assert(fn_killed(5) == 1);
+  assert(fn_killed(6) == 1);
+  return 0;
+}
+EOF
+set +e
+"$TMTC" analyze \
+  --dir "$DIR_FKE" \
+  --include "lib.c" \
+  --deterministic \
+  --show-unreached \
+  --build-cmd '$CC -std=c11 lib.c test_main.c -o fork_exec_noprobe_bin' \
+  --test-cmd './fork_exec_noprobe_bin' \
+  --format json > "$DIR_FKE/run.json" 2> "$DIR_FKE/run.err"
+RC_FKE=$?
+set -e
+test "$RC_FKE" -eq 2
+python3 - "$DIR_FKE/run.json" "$DIR_FKE/run.err" <<'PY'
+import json, sys
+r = json.load(open(sys.argv[1]))
+err = open(sys.argv[2]).read()
+assert r["summary"]["incomplete"] == 0, r["summary"]
+assert "disabling baseline shortcuts" not in err, err
+assert r["summary"]["avoided_replays"] > 0, r["summary"]
+by_fn = {}
+for f in r["findings"]:
+    by_fn.setdefault(f["fn"], []).append(f)
+# fn_unreached must be short-circuited via baseline observation (not replayed)
+assert len(by_fn["fn_unreached"]) == 4 and all(
+    f["verdict"] == "unreached" and f["evidence"] == "observed" for f in by_fn["fn_unreached"]
+), by_fn["fn_unreached"]
+# fn_gap: x > 10 must be observed input-gap without replay
+gap_gt = [f for f in by_fn["fn_gap"] if f["replacement"] == "x > 10"]
+assert len(gap_gt) == 1 and gap_gt[0]["verdict"] == "input-gap" and gap_gt[0]["evidence"] == "observed", gap_gt
+# fn_killed: all 4 killed (including equiv_rep reuse)
+assert len(by_fn["fn_killed"]) == 4 and all(f["verdict"] == "killed" for f in by_fn["fn_killed"]), by_fn["fn_killed"]
+print("[cli] S14a fork()+exec()/_exit()/SIGKILL without probe preserves baseline shortcuts.")
+PY
+
+# S14b / O19: non-TTY periodic progress logging on stderr (and --quiet / interval=0 / short-run silence)
+DIR_PROG="$TMPDIR_TEST/case_nontty_progress"
+mkdir -p "$DIR_PROG"
+cat > "$DIR_PROG/prog.c" <<'EOF'
+#define _POSIX_C_SOURCE 200809L
+#include <assert.h>
+#include <time.h>
+
+int check_a(int x) { return x >= 10; }
+int check_b(int x) { return x <= 20; }
+
+int main(void) {
+  struct timespec ts = { 0, 80000000L }; /* 80ms */
+  nanosleep(&ts, NULL);
+  assert(check_a(9) == 0 && check_a(10) == 1 && check_a(11) == 1);
+  assert(check_b(19) == 1 && check_b(20) == 1 && check_b(21) == 0);
+  return 0;
+}
+EOF
+python3 - "$TMTC" "$DIR_PROG" <<'PY'
+import os, re, subprocess, sys
+
+tmtc, proj = sys.argv[1], sys.argv[2]
+base_args = [
+    tmtc, "analyze", "--no-config", "--dir", proj,
+    "--include", "prog.c",
+    "--build-cmd", "$CC -std=c11 prog.c -o prog_bin",
+    "--test-cmd", "./prog_bin",
+    "--format", "json",
+]
+
+# 1. Non-TTY stderr with short interval (-j 2) emits periodic progress lines (incl. 0/N during long trial), strictly monotonic, ending in 100.0%
+env1 = dict(os.environ, TMT_PROGRESS_INTERVAL_SEC="0.06")
+p1 = subprocess.run(base_args + ["-j", "2"], env=env1, capture_output=True, text=True)
+assert p1.returncode == 0, p1.stderr
+plines = [ln for ln in p1.stderr.splitlines() if ln.startswith("[tmtc] progress: ")]
+assert len(plines) >= 2, f"expected >=2 progress lines, got: {p1.stderr!r}"
+assert "(100.0%)" in plines[-1], plines
+counts = []
+for ln in plines:
+    m = re.match(r"^\[tmtc\] progress: (\d+)/(\d+) \(\d+\.\d+%\) killed=\d+ survived=\d+ unreached=\d+ other=\d+ elapsed=\S+$", ln)
+    assert m, ln
+    counts.append((int(m.group(1)), int(m.group(2))))
+assert all(counts[i][0] <= counts[i + 1][0] for i in range(len(counts) - 1)), counts
+assert counts[-1][0] == counts[-1][1], counts
+
+# 1b. Long first trial (> interval) emits an in-flight 0/N heartbeat before first completion
+env1b = dict(os.environ, TMT_PROGRESS_INTERVAL_SEC="0.05")
+p1b = subprocess.run(base_args + ["-j", "1"], env=env1b, capture_output=True, text=True)
+assert p1b.returncode == 0, p1b.stderr
+plines1b = [ln for ln in p1b.stderr.splitlines() if ln.startswith("[tmtc] progress: ")]
+assert any(ln.startswith("[tmtc] progress: 0/") for ln in plines1b), plines1b
+
+# 2. --quiet suppresses all progress lines even with short interval and --progress
+p2 = subprocess.run(base_args + ["--quiet", "--progress"], env=env1, capture_output=True, text=True)
+assert p2.returncode == 0, p2.stderr
+assert "[tmtc] progress:" not in p2.stderr, p2.stderr
+
+# 3. TMT_PROGRESS_INTERVAL_SEC=0 disables periodic progress
+env3 = dict(os.environ, TMT_PROGRESS_INTERVAL_SEC="0")
+p3 = subprocess.run(base_args, env=env3, capture_output=True, text=True)
+assert p3.returncode == 0, p3.stderr
+assert "[tmtc] progress:" not in p3.stderr, p3.stderr
+
+# 4. Default 15s interval keeps short runs (<15s) completely silent on progress
+env4 = dict(os.environ)
+env4.pop("TMT_PROGRESS_INTERVAL_SEC", None)
+p4 = subprocess.run(base_args, env=env4, capture_output=True, text=True)
+assert p4.returncode == 0, p4.stderr
+assert "[tmtc] progress:" not in p4.stderr, p4.stderr
+
+print(f"[cli] S14b non-TTY periodic progress logging verified ({len(plines)} lines emitted).")
+PY
+
+# S14c / O18: un-waited alive un-exec'd fork child disables baseline shortcuts via inherited flock
+DIR_ALIVE="$TMPDIR_TEST/case_fork_alive"
+mkdir -p "$DIR_ALIVE"
+cat > "$DIR_ALIVE/lib.c" <<'EOF'
+int fn_check(int x) { return x >= 10; }
+EOF
+cat > "$DIR_ALIVE/test_main.c" <<'EOF'
+#define _POSIX_C_SOURCE 200809L
+#include <assert.h>
+#include <time.h>
+#include <unistd.h>
+
+int fn_check(int x);
+
+int main(void) {
+  pid_t p = fork();
+  assert(p >= 0);
+  if (p == 0) {
+    /* Stay alive past parent exit without exec(), then exit without touching probe */
+    struct timespec ts = { 0, 250000000L };
+    nanosleep(&ts, NULL);
+    _exit(0);
+  }
+  assert(fn_check(5) == 0);
+  assert(fn_check(15) == 1);
+  return 0;
+}
+EOF
+set +e
+"$TMTC" analyze \
+  --dir "$DIR_ALIVE" \
+  --include "lib.c" \
+  --deterministic \
+  --build-cmd '$CC -std=c11 lib.c test_main.c -o fork_alive_bin' \
+  --test-cmd './fork_alive_bin' \
+  --format json > "$DIR_ALIVE/run.json" 2> "$DIR_ALIVE/run.err"
+RC_ALIVE=$?
+set -e
+test "$RC_ALIVE" -eq 3
+python3 - "$DIR_ALIVE/run.json" "$DIR_ALIVE/run.err" <<'PY'
+import json, sys
+r = json.load(open(sys.argv[1]))
+err = open(sys.argv[2]).read()
+assert "disabling baseline shortcuts" in err, err
+assert r["summary"]["avoided_replays"] == 0, r["summary"]
+# Passing replay with still-alive un-exec'd fork child must fail closed (incomplete), not finalize unreached/input-gap
+assert r["summary"]["incomplete"] > 0, r["summary"]
+assert all(f["verdict"] not in ("unreached", "input-gap") for f in r["findings"]), r["findings"]
+print("[cli] S14c un-waited alive fork child disables baseline shortcuts and fails closed on passing replay.")
+PY
+
+# S14d / O18: fork child hitting EMFILE + stderr=/dev/null on lazy .start still fails closed (exit 3)
+DIR_EMFILE="$TMPDIR_TEST/case_fork_emfile"
+mkdir -p "$DIR_EMFILE"
+cat > "$DIR_EMFILE/lib.c" <<'EOF'
+int fn_child(int x) { return x >= 10; }
+EOF
+cat > "$DIR_EMFILE/test_main.c" <<'EOF'
+#define _POSIX_C_SOURCE 200809L
+#include <assert.h>
+#include <fcntl.h>
+#include <sys/resource.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+int fn_child(int x);
+
+int main(void) {
+  pid_t p = fork();
+  assert(p >= 0);
+  if (p == 0) {
+    int dn = open("/dev/null", O_WRONLY);
+    if (dn >= 0) {
+      dup2(dn, STDERR_FILENO);
+      if (dn > 2) close(dn);
+    }
+    struct rlimit rl;
+    if (getrlimit(RLIMIT_NOFILE, &rl) == 0) {
+      rlim_t lim = 64;
+      if (rl.rlim_max != RLIM_INFINITY && lim > rl.rlim_max) lim = rl.rlim_max;
+      rl.rlim_cur = lim;
+      (void)setrlimit(RLIMIT_NOFILE, &rl);
+    }
+    /* Exhaust all remaining FDs so lazy .start and .fail open() fail with EMFILE */
+    for (int k = 0; k < 256; k++) {
+      if (open("/dev/null", O_RDONLY) < 0) break;
+    }
+    (void)fn_child(5);
+    _exit(0);
+  }
+  int st = 0;
+  assert(waitpid(p, &st, 0) == p);
+  assert(WIFEXITED(st) && WEXITSTATUS(st) == 0);
+  return 0;
+}
+EOF
+set +e
+"$TMTC" analyze \
+  --dir "$DIR_EMFILE" \
+  --include "lib.c" \
+  --deterministic \
+  --build-cmd '$CC -std=c11 lib.c test_main.c -o fork_emfile_bin' \
+  --test-cmd './fork_emfile_bin' \
+  --format json > "$DIR_EMFILE/run.json" 2> "$DIR_EMFILE/run.err"
+RC_EMFILE=$?
+set -e
+test "$RC_EMFILE" -eq 3
+python3 - "$DIR_EMFILE/run.json" <<'PY'
+import json, sys
+r = json.load(open(sys.argv[1]))
+assert r["summary"]["incomplete"] > 0, r["summary"]
+print("[cli] S14d fork child EMFILE + stderr=/dev/null on lazy .start fails closed (exit 3).")
+PY
+
 echo "test_cli: ALL PASSED"

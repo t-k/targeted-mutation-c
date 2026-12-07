@@ -2,6 +2,8 @@
 #define _XOPEN_SOURCE 700
 #ifdef __APPLE__
 #define _DARWIN_C_SOURCE
+#else
+#define _DEFAULT_SOURCE
 #endif
 
 #include "tmt_internal.h"
@@ -16,6 +18,7 @@
 #include <pthread.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/file.h>
 #include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
@@ -31,6 +34,8 @@ typedef struct trace_summary_s {
   bool any_missing_done;
   bool any_missing_fork_done;
   int missing_fork_done_count;
+  bool any_alive_fork_child;
+  int alive_fork_child_count;
   bool any_corrupt_done;
   bool any_error_marker;
   bool any_overflow_or_reentrant;
@@ -259,6 +264,44 @@ static void collect_trace_dir(const char *tdir, uint64_t expected_build_id,
   if (!d) return;
 
   struct dirent *de;
+  /* Pass 1: inspect all rt-status-*.log files FIRST.
+     Acquiring flock(LOCK_EX|LOCK_NB) establishes a happens-before boundary with all
+     exited/exec'd children BEFORE fstat(sfd) and Pass 2 readdir(), preventing races
+     where a child writes START_FAILED or .start right before exiting. */
+  while ((de = readdir(d)) != NULL) {
+    const char *name = de->d_name;
+    size_t nl = strlen(name);
+    if (strncmp(name, "rt-status-", 10) == 0 && nl > 14 && strcmp(name + nl - 4, ".log") == 0) {
+      char spath[1280];
+      int pn = snprintf(spath, sizeof(spath), "%s/%s", tdir, name);
+      if (pn <= 0 || (size_t)pn >= sizeof(spath)) {
+        ts->any_error_marker = true;
+        continue;
+      }
+      int sfd = open(spath, O_RDONLY);
+      if (sfd < 0) {
+        ts->any_error_marker = true;
+        continue;
+      }
+      if (flock(sfd, LOCK_EX | LOCK_NB) != 0) {
+        if (errno == EWOULDBLOCK || errno == EAGAIN) {
+          /* An un-exec'd instrumented child process is still alive holding the inherited lock */
+          ts->any_alive_fork_child = true;
+          ts->alive_fork_child_count++;
+        } else {
+          ts->any_error_marker = true;
+        }
+      }
+      struct stat sst;
+      if (fstat(sfd, &sst) != 0 || sst.st_size > 0) {
+        ts->any_error_marker = true;
+      }
+      close(sfd);
+    }
+  }
+
+  /* Pass 2: enumerate .fail, .start, .done, and event markers after the Pass 1 barrier */
+  rewinddir(d);
   while ((de = readdir(d)) != NULL) {
     const char *name = de->d_name;
     size_t nl = strlen(name);
@@ -1132,8 +1175,145 @@ typedef struct worker_pool_s {
   tmt_mutant_list *mutants;
   tmt_stats *stats;
   pthread_mutex_t mu;
+  pthread_cond_t progress_cond;
+  bool progress_cond_monotonic;
+  bool progress_stop;
+  const char *progress_label;
   size_t next_idx;
+  double progress_start_sec;
+  double progress_last_sec;
+  double progress_interval_sec;
+  size_t progress_total;
+  size_t progress_completed;
+  size_t progress_killed;
+  size_t progress_survived;
+  size_t progress_unreached;
+  size_t progress_other;
+  size_t progress_last_emitted_completed;
+  uint64_t progress_emitted;
+  bool progress_is_tty;
 } worker_pool;
+
+static void wp_record_progress_locked(worker_pool *wp, uint32_t verdict) {
+  wp->progress_completed++;
+  if (verdict == TMT_V_KILLED) {
+    wp->progress_killed++;
+  } else if (verdict == TMT_V_INPUT_GAP || verdict == TMT_V_ASSERTION_GAP ||
+             verdict == TMT_V_SOURCE_SURVIVOR || verdict == TMT_V_PROBED_SURVIVOR ||
+             verdict == TMT_V_UNTESTED_CHANGE || verdict == TMT_V_WEAKENED_TEST) {
+    wp->progress_survived++;
+  } else if (verdict == TMT_V_UNREACHED) {
+    wp->progress_unreached++;
+  } else {
+    wp->progress_other++;
+  }
+}
+
+static void wp_format_progress_line_locked(worker_pool *wp, double now,
+                                           char *out_line, size_t out_cap) {
+  double elapsed = now - wp->progress_start_sec;
+  if (elapsed < 0.0) elapsed = 0.0;
+  char elapsed_buf[64];
+  format_duration_eta(elapsed, elapsed_buf, sizeof(elapsed_buf));
+  double pct = (wp->progress_total > 0)
+               ? (100.0 * (double)wp->progress_completed / (double)wp->progress_total)
+               : 100.0;
+  if (pct > 100.0) pct = 100.0;
+  const char *label = (wp->progress_label && wp->progress_label[0]) ? wp->progress_label : "progress";
+  snprintf(out_line, out_cap,
+           "[tmtc] %s: %zu/%zu (%.1f%%) killed=%zu survived=%zu unreached=%zu other=%zu elapsed=%s\n",
+           label, wp->progress_completed, wp->progress_total, pct,
+           wp->progress_killed, wp->progress_survived,
+           wp->progress_unreached, wp->progress_other, elapsed_buf);
+  wp->progress_last_sec = now;
+  wp->progress_last_emitted_completed = wp->progress_completed;
+  wp->progress_emitted++;
+}
+
+static void wp_init_progress_cond(pthread_cond_t *cond, bool *out_monotonic) {
+  *out_monotonic = false;
+#if defined(_POSIX_CLOCK_SELECTION) && !defined(__APPLE__)
+  pthread_condattr_t attr;
+  if (pthread_condattr_init(&attr) == 0) {
+    if (pthread_condattr_setclock(&attr, CLOCK_MONOTONIC) == 0 &&
+        pthread_cond_init(cond, &attr) == 0) {
+      *out_monotonic = true;
+      pthread_condattr_destroy(&attr);
+      return;
+    }
+    pthread_condattr_destroy(&attr);
+  }
+#endif
+  pthread_cond_init(cond, NULL);
+}
+
+static void *progress_monitor_fn(void *arg) {
+  worker_pool *wp = (worker_pool *)arg;
+  for (;;) {
+    char line[256];
+    bool emit = false;
+    bool done = false;
+
+    pthread_mutex_lock(&wp->mu);
+    if (!wp->progress_stop) {
+      double now = tmt_now_sec();
+      double remain = wp->progress_interval_sec - (now - wp->progress_last_sec);
+      if (remain > 0.0) {
+        struct timespec ts;
+#ifdef __APPLE__
+        /* Use monotonic relative wait on macOS so wall-clock jumps never stall heartbeats */
+        ts.tv_sec = (time_t)remain;
+        ts.tv_nsec = (long)((remain - (double)ts.tv_sec) * 1e9);
+        if (ts.tv_nsec >= 1000000000L) {
+          ts.tv_sec += 1;
+          ts.tv_nsec -= 1000000000L;
+        }
+        (void)pthread_cond_timedwait_relative_np(&wp->progress_cond, &wp->mu, &ts);
+#else
+        clock_gettime(wp->progress_cond_monotonic ? CLOCK_MONOTONIC : CLOCK_REALTIME, &ts);
+        time_t add_sec = (time_t)remain;
+        long add_nsec = (long)((remain - (double)add_sec) * 1e9);
+        ts.tv_sec += add_sec;
+        ts.tv_nsec += add_nsec;
+        if (ts.tv_nsec >= 1000000000L) {
+          ts.tv_sec += 1;
+          ts.tv_nsec -= 1000000000L;
+        }
+        (void)pthread_cond_timedwait(&wp->progress_cond, &wp->mu, &ts);
+#endif
+      }
+    }
+    double now = tmt_now_sec();
+    double since_last = now - wp->progress_last_sec;
+    if (wp->progress_stop) {
+      done = true;
+      if (!wp->stats->interrupted && wp->progress_completed > 0 &&
+          wp->progress_last_emitted_completed < wp->progress_completed &&
+          tmt_progress_should_emit(wp->cfg->quiet, wp->progress_is_tty,
+                                   wp->progress_completed, wp->progress_total,
+                                   since_last, wp->progress_interval_sec,
+                                   wp->progress_emitted)) {
+        wp_format_progress_line_locked(wp, now, line, sizeof(line));
+        emit = true;
+      }
+    } else if (tmt_progress_should_emit(wp->cfg->quiet, wp->progress_is_tty,
+                                        wp->progress_completed, wp->progress_total,
+                                        since_last, wp->progress_interval_sec,
+                                        wp->progress_emitted)) {
+      wp_format_progress_line_locked(wp, now, line, sizeof(line));
+      emit = true;
+    }
+    pthread_mutex_unlock(&wp->mu);
+
+    /* Single dedicated writer thread guarantees strictly monotonic stderr progress ordering */
+    if (emit) {
+      fputs(line, stderr);
+      fflush(stderr);
+    }
+    if (done) break;
+  }
+  return NULL;
+}
 
 static void *eval_worker_fn(void *arg) {
   worker_pool *wp = (worker_pool *)arg;
@@ -1180,11 +1360,13 @@ static void *eval_worker_fn(void *arg) {
       pthread_mutex_lock(&wp->mu);
       wp->stats->source_replays++;
       tmt_checkpoint_append(wp->cfg->checkpoint_path, wp->ckpt_fp, m);
+      wp_record_progress_locked(wp, m->verdict);
       pthread_mutex_unlock(&wp->mu);
       continue;
     }
 
-    bool shortcuts_ok = tmt_baseline_shortcuts_allowed(false, wp->base_ts->any_missing_fork_done);
+    bool shortcuts_ok = tmt_baseline_shortcuts_allowed(
+        false, wp->base_ts->any_missing_fork_done || wp->base_ts->any_alive_fork_child);
     const tmt_rt_slot *bslot = (m->site_id < TMT_RT_MAX_SITES) ? &wp->base_ts->slots[m->site_id] : NULL;
     if (!bslot || (!bslot->reached && bslot->count == 0)) {
       if (!wp->cfg->verify_unreached && shortcuts_ok) {
@@ -1192,6 +1374,7 @@ static void *eval_worker_fn(void *arg) {
         snprintf(m->evidence, sizeof(m->evidence), "observed");
         pthread_mutex_lock(&wp->mu);
         tmt_checkpoint_append(wp->cfg->checkpoint_path, wp->ckpt_fp, m);
+        wp_record_progress_locked(wp, m->verdict);
         pthread_mutex_unlock(&wp->mu);
         continue;
       }
@@ -1252,6 +1435,7 @@ static void *eval_worker_fn(void *arg) {
       pthread_mutex_lock(&wp->mu);
       wp->stats->avoided_replays++;
       tmt_checkpoint_append(wp->cfg->checkpoint_path, wp->ckpt_fp, m);
+      wp_record_progress_locked(wp, m->verdict);
       pthread_mutex_unlock(&wp->mu);
       continue;
     }
@@ -1268,6 +1452,9 @@ static void *eval_worker_fn(void *arg) {
           m->verdict = TMT_V_ERROR;
           snprintf(m->evidence, sizeof(m->evidence), "replayed");
           snprintf(m->detail, sizeof(m->detail), "out of memory selecting test files");
+          pthread_mutex_lock(&wp->mu);
+          wp_record_progress_locked(wp, m->verdict);
+          pthread_mutex_unlock(&wp->mu);
           continue;
         }
       }
@@ -1286,6 +1473,7 @@ static void *eval_worker_fn(void *arg) {
           snprintf(m->evidence, sizeof(m->evidence), "observed");
           pthread_mutex_lock(&wp->mu);
           tmt_checkpoint_append(wp->cfg->checkpoint_path, wp->ckpt_fp, m);
+          wp_record_progress_locked(wp, m->verdict);
           pthread_mutex_unlock(&wp->mu);
           continue;
         }
@@ -1362,12 +1550,12 @@ static void *eval_worker_fn(void *arg) {
       bool slot_overflow = (ts.target_slot.overflow_hit != 0) || ts.any_overflow_event;
       if (slot_diverged) any_slot_diverged = true;
       if (slot_reached) any_slot_reached = true;
-      if (ts.any_missing_done || ts.done_count == 0) any_missing_done = true;
+      if (ts.any_missing_done || ts.done_count == 0 || ts.any_alive_fork_child) any_missing_done = true;
 
       tmt_replay_pre_action pre = tmt_replay_classify_pre(
           ts.any_error_marker, ts.any_corrupt_done, ts.any_overflow_or_reentrant,
           ts.expected_build_starts, r.timed_out, r.term_sig, r.exit_code,
-          ts.any_missing_done, ts.done_count, slot_overflow,
+          ts.any_missing_done || ts.any_alive_fork_child, ts.done_count, slot_overflow,
           m->rule == TMT_RULE_CMP_MARGIN);
       if (pre == TMT_RPRE_INTEGRITY_ERROR) {
         m->verdict = TMT_V_ERROR;
@@ -1475,10 +1663,12 @@ static void *eval_worker_fn(void *arg) {
           snprintf(m->detail, sizeof(m->detail), "abnormal exit without proven divergence");
           finalized = true;
         }
-      } else if (ts.any_missing_done || ts.done_count == 0) {
+      } else if (ts.any_missing_done || ts.done_count == 0 || ts.any_alive_fork_child) {
         m->verdict = TMT_V_ERROR;
         snprintf(m->evidence, sizeof(m->evidence), "replayed");
-        snprintf(m->detail, sizeof(m->detail), "missing .done trace on passing trial");
+        snprintf(m->detail, sizeof(m->detail),
+                 ts.any_alive_fork_child ? "alive un-exec'd fork child remained on passing trial"
+                                         : "missing .done trace on passing trial");
         finalized = true;
       }
 
@@ -1515,6 +1705,7 @@ static void *eval_worker_fn(void *arg) {
     if (inc_grace) wp->stats->grace_exited++;
     if (inc_force) wp->stats->forced_kills++;
     tmt_checkpoint_append(wp->cfg->checkpoint_path, wp->ckpt_fp, m);
+    wp_record_progress_locked(wp, m->verdict);
     pthread_mutex_unlock(&wp->mu);
   }
 worker_done:
@@ -2040,6 +2231,11 @@ int tmt_run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_stat
         base_ts.missing_fork_done_count += fts.missing_fork_done_count;
         tf_cov[ti].has_missing_fork_done = true;
       }
+      if (fts.any_alive_fork_child) {
+        base_ts.any_alive_fork_child = true;
+        base_ts.alive_fork_child_count += fts.alive_fork_child_count;
+        tf_cov[ti].has_missing_fork_done = true;
+      }
       if (fts.any_corrupt_done) base_ts.any_corrupt_done = true;
       if (fts.any_error_marker) base_ts.any_error_marker = true;
       if (fts.any_overflow_or_reentrant) base_ts.any_overflow_or_reentrant = true;
@@ -2129,11 +2325,24 @@ int tmt_run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_stat
     return 3;
   }
 
-  if (base_ts.any_missing_fork_done && !cfg->quiet) {
-    fprintf(stderr,
-            "[tmtc] note: %d forked child trace(s) exited without .done (e.g. exec/_exit/SIGKILL); "
-            "disabling baseline shortcuts and replaying probe mutants\n",
-            base_ts.missing_fork_done_count);
+  bool any_fork_incomplete = base_ts.any_missing_fork_done || base_ts.any_alive_fork_child;
+  if (any_fork_incomplete && !cfg->quiet) {
+    if (base_ts.any_missing_fork_done && base_ts.any_alive_fork_child) {
+      fprintf(stderr,
+              "[tmtc] note: %d forked child trace(s) exited without .done and %d alive un-exec'd child group(s) remained; "
+              "disabling baseline shortcuts and replaying probe mutants\n",
+              base_ts.missing_fork_done_count, base_ts.alive_fork_child_count);
+    } else if (base_ts.any_missing_fork_done) {
+      fprintf(stderr,
+              "[tmtc] note: %d forked child trace(s) exited without .done (e.g. exec/_exit/SIGKILL); "
+              "disabling baseline shortcuts and replaying probe mutants\n",
+              base_ts.missing_fork_done_count);
+    } else {
+      fprintf(stderr,
+              "[tmtc] note: %d alive un-exec'd forked child group(s) still running at baseline exit; "
+              "disabling baseline shortcuts and replaying probe mutants\n",
+              base_ts.alive_fork_child_count);
+    }
   }
 
   /* 4. Apply checkpoint with full fingerprint (only when --checkpoint is configured) */
@@ -2149,7 +2358,7 @@ int tmt_run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_stat
                use_test_files ? 1 : 0, cfg->profile, cfg->timeout_as_killed ? 1 : 0,
                cfg->deterministic ? 1 : 0, cfg->verify_survivors ? 1 : 0,
                cfg->verify_unreached ? 1 : 0, cfg->network_none ? 1 : 0,
-               base_ts.any_missing_fork_done ? 1 : 0,
+               any_fork_incomplete ? 1 : 0,
                cfg->timeout_sec, cfg->baseline_timeout_sec, cfg->build_timeout_sec,
                cfg->kill_grace_sec, cfg->since_rev);
     for (size_t ti = 0; ti < tf_count; ti++) {
@@ -2184,7 +2393,7 @@ int tmt_run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_stat
        identical on every input to the site's CMP_BOUNDARY flip. */
     int *equiv_rep = NULL;
     if (cfg->deterministic && !cfg->verify_survivors && !is_source_only &&
-        tmt_baseline_shortcuts_allowed(false, base_ts.any_missing_fork_done)) {
+        tmt_baseline_shortcuts_allowed(false, any_fork_incomplete)) {
       equiv_rep = (int *)malloc(mutants->count * sizeof(int));
       int *boundary_by_site = (int *)malloc(TMT_RT_MAX_SITES * sizeof(int));
       if (equiv_rep && boundary_by_site) {
@@ -2238,7 +2447,9 @@ int tmt_run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_stat
     wp.formatted_test_file_cmd = formatted_tf_cmd.data;
     wp.mutants = mutants;
     wp.stats = stats;
+    wp.progress_label = "progress";
     pthread_mutex_init(&wp.mu, NULL);
+    wp_init_progress_cond(&wp.progress_cond, &wp.progress_cond_monotonic);
 
     int njobs = cfg->jobs;
     if (njobs < 1) njobs = 1;
@@ -2254,6 +2465,13 @@ int tmt_run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_stat
       else pending_probe++;
     }
     size_t pending_total = pending_source + pending_probe;
+    double eval_start = tmt_now_sec();
+    wp.progress_start_sec = eval_start;
+    wp.progress_last_sec = eval_start;
+    wp.progress_interval_sec = tmt_progress_resolve_interval_sec(
+        getenv("TMT_PROGRESS_INTERVAL_SEC"), cfg->progress);
+    wp.progress_total = pending_total;
+    wp.progress_is_tty = (isatty(STDERR_FILENO) != 0);
     if (pending_total > 0 && !cfg->quiet && (pending_source > 0 || cfg->progress)) {
       double est_sec = ((double)pending_source * (stats->baseline_build_sec + stats->baseline_sec) +
                         (double)pending_probe * stats->baseline_sec) / (double)njobs;
@@ -2272,6 +2490,14 @@ int tmt_run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_stat
       }
     }
 
+    pthread_t prog_tid;
+    bool prog_started = false;
+    if (!cfg->quiet && wp.progress_total > 0 && wp.progress_interval_sec > 0.0) {
+      if (pthread_create(&prog_tid, NULL, progress_monitor_fn, &wp) == 0) {
+        prog_started = true;
+      }
+    }
+
     if (njobs == 1) {
       eval_worker_fn(&wp);
     } else {
@@ -2283,6 +2509,15 @@ int tmt_run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_stat
       if (created < njobs) eval_worker_fn(&wp);
       for (int t = 0; t < created; t++) pthread_join(threads[t], NULL);
     }
+
+    if (prog_started) {
+      pthread_mutex_lock(&wp.mu);
+      wp.progress_stop = true;
+      pthread_cond_signal(&wp.progress_cond);
+      pthread_mutex_unlock(&wp.mu);
+      pthread_join(prog_tid, NULL);
+    }
+    pthread_cond_destroy(&wp.progress_cond);
     pthread_mutex_destroy(&wp.mu);
 
     /* Propagate F*-verified equivalent representative verdicts (only for semantic outcomes;
@@ -2315,10 +2550,43 @@ int tmt_run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_stat
     }
     free(equiv_rep);
     if (need_fallback_pass && !stats->interrupted) {
+      size_t fb_total = 0;
+      for (size_t j = 0; j < mutants->count; j++) {
+        if (mutants->items[j].verdict == 0) fb_total++;
+      }
+      double fb_start = tmt_now_sec();
       wp.equiv_rep = NULL;
       wp.next_idx = 0;
+      wp.progress_stop = false;
+      wp.progress_label = "fallback-progress";
+      wp.progress_start_sec = fb_start;
+      wp.progress_last_sec = fb_start;
+      wp.progress_total = fb_total;
+      wp.progress_completed = 0;
+      wp.progress_killed = 0;
+      wp.progress_survived = 0;
+      wp.progress_unreached = 0;
+      wp.progress_other = 0;
+      wp.progress_last_emitted_completed = 0;
+      wp.progress_emitted = 0;
       pthread_mutex_init(&wp.mu, NULL);
+      wp_init_progress_cond(&wp.progress_cond, &wp.progress_cond_monotonic);
+      pthread_t fb_prog_tid;
+      bool fb_prog_started = false;
+      if (!cfg->quiet && wp.progress_total > 0 && wp.progress_interval_sec > 0.0) {
+        if (pthread_create(&fb_prog_tid, NULL, progress_monitor_fn, &wp) == 0) {
+          fb_prog_started = true;
+        }
+      }
       eval_worker_fn(&wp);
+      if (fb_prog_started) {
+        pthread_mutex_lock(&wp.mu);
+        wp.progress_stop = true;
+        pthread_cond_signal(&wp.progress_cond);
+        pthread_mutex_unlock(&wp.mu);
+        pthread_join(fb_prog_tid, NULL);
+      }
+      pthread_cond_destroy(&wp.progress_cond);
       pthread_mutex_destroy(&wp.mu);
     }
 

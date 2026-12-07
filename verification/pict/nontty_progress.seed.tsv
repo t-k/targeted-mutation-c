@@ -1,0 +1,11 @@
+Quiet	StderrMode	ProgressFlag	Timing	IntervalEnv
+off	nontty	off	at_interval	default
+off	nontty	off	under_interval	default
+off	nontty	off	final_after_emit	default
+off	nontty	off	final_no_prior_emit	default
+off	nontty	on	at_interval	default
+off	tty	off	at_interval	default
+on	nontty	on	at_interval	custom_valid
+off	nontty	off	at_interval	custom_valid
+off	nontty	off	at_interval	disabled_zero
+off	nontty	off	at_interval	invalid_str

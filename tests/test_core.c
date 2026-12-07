@@ -352,12 +352,16 @@ static void test_pict_fork_child_trace_table(const char *path) {
     bool root_missing = (strcmp(root_exit, "missing_done") == 0);
     bool root_corrupt = (strcmp(root_exit, "corrupt_done") == 0);
     bool child_normal = (strcmp(child_role, "fork_normal_done") == 0);
-    bool child_missing_done = (strcmp(child_role, "fork_sigkill") == 0 ||
-                               strcmp(child_role, "fork_exec_or_uexit") == 0);
+    bool child_abrupt = (strcmp(child_role, "fork_sigkill") == 0 ||
+                         strcmp(child_role, "fork_exec_or_uexit") == 0);
+    bool child_probed = (strcmp(child_probe, "none") != 0);
+    /* Lazy fork-child .start: only emitted once child reaches an instrumented probe */
+    bool child_start_emitted = (child_normal || child_abrupt) && child_probed;
+    bool child_missing_done = child_abrupt && child_probed;
     bool slot_overflow = (strcmp(child_probe, "margin_overflow") == 0);
     bool det_on = (strcmp(det, "on") == 0);
-    int expected_starts = 1 + ((child_normal || child_missing_done) ? 1 : 0);
-    int done_count = (root_missing ? 0 : 1) + (child_normal ? 1 : 0);
+    int expected_starts = 1 + (child_start_emitted ? 1 : 0);
+    int done_count = (root_missing ? 0 : 1) + ((child_normal && child_probed) ? 1 : 0);
 
     if (strcmp(phase, "baseline") == 0) {
       bool base_inc = tmt_baseline_is_incomplete(
@@ -410,6 +414,92 @@ static void test_pict_fork_child_trace_table(const char *path) {
   printf("PICT fork-child trace matrix: %d/21 rows verified.\n", rows);
 }
 
+static void test_pict_nontty_progress_table(const char *path) {
+  FILE *fp = fopen(path, "r");
+  assert(fp != NULL);
+  char line[512];
+  assert(fgets(line, sizeof(line), fp) != NULL); /* header */
+  int rows = 0;
+  while (fgets(line, sizeof(line), fp)) {
+    if (line[0] == '\n' || line[0] == '\0') continue;
+    char quiet_s[64], stderr_s[64], prog_s[64], timing_s[64], env_s[64];
+    if (sscanf(line, "%63[^\t]\t%63[^\t]\t%63[^\t]\t%63[^\t]\t%63[^\r\n]",
+               quiet_s, stderr_s, prog_s, timing_s, env_s) != 5) continue;
+    bool quiet = (strcmp(quiet_s, "on") == 0);
+    bool is_tty = (strcmp(stderr_s, "tty") == 0);
+    bool prog_flag = (strcmp(prog_s, "on") == 0);
+
+    const char *env_val = NULL;
+    double expected_interval = prog_flag ? TMT_PROGRESS_FLAG_INTERVAL_SEC : TMT_PROGRESS_DEFAULT_INTERVAL_SEC;
+    if (strcmp(env_s, "custom_valid") == 0) {
+      env_val = "2.5";
+      expected_interval = 2.5;
+    } else if (strcmp(env_s, "disabled_zero") == 0) {
+      env_val = "0";
+      expected_interval = 0.0;
+    } else if (strcmp(env_s, "invalid_str") == 0) {
+      env_val = "not_a_number";
+    }
+    double interval = tmt_progress_resolve_interval_sec(env_val, prog_flag);
+    assert(interval == expected_interval);
+
+    size_t total = 100;
+    size_t completed = 50;
+    double since_last = 0.0;
+    uint64_t emitted = 0;
+    bool expect_emit = false;
+
+    if (strcmp(timing_s, "under_interval") == 0) {
+      since_last = (interval > 0.0) ? (interval * 0.5) : 1.0;
+      expect_emit = false;
+    } else if (strcmp(timing_s, "at_interval") == 0) {
+      since_last = (interval > 0.0) ? interval : 30.0;
+      expect_emit = (!quiet && interval > 0.0);
+    } else if (strcmp(timing_s, "final_after_emit") == 0) {
+      completed = total;
+      since_last = 0.01;
+      emitted = 1;
+      expect_emit = (!quiet && interval > 0.0);
+    } else if (strcmp(timing_s, "final_no_prior_emit") == 0) {
+      completed = total;
+      since_last = (interval > 0.0) ? (interval * 0.5) : 1.0;
+      emitted = 0;
+      expect_emit = false;
+    } else {
+      assert(0 && "unexpected Timing value");
+    }
+
+    bool got = tmt_progress_should_emit(quiet, is_tty, completed, total, since_last, interval, emitted);
+    assert(got == expect_emit);
+    rows++;
+  }
+  fclose(fp);
+  assert(rows == 20);
+
+  /* Additional boundary checks for TMT_PROGRESS_INTERVAL_SEC canonicalization */
+  assert(tmt_progress_resolve_interval_sec("", false) == TMT_PROGRESS_DEFAULT_INTERVAL_SEC);
+  assert(tmt_progress_resolve_interval_sec(" 5", false) == TMT_PROGRESS_DEFAULT_INTERVAL_SEC);
+  assert(tmt_progress_resolve_interval_sec("5 ", false) == TMT_PROGRESS_DEFAULT_INTERVAL_SEC);
+  assert(tmt_progress_resolve_interval_sec("-1", false) == TMT_PROGRESS_DEFAULT_INTERVAL_SEC);
+  assert(tmt_progress_resolve_interval_sec("-0.0", false) == TMT_PROGRESS_DEFAULT_INTERVAL_SEC);
+  assert(tmt_progress_resolve_interval_sec("-1e-9999", false) == TMT_PROGRESS_DEFAULT_INTERVAL_SEC);
+  assert(tmt_progress_resolve_interval_sec("1e-9999", false) == 0.05);
+  assert(tmt_progress_resolve_interval_sec("nan", false) == TMT_PROGRESS_DEFAULT_INTERVAL_SEC);
+  assert(tmt_progress_resolve_interval_sec("inf", false) == TMT_PROGRESS_DEFAULT_INTERVAL_SEC);
+  assert(tmt_progress_resolve_interval_sec("0.001", false) == 0.05);
+  assert(tmt_progress_resolve_interval_sec("99999", false) == 3600.0);
+  assert(tmt_progress_resolve_interval_sec("0.0", true) == 0.0);
+  /* Long-running first trial (completed == 0) emits once interval is reached */
+  assert(tmt_progress_should_emit(false, false, 0, 10, 5.0, 5.0, 0));
+  assert(!tmt_progress_should_emit(false, false, 0, 10, 4.9, 5.0, 0));
+  assert(!tmt_progress_should_emit(true, false, 0, 10, 100.0, 5.0, 0));
+  /* Exact boundary on single-shot completion at interval (emitted == 0) */
+  assert(tmt_progress_should_emit(false, false, 10, 10, 5.0, 5.0, 0));
+  assert(!tmt_progress_should_emit(false, false, 10, 10, 4.99, 5.0, 0));
+  assert(!tmt_progress_should_emit(false, false, 1, 0, 100.0, 5.0, 0));
+  printf("PICT non-TTY progress matrix: %d/20 rows + boundaries verified.\n", rows);
+}
+
 int main(void) {
   test_types_and_exit_codes();
   test_rank_and_parse();
@@ -420,6 +510,7 @@ int main(void) {
   test_pict_table("verification/pict/interval_and_verdict.tsv");
   test_pict_fastpath_table("verification/pict/runtime_fastpath.tsv");
   test_pict_fork_child_trace_table("verification/pict/fork_child_trace.tsv");
+  test_pict_nontty_progress_table("verification/pict/nontty_progress.tsv");
   printf("test_core: ALL PASSED\n");
   return 0;
 }
