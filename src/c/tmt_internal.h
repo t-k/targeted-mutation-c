@@ -137,14 +137,17 @@ typedef struct tmt_line_range_s {
   uint32_t last;
 } tmt_line_range;
 
+/* Buffer capacity including trailing NUL (max command length: 8191 bytes) */
+#define TMT_CMD_MAX 8192
+
 typedef struct tmt_config_s {
   char subcommand[32];
   char project_dir[512];
   char work_dir[512];
   char config_path[512];
-  char build_cmd[1024];
-  char test_cmd[1024];
-  char test_file_cmd[1024];
+  char build_cmd[TMT_CMD_MAX];
+  char test_cmd[TMT_CMD_MAX];
+  char test_file_cmd[TMT_CMD_MAX];
   char test_files_glob[512];
   char since_rev[128];
   char baseline_path[512];

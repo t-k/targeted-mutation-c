@@ -888,34 +888,36 @@ static bool tfc_has_bit(const test_file_cov *tfc, uint32_t sid) {
 }
 
 /* Format test_file_cmd safely via ${TMT_TEST_FILE} env var, respecting single/double quote state and multiple {file} placeholders */
-static void format_test_file_cmd(const char *tmpl, char *out, size_t cap) {
+static int format_test_file_cmd(const char *tmpl, tmt_strbuf *out) {
+  out->len = 0;
   if (strstr(tmpl, "{file}") == NULL) {
-    snprintf(out, cap, "%s \"${TMT_TEST_FILE}\"", tmpl);
-    return;
+    if (sb_append_str(out, tmpl) != 0) return -1;
+    if (sb_append_str(out, " \"${TMT_TEST_FILE}\"") != 0) return -1;
+    return 0;
   }
-  size_t w = 0;
   char quote = 0;
-  for (const char *p = tmpl; *p && w + 1 < cap; ) {
+  for (const char *p = tmpl; *p; ) {
     if (strncmp(p, "{file}", 6) == 0) {
       const char *rep = (quote == '\'') ? "'\"${TMT_TEST_FILE}\"'" :
                         (quote == '"')  ? "${TMT_TEST_FILE}" : "\"${TMT_TEST_FILE}\"";
-      size_t rlen = strlen(rep);
-      if (w + rlen >= cap) rlen = cap - 1 - w;
-      memcpy(out + w, rep, rlen);
-      w += rlen;
+      if (sb_append_str(out, rep) != 0) return -1;
       p += 6;
       continue;
     }
     if (*p == '\\' && quote != '\'' && p[1]) {
-      if (w + 2 < cap) { out[w++] = p[0]; out[w++] = p[1]; }
+      if (sb_append(out, p, 2) != 0) return -1;
       p += 2;
       continue;
     }
     if (!quote && (*p == '\'' || *p == '"')) quote = *p;
     else if (quote && *p == quote) quote = 0;
-    out[w++] = *p++;
+    if (sb_append(out, p, 1) != 0) return -1;
+    p++;
   }
-  out[w] = '\0';
+  if (!out->data) {
+    if (sb_append_str(out, "") != 0) return -1;
+  }
+  return 0;
 }
 
 static int walk_test_files(const char *abs_proj, const char *cur_dir, const char *glob_pat,
@@ -1126,6 +1128,7 @@ typedef struct worker_pool_s {
   const int *equiv_rep;
   const test_file_cov *test_files;
   size_t test_file_count;
+  const char *formatted_test_file_cmd;
   tmt_mutant_list *mutants;
   tmt_stats *stats;
   pthread_mutex_t mu;
@@ -1254,7 +1257,7 @@ static void *eval_worker_fn(void *arg) {
     }
 
     /* Probe replay (supports per-test-file selective execution with fail-fast kill) */
-    bool use_tf = (wp->test_files != NULL && wp->test_file_count > 0 && wp->cfg->test_file_cmd[0]);
+    bool use_tf = (wp->test_files != NULL && wp->test_file_count > 0 && wp->formatted_test_file_cmd != NULL);
     size_t tf_indices_stack[64];
     size_t *tf_indices = tf_indices_stack;
     size_t n_runs = 1;
@@ -1303,15 +1306,13 @@ static void *eval_worker_fn(void *arg) {
              m->mut_op_or_mode, m->is_unsigned ? 0u : 1u, m->param_u64);
 
     for (size_t ri = 0; ri < n_runs && !finalized; ri++) {
-      char run_cmd[2048];
       char env_tf[768] = {0};
       const char *cmd_str = wp->cfg->test_cmd;
       const char *run_label = wp->cfg->test_cmd;
       if (use_tf) {
         const test_file_cov *tf = &wp->test_files[tf_indices[ri]];
-        format_test_file_cmd(wp->cfg->test_file_cmd, run_cmd, sizeof(run_cmd));
         snprintf(env_tf, sizeof(env_tf), "TMT_TEST_FILE=%s", tf->rel_path);
-        cmd_str = run_cmd;
+        cmd_str = wp->formatted_test_file_cmd;
         run_label = tf->rel_path;
       }
 
@@ -1927,6 +1928,8 @@ int tmt_run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_stat
 
   test_file_cov *tf_cov = NULL;
   size_t tf_count = 0;
+  tmt_strbuf formatted_tf_cmd;
+  sb_init(&formatted_tf_cmd);
   bool use_test_files = (cfg->test_file_cmd[0] && cfg->test_files_glob[0] && !is_source_only);
   if (use_test_files) {
     target_file_list tfl = {0};
@@ -1979,19 +1982,29 @@ int tmt_run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_stat
 
   if (use_test_files) {
     double total_bsec = 0.0;
+    if (format_test_file_cmd(cfg->test_file_cmd, &formatted_tf_cmd) != 0) {
+      sb_free(&formatted_tf_cmd);
+      stats->baseline_failed = true;
+      snprintf(stats->baseline_error, sizeof(stats->baseline_error), "out of memory formatting test_file_cmd");
+      free(tf_cov);
+      trace_summary_free(&base_ts);
+      tmt_site_list_free(&sites);
+      if (temp_workdir) rm_rf_dir(workdir);
+      return 1;
+    }
     for (size_t ti = 0; ti < tf_count; ti++) {
-      char f_tdir[1280], f_env_td[1400], f_env_tf[768], f_cmd[2048];
+      char f_tdir[1280], f_env_td[1400], f_env_tf[768];
       snprintf(f_tdir, sizeof(f_tdir), "%s/trace-base-tf-%zu", workdir, ti);
       tmt_mkdir_p(f_tdir);
       snprintf(f_env_td, sizeof(f_env_td), "TMT_C_TRACE_DIR=%s", f_tdir);
       snprintf(f_env_tf, sizeof(f_env_tf), "TMT_TEST_FILE=%s", tf_cov[ti].rel_path);
       const char *f_env[] = { f_env_td, f_env_tf, NULL };
-      format_test_file_cmd(cfg->test_file_cmd, f_cmd, sizeof(f_cmd));
 
       tmt_proc_result tres;
-      int trc = tmt_runner_exec(f_cmd, abs_proj, f_env, cfg->baseline_timeout_sec, cfg->kill_grace_sec, cfg->network_none, &tres);
+      int trc = tmt_runner_exec(formatted_tf_cmd.data, abs_proj, f_env, cfg->baseline_timeout_sec, cfg->kill_grace_sec, cfg->network_none, &tres);
       total_bsec += tres.elapsed_sec;
       if (trc != 0 || tres.spawn_failed || tres.exit_code != 0 || tres.timed_out) {
+        sb_free(&formatted_tf_cmd);
         stats->baseline_failed = true;
         snprintf(stats->baseline_error, sizeof(stats->baseline_error),
                  "baseline test file '%s' failed (exit=%d, timed_out=%d): %s",
@@ -2004,6 +2017,7 @@ int tmt_run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_stat
       }
       trace_summary fts;
       if (trace_summary_init_full(&fts) != 0) {
+        sb_free(&formatted_tf_cmd);
         stats->baseline_failed = true;
         snprintf(stats->baseline_error, sizeof(stats->baseline_error), "out of memory allocating per-file trace slots");
         free(tf_cov);
@@ -2045,6 +2059,7 @@ int tmt_run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_stat
       tmt_proc_result full_tres;
       int ftrc = tmt_runner_exec(cfg->test_cmd, abs_proj, ctrl_env, cfg->baseline_timeout_sec, cfg->kill_grace_sec, cfg->network_none, &full_tres);
       if (ftrc != 0 || full_tres.spawn_failed || full_tres.exit_code != 0 || full_tres.timed_out) {
+        sb_free(&formatted_tf_cmd);
         stats->baseline_failed = true;
         snprintf(stats->baseline_error, sizeof(stats->baseline_error),
                  "baseline --test-cmd failed (exit=%d, timed_out=%d): %s",
@@ -2107,6 +2122,7 @@ int tmt_run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_stat
     compute_stats(mutants, stats);
     stats->total_sec = tmt_now_sec() - t_start;
     trace_summary_free(&base_ts);
+    sb_free(&formatted_tf_cmd);
     free(tf_cov);
     tmt_site_list_free(&sites);
     if (temp_workdir) rm_rf_dir(workdir);
@@ -2150,6 +2166,7 @@ int tmt_run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_stat
       snprintf(stats->baseline_error, sizeof(stats->baseline_error),
                "checkpoint '%s' fingerprint mismatch (use --checkpoint-reset-on-mismatch to reset)", cfg->checkpoint_path);
       trace_summary_free(&base_ts);
+      sb_free(&formatted_tf_cmd);
       free(tf_cov);
       tmt_site_list_free(&sites);
       if (temp_workdir) rm_rf_dir(workdir);
@@ -2218,6 +2235,7 @@ int tmt_run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_stat
     wp.equiv_rep = equiv_rep;
     wp.test_files = tf_cov;
     wp.test_file_count = tf_count;
+    wp.formatted_test_file_cmd = formatted_tf_cmd.data;
     wp.mutants = mutants;
     wp.stats = stats;
     pthread_mutex_init(&wp.mu, NULL);
@@ -2373,6 +2391,7 @@ int tmt_run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_stat
   }
 
   trace_summary_free(&base_ts);
+  sb_free(&formatted_tf_cmd);
   free(tf_cov);
   tmt_site_list_free(&sites);
   if (temp_workdir) rm_rf_dir(workdir);

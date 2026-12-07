@@ -1,0 +1,6 @@
+Source: toml_only, cli_only, toml_and_cli
+Field: build_cmd, test_cmd, test_file_cmd
+Length: normal, over_1024, exact_8191, over_8192
+Expansion: plain, multi_placeholder
+
+IF [Field] <> "test_file_cmd" THEN [Expansion] = "plain";

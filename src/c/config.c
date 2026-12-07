@@ -62,6 +62,14 @@ static const char *suggest_flag(const char *unknown) {
   return best;
 }
 
+static bool is_known_flag(const char *s) {
+  if (!s || s[0] != '-') return false;
+  for (int i = 0; known_flags[i]; i++) {
+    if (strcmp(s, known_flags[i]) == 0) return true;
+  }
+  return false;
+}
+
 static bool has_unsafe_control_or_bidi(const char *buf, size_t len) {
   for (size_t i = 0; i < len; i++) {
     unsigned char c = (unsigned char)buf[i];
@@ -87,6 +95,56 @@ static void unquote_str(char *s) {
     memmove(s, s + 1, n - 2);
     s[n - 2] = '\0';
   }
+}
+
+static void strip_toml_comment(char *line) {
+  char quote = 0;
+  for (char *p = line; *p; p++) {
+    if (quote == '"') {
+      if (*p == '\\' && p[1]) { p++; continue; }
+      if (*p == '"') quote = 0;
+    } else if (quote == '\'') {
+      if (*p == '\'') quote = 0;
+    } else {
+      if (*p == '"' || *p == '\'') quote = *p;
+      else if (*p == '#') { *p = '\0'; return; }
+    }
+  }
+}
+
+static int copy_cmd_value(char *dst, size_t dst_cap, const char *val,
+                          const char *source_path, int source_line, const char *name,
+                          char *err, size_t err_cap) {
+  size_t len = strlen(val);
+  if (len >= dst_cap) {
+    char msg[256];
+    int mlen = snprintf(msg, sizeof(msg),
+                        "%s exceeds maximum length (%zu bytes; got %zu); invoke make/cmake or a script instead",
+                        name, dst_cap - 1, len);
+    if (source_path && source_path[0] && err_cap > 0) {
+      char line_suf[32];
+      int slen = snprintf(line_suf, sizeof(line_suf), ":%d: ", source_line);
+      size_t need = (size_t)(mlen > 0 ? mlen : 0) + (size_t)(slen > 0 ? slen : 0);
+      size_t plen = strlen(source_path);
+      if (need + 1 >= err_cap) {
+        snprintf(err, err_cap, "%s", msg);
+      } else if (plen + need + 1 <= err_cap) {
+        snprintf(err, err_cap, "%s%s%s", source_path, line_suf, msg);
+      } else {
+        size_t avail = err_cap - 1 - need;
+        if (avail > 3) {
+          snprintf(err, err_cap, "...%s%s%s", source_path + (plen - (avail - 3)), line_suf, msg);
+        } else {
+          snprintf(err, err_cap, "%s", msg);
+        }
+      }
+    } else {
+      snprintf(err, err_cap, "%s", msg);
+    }
+    return -1;
+  }
+  memcpy(dst, val, len + 1);
+  return 0;
 }
 
 /* Load flat key=value from tmt.toml / .tmt.toml with strict key validation */
@@ -120,8 +178,7 @@ int tmt_config_load_file(tmt_config *cfg, const char *path, char *err, size_t er
     lineno++;
     char *nl = strchr(line, '\n');
     if (nl) *nl = '\0';
-    char *hash = strchr(line, '#');
-    if (hash) *hash = '\0';
+    strip_toml_comment(line);
     trim_ws(line);
     if (!*line || line[0] == '[') {
       line = nl ? nl + 1 : NULL;
@@ -139,9 +196,22 @@ int tmt_config_load_file(tmt_config *cfg, const char *path, char *err, size_t er
     trim_ws(k);
     unquote_str(v);
 
-    if (strcmp(k, "build_cmd") == 0) snprintf(cfg->build_cmd, sizeof(cfg->build_cmd), "%s", v);
-    else if (strcmp(k, "test_cmd") == 0) snprintf(cfg->test_cmd, sizeof(cfg->test_cmd), "%s", v);
-    else if (strcmp(k, "test_file_cmd") == 0) snprintf(cfg->test_file_cmd, sizeof(cfg->test_file_cmd), "%s", v);
+    if (strcmp(k, "build_cmd") == 0) {
+      if (copy_cmd_value(cfg->build_cmd, sizeof(cfg->build_cmd), v, path, lineno, "build_cmd", err, err_cap) != 0) {
+        free(buf);
+        return -1;
+      }
+    } else if (strcmp(k, "test_cmd") == 0) {
+      if (copy_cmd_value(cfg->test_cmd, sizeof(cfg->test_cmd), v, path, lineno, "test_cmd", err, err_cap) != 0) {
+        free(buf);
+        return -1;
+      }
+    } else if (strcmp(k, "test_file_cmd") == 0) {
+      if (copy_cmd_value(cfg->test_file_cmd, sizeof(cfg->test_file_cmd), v, path, lineno, "test_file_cmd", err, err_cap) != 0) {
+        free(buf);
+        return -1;
+      }
+    }
     else if (strcmp(k, "test_files") == 0) snprintf(cfg->test_files_glob, sizeof(cfg->test_files_glob), "%s", v);
     else if (strcmp(k, "include") == 0) {
       if (!v[0]) {
@@ -251,12 +321,30 @@ int tmt_cli_parse(int argc, char **argv, tmt_config *cfg, char *err, size_t err_
       snprintf(cfg->config_path, sizeof(cfg->config_path), "%s", argv[++i]);
     } else if (strcmp(a, "--no-config") == 0) {
       cfg->no_config = true;
-    } else if (strcmp(a, "--build-cmd") == 0 && i + 1 < argc) {
-      snprintf(cfg->build_cmd, sizeof(cfg->build_cmd), "%s", argv[++i]);
-    } else if (strcmp(a, "--test-cmd") == 0 && i + 1 < argc) {
-      snprintf(cfg->test_cmd, sizeof(cfg->test_cmd), "%s", argv[++i]);
-    } else if (strcmp(a, "--test-file-cmd") == 0 && i + 1 < argc) {
-      snprintf(cfg->test_file_cmd, sizeof(cfg->test_file_cmd), "%s", argv[++i]);
+    } else if (strcmp(a, "--build-cmd") == 0) {
+      if (i + 1 >= argc || is_known_flag(argv[i + 1])) {
+        snprintf(err, err_cap, "--build-cmd requires a command string");
+        return -1;
+      }
+      if (copy_cmd_value(cfg->build_cmd, sizeof(cfg->build_cmd), argv[++i], NULL, 0, "--build-cmd", err, err_cap) != 0) {
+        return -1;
+      }
+    } else if (strcmp(a, "--test-cmd") == 0) {
+      if (i + 1 >= argc || is_known_flag(argv[i + 1])) {
+        snprintf(err, err_cap, "--test-cmd requires a command string");
+        return -1;
+      }
+      if (copy_cmd_value(cfg->test_cmd, sizeof(cfg->test_cmd), argv[++i], NULL, 0, "--test-cmd", err, err_cap) != 0) {
+        return -1;
+      }
+    } else if (strcmp(a, "--test-file-cmd") == 0) {
+      if (i + 1 >= argc || is_known_flag(argv[i + 1])) {
+        snprintf(err, err_cap, "--test-file-cmd requires a command string");
+        return -1;
+      }
+      if (copy_cmd_value(cfg->test_file_cmd, sizeof(cfg->test_file_cmd), argv[++i], NULL, 0, "--test-file-cmd", err, err_cap) != 0) {
+        return -1;
+      }
     } else if (strcmp(a, "--test-files") == 0 && i + 1 < argc) {
       snprintf(cfg->test_files_glob, sizeof(cfg->test_files_glob), "%s", argv[++i]);
     } else if (strcmp(a, "--include") == 0) {

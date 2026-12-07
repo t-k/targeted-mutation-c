@@ -1400,4 +1400,227 @@ assert any(f["verdict"] == "input-gap" for f in r["findings"]), r["findings"]
 print("[cli] S12 --since HEAD + CLI positional override of tmt.toml include (exact line + a.c excluded) verified.")
 PY
 
+# S13: build_cmd / test_cmd / test_file_cmd 8191-byte limit, explicit overflow error, and dynamic test_file_cmd expansion
+DIR_S13="$TMPDIR_TEST/s13_cmd_limit"
+mkdir -p "$DIR_S13"
+cat > "$DIR_S13/a.c" <<'EOF'
+int fn_a(int x) {
+  if (x >= 10) return 1;
+  return 0;
+}
+EOF
+cat > "$DIR_S13/driver.c" <<'EOF'
+#include <assert.h>
+int fn_a(int x);
+int main(void) {
+  assert(fn_a(9) == 0);
+  assert(fn_a(10) == 1);
+  assert(fn_a(11) == 1);
+  return 0;
+}
+EOF
+cat > "$DIR_S13/test_a.sh" <<'EOF'
+#!/bin/sh
+set -e
+./s13_bin
+EOF
+chmod +x "$DIR_S13/test_a.sh"
+
+python3 - "$TMTC" "$DIR_S13" "$(pwd)/verification/pict/cmd_length_limit.tsv" <<'PY'
+import csv, json, os, subprocess, sys
+
+tmtc, proj, pict_tsv = sys.argv[1], sys.argv[2], sys.argv[3]
+base_build = "$CC -std=c11 a.c driver.c -o s13_bin"
+base_test = "./s13_bin"
+base_tf_plain = "sh {file}"
+base_tf_multi_cli = "test -f {file} && test -r '{file}' && test -s \"{file}\" && sh {file}"
+base_tf_multi_toml = "test -f {file} && test -r '{file}' && sh {file}"
+
+def make_padded_cmd(core, target_len, pad_char="x"):
+    # Put padding BEFORE core so silent truncation always destroys core and fails execution
+    prefix = ": "
+    sep = "; "
+    pad_bytes = target_len - len(prefix.encode()) - len(sep.encode()) - len(core.encode())
+    assert pad_bytes >= 0, f"core too long ({len(core.encode())}) for target {target_len}"
+    unit = pad_char.encode()
+    rep = pad_bytes // len(unit)
+    rem = pad_bytes % len(unit)
+    cmd = prefix + (pad_char * rep) + ("a" * rem) + sep + core
+    assert len(cmd.encode()) == target_len, (len(cmd.encode()), target_len)
+    return cmd
+
+def cmd_for(field, length_cls, expansion, source="cli_only"):
+    if field == "build_cmd":
+        core = base_build
+    elif field == "test_cmd":
+        core = base_test
+    elif field == "test_file_cmd":
+        if expansion == "multi_placeholder":
+            core = base_tf_multi_toml if source == "toml_only" else base_tf_multi_cli
+        else:
+            core = base_tf_plain
+    else:
+        raise AssertionError(field)
+    if length_cls == "normal":
+        return core
+    elif length_cls == "over_1024":
+        return make_padded_cmd(core, 1400)
+    elif length_cls == "exact_8191":
+        return make_padded_cmd(core, 8191)
+    elif length_cls == "over_8192":
+        return make_padded_cmd(core, 8192)
+    raise AssertionError(length_cls)
+
+with open(pict_tsv, newline="") as f:
+    rows = list(csv.DictReader(f, delimiter="\t"))
+assert len(rows) >= 12, f"unexpectedly small PICT table: {len(rows)}"
+
+toml_path = os.path.join(proj, "tmt.toml")
+flag_map = {
+    "build_cmd": "--build-cmd",
+    "test_cmd": "--test-cmd",
+    "test_file_cmd": "--test-file-cmd",
+}
+
+for idx, row in enumerate(rows, 1):
+    source = row["Source"]
+    field = row["Field"]
+    length_cls = row["Length"]
+    expansion = row["Expansion"]
+    val = cmd_for(field, length_cls, expansion, source)
+
+    if os.path.exists(toml_path):
+        os.remove(toml_path)
+    bin_path = os.path.join(proj, "s13_bin")
+    if os.path.exists(bin_path):
+        os.remove(bin_path)
+
+    cli_args = [tmtc, "analyze", "--dir", proj, "--show-killed", "--format", "json"]
+    if field == "test_file_cmd":
+        cli_args.extend(["--test-files", "test_*.sh"])
+
+    if source == "toml_only":
+        lines = [
+            f'build_cmd = "{val if field == "build_cmd" else base_build}"',
+        ]
+        if field == "test_file_cmd":
+            lines.append(f'test_file_cmd = "{val}"')
+        else:
+            lines.append(f'test_cmd = "{val if field == "test_cmd" else base_test}"')
+        with open(toml_path, "w") as tf:
+            tf.write("\n".join(lines) + "\n")
+    elif source == "cli_only":
+        cli_args.append("--no-config")
+        cli_args.extend(["--build-cmd", val if field == "build_cmd" else base_build])
+        if field == "test_file_cmd":
+            cli_args.extend(["--test-file-cmd", val])
+        else:
+            cli_args.extend(["--test-cmd", val if field == "test_cmd" else base_test])
+    elif source == "toml_and_cli":
+        # Deliberately put failing command for overridden field in tmt.toml to prove CLI override took effect
+        lines = [f'build_cmd = "{"false" if field == "build_cmd" else base_build}"']
+        if field == "test_file_cmd":
+            lines.append('test_file_cmd = "false {file}"')
+        else:
+            lines.append(f'test_cmd = "{"false" if field == "test_cmd" else base_test}"')
+        with open(toml_path, "w") as tf:
+            tf.write("\n".join(lines) + "\n")
+        cli_args.extend([flag_map[field], val])
+    else:
+        raise AssertionError(source)
+
+    p = subprocess.run(cli_args, capture_output=True, text=True)
+    if length_cls == "over_8192":
+        assert p.returncode == 1, f"row {idx} ({row}): expected exit 1, got {p.returncode}\nstderr={p.stderr}"
+        assert "exceeds maximum length (8191 bytes; got 8192)" in p.stderr, f"row {idx}: {p.stderr}"
+        if source == "toml_only":
+            assert "tmt.toml:" in p.stderr and field in p.stderr, f"row {idx}: {p.stderr}"
+        else:
+            assert flag_map[field] in p.stderr, f"row {idx}: {p.stderr}"
+    else:
+        assert p.returncode == 0, f"row {idx} ({row}): expected exit 0, got {p.returncode}\nstderr={p.stderr}"
+        data = json.loads(p.stdout)
+        assert data["summary"]["probe_replays"] >= 4, f"row {idx}: expected >=4 probe replays, got {data['summary']}"
+        assert data["summary"]["killed"] == 4 and data["summary"]["incomplete"] == 0, f"row {idx}: {data['summary']}"
+        assert len(data["findings"]) == 4 and all(
+            fd["verdict"] == "killed" and fd["evidence"] in ("replayed", "replayed-crash")
+            for fd in data["findings"]
+        ), f"row {idx}: {data['findings']}"
+
+# Additional check: over-limit tmt.toml must still be rejected even when CLI passes a short override
+with open(toml_path, "w") as tf:
+    tf.write(f'build_cmd = "{cmd_for("build_cmd", "over_8192", "plain")}"\ntest_cmd = "{base_test}"\n')
+p_ovr = subprocess.run(
+    [tmtc, "analyze", "--dir", proj, "--build-cmd", base_build],
+    capture_output=True, text=True,
+)
+assert p_ovr.returncode == 1, p_ovr.returncode
+assert "tmt.toml:1: build_cmd exceeds maximum length (8191 bytes; got 8192)" in p_ovr.stderr, p_ovr.stderr
+os.remove(toml_path)
+
+# Additional check: deep config path (~460 bytes, independent of TMPDIR length) preserves key, line, limit, and actual length in stderr
+deep_dir = proj
+seg = 0
+while len(os.path.join(deep_dir, "tmt.toml")) < 440:
+    remaining = 460 - len(os.path.join(deep_dir, "tmt.toml"))
+    seg_len = min(40, max(8, remaining - 1))
+    seg_name = f"d{seg:02d}_" + ("p" * max(1, seg_len - 4))
+    cand = os.path.join(deep_dir, seg_name)
+    if len(os.path.join(cand, "tmt.toml")) > 505:
+        break
+    deep_dir = cand
+    seg += 1
+os.makedirs(deep_dir, exist_ok=True)
+deep_toml = os.path.join(deep_dir, "tmt.toml")
+assert 420 < len(deep_toml) <= 505, len(deep_toml)
+with open(deep_toml, "w") as tf:
+    tf.write(f'build_cmd = "{cmd_for("build_cmd", "over_8192", "plain")}"\ntest_cmd = "{base_test}"\n')
+p_deep = subprocess.run([tmtc, "analyze", "--dir", proj, "--config", deep_toml], capture_output=True, text=True)
+assert p_deep.returncode == 1, p_deep.returncode
+assert "..." in p_deep.stderr, p_deep.stderr
+assert "tmt.toml:1: build_cmd exceeds maximum length (8191 bytes; got 8192)" in p_deep.stderr, p_deep.stderr
+
+# Additional check: '#' inside quotes in tmt.toml is not treated as comment (1400B runs, 8192B rejected)
+hash_1400 = make_padded_cmd(f": 'keep#hash'; {base_build}", 1400)
+with open(toml_path, "w") as tf:
+    tf.write(f'build_cmd = "{hash_1400}" # trailing comment\ntest_cmd = "{base_test}"\n')
+p_h1400 = subprocess.run([tmtc, "analyze", "--dir", proj, "--format", "json"], capture_output=True, text=True)
+assert p_h1400.returncode == 0, p_h1400.stderr
+hash_8192 = make_padded_cmd(f": 'keep#hash'; {base_build}", 8192)
+with open(toml_path, "w") as tf:
+    tf.write(f'build_cmd = "{hash_8192}"\ntest_cmd = "{base_test}"\n')
+p_h8192 = subprocess.run([tmtc, "analyze", "--dir", proj, "--format", "json"], capture_output=True, text=True)
+assert p_h8192.returncode == 1 and "exceeds maximum length (8191 bytes; got 8192)" in p_h8192.stderr, p_h8192.stderr
+os.remove(toml_path)
+
+# Additional check: multibyte UTF-8 byte-length boundary (8191B accepted, 8192B rejected)
+utf8_8191 = make_padded_cmd(base_build, 8191, pad_char="あ")
+p_u8ok = subprocess.run(
+    [tmtc, "analyze", "--no-config", "--dir", proj, "--build-cmd", utf8_8191, "--test-cmd", base_test, "--format", "json"],
+    capture_output=True, text=True,
+)
+assert p_u8ok.returncode == 0, p_u8ok.stderr
+utf8_8192 = make_padded_cmd(base_build, 8192, pad_char="あ")
+p_u8ng = subprocess.run(
+    [tmtc, "analyze", "--no-config", "--dir", proj, "--build-cmd", utf8_8192, "--test-cmd", base_test, "--format", "json"],
+    capture_output=True, text=True,
+)
+assert p_u8ng.returncode == 1 and "exceeds maximum length (8191 bytes; got 8192)" in p_u8ng.stderr, p_u8ng.stderr
+
+# Additional check: missing value for --build-cmd / --test-cmd / --test-file-cmd (end of argv and followed by known flag)
+for flag in ("--build-cmd", "--test-cmd", "--test-file-cmd"):
+    pm = subprocess.run([tmtc, "analyze", "--no-config", "--dir", proj, flag], capture_output=True, text=True)
+    assert pm.returncode == 1, (flag, pm.returncode)
+    assert f"{flag} requires a command string" in pm.stderr, (flag, pm.stderr)
+    pm2 = subprocess.run([tmtc, "analyze", "--no-config", "--dir", proj, flag, "--help", "--version"], capture_output=True, text=True)
+    assert pm2.returncode == 1, (flag, pm2.returncode)
+    assert f"{flag} requires a command string" in pm2.stderr, (flag, pm2.stderr)
+
+# Additional check: --help documents max 8191 bytes
+ph = subprocess.run([tmtc, "--help"], capture_output=True, text=True)
+assert ph.returncode == 0 and "8191 bytes" in ph.stdout, ph.stdout
+
+print(f"[cli] S13 command length limit PICT matrix ({len(rows)} cases) + edge cases verified.")
+PY
+
 echo "test_cli: ALL PASSED"
