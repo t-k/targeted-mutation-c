@@ -79,6 +79,10 @@ typedef struct tmt_site_s {
   char stable_key[64];       /* move-resilient prefix hash */
 } tmt_site;
 
+/* Captured libclang error diagnostics per scan (first N, formatted "file:line:col: error: ...") */
+#define TMT_SCAN_DIAG_MAX 4
+#define TMT_SCAN_DIAG_LEN 400
+
 typedef struct tmt_site_list_s {
   tmt_site *items;
   size_t count;
@@ -88,7 +92,11 @@ typedef struct tmt_site_list_s {
   uint32_t skipped_unsupported_type;
   uint32_t skipped_side_effect;
   uint32_t skipped_header;
+  uint32_t skipped_out_of_range; /* mutable candidates outside --lines / --since ranges */
+  uint32_t skipped_profile;      /* in-range operators only mutable with a wider profile (--full) */
   uint32_t parse_errors;
+  uint32_t parse_diag_count;
+  char parse_diags[TMT_SCAN_DIAG_MAX][TMT_SCAN_DIAG_LEN];
 } tmt_site_list;
 
 typedef struct tmt_mutant_s {
@@ -123,7 +131,13 @@ typedef struct tmt_mutant_s {
   char killed_by[256];       /* test file or command that killed it */
   char detail[256];
   double duration_sec;
+  uint32_t build_copies;     /* number of compiled copies of this source mutant (0/1 = single) */
+  uint8_t no_checkpoint;     /* TMT_COPY_ROW_*: non-zero while several copies share this ID */
 } tmt_mutant;
+
+/* Copies of one source mutant share an ID, so per-copy checkpoint rows would be ambiguous */
+#define TMT_COPY_ROW_DEFERRED  1 /* the merged verdict is written once all copies are evaluated */
+#define TMT_COPY_ROW_PERSISTED 2 /* the merged verdict was already restored from the checkpoint */
 
 typedef struct tmt_mutant_list_s {
   tmt_mutant *items;
@@ -136,6 +150,11 @@ typedef struct tmt_line_range_s {
   uint32_t first;
   uint32_t last;
 } tmt_line_range;
+
+/* --parse-arg / parse_arg: extra arguments for the libclang parser only (never the real compiler) */
+#define TMT_PARSE_ARG_MAX 16
+#define TMT_PARSE_ARG_LEN 256
+#define TMT_PARSE_ARG_SEP '\x1f' /* separator inside TMT_PARSE_ARGS (control chars are rejected in values) */
 
 /* Buffer capacity including trailing NUL (max command length: 8191 bytes) */
 #define TMT_CMD_MAX 8192
@@ -176,6 +195,8 @@ typedef struct tmt_config_s {
   int only_rule_count;
   tmt_line_range line_ranges[32];
   int line_range_count;
+  char parse_args[TMT_PARSE_ARG_MAX][TMT_PARSE_ARG_LEN]; /* extra libclang-only arguments */
+  int parse_arg_count;
   int profile;               /* TMT_PROFILE_* */
   int format;                /* TMT_FMT_* */
   int jobs;
@@ -214,6 +235,25 @@ typedef struct tmt_config_s {
   bool progress;
 } tmt_config;
 
+/* Why a scan produced (or failed to produce) mutation sites; shown for zero-site and parse-error runs */
+typedef struct tmt_scan_summary_s {
+  uint32_t files_scanned;
+  uint32_t parse_error_files;
+  uint32_t parse_errors;
+  uint32_t out_of_range;
+  uint32_t skipped_profile;
+  uint32_t skipped_macro;
+  uint32_t skipped_const_ctx;
+  uint32_t skipped_unsupported_type;
+  uint32_t filtered_by_rule;      /* mutants dropped by --only-rules / --exclude-rules */
+  uint32_t filtered_by_selection; /* mutants dropped by --candidate / --shard */
+  uint32_t diag_count;
+  char diags[TMT_SCAN_DIAG_MAX][TMT_SCAN_DIAG_LEN];
+  bool args_from_error_file;
+  char args_file[512];            /* file whose parser arguments are shown */
+  char parser_args[1024];         /* compiler arguments handed to libclang for args_file */
+} tmt_scan_summary;
+
 typedef struct tmt_stats_s {
   uint32_t total_sites;
   uint32_t total_mutants;
@@ -241,6 +281,8 @@ typedef struct tmt_stats_s {
   double baseline_build_sec;
   double baseline_sec;
   double total_sec;
+  uint32_t merged_build_copies;   /* duplicate compiled copies folded into another finding */
+  tmt_scan_summary scan;
 } tmt_stats;
 
 /* util.c */
@@ -288,6 +330,17 @@ typedef struct tmt_scan_opts_s {
 int tmt_ast_scan_file(const char *abs_path, const char *rel_path,
                       const char *const *cc_args, int cc_argc,
                       const tmt_scan_opts *opts, tmt_site_list *out);
+
+/* scan_diag.c */
+void tmt_scan_summary_add(tmt_scan_summary *sum, const char *rel_path, const tmt_site_list *sites,
+                          const char *const *cc_args, int cc_argc);
+int tmt_scan_record_write(const char *workdir, uint64_t build_id, const char *abs_path, const char *rel_path,
+                          const tmt_site_list *sites, const char *const *cc_args, int cc_argc);
+void tmt_scan_records_load(const char *workdir, uint64_t build_id, tmt_scan_summary *sum);
+void tmt_scan_summary_warn(const tmt_scan_summary *sum, FILE *fp);
+bool tmt_scan_summary_notable(const tmt_scan_summary *sum, uint32_t total_mutants);
+void tmt_scan_summary_text(const tmt_scan_summary *sum, uint32_t total_mutants, tmt_strbuf *out);
+void tmt_scan_summary_json(const tmt_scan_summary *sum, tmt_strbuf *out);
 
 /* instrument.c */
 int tmt_instrument_source(const char *src, size_t src_len,

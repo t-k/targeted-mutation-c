@@ -1918,4 +1918,14 @@ assert r["summary"]["incomplete"] > 0, r["summary"]
 print("[cli] S14d fork child EMFILE + stderr=/dev/null on lazy .start fails closed (exit 3).")
 PY
 
+# S15: zero-site runs report libclang diagnostics, parser arguments and exclusion counts
+mkdir -p "$TMPDIR_TEST/s15_zero_site"
+python3 tests/cli_zero_site_diagnostics.py "$TMTC" "$TMPDIR_TEST/s15_zero_site" \
+  "$(pwd)/verification/pict/zero_site_diagnostics.tsv"
+
+# S16: one source compiled into several executables yields one finding per source mutant
+mkdir -p "$TMPDIR_TEST/s16_build_copies"
+python3 tests/cli_build_copy_merge.py "$TMTC" "$TMPDIR_TEST/s16_build_copies" \
+  "$(pwd)/verification/pict/build_copy_merge.tsv"
+
 echo "test_cli: ALL PASSED"

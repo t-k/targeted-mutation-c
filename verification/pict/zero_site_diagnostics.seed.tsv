@@ -1,0 +1,11 @@
+Mode	Parse	Scope	DeclStart	Format	Quiet
+analyze_probe	clean	all	plain	text	no
+analyze_probe	clean	lines_hit	header_macro	text	no
+list	error_no_sites	lines_hit	header_macro	json	no
+analyze_probe	error_no_sites	all	plain	json	no
+analyze_probe	clean	lines_miss	plain	markdown	no
+analyze_source_only	error_no_sites	all	plain	text	no
+analyze_probe	error_with_sites	all	plain	text	no
+analyze_probe	error_with_sites	lines_miss	plain	json	no
+list	clean	lines_miss	plain	text	yes
+list	clean	all	header_macro	json	no

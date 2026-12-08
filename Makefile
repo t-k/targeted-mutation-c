@@ -7,7 +7,7 @@ GEN_CFLAGS ?= -std=c11 -O2 -Wall -Wno-parentheses -Isrc/generated -Isrc/runtime
 LDFLAGS ?= -lm -lpthread -ldl
 
 HOST_SRCS = src/c/main.c src/c/util.c src/c/config.c src/c/ast_clang.c src/c/instrument.c \
-            src/c/tmt_cc.c src/c/runner.c src/c/baseline.c src/c/source_replay.c src/c/campaign.c src/c/report.c
+            src/c/tmt_cc.c src/c/scan_diag.c src/c/runner.c src/c/baseline.c src/c/source_replay.c src/c/campaign.c src/c/report.c
 HOST_OBJS = $(patsubst src/c/%.c,build/%.o,$(HOST_SRCS))
 RT_OBJS = build/tmt_c_rt_core.o
 
@@ -25,7 +25,7 @@ build/tmt_c_rt_core.o: src/runtime/tmt_c_rt_core.c src/runtime/tmt_c_rt.h
 	@mkdir -p build
 	$(CC) $(CFLAGS) -c src/runtime/tmt_c_rt_core.c -o $@
 
-build/%.o: src/c/%.c src/c/tmt_internal.h src/c/tmt_trace_policy.h src/generated/Custard.h src/runtime/tmt_c_rt.h
+build/%.o: src/c/%.c src/c/tmt_internal.h src/c/tmt_trace_policy.h src/c/tmt_merge_policy.h src/generated/Custard.h src/runtime/tmt_c_rt.h
 	@mkdir -p build
 	$(CC) $(CFLAGS) -c $< -o $@
 
@@ -41,7 +41,7 @@ build/tmt-cc: build/targeted-mutation-c
 build/tmt-cxx: build/targeted-mutation-c
 	ln -sf targeted-mutation-c $@
 
-build/test_core: tests/test_core.c src/c/tmt_trace_policy.h src/runtime/tmt_c_rt_core.c src/runtime/tmt_c_rt.c build/Custard.o
+build/test_core: tests/test_core.c src/c/tmt_trace_policy.h src/c/tmt_merge_policy.h src/runtime/tmt_c_rt_core.c src/runtime/tmt_c_rt.c build/Custard.o
 	@mkdir -p build
 	$(CC) $(CFLAGS) tests/test_core.c src/runtime/tmt_c_rt_core.c src/runtime/tmt_c_rt.c build/Custard.o -lm -lpthread -o $@
 

@@ -22,6 +22,8 @@ typedef struct libclang_api_s {
   CXDiagnostic (*getDiagnostic)(CXTranslationUnit, unsigned);
   enum CXDiagnosticSeverity (*getDiagnosticSeverity)(CXDiagnostic);
   void (*disposeDiagnostic)(CXDiagnostic);
+  CXString (*formatDiagnostic)(CXDiagnostic, unsigned);
+  unsigned (*defaultDiagnosticDisplayOptions)(void);
   CXCursor (*getTranslationUnitCursor)(CXTranslationUnit);
   unsigned (*visitChildren)(CXCursor, CXCursorVisitor, CXClientData);
   enum CXCursorKind (*getCursorKind)(CXCursor);
@@ -36,6 +38,7 @@ typedef struct libclang_api_s {
   int (*Location_isFromMainFile)(CXSourceLocation);
   int (*Location_isInSystemHeader)(CXSourceLocation);
   CXString (*getFileName)(CXFile);
+  CXFile (*getFile)(CXTranslationUnit, const char *);
   int (*File_isEqual)(CXFile, CXFile);
   CXType (*getCursorType)(CXCursor);
   CXType (*getCanonicalType)(CXType);
@@ -112,6 +115,8 @@ static int load_libclang(void) {
   LOAD_SYM(getDiagnostic, clang_getDiagnostic);
   LOAD_SYM(getDiagnosticSeverity, clang_getDiagnosticSeverity);
   LOAD_SYM(disposeDiagnostic, clang_disposeDiagnostic);
+  LOAD_SYM(formatDiagnostic, clang_formatDiagnostic);
+  LOAD_SYM(defaultDiagnosticDisplayOptions, clang_defaultDiagnosticDisplayOptions);
   LOAD_SYM(getTranslationUnitCursor, clang_getTranslationUnitCursor);
   LOAD_SYM(visitChildren, clang_visitChildren);
   LOAD_SYM(getCursorKind, clang_getCursorKind);
@@ -126,6 +131,7 @@ static int load_libclang(void) {
   LOAD_SYM(Location_isFromMainFile, clang_Location_isFromMainFile);
   LOAD_SYM(Location_isInSystemHeader, clang_Location_isInSystemHeader);
   LOAD_SYM(getFileName, clang_getFileName);
+  LOAD_SYM(getFile, clang_getFile);
   LOAD_SYM(File_isEqual, clang_File_isEqual);
   LOAD_SYM(getCursorType, clang_getCursorType);
   LOAD_SYM(getCanonicalType, clang_getCanonicalType);
@@ -150,6 +156,7 @@ static int load_libclang(void) {
 
 typedef struct scan_ctx_s {
   CXTranslationUnit tu;
+  CXFile main_file;
   const char *src;
   size_t src_len;
   const char *rel_path;
@@ -422,6 +429,13 @@ static uint32_t binop_to_cmp_op(enum CXBinaryOperatorKind k) {
   }
 }
 
+static bool cursor_expands_in_main_file(const scan_ctx *ctx, CXSourceLocation loc) {
+  if (!ctx->main_file) return g_lc.Location_isFromMainFile(loc) != 0;
+  CXFile expansion_file = NULL;
+  g_lc.getExpansionLocation(loc, &expansion_file, NULL, NULL, NULL);
+  return expansion_file && g_lc.File_isEqual(expansion_file, ctx->main_file);
+}
+
 static enum CXChildVisitResult ast_visit(CXCursor cursor, CXCursor parent, CXClientData data) {
   (void)parent;
   scan_ctx *ctx = (scan_ctx *)data;
@@ -429,10 +443,13 @@ static enum CXChildVisitResult ast_visit(CXCursor cursor, CXCursor parent, CXCli
   CXSourceRange range = g_lc.getCursorExtent(cursor);
   CXSourceLocation start_loc = g_lc.getRangeStart(range);
 
-  if (g_lc.Location_isInSystemHeader(start_loc)) {
+  /* Decide by expansion location: a declaration that merely starts with a header-defined macro
+     (C11 `bool`, an export/attribute macro) is still written in the main file. Spelling-based
+     checks (clang_Location_isFromMainFile) would silently drop the whole function. */
+  bool from_main = cursor_expands_in_main_file(ctx, start_loc);
+  if (!from_main && g_lc.Location_isInSystemHeader(start_loc)) {
     return CXChildVisit_Continue;
   }
-  bool from_main = g_lc.Location_isFromMainFile(start_loc) != 0;
   if (!from_main && !ctx->opts->include_headers) {
     if (kind == CXCursor_BinaryOperator) ctx->out->skipped_header++;
     return CXChildVisit_Continue;
@@ -489,6 +506,11 @@ static enum CXChildVisitResult ast_visit(CXCursor cursor, CXCursor parent, CXCli
                    bk == CXBinaryOperator_Xor || bk == CXBinaryOperator_Shl || bk == CXBinaryOperator_Shr);
 
     bool want = (cmp_op != 0) || (ctx->opts->profile != TMT_PROFILE_TARGETED && (is_logic || is_arith || is_bit));
+    if (!want && (is_logic || is_arith || is_bit)) {
+      unsigned pline = 0;
+      g_lc.getExpansionLocation(start_loc, NULL, &pline, NULL, NULL);
+      if (line_in_ranges(ctx, pline)) ctx->out->skipped_profile++;
+    }
     if (want) {
       unsigned line = 0, col = 0, s_off = 0, e_off = 0;
       CXFile exp_file = NULL;
@@ -522,7 +544,10 @@ static enum CXChildVisitResult ast_visit(CXCursor cursor, CXCursor parent, CXCli
             }
 
             uint32_t occ = ++ctx->fn_occ_counter;
-            if (!in_scope) return CXChildVisit_Recurse;
+            if (!in_scope) {
+              ctx->out->skipped_out_of_range++;
+              return CXChildVisit_Recurse;
+            }
 
             tmt_site site;
             memset(&site, 0, sizeof(site));
@@ -612,7 +637,9 @@ static enum CXChildVisitResult ast_visit(CXCursor cursor, CXCursor parent, CXCli
     if (s_off < e_off && e_off <= ctx->src_len &&
         verify_tokens_non_macro(ctx, range, NULL, NULL, NULL)) {
       uint32_t occ = ++ctx->fn_occ_counter;
-      if (line_in_ranges(ctx, line)) {
+      if (!line_in_ranges(ctx, line)) {
+        ctx->out->skipped_out_of_range++;
+      } else {
         tmt_site site;
         memset(&site, 0, sizeof(site));
         site.rule = TMT_RULE_LOOP_CONTROL;
@@ -635,6 +662,19 @@ static enum CXChildVisitResult ast_visit(CXCursor cursor, CXCursor parent, CXCli
   }
 
   return CXChildVisit_Recurse;
+}
+
+/* Keep the formatted text of an error diagnostic as one sanitized line */
+static void capture_diagnostic(CXDiagnostic d, tmt_site_list *out) {
+  CXString text = g_lc.formatDiagnostic(d, g_lc.defaultDiagnosticDisplayOptions());
+  const char *raw = g_lc.getCString(text);
+  char *dst = out->parse_diags[out->parse_diag_count];
+  tmt_sanitize_terminal(raw ? raw : "", dst, TMT_SCAN_DIAG_LEN);
+  for (char *p = dst; *p; p++) {
+    if ((unsigned char)*p < 0x20 || *p == 0x7f) *p = ' ';
+  }
+  if (dst[0]) out->parse_diag_count++;
+  g_lc.disposeString(text);
 }
 
 int tmt_ast_scan_file(const char *abs_path, const char *rel_path,
@@ -700,13 +740,17 @@ int tmt_ast_scan_file(const char *abs_path, const char *rel_path,
   for (unsigned i = 0; i < ndiag; i++) {
     CXDiagnostic d = g_lc.getDiagnostic(tu, i);
     enum CXDiagnosticSeverity sev = g_lc.getDiagnosticSeverity(d);
-    if (sev >= CXDiagnostic_Error) out->parse_errors++;
+    if (sev >= CXDiagnostic_Error) {
+      out->parse_errors++;
+      if (out->parse_diag_count < TMT_SCAN_DIAG_MAX) capture_diagnostic(d, out);
+    }
     g_lc.disposeDiagnostic(d);
   }
 
   scan_ctx ctx;
   memset(&ctx, 0, sizeof(ctx));
   ctx.tu = tu;
+  ctx.main_file = g_lc.getFile(tu, abs_path);
   ctx.src = src;
   ctx.src_len = src_len;
   ctx.rel_path = rel_path;

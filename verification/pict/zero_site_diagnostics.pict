@@ -1,0 +1,6 @@
+Mode: list, analyze_probe, analyze_source_only
+Parse: clean, error_with_sites, error_no_sites
+Scope: all, lines_hit, lines_miss
+DeclStart: plain, header_macro
+Format: text, json, markdown
+Quiet: no, yes

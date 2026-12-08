@@ -1,0 +1,10 @@
+Copies: 1, 2, 3
+TestRuns: first_only, last_only, all, none
+Outcome: killed, survived
+Eval: probe, source_only
+VerifyUnreached: no, yes
+Checkpoint: none, fresh, resume
+Jobs: 1, 2
+
+IF [Copies] = 1 THEN [TestRuns] IN {"all", "none"};
+IF [Eval] = "source_only" THEN [VerifyUnreached] = "no";

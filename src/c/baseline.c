@@ -133,6 +133,7 @@ int tmt_checkpoint_load(const char *path, const char *expected_fp,
       int nf = sscanf(line + 4, "%31[^\t]\t%u\t%31[^\t]\t%127[^\t\n]\t%15[^\t\n]", id, &v, ev, wit, to_ev);
       if (nf >= 3) {
         for (size_t i = 0; i < mutants->count; i++) {
+          /* Copies of one source mutant share an ID; their only checkpoint row is the merged verdict */
           if (strcmp(mutants->items[i].id, id) == 0) {
             mutants->items[i].verdict = (uint32_t)v;
             snprintf(mutants->items[i].evidence, sizeof(mutants->items[i].evidence), "%s", ev);
@@ -142,7 +143,6 @@ int tmt_checkpoint_load(const char *path, const char *expected_fp,
             if (nf >= 5 && to_ev[0] && strcmp(to_ev, "-") != 0) {
               snprintf(mutants->items[i].timeout_evidence, sizeof(mutants->items[i].timeout_evidence), "%s", to_ev);
             }
-            break;
           }
         }
       }
@@ -155,6 +155,7 @@ int tmt_checkpoint_load(const char *path, const char *expected_fp,
 
 int tmt_checkpoint_append(const char *path, const char *fp, const tmt_mutant *m) {
   if (!path || !path[0]) return 0;
+  if (m->no_checkpoint) return 0; /* written once, after its copies are merged */
   struct stat st;
   bool need_hdr = (stat(path, &st) != 0 || st.st_size == 0);
   int fd = open(path, O_CREAT | O_WRONLY | O_APPEND, 0644);

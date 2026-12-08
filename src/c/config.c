@@ -31,7 +31,7 @@ void tmt_config_init_defaults(tmt_config *cfg) {
 static const char *known_flags[] = {
   "--dir", "--work-dir", "--config", "--no-config",
   "--build-cmd", "--test-cmd", "--test-file-cmd", "--test-files",
-  "--include", "--exclude", "--lines", "--since", "--undo-changes",
+  "--include", "--exclude", "--lines", "--since", "--undo-changes", "--parse-arg",
   "--no-weakened-tests", "--include-headers",
   "--mutators", "--full", "--conventional", "--source-only",
   "--rule", "--exclude-rule", "--candidate",
@@ -110,6 +110,33 @@ static void strip_toml_comment(char *line) {
       else if (*p == '#') { *p = '\0'; return; }
     }
   }
+}
+
+/* Append one libclang-only parser argument; rejects overflow and control characters instead of truncating */
+static int add_parse_arg(tmt_config *cfg, const char *val, const char *where, char *err, size_t err_cap) {
+  size_t len = strlen(val);
+  if (len == 0) {
+    snprintf(err, err_cap, "%sparse argument must not be empty", where);
+    return -1;
+  }
+  if (len >= TMT_PARSE_ARG_LEN) {
+    snprintf(err, err_cap, "%sparse argument exceeds maximum length (%d bytes; got %zu)",
+             where, TMT_PARSE_ARG_LEN - 1, len);
+    return -1;
+  }
+  for (size_t i = 0; i < len; i++) {
+    unsigned char c = (unsigned char)val[i];
+    if (c < 0x20 || c == 0x7f) {
+      snprintf(err, err_cap, "%sparse argument contains a control character", where);
+      return -1;
+    }
+  }
+  if (cfg->parse_arg_count >= TMT_PARSE_ARG_MAX) {
+    snprintf(err, err_cap, "%stoo many parse arguments (maximum %d)", where, TMT_PARSE_ARG_MAX);
+    return -1;
+  }
+  memcpy(cfg->parse_args[cfg->parse_arg_count++], val, len + 1);
+  return 0;
 }
 
 static int copy_cmd_value(char *dst, size_t dst_cap, const char *val,
@@ -227,6 +254,14 @@ int tmt_config_load_file(tmt_config *cfg, const char *path, char *err, size_t er
       snprintf(cfg->include_globs[cfg->include_count++], 256, "%s", v);
     }
     else if (strcmp(k, "exclude") == 0 && cfg->exclude_count < 16) snprintf(cfg->exclude_globs[cfg->exclude_count++], 256, "%s", v);
+    else if (strcmp(k, "parse_arg") == 0) {
+      char where[600];
+      snprintf(where, sizeof(where), "%s:%d: ", path, lineno);
+      if (add_parse_arg(cfg, v, where, err, err_cap) != 0) {
+        free(buf);
+        return -1;
+      }
+    }
     else if (strcmp(k, "jobs") == 0) cfg->jobs = atoi(v);
     else if (strcmp(k, "timeout") == 0) cfg->timeout_sec = atof(v);
     else if (strcmp(k, "baseline_timeout") == 0) cfg->baseline_timeout_sec = atof(v);
@@ -366,6 +401,13 @@ int tmt_cli_parse(int argc, char **argv, tmt_config *cfg, char *err, size_t err_
         return -1;
       }
       snprintf(cfg->include_globs[cfg->include_count++], 256, "%s", val);
+    } else if (strcmp(a, "--parse-arg") == 0) {
+      /* The value usually starts with '-' (e.g. -Iinclude), so it is taken verbatim */
+      if (i + 1 >= argc) {
+        snprintf(err, err_cap, "--parse-arg requires a value");
+        return -1;
+      }
+      if (add_parse_arg(cfg, argv[++i], "--parse-arg: ", err, err_cap) != 0) return -1;
     } else if (strcmp(a, "--exclude") == 0 && i + 1 < argc) {
       if (cfg->exclude_count < 16) snprintf(cfg->exclude_globs[cfg->exclude_count++], 256, "%s", argv[++i]);
       else i++;

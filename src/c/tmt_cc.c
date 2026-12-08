@@ -463,6 +463,19 @@ static void finalize_link_manifest(const char *workdir, uint64_t build_id,
   sb_free(&manifest);
 }
 
+/* Extra libclang-only arguments from --parse-arg (the real compiler never receives them) */
+static void append_extra_parse_args(arg_vec *parse_args) {
+  const char *env = getenv("TMT_PARSE_ARGS");
+  if (!env || !env[0]) return;
+  char *copy = strdup(env);
+  if (!copy) return;
+  const char sep[2] = { TMT_PARSE_ARG_SEP, '\0' };
+  for (char *tok = strtok(copy, sep); tok; tok = strtok(NULL, sep)) {
+    av_push(parse_args, tok);
+  }
+  free(copy);
+}
+
 static int parse_line_ranges_env(tmt_line_range out[32]) {
   const char *env = getenv("TMT_LINE_RANGES");
   if (!env || !env[0]) return 0;
@@ -554,11 +567,13 @@ int tmt_cc_main(int argc, char **argv, bool is_cxx) {
       if (strncmp(a, "-I", 2) == 0 || strncmp(a, "-D", 2) == 0 || strncmp(a, "-U", 2) == 0 ||
           strncmp(a, "-std=", 5) == 0 || strcmp(a, "-isysroot") == 0 ||
           strcmp(a, "-isystem") == 0 || strcmp(a, "-iquote") == 0 ||
-          strcmp(a, "-include") == 0 || strcmp(a, "-pthread") == 0) {
+          strcmp(a, "-include") == 0 || strcmp(a, "-imacros") == 0 ||
+          strcmp(a, "-idirafter") == 0 || strcmp(a, "-pthread") == 0) {
         av_push(&clang_parse_flags, a);
         if ((strcmp(a, "-I") == 0 || strcmp(a, "-D") == 0 || strcmp(a, "-U") == 0 ||
              strcmp(a, "-isysroot") == 0 || strcmp(a, "-isystem") == 0 ||
-             strcmp(a, "-iquote") == 0 || strcmp(a, "-include") == 0) &&
+             strcmp(a, "-iquote") == 0 || strcmp(a, "-include") == 0 ||
+             strcmp(a, "-imacros") == 0 || strcmp(a, "-idirafter") == 0) &&
             i + 1 < args.count) {
           av_push(&clang_parse_flags, args.items[++i]);
         }
@@ -613,6 +628,7 @@ int tmt_cc_main(int argc, char **argv, bool is_cxx) {
       av_push(&parse_args, "-iquote");
       av_push(&parse_args, orig_dir);
       for (int i = 0; i < clang_parse_flags.count; i++) av_push(&parse_args, clang_parse_flags.items[i]);
+      append_extra_parse_args(&parse_args);
 
       tmt_line_range lrs[32];
       int nlr = parse_line_ranges_env(lrs);
@@ -620,6 +636,10 @@ int tmt_cc_main(int argc, char **argv, bool is_cxx) {
                               .line_ranges = lrs, .line_range_count = nlr };
       tmt_site_list sites;
       int scan_rc = tmt_ast_scan_file(abs_src, rel_src, (const char *const *)parse_args.items, parse_args.count, &sopts, &sites);
+      if (scan_rc == 0) {
+        tmt_scan_record_write(workdir, build_id, abs_src, rel_src, &sites,
+                              (const char *const *)parse_args.items, parse_args.count);
+      }
       av_free(&parse_args);
 
       if (scan_rc == 0 && sites.count > 0) {
@@ -708,6 +728,7 @@ int tmt_cc_main(int argc, char **argv, bool is_cxx) {
         av_push(&parse_args, "-iquote");
         av_push(&parse_args, orig_dir);
         for (int j = 0; j < clang_parse_flags.count; j++) av_push(&parse_args, clang_parse_flags.items[j]);
+        append_extra_parse_args(&parse_args);
 
         tmt_line_range lrs[32];
       int nlr = parse_line_ranges_env(lrs);
@@ -715,6 +736,10 @@ int tmt_cc_main(int argc, char **argv, bool is_cxx) {
                               .line_ranges = lrs, .line_range_count = nlr };
         tmt_site_list sites;
         int scan_rc = tmt_ast_scan_file(abs_src, rel_src, (const char *const *)parse_args.items, parse_args.count, &sopts, &sites);
+        if (scan_rc == 0) {
+          tmt_scan_record_write(workdir, build_id, abs_src, rel_src, &sites,
+                                (const char *const *)parse_args.items, parse_args.count);
+        }
         av_free(&parse_args);
 
         if (scan_rc == 0 && sites.count > 0) {
@@ -789,9 +814,13 @@ int tmt_cc_main(int argc, char **argv, bool is_cxx) {
               tmt_site_list_free(&sites);
               continue;
             }
+            /* Never fall back to the plain source silently: its sites would vanish from the report */
+            record_inst_failure(workdir, rel_src, "instrumented-compile-failed");
           } else {
             free(src);
           }
+        } else if (scan_rc != 0) {
+          record_inst_failure(workdir, rel_src, "libclang-parse-failed");
         }
         tmt_site_list_free(&sites);
       }

@@ -7,6 +7,7 @@
 #endif
 
 #include "tmt_internal.h"
+#include "tmt_merge_policy.h"
 #include "tmt_trace_policy.h"
 
 #include <dirent.h>
@@ -830,13 +831,58 @@ static int collect_target_files(const tmt_config *cfg, const char *abs_proj,
   return 0;
 }
 
-static int scan_single_file_direct(const char *abs_proj, const char *abs_path, const char *rel_path,
-                                   const tmt_scan_opts *sopts, tmt_site_list *out) {
+/* Direct scans only know the file's own directory and the project root as include paths */
+static int scan_single_file_direct(const tmt_config *cfg, const char *abs_proj,
+                                   const char *abs_path, const char *rel_path,
+                                   const tmt_scan_opts *sopts, tmt_site_list *out,
+                                   tmt_scan_summary *scan) {
   char dir_copy[PATH_MAX];
   snprintf(dir_copy, sizeof(dir_copy), "%s", abs_path);
   char *orig_dir = dirname(dir_copy);
-  const char *cc_args[] = { "-iquote", orig_dir, "-I", abs_proj };
-  return tmt_ast_scan_file(abs_path, rel_path, cc_args, 4, sopts, out);
+  const char *cc_args[4 + TMT_PARSE_ARG_MAX] = { "-iquote", orig_dir, "-I", abs_proj };
+  int cc_argc = 4;
+  for (int i = 0; i < cfg->parse_arg_count && i < TMT_PARSE_ARG_MAX; i++) {
+    cc_args[cc_argc++] = cfg->parse_args[i];
+  }
+  int rc = tmt_ast_scan_file(abs_path, rel_path, cc_args, cc_argc, sopts, out);
+  if (rc == 0) tmt_scan_summary_add(scan, rel_path, out, cc_args, cc_argc);
+  return rc;
+}
+
+/* First recorded tmt-cc instrumentation failure ("<file>\t<reason>"), for the incomplete-run message */
+static void read_first_inst_failure(const char *workdir, char *out, size_t cap) {
+  out[0] = '\0';
+  char path[1280];
+  snprintf(path, sizeof(path), "%s/inst-failures.log", workdir);
+  size_t len = 0;
+  char *buf = tmt_read_file(path, &len);
+  if (!buf) return;
+  char *eol = strchr(buf, '\n');
+  if (eol) *eol = '\0';
+  tmt_sanitize_terminal(buf, out, cap);
+  free(buf);
+}
+
+static void format_unparsed_zero_sites(char *out, size_t cap, const tmt_scan_summary *scan, const char *hint) {
+  snprintf(out, cap,
+           "no mutation sites: libclang could not parse %u target file(s) (%u error(s)); first: %s [%s]",
+           scan->parse_error_files, scan->parse_errors,
+           scan->diag_count > 0 ? scan->diags[0] : "(no diagnostic text)", hint);
+}
+
+static void warn_direct_scan_diags(const tmt_site_list *sites) {
+  for (uint32_t i = 0; i < sites->parse_diag_count; i++) {
+    fprintf(stderr, "[tmtc]   %s\n", sites->parse_diags[i]);
+  }
+}
+
+/* "failed to parse ..." message carrying the first libclang diagnostic */
+static void format_parse_failure(char *out, size_t cap, const char *what, const char *rel_path,
+                                 const tmt_site_list *sites) {
+  snprintf(out, cap, "failed to parse %s'%s' with libclang (parse_errors=%u)%s%s",
+           what, rel_path, sites->parse_errors,
+           sites->parse_diag_count > 0 ? ": " : "",
+           sites->parse_diag_count > 0 ? sites->parse_diags[0] : "");
 }
 
 static void format_duration_eta(double sec, char *out, size_t cap) {
@@ -892,7 +938,7 @@ int tmt_run_list(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_stats *
   }
   for (size_t i = 0; i < files.count; i++) {
     tmt_site_list sites;
-    if (scan_single_file_direct(abs_proj, files.items[i].abs_path, files.items[i].rel_path, &sopts, &sites) != 0) {
+    if (scan_single_file_direct(cfg, abs_proj, files.items[i].abs_path, files.items[i].rel_path, &sopts, &sites, &stats->scan) != 0) {
       stats->baseline_failed = true;
       snprintf(stats->baseline_error, sizeof(stats->baseline_error), "failed to parse '%s' with libclang", files.items[i].rel_path);
       tmt_site_list_free(&sites);
@@ -902,6 +948,7 @@ int tmt_run_list(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_stats *
     if (sites.parse_errors > 0 && !cfg->quiet) {
       fprintf(stderr, "[tmtc] warning: '%s' had %u libclang parse diagnostic(s) during direct scan\n",
               files.items[i].rel_path, sites.parse_errors);
+      warn_direct_scan_diags(&sites);
     }
     stats->total_sites += (uint32_t)sites.count;
     for (size_t k = 0; k < sites.count; k++) {
@@ -912,6 +959,13 @@ int tmt_run_list(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_stats *
   }
   tfl_free(&files);
   stats->total_mutants = (uint32_t)mutants->count;
+  /* Zero mutants because the source did not parse is a failure, not an empty result */
+  if (mutants->count == 0 && stats->scan.parse_error_files > 0) {
+    stats->baseline_failed = true;
+    format_unparsed_zero_sites(stats->baseline_error, sizeof(stats->baseline_error), &stats->scan,
+                               "list parses with only -iquote <file dir> -I <project root>; add --parse-arg -I<dir>");
+    return 1;
+  }
   return 0;
 }
 
@@ -1712,6 +1766,190 @@ worker_done:
   return NULL;
 }
 
+/* ---- Build copies: one source mutant compiled into several objects (see tmt_merge_policy.h) ---- */
+
+static int cmp_source_mutant_key(const tmt_mutant *a, const tmt_mutant *b) {
+  int c = strcmp(a->id, b->id);
+  if (c != 0) return c;
+  c = strcmp(a->file, b->file);
+  if (c != 0) return c;
+  if (a->start_off != b->start_off) return a->start_off < b->start_off ? -1 : 1;
+  if (a->end_off != b->end_off) return a->end_off < b->end_off ? -1 : 1;
+  if (a->rule != b->rule) return a->rule < b->rule ? -1 : 1;
+  return strcmp(a->replacement, b->replacement);
+}
+
+static const tmt_mutant_list *g_copy_sort_list;
+
+static int cmp_copy_index(const void *pa, const void *pb) {
+  size_t ia = *(const size_t *)pa, ib = *(const size_t *)pb;
+  int c = cmp_source_mutant_key(&g_copy_sort_list->items[ia], &g_copy_sort_list->items[ib]);
+  if (c != 0) return c;
+  return ia < ib ? -1 : (ia > ib ? 1 : 0);
+}
+
+/* Indices ordered so that copies of one source mutant are adjacent (original order within a group) */
+static size_t *sorted_copy_indices(const tmt_mutant_list *mutants) {
+  size_t *order = (size_t *)malloc(mutants->count * sizeof(size_t));
+  if (!order) return NULL;
+  for (size_t i = 0; i < mutants->count; i++) order[i] = i;
+  g_copy_sort_list = mutants;
+  qsort(order, mutants->count, sizeof(size_t), cmp_copy_index);
+  g_copy_sort_list = NULL;
+  return order;
+}
+
+static size_t copy_group_end(const tmt_mutant_list *mutants, const size_t *order, size_t begin) {
+  size_t end = begin + 1;
+  while (end < mutants->count &&
+         cmp_source_mutant_key(&mutants->items[order[begin]], &mutants->items[order[end]]) == 0) {
+    end++;
+  }
+  return end;
+}
+
+static void remove_dropped_mutants(tmt_mutant_list *mutants, const bool *dropped) {
+  size_t kept = 0;
+  for (size_t i = 0; i < mutants->count; i++) {
+    if (dropped[i]) continue;
+    if (kept != i) mutants->items[kept] = mutants->items[i];
+    kept++;
+  }
+  mutants->count = kept;
+}
+
+static bool mutant_uses_source_replay(const tmt_mutant *m, bool is_source_only) {
+  return !m->probe_eligible || is_source_only || m->rule == TMT_RULE_PR_REVERT;
+}
+
+static bool mutant_baseline_reached(const tmt_mutant *m, const trace_summary *base_ts) {
+  if (m->site_id >= TMT_RT_MAX_SITES) return false;
+  const tmt_rt_slot *slot = &base_ts->slots[m->site_id];
+  return slot->reached || slot->count > 0;
+}
+
+/* Decide which copies of one group still need evaluation; returns how many stay */
+static size_t select_copies_to_evaluate(tmt_mutant_list *mutants, const size_t *group, size_t n,
+                                        const trace_summary *base_ts, bool drop_unreached,
+                                        bool is_source_only, bool *dropped) {
+  /* Already decided (tmt:ignore) or evaluated by rebuilding the source: every copy is the same mutant */
+  for (size_t k = 0; k < n; k++) {
+    const tmt_mutant *m = &mutants->items[group[k]];
+    if (m->verdict != 0 || mutant_uses_source_replay(m, is_source_only)) {
+      for (size_t j = 0; j < n; j++) dropped[group[j]] = (j != k);
+      return 1;
+    }
+  }
+  if (!drop_unreached) return n;
+  size_t reached = 0;
+  for (size_t k = 0; k < n; k++) {
+    if (mutant_baseline_reached(&mutants->items[group[k]], base_ts)) reached++;
+  }
+  if (reached == 0) {
+    for (size_t k = 1; k < n; k++) dropped[group[k]] = true;
+    return 1;
+  }
+  for (size_t k = 0; k < n; k++) {
+    if (!mutant_baseline_reached(&mutants->items[group[k]], base_ts)) dropped[group[k]] = true;
+  }
+  return reached;
+}
+
+/* Before evaluation: keep only the copies whose result can differ. Copies that the baseline never
+   executed (a binary the tests do not run) are dropped when a sibling copy was reached. */
+static int collapse_build_copies(tmt_mutant_list *mutants, const trace_summary *base_ts,
+                                 bool drop_unreached, bool is_source_only, tmt_stats *stats) {
+  if (mutants->count < 2) return 0;
+  size_t *order = sorted_copy_indices(mutants);
+  bool *dropped = (bool *)calloc(mutants->count, sizeof(bool));
+  if (!order || !dropped) { free(order); free(dropped); return -1; }
+  for (size_t begin = 0; begin < mutants->count; ) {
+    size_t end = copy_group_end(mutants, order, begin);
+    size_t n = end - begin;
+    if (n > 1) {
+      size_t staying = select_copies_to_evaluate(mutants, order + begin, n, base_ts,
+                                                 drop_unreached, is_source_only, dropped);
+      for (size_t k = begin; k < end; k++) {
+        tmt_mutant *m = &mutants->items[order[k]];
+        m->build_copies = (uint32_t)n;
+        m->no_checkpoint = (staying > 1) ? TMT_COPY_ROW_DEFERRED : 0;
+      }
+      stats->merged_build_copies += (uint32_t)(n - staying);
+    }
+    begin = end;
+  }
+  remove_dropped_mutants(mutants, dropped);
+  free(order);
+  free(dropped);
+  return 0;
+}
+
+/* After evaluation: fold the remaining copies into one finding carrying the strongest verdict */
+static int merge_build_copies(const tmt_config *cfg, const char *ckpt_fp,
+                              tmt_mutant_list *mutants, tmt_stats *stats) {
+  if (mutants->count < 2) return 0;
+  size_t *order = sorted_copy_indices(mutants);
+  bool *dropped = (bool *)calloc(mutants->count, sizeof(bool));
+  if (!order || !dropped) { free(order); free(dropped); return -1; }
+  for (size_t begin = 0; begin < mutants->count; ) {
+    size_t end = copy_group_end(mutants, order, begin);
+    if (end - begin > 1) {
+      size_t first = order[begin];
+      size_t winner = first;
+      double total_duration = 0.0;
+      uint32_t copies = (uint32_t)(end - begin);
+      bool already_persisted = true;
+      for (size_t k = begin; k < end; k++) {
+        const tmt_mutant *m = &mutants->items[order[k]];
+        if (m->no_checkpoint != TMT_COPY_ROW_PERSISTED) already_persisted = false;
+        total_duration += m->duration_sec;
+        if (m->build_copies > copies) copies = m->build_copies;
+        if (tmt_copy_verdict_replaces(mutants->items[winner].verdict, m->verdict)) winner = order[k];
+      }
+      if (winner != first) mutants->items[first] = mutants->items[winner];
+      tmt_mutant *merged = &mutants->items[first];
+      merged->duration_sec = total_duration;
+      merged->build_copies = copies;
+      merged->no_checkpoint = 0;
+      for (size_t k = begin + 1; k < end; k++) dropped[order[k]] = true;
+      stats->merged_build_copies += (uint32_t)(end - begin - 1);
+      if (ckpt_fp && !already_persisted && tmt_copy_verdict_checkpointable(merged->verdict)) {
+        tmt_checkpoint_append(cfg->checkpoint_path, ckpt_fp, merged);
+      }
+    }
+    begin = end;
+  }
+  remove_dropped_mutants(mutants, dropped);
+  free(order);
+  free(dropped);
+  return 0;
+}
+
+static int cmp_site_position(const void *pa, const void *pb) {
+  const tmt_site *a = *(const tmt_site *const *)pa, *b = *(const tmt_site *const *)pb;
+  int c = strcmp(a->file, b->file);
+  if (c != 0) return c;
+  if (a->start_off != b->start_off) return a->start_off < b->start_off ? -1 : 1;
+  if (a->end_off != b->end_off) return a->end_off < b->end_off ? -1 : 1;
+  if (a->rule != b->rule) return a->rule < b->rule ? -1 : 1;
+  return 0;
+}
+
+/* Sites counted once per source position, however many objects the source was compiled into */
+static uint32_t count_unique_sites(const tmt_site_list *sites) {
+  if (sites->count < 2) return (uint32_t)sites->count;
+  const tmt_site **sorted = (const tmt_site **)malloc(sites->count * sizeof(*sorted));
+  if (!sorted) return (uint32_t)sites->count;
+  for (size_t i = 0; i < sites->count; i++) sorted[i] = &sites->items[i];
+  qsort(sorted, sites->count, sizeof(*sorted), cmp_site_position);
+  uint32_t unique = 1;
+  for (size_t i = 1; i < sites->count; i++) {
+    if (cmp_site_position(&sorted[i - 1], &sorted[i]) != 0) unique++;
+  }
+  free(sorted);
+  return unique;
+}
+
 int tmt_run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_stats *stats) {
   tmt_config eff_cfg = *cfg_in;
   const tmt_config *cfg = &eff_cfg;
@@ -1820,8 +2058,15 @@ int tmt_run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_stat
     strncat(env_lines, seg, sizeof(env_lines) - strlen(env_lines) - 1);
   }
 
+  char env_parse[32 + TMT_PARSE_ARG_MAX * TMT_PARSE_ARG_LEN] = "TMT_PARSE_ARGS=";
+  for (int i = 0; i < cfg->parse_arg_count; i++) {
+    size_t used = strlen(env_parse);
+    snprintf(env_parse + used, sizeof(env_parse) - used, "%s%s",
+             i > 0 ? (const char[]){ TMT_PARSE_ARG_SEP, '\0' } : "", cfg->parse_args[i]);
+  }
+
   const char *build_env_inst[] = {
-    env_cc, env_cxx, env_wd, env_pr, env_rt, env_bid, env_prof, env_inc, env_exc, env_lines, NULL
+    env_cc, env_cxx, env_wd, env_pr, env_rt, env_bid, env_prof, env_inc, env_exc, env_lines, env_parse, NULL
   };
   const char *build_env_plain[] = {
     env_cc, env_cxx, NULL
@@ -1883,12 +2128,11 @@ int tmt_run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_stat
       }
       for (size_t i = 0; i < tfiles.count; i++) {
         tmt_site_list fsites;
-        int scan_rc = scan_single_file_direct(abs_proj, tfiles.items[i].abs_path, tfiles.items[i].rel_path, &direct_sopts, &fsites);
+        int scan_rc = scan_single_file_direct(cfg, abs_proj, tfiles.items[i].abs_path, tfiles.items[i].rel_path, &direct_sopts, &fsites, &stats->scan);
         if (scan_rc != 0 || (fsites.count == 0 && fsites.parse_errors > 0)) {
           stats->baseline_failed = true;
-          snprintf(stats->baseline_error, sizeof(stats->baseline_error),
-                   "failed to parse '%s' with libclang (parse_errors=%u)",
-                   tfiles.items[i].rel_path, fsites.parse_errors);
+          format_parse_failure(stats->baseline_error, sizeof(stats->baseline_error), "",
+                               tfiles.items[i].rel_path, &fsites);
           tmt_site_list_free(&fsites);
           tfl_free(&tfiles);
           tmt_mutant_list_free(&undo_mutants);
@@ -1899,6 +2143,7 @@ int tmt_run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_stat
         if (fsites.parse_errors > 0 && !cfg->quiet) {
           fprintf(stderr, "[tmtc] warning: '%s' had %u libclang parse diagnostic(s) during direct scan (results may be partial)\n",
                   tfiles.items[i].rel_path, fsites.parse_errors);
+          warn_direct_scan_diags(&fsites);
         }
         direct_files_scanned++;
         for (size_t k = 0; k < fsites.count; k++) {
@@ -1921,6 +2166,8 @@ int tmt_run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_stat
     }
   } else {
     load_manifests(workdir, build_id, &manifest_bid, &sites, &obj_mismatch, &manifest_count);
+    tmt_scan_records_load(workdir, build_id, &stats->scan);
+    if (!cfg->quiet) tmt_scan_summary_warn(&stats->scan, stderr);
     /* Directly scan explicitly targeted headers (or all project headers with --include-headers) for source-replay */
     if (!empty_since && (cfg->include_count > 0 || cfg->line_range_count > 0 || cfg->include_headers)) {
       target_file_list hfiles;
@@ -1943,12 +2190,11 @@ int tmt_run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_stat
       }
       for (size_t i = 0; i < hfiles.count; i++) {
         tmt_site_list hsites;
-        int scan_rc = scan_single_file_direct(abs_proj, hfiles.items[i].abs_path, hfiles.items[i].rel_path, &direct_sopts, &hsites);
+        int scan_rc = scan_single_file_direct(cfg, abs_proj, hfiles.items[i].abs_path, hfiles.items[i].rel_path, &direct_sopts, &hsites, &stats->scan);
         if (scan_rc != 0 || (hsites.count == 0 && hsites.parse_errors > 0)) {
           stats->baseline_failed = true;
-          snprintf(stats->baseline_error, sizeof(stats->baseline_error),
-                   "failed to parse header '%s' with libclang (parse_errors=%u)",
-                   hfiles.items[i].rel_path, hsites.parse_errors);
+          format_parse_failure(stats->baseline_error, sizeof(stats->baseline_error), "header ",
+                               hfiles.items[i].rel_path, &hsites);
           tmt_site_list_free(&hsites);
           tfl_free(&hfiles);
           tmt_mutant_list_free(&undo_mutants);
@@ -1959,6 +2205,7 @@ int tmt_run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_stat
         if (hsites.parse_errors > 0 && !cfg->quiet) {
           fprintf(stderr, "[tmtc] warning: '%s' had %u libclang parse diagnostic(s) during direct scan (results may be partial)\n",
                   hfiles.items[i].rel_path, hsites.parse_errors);
+          warn_direct_scan_diags(&hsites);
         }
         direct_files_scanned++;
         for (size_t k = 0; k < hsites.count; k++) {
@@ -1980,7 +2227,7 @@ int tmt_run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_stat
       tfl_free(&hfiles);
     }
   }
-  stats->total_sites = (uint32_t)sites.count;
+  stats->total_sites = count_unique_sites(&sites);
 
   /* Expand sites into mutants respecting rule/candidate/shard filters */
   size_t undo_count_before = undo_mutants.count;
@@ -1994,9 +2241,12 @@ int tmt_run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_stat
   tmt_mutant_list_free(&undo_mutants);
   for (size_t i = 0; i < all_mutants.count; i++) {
     tmt_mutant *m = &all_mutants.items[i];
-    if (rule_filtered(cfg, m->rule)) continue;
-    if (cfg->candidate_filter[0] && strncmp(m->id, cfg->candidate_filter, strlen(cfg->candidate_filter)) != 0) continue;
-    if (cfg->shard_count > 0 && ((int)(i % (size_t)cfg->shard_count) + 1) != cfg->shard_index) continue;
+    if (rule_filtered(cfg, m->rule)) { stats->scan.filtered_by_rule++; continue; }
+    if ((cfg->candidate_filter[0] && strncmp(m->id, cfg->candidate_filter, strlen(cfg->candidate_filter)) != 0) ||
+        (cfg->shard_count > 0 && ((int)(i % (size_t)cfg->shard_count) + 1) != cfg->shard_index)) {
+      stats->scan.filtered_by_selection++;
+      continue;
+    }
     tmt_mutant_list_push(mutants, m);
   }
   tmt_mutant_list_free(&all_mutants);
@@ -2011,6 +2261,12 @@ int tmt_run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_stat
   }
 
   if (obj_mismatch || has_inst_failures) {
+    if (has_inst_failures && !cfg->quiet) {
+      char first_failure[600];
+      read_first_inst_failure(workdir, first_failure, sizeof(first_failure));
+      fprintf(stderr, "[tmtc] error: tmt-cc could not instrument a target source (first: %s); "
+                      "results would be partial, reporting incomplete\n", first_failure);
+    }
     if (mutants->count == 0) {
       stats->incomplete = 1;
     } else {
@@ -2019,6 +2275,7 @@ int tmt_run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_stat
         snprintf(mutants->items[i].detail, sizeof(mutants->items[i].detail),
                  "%s", obj_mismatch ? "linked object SHA-256 mismatch with sidecar" : "instrumentation failed for target source");
       }
+      merge_build_copies(cfg, NULL, mutants, stats);
       compute_stats(mutants, stats);
     }
     if (temp_workdir) rm_rf_dir(workdir);
@@ -2086,6 +2343,16 @@ int tmt_run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_stat
         return 1;
       }
     }
+  }
+
+  /* 2c. No sites at all while libclang failed on a target: report the parse failure, not an empty result */
+  if (sites.count == 0 && undo_count_before == 0 && stats->scan.parse_error_files > 0) {
+    stats->baseline_failed = true;
+    format_unparsed_zero_sites(stats->baseline_error, sizeof(stats->baseline_error), &stats->scan,
+                               "check that the build passes the needed -I/-D/-std flags to $CC");
+    if (temp_workdir) rm_rf_dir(workdir);
+    tmt_site_list_free(&sites);
+    return 1;
   }
 
   /* Reject source-replay mutants when --test-cmd is omitted (would run empty shell command) */
@@ -2315,6 +2582,7 @@ int tmt_run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_stat
                base_ts.any_missing_done ? 1 : 0, base_ts.any_corrupt_done ? 1 : 0,
                base_ts.any_error_marker ? 1 : 0, base_ts.any_overflow_or_reentrant ? 1 : 0);
     }
+    merge_build_copies(cfg, NULL, mutants, stats);
     compute_stats(mutants, stats);
     stats->total_sec = tmt_now_sec() - t_start;
     trace_summary_free(&base_ts);
@@ -2343,6 +2611,26 @@ int tmt_run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_stat
               "disabling baseline shortcuts and replaying probe mutants\n",
               base_ts.alive_fork_child_count);
     }
+  }
+
+  /* 3b. One source compiled into several objects yields several copies of each mutant: evaluate
+     only the copies whose verdict can differ (see tmt_merge_policy.h) */
+  bool drop_unreached_copies = tmt_copy_drop_unreached_allowed(
+      tmt_baseline_shortcuts_allowed(false, any_fork_incomplete), cfg->verify_unreached);
+  if (collapse_build_copies(mutants, &base_ts, drop_unreached_copies, is_source_only, stats) != 0) {
+    stats->baseline_failed = true;
+    snprintf(stats->baseline_error, sizeof(stats->baseline_error), "out of memory grouping build copies");
+    trace_summary_free(&base_ts);
+    sb_free(&formatted_tf_cmd);
+    free(tf_cov);
+    tmt_site_list_free(&sites);
+    if (temp_workdir) rm_rf_dir(workdir);
+    return 1;
+  }
+  if (stats->merged_build_copies > 0 && !cfg->quiet) {
+    fprintf(stderr,
+            "[tmtc] note: %u duplicate mutant copie(s) from sources compiled into several objects were folded "
+            "into their reached copy\n", stats->merged_build_copies);
   }
 
   /* 4. Apply checkpoint with full fingerprint (only when --checkpoint is configured) */
@@ -2381,6 +2669,12 @@ int tmt_run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_stat
       if (temp_workdir) rm_rf_dir(workdir);
       return 1;
     }
+  }
+
+  /* Copies restored from a merged checkpoint row need no second row after they are merged again */
+  for (size_t i = 0; i < mutants->count; i++) {
+    tmt_mutant *m = &mutants->items[i];
+    if (m->no_checkpoint == TMT_COPY_ROW_DEFERRED && m->verdict != 0) m->no_checkpoint = TMT_COPY_ROW_PERSISTED;
   }
 
   double mutant_timeout = cfg->timeout_sec > 0.0 ? cfg->timeout_sec : (5.0 + 5.0 * stats->baseline_sec);
@@ -2595,6 +2889,11 @@ int tmt_run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_stat
         if (mutants->items[j].verdict == 0) mutants->items[j].verdict = TMT_V_UNEVALUATED;
       }
     }
+  }
+
+  /* 5a. Fold copies that had to be evaluated separately into one finding (strongest verdict wins) */
+  if (merge_build_copies(cfg, cfg->checkpoint_path[0] ? ckpt_fp : NULL, mutants, stats) != 0 && !cfg->quiet) {
+    fprintf(stderr, "[tmtc] warning: out of memory merging build copies; duplicate findings may remain\n");
   }
 
   /* 5b. --audit N: cross-check up to N probe-evaluated mutants against isolated source rebuild */
