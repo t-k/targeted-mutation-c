@@ -211,6 +211,28 @@ def test_selective_tests_alone_cannot_judge_copies():
     assert res.returncode == 0 and rep["summary"]["killed"] == rep["summary"]["mutants_total"] >= 4, res
 
 
+def test_variable_margin_is_not_judged_by_rebuild():
+    """The variable-margin probe refuses a margin at the type's limit at run time; rewritten source
+    would wrap there. When several copies run, those mutants are reported non-viable, not rebuilt."""
+    main = ("int at_least(unsigned x, unsigned y);\n"
+            "int main(void) { return (at_least(0, 0) == 1 && at_least(1, 2) == 0 && at_least(2, 1) == 1) ? 0 : 1; }\n")
+    lib = "int at_least(unsigned x, unsigned y) {\n  return x >= y;\n}\n"
+    both = os.path.join(scratch, "margin_both")
+    build_cmd = write_project(both, [main, main])
+    with open(os.path.join(both, "lib.c"), "w") as f:
+        f.write(lib)
+    rc, rep = analyze(both, build_cmd, "./bin1 && ./bin2", ["--full"])
+    ctx = f"rc={rc} report={json.dumps(rep)}"
+    margins = [f for f in rep["findings"] if f["rule"] == "comparison-margin"]
+    assert len(margins) == 2 and all(f["verdict"] == "non-viable" for f in margins), ctx
+    others = [f for f in rep["findings"] if f["rule"] != "comparison-margin"]
+    assert others and all(f["verdict"] != "non-viable" for f in others), ctx
+    # One reached copy: the probe judges them as before
+    rc, rep = analyze(both, build_cmd, "./bin1", ["--full"])
+    margins = [f for f in rep["findings"] if f["rule"] == "comparison-margin"]
+    assert len(margins) == 2 and any(f["verdict"] != "non-viable" for f in margins), json.dumps(rep)
+
+
 def test_shards_partition_source_mutants():
     """Every source mutant lands in exactly one shard, however many copies it has."""
     proj = os.path.join(scratch, "shards")
@@ -303,6 +325,7 @@ test_copies_with_tests_of_different_strength()
 test_cross_binary_oracle_is_not_a_kill()
 test_same_binary_name_in_two_directories()
 test_selective_tests_alone_cannot_judge_copies()
+test_variable_margin_is_not_judged_by_rebuild()
 test_shards_partition_source_mutants()
 test_conditional_arms_stay_separate()
 test_copies_with_different_occurrence_numbers_merge()
