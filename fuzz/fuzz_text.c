@@ -1,4 +1,10 @@
 /* String helpers fed with attacker-influenced text (source excerpts, paths, diagnostics, CLI typos) */
+#define _POSIX_C_SOURCE 200809L
+#define _XOPEN_SOURCE 700
+#ifdef __APPLE__
+#define _DARWIN_C_SOURCE
+#endif
+
 #include "tmt_internal.h"
 #include "fuzz_common.h"
 

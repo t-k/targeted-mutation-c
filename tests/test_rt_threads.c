@@ -13,6 +13,7 @@
 #include <dirent.h>
 #include <inttypes.h>
 #include <pthread.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -26,6 +27,8 @@
 #define BUILD_ID 0x00c0ffee12345678ULL
 
 static int g_replay;
+/* Times the mutated site returned the mutant's answer where it differs from the original */
+static _Atomic unsigned g_flipped;
 
 static void *hammer(void *arg) {
   uint32_t seed = (uint32_t)(uintptr_t)arg;
@@ -42,8 +45,14 @@ static void *hammer(void *arg) {
       case 4: got = tmt_rt_gate_u64(site, (uint64_t)(v + 20), 7u, TMT_OP_EQ); want = (uint64_t)(v + 20) == 7u; break;
       default: got = tmt_rt_gate_f64(site, (double)v, 0.5, TMT_OP_NE); want = (double)v != 0.5; break;
     }
-    /* Every site but the mutated one must still compute the original comparison */
-    if (!(g_replay && site == MUTATED_SITE)) assert(got == want);
+    if (g_replay && site == MUTATED_SITE) {
+      /* The selected site computes the mutant (`>` replaced by `>=`) on every call */
+      assert(got == (v >= 3));
+      if (v == 3) atomic_fetch_add(&g_flipped, 1u);
+    } else {
+      /* Every other site, and every site in baseline mode, computes the original comparison */
+      assert(got == want);
+    }
   }
   return NULL;
 }
@@ -84,6 +93,8 @@ int main(int argc, char **argv) {
   }
   for (int t = 0; t < THREADS; t++) assert(pthread_join(threads[t], NULL) == 0);
 
+  /* Replay must have hit the boundary input, baseline must never deviate */
+  assert((atomic_load(&g_flipped) > 0) == (g_replay != 0));
   assert(count_suffix(trace_dir, ".start") == 1);
   assert(count_suffix(trace_dir, ".fail") == 0);
   printf("test_rt_threads (%s): %d threads x %d probes verified.\n", argv[1], THREADS, ITERATIONS);

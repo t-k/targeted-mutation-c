@@ -61,7 +61,7 @@ static void emit_text(const tmt_config *cfg, const tmt_mutant_list *mutants,
     if (w_c[0]) fprintf(fp, "  %s\n", w_c);
     if (d_c[0]) fprintf(fp, "  note: %s\n", d_c);
     if (m->build_copies > 1) {
-      fprintf(fp, "  note: source compiled into %u objects; strongest verdict across copies shown\n", m->build_copies);
+      fprintf(fp, "  note: source compiled into %u objects; reported once\n", m->build_copies);
     }
     fprintf(fp, "\n");
   }

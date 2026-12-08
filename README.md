@@ -63,7 +63,7 @@ A zero-mutant run says why. Every report (`text`, `markdown`, `html`, and the `s
 - **Target did not parse and no site was found**: exit `1` with the diagnostic text. This is a parse failure, not "no applicable rule".
 - **Parse errors but some sites found**: the run continues and the diagnostics are shown as a warning (results may be partial).
 
-`list` and header scans parse without your build flags (only the file's directory and the project root are searched). Pass what libclang needs with `--parse-arg` (repeatable, or `parse_arg = "..."` in `tmt.toml`); the real compiler never receives these:
+`list` and header scans parse without your build flags (only the file's directory and the project root are searched). Pass what libclang needs with `--parse-arg` (repeatable, or `parse_arg = "..."` in `tmt.toml`); the real compiler never receives these. Relative include paths (`-I`, `-iquote`, `-isystem`, `-idirafter`, `-include`, `-imacros`) are resolved against `--dir`:
 
 ```sh
 tmtc list --parse-arg -Inative/runtime --parse-arg -Inative/include native/src/pretok.c
@@ -71,7 +71,11 @@ tmtc list --parse-arg -Inative/runtime --parse-arg -Inative/include native/src/p
 
 ### Sources Linked into Several Executables
 
-When one source is compiled into several objects (for example a test binary and a CLI), each source mutant is reported once. The verdict is the strongest evidence any compiled copy produced (`killed` > incomplete > survived > `unreached`), so a binary the tests never run no longer adds `unreached` duplicates or lowers the score. Findings from such sources carry `build_copies` in JSON.
+When one source is compiled into several objects (for example a test binary and a CLI), each source mutant is evaluated and reported once, so a binary the tests never run no longer adds `unreached` duplicates or lowers the score. Findings from such sources carry `build_copies` in JSON.
+
+A runtime probe switches one compiled copy, which equals the source mutation only while no other copy runs. tmtc therefore probes the copy the baseline reached when there is exactly one, and rebuilds the mutated source (as `--source-only` does) when the tests run several copies, when `--verify-unreached` is set, or when the baseline's reachability cannot be trusted. Expect those mutants to take one build each.
+
+Mutants are ordered by source position, and `--shard` splits source mutants, not compiled copies.
 
 ## Exit Codes
 
@@ -88,7 +92,7 @@ When one source is compiled into several objects (for example a test binary and 
 ```sh
 make verify-fstar   # F* + Pulse proofs (--report_assumes error) & KaRaMeL diff reproducibility
 make verify-pal     # C-with-PAL proofs for all 9 runtime kernels
-make verify-tla     # TLA+ TLC model checking (campaign state, runtime publish, runner lifecycle, fork traces, build-copy merge)
+make verify-tla     # TLA+ TLC model checking (campaign state, runtime publish, runner lifecycle, fork traces)
 ```
 
 ## Dynamic Analysis (Maintainers)

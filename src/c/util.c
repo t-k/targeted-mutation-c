@@ -377,6 +377,42 @@ void tmt_sanitize_terminal(const char *in, char *out, size_t out_cap) {
   out[j] = '\0';
 }
 
+/* Options whose value is a path, in the forms "-I dir" (value in the next argument) and "-Idir" */
+static const char *const k_path_options[] = { "-I", "-iquote", "-isystem", "-idirafter", "-include", "-imacros" };
+
+static const char *path_option_named(const char *arg) {
+  for (size_t i = 0; i < sizeof(k_path_options) / sizeof(k_path_options[0]); i++) {
+    if (strcmp(arg, k_path_options[i]) == 0) return k_path_options[i];
+  }
+  return NULL;
+}
+
+static const char *path_option_prefix(const char *arg) {
+  for (size_t i = 0; i < sizeof(k_path_options) / sizeof(k_path_options[0]); i++) {
+    size_t len = strlen(k_path_options[i]);
+    if (strncmp(arg, k_path_options[i], len) == 0 && arg[len] != '\0') return k_path_options[i];
+  }
+  return NULL;
+}
+
+/* libclang resolves relative paths against the process's directory, which differs between a
+   direct scan (wherever tmtc was started) and tmt-cc inside the build (wherever make runs it).
+   Relative include paths are therefore pinned to the project root before they are used. */
+void tmt_resolve_parse_arg(const char *abs_proj, const char *prev_arg, const char *arg,
+                           char *out, size_t out_cap) {
+  if (prev_arg && path_option_named(prev_arg) && !path_option_named(arg)) {
+    if (arg[0] != '/') snprintf(out, out_cap, "%s/%s", abs_proj, arg);
+    else snprintf(out, out_cap, "%s", arg);
+    return;
+  }
+  const char *prefix = path_option_prefix(arg);
+  if (prefix && arg[strlen(prefix)] != '/') {
+    snprintf(out, out_cap, "%s%s/%s", prefix, abs_proj, arg + strlen(prefix));
+    return;
+  }
+  snprintf(out, out_cap, "%s", arg);
+}
+
 int tmt_edit_distance(const char *a, const char *b) {
   size_t la = strlen(a), lb = strlen(b);
   if (la > 64 || lb > 64) return 999;

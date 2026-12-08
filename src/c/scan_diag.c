@@ -6,13 +6,29 @@
 #include <inttypes.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
+
+/* Records are a few hundred bytes; anything larger in the work directory is not one */
+#define SCAN_RECORD_MAX_BYTES (64 * 1024)
 
 /* Scan diagnostics: why a scan found (or failed to find) mutation sites.
  * tmt-cc persists one record per in-scope translation unit; the campaign
  * aggregates the records (or direct-scan results) into tmt_scan_summary. */
 
+/* Drop a UTF-8 sequence that the buffer limit cut in the middle, so reports stay valid UTF-8 */
+static void trim_partial_utf8(char *text) {
+  size_t len = strlen(text);
+  size_t lead = len;
+  while (lead > 0 && ((unsigned char)text[lead - 1] & 0xc0) == 0x80) lead--;
+  if (lead == 0) return;
+  unsigned char first = (unsigned char)text[lead - 1];
+  size_t expected = first >= 0xf0 ? 4 : first >= 0xe0 ? 3 : first >= 0xc0 ? 2 : 1;
+  if (expected > 1 && len - (lead - 1) < expected) text[lead - 1] = '\0';
+}
+
 static void copy_one_line(char *dst, size_t cap, const char *src) {
   tmt_sanitize_terminal(src ? src : "", dst, cap);
+  trim_partial_utf8(dst);
 }
 
 static void join_args(const char *const *cc_args, int cc_argc, char *out, size_t cap) {
@@ -48,13 +64,13 @@ static void summary_add_counts(tmt_scan_summary *sum, const char *rel_path, cons
   /* Show the arguments of the first file that failed to parse, else of the first scanned file */
   if (!sum->args_file[0] || (is_error_file && !sum->args_from_error_file)) {
     copy_one_line(sum->args_file, sizeof(sum->args_file), rel_path);
-    snprintf(sum->parser_args, sizeof(sum->parser_args), "%s", args ? args : "");
+    copy_one_line(sum->parser_args, sizeof(sum->parser_args), args);
     sum->args_from_error_file = is_error_file;
   }
 }
 
 static void summary_add_diag(tmt_scan_summary *sum, const char *diag) {
-  if (sum->diag_count >= TMT_SCAN_DIAG_MAX || !diag || !diag[0]) return;
+  if (sum->diag_count >= TMT_SCAN_DIAG_MAX || !diag[0]) return;
   copy_one_line(sum->diags[sum->diag_count], TMT_SCAN_DIAG_LEN, diag);
   sum->diag_count++;
 }
@@ -77,8 +93,18 @@ int tmt_scan_record_write(const char *workdir, uint64_t build_id, const char *ab
   snprintf(dir, sizeof(dir), "%s/scan", workdir);
   tmt_mkdir_p(dir);
 
+  /* One record per distinct compile of a source: the same file compiled with other flags can
+     parse differently, and a clean parse must not erase the record of a failed one */
+  tmt_strbuf key;
+  sb_init(&key);
+  sb_append_str(&key, abs_path);
+  for (int i = 0; i < cc_argc; i++) {
+    sb_append(&key, "\x1f", 1);
+    sb_append_str(&key, cc_args[i]);
+  }
   char key_sha[65];
-  tmt_sha256_hex((const uint8_t *)abs_path, strlen(abs_path), key_sha);
+  tmt_sha256_hex((const uint8_t *)key.data, key.len, key_sha);
+  sb_free(&key);
   char path[1280];
   snprintf(path, sizeof(path), "%s/%s.tsv", dir, key_sha);
 
@@ -174,8 +200,13 @@ void tmt_scan_records_load(const char *workdir, uint64_t build_id, tmt_scan_summ
   for (size_t i = 0; i < count; i++) {
     char path[1400];
     snprintf(path, sizeof(path), "%s/%s", dir, names[i]);
+    /* The work directory may be reused or shared: only plain, record-sized files are read */
+    struct stat st;
     size_t len = 0;
-    char *buf = tmt_read_file(path, &len);
+    char *buf = NULL;
+    if (lstat(path, &st) == 0 && S_ISREG(st.st_mode) && st.st_size <= SCAN_RECORD_MAX_BYTES) {
+      buf = tmt_read_file(path, &len);
+    }
     if (buf) {
       load_one_record(buf, build_id, sum);
       free(buf);

@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """PICT matrix for build-copy merging (verification/pict/build_copy_merge.tsv).
 
-One source linked into several executables must yield one finding per source mutant,
-carrying the strongest verdict any copy produced.
+One source linked into several executables must yield one finding per source mutant, with the
+verdict the real source mutation (which changes every copy at once) would get.
 
 Usage: cli_build_copy_merge.py <tmtc> <scratch dir> <pict tsv>
 """
@@ -48,6 +48,17 @@ def verdict_map(report):
     return {f["id"]: f["verdict"] for f in report["findings"]}
 
 
+SURVIVORS = {"input-gap", "assertion-gap", "probed-survivor", "source-survivor"}
+
+
+def verdict_class(verdict):
+    return "survived" if verdict in SURVIVORS else verdict
+
+
+def class_map(vmap):
+    return {mid: verdict_class(v) for mid, v in vmap.items()}
+
+
 def test_cmd_for(runs, copies):
     if runs == "none":
         return "true"
@@ -84,7 +95,10 @@ def run_row(idx, row):
 
     got = verdict_map(rep)
     assert rc == ref_rc, ctx
-    assert got == ref_map, ctx
+    assert class_map(got) == class_map(ref_map), ctx
+    # One reached copy at most: its probe verdict is the source verdict, name included
+    if row["TestRuns"] != "all" and row["VerifyUnreached"] == "no":
+        assert got == ref_map, ctx
     assert rep["summary"]["sites"] == ref["summary"]["sites"], ctx
     assert rep["summary"]["mutants_total"] == ref["summary"]["mutants_total"], ctx
     for key in ("killed", "survived", "unreached", "incomplete"):
@@ -110,8 +124,8 @@ def run_row(idx, row):
             assert rep2["summary"]["source_replays"] == 0, ctx2
 
 
-def test_strongest_copy_wins():
-    """Copies executed by tests of different strength: killed by any copy means killed, in either order."""
+def test_copies_with_tests_of_different_strength():
+    """Both copies run: the source mutant is killed when either binary's test fails, in either order."""
     for name, mains in (("weak_then_strong", [WEAK_MAIN, STRONG_MAIN]), ("strong_then_weak", [STRONG_MAIN, WEAK_MAIN])):
         proj = os.path.join(scratch, name)
         build_cmd = write_project(proj, mains)
@@ -122,13 +136,103 @@ def test_strongest_copy_wins():
         assert rc == 0, ctx
         assert got and set(got.values()) == {"killed"}, ctx
         assert all(f["build_copies"] == 2 for f in rep["findings"]), ctx
-        # Resume must reuse the merged rows instead of re-attributing one copy's verdict to another
         rc2, rep2 = analyze(proj, build_cmd, "./bin1 && ./bin2", extra)
         assert rc2 == 0 and verdict_map(rep2) == got, f"{ctx}\nresume={json.dumps(rep2)}"
-        assert rep2["summary"]["probe_replays"] == 0, json.dumps(rep2)
+        assert rep2["summary"]["probe_replays"] == 0 and rep2["summary"]["source_replays"] == 0, json.dumps(rep2)
         with open(os.path.join(proj, "ckpt.tsv")) as f:
             rows = [line.split("\t")[1] for line in f if line.startswith("RES\t")]
         assert len(rows) == len(set(rows)) == len(got), rows
+
+
+PRINT_MAIN = (
+    "#include <stdio.h>\n"
+    "int is_adult(int age);\n"
+    'int main(void) { printf("%d%d%d\\n", is_adult(17), is_adult(18), is_adult(19)); return 0; }\n'
+)
+
+
+def test_cross_binary_oracle_is_not_a_kill():
+    """A test that compares two executables' outputs. Mutating one copy alone makes them disagree,
+    but the real source mutation changes both and passes: it must be reported as a survivor."""
+    proj = os.path.join(scratch, "cross_binary")
+    build_cmd = write_project(proj, [PRINT_MAIN, PRINT_MAIN])
+    rc, rep = analyze(proj, build_cmd, 'test "$(./bin1)" = "$(./bin2)"', [])
+    got = verdict_map(rep)
+    ctx = f"rc={rc} report={json.dumps(rep)}"
+    assert got and "killed" not in got.values(), ctx
+    assert set(class_map(got).values()) == {"survived"}, ctx
+    assert rc == 2, ctx
+    assert rep["summary"]["probe_replays"] == 0, ctx
+
+
+def test_shards_partition_source_mutants():
+    """Every source mutant lands in exactly one shard, however many copies it has."""
+    proj = os.path.join(scratch, "shards")
+    build_cmd = write_project(proj, [STRONG_MAIN, WEAK_MAIN, WEAK_MAIN])
+    _, full = analyze(proj, build_cmd, "./bin1", [])
+    full_ids = set(verdict_map(full))
+    assert len(full_ids) >= 4, full
+    for count in (2, 3):
+        seen = []
+        for index in range(1, count + 1):
+            _, rep = analyze(proj, build_cmd, "./bin1", ["--shard", f"{index}/{count}"])
+            seen += list(verdict_map(rep))
+        assert len(seen) == len(set(seen)), f"a source mutant is in two shards ({count}): {seen}"
+        assert set(seen) == full_ids, f"shards {count} do not cover the run: {seen} vs {full_ids}"
+
+
+def write_variant_project(proj, lib):
+    os.makedirs(proj, exist_ok=True)
+    with open(os.path.join(proj, "lib.c"), "w") as f:
+        f.write(lib)
+    for i, body in enumerate((STRONG_MAIN, WEAK_MAIN), 1):
+        with open(os.path.join(proj, f"main{i}.c"), "w") as f:
+            f.write(body)
+    return "$CC -std=c11 -DVARIANT lib.c main1.c -o bin1 && $CC -std=c11 lib.c main2.c -o bin2"
+
+
+def test_conditional_arms_stay_separate():
+    """The same expression in #if and #else arms is two source mutants: distinct IDs, own verdicts,
+    and a resumed run must not hand one arm's verdict to the other."""
+    lib = ("int is_adult(int age) {\n#ifdef VARIANT\n  return age >= 18;\n#else\n"
+           "  return age >= 18;\n#endif\n}\n")
+    proj = os.path.join(scratch, "arms")
+    build_cmd = write_variant_project(proj, lib)
+    extra = ["--checkpoint", os.path.join(proj, "ckpt.tsv")]
+    rc, rep = analyze(proj, build_cmd, "./bin1 && ./bin2", extra)
+    ctx = f"rc={rc} report={json.dumps(rep)}"
+    got = verdict_map(rep)
+    by_line = {}
+    for f in rep["findings"]:
+        by_line.setdefault(f["line"], []).append(f["verdict"])
+    assert set(by_line) == {3, 5}, ctx
+    assert len(by_line[3]) == len(by_line[5]) >= 2, ctx
+    assert set(by_line[3]) == {"killed"}, ctx            # strong test runs the VARIANT arm
+    assert SURVIVORS & set(by_line[5]), ctx              # weak test runs the other arm
+    assert all("build_copies" not in f for f in rep["findings"]), ctx
+    rc2, rep2 = analyze(proj, build_cmd, "./bin1 && ./bin2", extra)
+    assert rc2 == rc and verdict_map(rep2) == got, f"{ctx}\nresume={json.dumps(rep2)}"
+    assert rep2["summary"]["probe_replays"] == 0, json.dumps(rep2)
+
+
+def test_copies_with_different_occurrence_numbers_merge():
+    """A conditional extra comparison shifts the occurrence number in one copy only; the copies of the
+    later comparison are still one source mutant."""
+    lib = ("int is_adult(int age) {\n#ifdef VARIANT\n  if (age >= 18) { age += 0; }\n#endif\n"
+           "  return age >= 18;\n}\n")
+    proj = os.path.join(scratch, "occurrence")
+    build_cmd = write_variant_project(proj, lib)
+    rc, rep = analyze(proj, build_cmd, "./bin1", [])
+    ctx = f"rc={rc} report={json.dumps(rep)}"
+    verdict_map(rep)
+    by_line = {}
+    for f in rep["findings"]:
+        by_line.setdefault(f["line"], []).append(f)
+    assert set(by_line) == {3, 5}, ctx
+    assert len(by_line[3]) == len(by_line[5]), ctx
+    assert all(f["build_copies"] == 2 for f in by_line[5]), ctx
+    assert all("build_copies" not in f for f in by_line[3]), ctx
+    assert all(f["verdict"] == "killed" for f in by_line[5]), ctx
 
 
 def test_text_report_names_copies():
@@ -149,6 +253,10 @@ with open(pict_tsv, newline="") as f:
 assert len(rows) >= 10, f"unexpectedly small PICT table: {len(rows)}"
 for idx, row in enumerate(rows, 1):
     run_row(idx, row)
-test_strongest_copy_wins()
+test_copies_with_tests_of_different_strength()
+test_cross_binary_oracle_is_not_a_kill()
+test_shards_partition_source_mutants()
+test_conditional_arms_stay_separate()
+test_copies_with_different_occurrence_numbers_merge()
 test_text_report_names_copies()
-print(f"[cli] S16 build-copy merge PICT matrix ({len(rows)} cases) + strongest-copy/resume/text checks verified.")
+print(f"[cli] S16 build-copy PICT matrix ({len(rows)} cases) + cross-binary/shard/conditional/resume/text checks verified.")

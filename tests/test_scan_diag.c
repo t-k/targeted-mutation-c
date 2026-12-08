@@ -1,0 +1,628 @@
+/* Unit tests for scan diagnostics (src/c/scan_diag.c): aggregation, the per-TU record
+ * round trip through the work directory, and the text / JSON / stderr renderings.
+ * Also covers the util.c helpers that scans rely on: parser-argument resolution and globs.
+ *
+ * Usage: test_scan_diag <empty scratch dir>
+ */
+#define _POSIX_C_SOURCE 200809L
+
+#include "tmt_internal.h"
+
+#include <assert.h>
+#include <dirent.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+#define BUILD_A 0x1111222233334444ULL
+#define BUILD_B 0x5555666677778888ULL
+
+static tmt_site_list make_sites(size_t count, uint32_t parse_errors, const char *const *diags, uint32_t n_diags) {
+  tmt_site_list s;
+  memset(&s, 0, sizeof(s));
+  s.count = count;
+  s.parse_errors = parse_errors;
+  s.parse_diag_count = n_diags;
+  for (uint32_t i = 0; i < n_diags; i++) snprintf(s.parse_diags[i], TMT_SCAN_DIAG_LEN, "%s", diags[i]);
+  return s;
+}
+
+static int count_occurrences(const char *hay, const char *needle) {
+  int n = 0;
+  for (const char *p = strstr(hay, needle); p; p = strstr(p + 1, needle)) n++;
+  return n;
+}
+
+static void write_text(const char *dir, const char *name, const char *body) {
+  char path[1400];
+  snprintf(path, sizeof(path), "%s/%s", dir, name);
+  FILE *fp = fopen(path, "wb");
+  assert(fp);
+  fputs(body, fp);
+  assert(fclose(fp) == 0);
+}
+
+static void make_dir(char *out, size_t cap, const char *root, const char *name) {
+  snprintf(out, cap, "%s/%s", root, name);
+  assert(mkdir(out, 0700) == 0);
+}
+
+static int count_records(const char *workdir) {
+  char dir[1024];
+  snprintf(dir, sizeof(dir), "%s/scan", workdir);
+  DIR *d = opendir(dir);
+  assert(d);
+  int n = 0;
+  struct dirent *de;
+  while ((de = readdir(d)) != NULL) {
+    if (de->d_name[0] != '.') n++;
+  }
+  closedir(d);
+  return n;
+}
+
+/* Contents of the only record in <workdir>/scan */
+static char *read_sole_record(const char *workdir) {
+  char dir[1024];
+  snprintf(dir, sizeof(dir), "%s/scan", workdir);
+  DIR *d = opendir(dir);
+  assert(d);
+  char *body = NULL;
+  struct dirent *de;
+  while ((de = readdir(d)) != NULL) {
+    if (de->d_name[0] == '.') continue;
+    assert(body == NULL);
+    char path[1400];
+    snprintf(path, sizeof(path), "%s/%s", dir, de->d_name);
+    size_t len = 0;
+    body = tmt_read_file(path, &len);
+    assert(body);
+  }
+  closedir(d);
+  assert(body);
+  return body;
+}
+
+static void expect_resolved(const char *prev, const char *arg, const char *want) {
+  char out[TMT_PARSE_ARG_RESOLVED_LEN];
+  tmt_resolve_parse_arg("/proj", prev, arg, out, sizeof(out));
+  if (strcmp(out, want) != 0) {
+    fprintf(stderr, "resolve(%s, %s) = %s, want %s\n", prev ? prev : "(none)", arg, out, want);
+    abort();
+  }
+}
+
+/* Relative include paths in --parse-arg are pinned to the project root */
+static void test_parse_arg_resolution(void) {
+  expect_resolved(NULL, "-Iinc", "-I/proj/inc");
+  expect_resolved(NULL, "-I/abs/inc", "-I/abs/inc");
+  expect_resolved(NULL, "-I", "-I");
+  expect_resolved("-I", "inc", "/proj/inc");
+  expect_resolved("-I", "/abs/inc", "/abs/inc");
+  expect_resolved(NULL, "-iquotesrc", "-iquote/proj/src");
+  expect_resolved("-iquote", "src", "/proj/src");
+  expect_resolved(NULL, "-isystemthird", "-isystem/proj/third");
+  expect_resolved("-isystem", "third", "/proj/third");
+  expect_resolved("-idirafter", "late", "/proj/late");
+  expect_resolved(NULL, "-idirafterlate", "-idirafter/proj/late");
+  expect_resolved("-include", "cfg.h", "/proj/cfg.h");
+  expect_resolved("-imacros", "m.h", "/proj/m.h");
+  expect_resolved(NULL, "-includecfg.h", "-include/proj/cfg.h");
+  /* Not paths: left exactly as given */
+  expect_resolved(NULL, "-DX=inc", "-DX=inc");
+  expect_resolved("-DX", "inc", "inc");
+  expect_resolved(NULL, "-std=c11", "-std=c11");
+  expect_resolved("-Iinc", "other", "other");
+  expect_resolved(NULL, "inc", "inc");
+  /* "-I -I": the second is an option of its own, not the first one's value */
+  expect_resolved("-I", "-I", "-I");
+  expect_resolved("-I", "-iquote", "-iquote");
+}
+
+/* `**` crosses directories; `*` and `?` stay inside one path component */
+static void test_glob(void) {
+  static const struct { const char *pattern, *text; bool want; } cases[] = {
+    { "", "", true }, { "", "a", false }, { "a", "", false },
+    { "src/a.c", "src/a.c", true }, { "src/a.c", "src/a.cc", false }, { "src/a.cc", "src/a.c", false },
+    { "*.c", "a.c", true }, { "*.c", ".c", true }, { "*.c", "a.h", false },
+    { "*.c", "src/a.c", false }, { "src/*.c", "src/a.c", true }, { "src/*.c", "src/sub/a.c", false },
+    { "src/*", "src/", true }, { "*", "", true }, { "*", "a/b", false },
+    { "a*", "a", true }, { "a*b", "ab", true }, { "a*b", "axxb", true }, { "a*b", "axxbc", false },
+    { "a*b*c", "abc", true }, { "a*b*c", "aXbYc", true }, { "a*b*c", "aXbY", false },
+    { "?.c", "a.c", true }, { "?.c", ".c", false }, { "?.c", "ab.c", false }, { "a?c", "a/c", false },
+    { "?", "", false }, { "??", "ab", true }, { "??", "a", false },
+    { "**", "", true }, { "**", "a/b/c.c", true }, { "**/", "anything", true },
+    { "**/*.c", "a.c", true }, { "**/*.c", "src/a.c", true }, { "**/*.c", "src/sub/a.c", true },
+    { "**/*.c", "src/sub/a.h", false }, { "src/**", "src/a/b.c", true }, { "src/**", "lib/a.c", false },
+    { "src/**/a.c", "src/a.c", true }, { "src/**/a.c", "src/x/y/a.c", true }, { "src/**/a.c", "src/x/b.c", false },
+    { "***/a.c", "x/a.c", true }, { "a**b", "a/x/b", true }, { "a**b", "a/x/c", false },
+    { "**a", "bba", true }, { "**a", "b/a/c", false },
+  };
+  for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+    if (tmt_glob_match(cases[i].pattern, cases[i].text) != cases[i].want) {
+      fprintf(stderr, "glob(%s, %s) != %d\n", cases[i].pattern, cases[i].text, cases[i].want);
+      abort();
+    }
+  }
+
+  /* Many stars against a near miss: exponential for plain backtracking, bounded here */
+  char pattern[200], text[200];
+  size_t pn = 0;
+  for (int i = 0; i < 40; i++) { pattern[pn++] = '*'; pattern[pn++] = 'a'; }
+  pattern[pn++] = 'b';
+  pattern[pn] = '\0';
+  memset(text, 'a', 120);
+  text[120] = '\0';
+  assert(!tmt_glob_match(pattern, text));
+  text[119] = 'b';
+  assert(tmt_glob_match(pattern, text));
+  /* A long pattern needs the heap bitmap: (81 + 1) * (120 + 1) bits is more than the stack one holds */
+  assert(strlen(pattern) == 81);
+
+  /* Oversized inputs are not paths */
+  char *huge = malloc(8194);
+  assert(huge);
+  memset(huge, 'a', 8193);
+  huge[8193] = '\0';
+  assert(!tmt_glob_match("*", huge));
+  assert(!tmt_glob_match(huge, huge));
+  huge[8192] = '\0';
+  assert(tmt_glob_match("*", huge));
+  assert(tmt_glob_match(huge, huge));
+  free(huge);
+}
+
+static void test_argument_joining(void) {
+  tmt_scan_summary sum;
+  memset(&sum, 0, sizeof(sum));
+  tmt_site_list clean = make_sites(0, 0, NULL, 0);
+  const char *args[] = { "-Iinc", "-DX=1", "-std=c11" };
+  tmt_scan_summary_add(&sum, "a.c", &clean, args, 3);
+  assert(strcmp(sum.parser_args, "-Iinc -DX=1 -std=c11") == 0);
+  assert(strcmp(sum.args_file, "a.c") == 0);
+
+  /* Control characters never reach the report */
+  memset(&sum, 0, sizeof(sum));
+  const char *dirty[] = { "-DA=\x1b[31m" };
+  tmt_scan_summary_add(&sum, "b\n.c", &clean, dirty, 1);
+  for (const char *p = sum.parser_args; *p; p++) assert((unsigned char)*p >= 0x20 && *p != 0x7f);
+  for (const char *p = sum.args_file; *p; p++) assert((unsigned char)*p >= 0x20);
+
+  /* Truncation boundary of the 1024-byte buffer: 511 + 1 + L + 5 reaches the cap at L = 507 */
+  char first[512], fits[507], over[508];
+  memset(first, 'a', 511); first[511] = '\0';
+  memset(fits, 'b', 506); fits[506] = '\0';
+  memset(over, 'c', 507); over[507] = '\0';
+  const char *ok_args[] = { first, fits };
+  memset(&sum, 0, sizeof(sum));
+  tmt_scan_summary_add(&sum, "a.c", &clean, ok_args, 2);
+  assert(strlen(sum.parser_args) == 511 + 1 + 506);
+  assert(sum.parser_args[511] == ' ' && sum.parser_args[512] == 'b');
+  const char *cut_args[] = { first, over, "-never" };
+  memset(&sum, 0, sizeof(sum));
+  tmt_scan_summary_add(&sum, "a.c", &clean, cut_args, 3);
+  assert(strlen(sum.parser_args) == 511 + 4);
+  assert(strcmp(sum.parser_args + 511, " ...") == 0);
+}
+
+/* A multi-byte character cut by the buffer limit is dropped whole */
+static void test_utf8_truncation(void) {
+  for (int tail_bytes = 1; tail_bytes <= 3; tail_bytes++) {
+    /* TMT_SCAN_DIAG_LEN - 1 bytes fit: pad so that exactly tail_bytes of U+1F600 (4 bytes) fit */
+    char text[TMT_SCAN_DIAG_LEN + 16];
+    size_t pad = TMT_SCAN_DIAG_LEN - 1 - (size_t)tail_bytes;
+    memset(text, 'a', pad);
+    memcpy(text + pad, "\xf0\x9f\x98\x80", 5);
+    const char *diags[] = { text };
+    tmt_site_list bad = make_sites(0, 1, diags, 1);
+    /* make_sites already truncated at the byte limit; the summary must not keep the fragment */
+    assert(strlen(bad.parse_diags[0]) == TMT_SCAN_DIAG_LEN - 1);
+    tmt_scan_summary sum;
+    memset(&sum, 0, sizeof(sum));
+    tmt_scan_summary_add(&sum, "a.c", &bad, NULL, 0);
+    assert(sum.diag_count == 1);
+    assert(strlen(sum.diags[0]) == pad);
+    assert(sum.diags[0][pad - 1] == 'a');
+  }
+  /* Complete characters of every length at the very end are kept */
+  const char *whole[] = { "x\xc3\xa9", "x\xe3\x81\x82", "x\xf0\x9f\x98\x80", "plain" };
+  for (size_t i = 0; i < sizeof(whole) / sizeof(whole[0]); i++) {
+    const char *diags[] = { whole[i] };
+    tmt_site_list bad = make_sites(0, 1, diags, 1);
+    tmt_scan_summary sum;
+    memset(&sum, 0, sizeof(sum));
+    tmt_scan_summary_add(&sum, "a.c", &bad, NULL, 0);
+    assert(strcmp(sum.diags[0], whole[i]) == 0);
+  }
+  /* A two-byte and a three-byte character cut after their first byte(s) */
+  const char *cut[] = { "x\xc3", "x\xe3\x81", "x\xe3" };
+  for (size_t i = 0; i < sizeof(cut) / sizeof(cut[0]); i++) {
+    const char *diags[] = { cut[i] };
+    tmt_site_list bad = make_sites(0, 1, diags, 1);
+    tmt_scan_summary sum;
+    memset(&sum, 0, sizeof(sum));
+    tmt_scan_summary_add(&sum, "a.c", &bad, NULL, 0);
+    assert(strcmp(sum.diags[0], "x") == 0);
+  }
+}
+
+static void test_aggregation(void) {
+  tmt_scan_summary sum;
+  memset(&sum, 0, sizeof(sum));
+  const char *arg_a[] = { "-DA" }, *arg_b[] = { "-DB" }, *arg_c[] = { "-DC" };
+
+  tmt_site_list clean = make_sites(3, 0, NULL, 0);
+  clean.skipped_out_of_range = 1; clean.skipped_profile = 2; clean.skipped_macro = 3;
+  clean.skipped_const_ctx = 4; clean.skipped_unsupported_type = 5;
+  tmt_scan_summary_add(&sum, "clean.c", &clean, arg_a, 1);
+  assert(sum.files_scanned == 1 && sum.parse_error_files == 0 && sum.parse_errors == 0);
+  assert(strcmp(sum.args_file, "clean.c") == 0 && !sum.args_from_error_file);
+
+  /* A second clean file does not replace the shown arguments */
+  tmt_scan_summary_add(&sum, "clean2.c", &clean, arg_c, 1);
+  assert(strcmp(sum.args_file, "clean.c") == 0 && strcmp(sum.parser_args, "-DA") == 0);
+
+  /* The first file that failed to parse does; an empty diagnostic is not kept */
+  const char *d1[] = { "e1", "", "e2", "e3" };
+  tmt_site_list bad = make_sites(0, 7, d1, 4);
+  bad.skipped_out_of_range = 10;
+  tmt_scan_summary_add(&sum, "bad.c", &bad, arg_b, 1);
+  assert(strcmp(sum.args_file, "bad.c") == 0 && strcmp(sum.parser_args, "-DB") == 0);
+  assert(sum.args_from_error_file);
+  assert(sum.diag_count == 3);
+
+  /* Later failing files keep the first one's arguments; diagnostics stop at the cap */
+  const char *d2[] = { "e4", "e5", "e6" };
+  tmt_site_list bad2 = make_sites(0, 3, d2, 3);
+  tmt_scan_summary_add(&sum, "bad2.c", &bad2, arg_c, 1);
+  assert(strcmp(sum.args_file, "bad.c") == 0 && strcmp(sum.parser_args, "-DB") == 0);
+  assert(sum.diag_count == TMT_SCAN_DIAG_MAX);
+  assert(strcmp(sum.diags[0], "e1") == 0 && strcmp(sum.diags[1], "e2") == 0);
+  assert(strcmp(sum.diags[2], "e3") == 0 && strcmp(sum.diags[3], "e4") == 0);
+  assert(sum.args_from_error_file);
+
+  assert(sum.files_scanned == 4 && sum.parse_error_files == 2 && sum.parse_errors == 10);
+  assert(sum.out_of_range == 12 && sum.skipped_profile == 4 && sum.skipped_macro == 6);
+  assert(sum.skipped_const_ctx == 8 && sum.skipped_unsupported_type == 10);
+
+  /* Exactly the cap in one file is kept whole */
+  memset(&sum, 0, sizeof(sum));
+  const char *d4[] = { "x1", "x2", "x3", "x4" };
+  tmt_site_list four = make_sites(0, 4, d4, 4);
+  tmt_scan_summary_add(&sum, "four.c", &four, arg_a, 1);
+  assert(sum.diag_count == 4 && strcmp(sum.diags[3], "x4") == 0);
+}
+
+static void test_record_round_trip(const char *root) {
+  char work[1024];
+  make_dir(work, sizeof(work), root, "roundtrip");
+
+  const char *diags[] = { "a.c:1:1: fatal error: 'x.h' file not found", "a.c:2:1: error: second" };
+  tmt_site_list bad = make_sites(0, 2, diags, 2);
+  bad.skipped_out_of_range = 1; bad.skipped_profile = 2; bad.skipped_macro = 3;
+  bad.skipped_const_ctx = 4; bad.skipped_unsupported_type = 5;
+  const char *args[] = { "-Iinc", "-DX" };
+  assert(tmt_scan_record_write(work, BUILD_A, "/proj/src/a.c", "src/a.c", &bad, args, 2) == 0);
+
+  char *body = read_sole_record(work);
+  assert(strcmp(body,
+                "SCAN\t1111222233334444\tsrc/a.c\n"
+                "COUNTS\t0\t2\t1\t2\t3\t4\t5\n"
+                "ARGS\t-Iinc -DX\n"
+                "DIAG\ta.c:1:1: fatal error: 'x.h' file not found\n"
+                "DIAG\ta.c:2:1: error: second\n") == 0);
+  free(body);
+
+  /* Recompiling the same source with the same arguments replaces its record */
+  assert(tmt_scan_record_write(work, BUILD_A, "/proj/src/a.c", "src/a.c", &bad, args, 2) == 0);
+  assert(count_records(work) == 1);
+
+  /* The same source compiled with other arguments parses on its own: a clean parse of it must
+     not erase the failed one (argument boundaries matter, not just the joined text) */
+  char twice[1024];
+  make_dir(twice, sizeof(twice), root, "twice");
+  tmt_site_list parsed = make_sites(0, 0, NULL, 0);
+  const char *other[] = { "-Iinc", "-DY" };
+  const char *joined[] = { "-Iinc -DX" };
+  assert(tmt_scan_record_write(twice, BUILD_A, "/proj/src/a.c", "src/a.c", &bad, args, 2) == 0);
+  assert(tmt_scan_record_write(twice, BUILD_A, "/proj/src/a.c", "src/a.c", &parsed, other, 2) == 0);
+  assert(tmt_scan_record_write(twice, BUILD_A, "/proj/src/a.c", "src/a.c", &parsed, joined, 1) == 0);
+  assert(tmt_scan_record_write(twice, BUILD_A, "/proj/src/a.c", "src/a.c", &parsed, args, 1) == 0);
+  assert(count_records(twice) == 4);
+  tmt_scan_summary both;
+  memset(&both, 0, sizeof(both));
+  tmt_scan_records_load(twice, BUILD_A, &both);
+  assert(both.files_scanned == 4 && both.parse_error_files == 1 && both.parse_errors == 2);
+  assert(strcmp(both.parser_args, "-Iinc -DX") == 0 && both.args_from_error_file);
+
+  /* Another source and another build add their own records */
+  tmt_site_list clean = make_sites(4, 0, NULL, 0);
+  clean.skipped_macro = 10;
+  assert(tmt_scan_record_write(work, BUILD_A, "/proj/src/b.c", "src/b.c", &clean, args, 1) == 0);
+  assert(tmt_scan_record_write(work, BUILD_B, "/proj/src/c.c", "src/c.c", &bad, args, 2) == 0);
+
+  tmt_scan_summary sum;
+  memset(&sum, 0, sizeof(sum));
+  tmt_scan_records_load(work, BUILD_A, &sum);
+  assert(sum.files_scanned == 2 && sum.parse_error_files == 1 && sum.parse_errors == 2);
+  assert(sum.out_of_range == 1 && sum.skipped_profile == 2 && sum.skipped_macro == 13);
+  assert(sum.skipped_const_ctx == 4 && sum.skipped_unsupported_type == 5);
+  assert(sum.diag_count == 2 && strcmp(sum.diags[0], diags[0]) == 0 && strcmp(sum.diags[1], diags[1]) == 0);
+  assert(strcmp(sum.args_file, "src/a.c") == 0 && strcmp(sum.parser_args, "-Iinc -DX") == 0);
+
+  memset(&sum, 0, sizeof(sum));
+  tmt_scan_records_load(work, BUILD_B, &sum);
+  assert(sum.files_scanned == 1 && strcmp(sum.args_file, "src/c.c") == 0);
+
+  /* No scan directory at all leaves the summary untouched */
+  memset(&sum, 0, sizeof(sum));
+  tmt_scan_records_load(root, BUILD_A, &sum);
+  assert(sum.files_scanned == 0);
+}
+
+static void test_record_parsing(const char *root) {
+  char work[1024], dir[1100];
+  make_dir(work, sizeof(work), root, "parsing");
+  make_dir(dir, sizeof(dir), work, "scan");
+
+#define REC_HEAD "SCAN\t1111222233334444\t"
+  /* Shortest accepted name; no trailing newline; more DIAG lines than are kept */
+  write_text(dir, "a.tsv", REC_HEAD "ok.c\nCOUNTS\t1\t9\t0\t0\t0\t0\t0\nARGS\t-DOK\n"
+                           "DIAG\td1\nDIAG\td2\nDIAG\td3\nDIAG\td4\nDIAG\td5");
+  /* Ignored: wrong extension, bare extension, lines before SCAN, missing tab, short COUNTS, no COUNTS */
+  write_text(dir, "bb.txt", REC_HEAD "txt.c\nCOUNTS\t1\t1\t0\t0\t0\t0\t0\n");
+  write_text(dir, ".tsv", REC_HEAD "hidden.c\nCOUNTS\t1\t1\t0\t0\t0\t0\t0\n");
+  write_text(dir, "c.tsv", "COUNTS\t1\t1\t0\t0\t0\t0\t0\nARGS\t-DEARLY\nDIAG\tearly\n");
+  write_text(dir, "d.tsv", "SCAN\t1111222233334444\nCOUNTS\t1\t1\t0\t0\t0\t0\t0\n");
+  write_text(dir, "e.tsv", REC_HEAD "short.c\nCOUNTS\t1\t1\t0\t0\t0\t0\n");
+  write_text(dir, "f.tsv", REC_HEAD "nocounts.c\nARGS\t-DNOCOUNTS\nDIAG\tnocounts\n");
+  write_text(dir, "g.tsv", "SCAN\tnothex\tbad.c\nCOUNTS\t1\t1\t0\t0\t0\t0\t0\n");
+  write_text(dir, "h.tsv", "");
+  /* Not a plain record-sized file: a directory, a symlink, an oversized file */
+  char sub[1400];
+  make_dir(sub, sizeof(sub), dir, "i.tsv");
+  char target[1400], link_path[1400];
+  snprintf(target, sizeof(target), "%s/bb.txt", dir);
+  snprintf(link_path, sizeof(link_path), "%s/j.tsv", dir);
+  assert(symlink(target, link_path) == 0);
+  {
+    size_t head = strlen(REC_HEAD "big.c\nCOUNTS\t1\t1\t0\t0\t0\t0\t0\nARGS\t");
+    size_t big_len = 64 * 1024 + 1;
+    char *big = malloc(big_len + 1);
+    assert(big);
+    memset(big, 'x', big_len);
+    memcpy(big, REC_HEAD "big.c\nCOUNTS\t1\t1\t0\t0\t0\t0\t0\nARGS\t", head);
+    big[big_len] = '\0';
+    write_text(dir, "k.tsv", big);
+    /* One byte less is still read */
+    big[big_len - 1] = '\0';
+    char edge[1024], edge_dir[1100];
+    make_dir(edge, sizeof(edge), root, "edge");
+    make_dir(edge_dir, sizeof(edge_dir), edge, "scan");
+    write_text(edge_dir, "k.tsv", big);
+    free(big);
+    tmt_scan_summary at_limit;
+    memset(&at_limit, 0, sizeof(at_limit));
+    tmt_scan_records_load(edge, BUILD_A, &at_limit);
+    assert(at_limit.files_scanned == 1 && strcmp(at_limit.args_file, "big.c") == 0);
+  }
+
+  tmt_scan_summary sum;
+  memset(&sum, 0, sizeof(sum));
+  tmt_scan_records_load(work, BUILD_A, &sum);
+  assert(sum.files_scanned == 1 && sum.parse_error_files == 1 && sum.parse_errors == 9);
+  assert(strcmp(sum.args_file, "ok.c") == 0 && strcmp(sum.parser_args, "-DOK") == 0);
+  assert(sum.diag_count == 4 && strcmp(sum.diags[0], "d1") == 0 && strcmp(sum.diags[3], "d4") == 0);
+
+  /* Text read back from the work directory is sanitized again before it can reach a terminal */
+  char dirty[1024], dirty_dir[1100];
+  make_dir(dirty, sizeof(dirty), root, "dirty");
+  make_dir(dirty_dir, sizeof(dirty_dir), dirty, "scan");
+  write_text(dirty_dir, "a.tsv", REC_HEAD "a\x1b[31m.c\nCOUNTS\t0\t1\t0\t0\t0\t0\t0\n"
+                                 "ARGS\t-DX\x1b]0;title\x07 -DY\nDIAG\tbad\x1b[2Jdiag\n");
+  memset(&sum, 0, sizeof(sum));
+  tmt_scan_records_load(dirty, BUILD_A, &sum);
+  assert(strcmp(sum.args_file, "a.c") == 0);
+  assert(strcmp(sum.parser_args, "-DX -DY") == 0);
+  assert(strcmp(sum.diags[0], "baddiag") == 0);
+
+  /* Records are read in name order, whatever order the directory returns them in */
+  char order[1024], odir[1100];
+  make_dir(order, sizeof(order), root, "order");
+  make_dir(odir, sizeof(odir), order, "scan");
+  for (int i = 39; i >= 0; i--) {
+    char name[32], body[256];
+    snprintf(name, sizeof(name), "r%02d.tsv", i);
+    snprintf(body, sizeof(body), REC_HEAD "f%02d.c\nCOUNTS\t0\t1\t0\t0\t0\t0\t0\nARGS\t-DN=%d\nDIAG\tdiag %02d\n", i, i, i);
+    write_text(odir, name, body);
+  }
+#undef REC_HEAD
+  memset(&sum, 0, sizeof(sum));
+  tmt_scan_records_load(order, BUILD_A, &sum);
+  assert(sum.files_scanned == 40 && sum.parse_error_files == 40);
+  assert(strcmp(sum.args_file, "f00.c") == 0 && strcmp(sum.parser_args, "-DN=0") == 0);
+  assert(strcmp(sum.diags[0], "diag 00") == 0 && strcmp(sum.diags[1], "diag 01") == 0);
+  assert(strcmp(sum.diags[2], "diag 02") == 0 && strcmp(sum.diags[3], "diag 03") == 0);
+}
+
+static char *warn_output(const tmt_scan_summary *sum) {
+  FILE *fp = tmpfile();
+  assert(fp);
+  tmt_scan_summary_warn(sum, fp);
+  long len = ftell(fp);
+  rewind(fp);
+  char *out = calloc((size_t)len + 1, 1);
+  assert(out);
+  assert(fread(out, 1, (size_t)len, fp) == (size_t)len);
+  fclose(fp);
+  return out;
+}
+
+static tmt_scan_summary summary_with_errors(uint32_t parse_errors, uint32_t n_diags, bool args_from_error) {
+  tmt_scan_summary sum;
+  memset(&sum, 0, sizeof(sum));
+  sum.files_scanned = 2;
+  sum.parse_error_files = 1;
+  sum.parse_errors = parse_errors;
+  sum.diag_count = n_diags;
+  for (uint32_t i = 0; i < n_diags; i++) snprintf(sum.diags[i], TMT_SCAN_DIAG_LEN, "diag-%u", i);
+  sum.args_from_error_file = args_from_error;
+  snprintf(sum.args_file, sizeof(sum.args_file), "bad.c");
+  snprintf(sum.parser_args, sizeof(sum.parser_args), "-DB");
+  return sum;
+}
+
+static void test_warning(void) {
+  tmt_scan_summary none;
+  memset(&none, 0, sizeof(none));
+  none.files_scanned = 3;
+  char *out = warn_output(&none);
+  assert(out[0] == '\0');
+  free(out);
+
+  tmt_scan_summary sum = summary_with_errors(2, 2, true);
+  out = warn_output(&sum);
+  assert(strcmp(out,
+                "[tmtc] warning: libclang reported 2 parse error(s) in 1 target file(s) (results may be partial)\n"
+                "[tmtc]   diag-0\n"
+                "[tmtc]   diag-1\n"
+                "[tmtc]   parser arguments for 'bad.c': -DB\n") == 0);
+  free(out);
+
+  sum = summary_with_errors(3, 2, false);
+  sum.parser_args[0] = '\0';
+  out = warn_output(&sum);
+  assert(strcmp(out,
+                "[tmtc] warning: libclang reported 3 parse error(s) in 1 target file(s) (results may be partial)\n"
+                "[tmtc]   diag-0\n"
+                "[tmtc]   diag-1\n"
+                "[tmtc]   ... 1 more\n") == 0);
+  free(out);
+
+  sum = summary_with_errors(1, 1, true);
+  sum.parser_args[0] = '\0';
+  out = warn_output(&sum);
+  assert(strstr(out, "parser arguments for 'bad.c': (none)\n"));
+  free(out);
+}
+
+static void test_notable(void) {
+  tmt_scan_summary sum;
+  memset(&sum, 0, sizeof(sum));
+  assert(!tmt_scan_summary_notable(&sum, 0));  /* nothing scanned: nothing to explain */
+  assert(!tmt_scan_summary_notable(&sum, 5));
+  sum.files_scanned = 1;
+  assert(tmt_scan_summary_notable(&sum, 0));   /* scanned, zero mutants */
+  assert(!tmt_scan_summary_notable(&sum, 1));  /* normal run stays quiet */
+  sum.parse_error_files = 1;
+  assert(tmt_scan_summary_notable(&sum, 1));   /* parse errors always show */
+}
+
+static void test_text(void) {
+  tmt_strbuf sb;
+  tmt_scan_summary quiet;
+  memset(&quiet, 0, sizeof(quiet));
+  quiet.files_scanned = 1;
+  sb_init(&sb);
+  tmt_scan_summary_text(&quiet, 3, &sb);
+  assert(sb.len == 0);
+  sb_free(&sb);
+
+  /* Clean parse, zero mutants */
+  tmt_scan_summary clean;
+  memset(&clean, 0, sizeof(clean));
+  clean.files_scanned = 2;
+  clean.out_of_range = 1; clean.skipped_profile = 2; clean.skipped_macro = 3;
+  clean.skipped_const_ctx = 4; clean.skipped_unsupported_type = 5;
+  snprintf(clean.args_file, sizeof(clean.args_file), "a.c");
+  sb_init(&sb);
+  tmt_scan_summary_text(&clean, 0, &sb);
+  assert(strcmp(sb.data,
+                "scan: 2 file(s) parsed, 0 with libclang parse errors (0 error(s))\n"
+                "  no mutants: source parsed cleanly but no mutation rule produced a candidate in scope\n"
+                "  candidates not mutated: 1 outside --lines/--since range, 2 need a wider profile (--full), "
+                "3 macro-generated, 4 in constant context, 5 unsupported type\n"
+                "  parser arguments for 'a.c': (none)\n") == 0);
+  sb_free(&sb);
+
+  /* Either filter counter alone brings in the filter line */
+  clean.filtered_by_rule = 1;
+  sb_init(&sb);
+  tmt_scan_summary_text(&clean, 0, &sb);
+  assert(strstr(sb.data, "  mutants filtered out: 1 by rule filters, 0 by --candidate/--shard\n"));
+  sb_free(&sb);
+  clean.filtered_by_rule = 0;
+  clean.filtered_by_selection = 1;
+  sb_init(&sb);
+  tmt_scan_summary_text(&clean, 0, &sb);
+  assert(strstr(sb.data, "  mutants filtered out: 0 by rule filters, 1 by --candidate/--shard\n"));
+  sb_free(&sb);
+
+  /* Parse errors with mutants: diagnostics, no "no mutants" line, no "more" line when all are shown */
+  tmt_scan_summary bad = summary_with_errors(2, 2, true);
+  sb_init(&sb);
+  tmt_scan_summary_text(&bad, 4, &sb);
+  assert(count_occurrences(sb.data, "  parse error: ") == 2);
+  assert(strstr(sb.data, "  parse error: diag-0\n  parse error: diag-1\n"));
+  assert(!strstr(sb.data, "more parse error"));
+  assert(!strstr(sb.data, "no mutants"));
+  assert(!strstr(sb.data, "filtered out"));
+  assert(strstr(sb.data, "  parser arguments for 'bad.c': -DB\n"));
+  sb_free(&sb);
+
+  /* Parse errors and zero mutants: says the source did not parse, and how many errors are not shown */
+  bad = summary_with_errors(5, 2, true);
+  bad.args_file[0] = '\0';
+  sb_init(&sb);
+  tmt_scan_summary_text(&bad, 0, &sb);
+  assert(strstr(sb.data, "scan: 2 file(s) parsed, 1 with libclang parse errors (5 error(s))\n"));
+  assert(strstr(sb.data, "  ... 3 more parse error(s)\n"));
+  assert(strstr(sb.data, "  no mutants: target source could not be fully parsed"));
+  assert(!strstr(sb.data, "parser arguments"));
+  sb_free(&sb);
+}
+
+static void test_json(void) {
+  tmt_scan_summary sum = summary_with_errors(4, 3, true);
+  sum.out_of_range = 1; sum.skipped_profile = 2; sum.skipped_macro = 3;
+  sum.skipped_const_ctx = 4; sum.skipped_unsupported_type = 5;
+  sum.filtered_by_rule = 6; sum.filtered_by_selection = 7;
+  snprintf(sum.diags[1], TMT_SCAN_DIAG_LEN, "has \"quotes\"");
+  tmt_strbuf sb;
+  sb_init(&sb);
+  tmt_scan_summary_json(&sum, &sb);
+  assert(strcmp(sb.data,
+                "{\"files_scanned\":2,\"parse_error_files\":1,\"parse_errors\":4,"
+                "\"out_of_range\":1,\"needs_wider_profile\":2,\"macro_generated\":3,"
+                "\"constant_context\":4,\"unsupported_type\":5,"
+                "\"filtered_by_rule\":6,\"filtered_by_selection\":7,"
+                "\"diagnostics\":[\"diag-0\",\"has \\\"quotes\\\"\",\"diag-2\"],"
+                "\"parser_args_file\":\"bad.c\",\"parser_args\":\"-DB\"}") == 0);
+  sb_free(&sb);
+
+  tmt_scan_summary empty;
+  memset(&empty, 0, sizeof(empty));
+  sb_init(&sb);
+  tmt_scan_summary_json(&empty, &sb);
+  assert(strstr(sb.data, "\"diagnostics\":[],\"parser_args_file\":\"\",\"parser_args\":\"\"}"));
+  sb_free(&sb);
+}
+
+int main(int argc, char **argv) {
+  assert(argc == 2);
+  test_parse_arg_resolution();
+  test_glob();
+  test_argument_joining();
+  test_aggregation();
+  test_utf8_truncation();
+  test_record_round_trip(argv[1]);
+  test_record_parsing(argv[1]);
+  test_warning();
+  test_notable();
+  test_text();
+  test_json();
+  printf("test_scan_diag: ALL PASSED\n");
+  return 0;
+}

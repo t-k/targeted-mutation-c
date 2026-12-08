@@ -1,4 +1,10 @@
 /* tmt.toml loader: a project file that may come from an untrusted repository */
+#define _POSIX_C_SOURCE 200809L
+#define _XOPEN_SOURCE 700
+#ifdef __APPLE__
+#define _DARWIN_C_SOURCE
+#endif
+
 #include "tmt_internal.h"
 #include "fuzz_common.h"
 

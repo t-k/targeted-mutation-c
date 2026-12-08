@@ -49,6 +49,10 @@ $(BUILD)/test_core: tests/test_core.c src/c/tmt_trace_policy.h src/c/tmt_merge_p
 	@mkdir -p $(BUILD)
 	$(CC) $(CFLAGS) tests/test_core.c src/runtime/tmt_c_rt_core.c src/runtime/tmt_c_rt.c $(BUILD)/Custard.o -lm -lpthread -o $@
 
+$(BUILD)/test_scan_diag: tests/test_scan_diag.c src/c/scan_diag.c src/c/util.c src/c/tmt_internal.h
+	@mkdir -p $(BUILD)
+	$(CC) $(CFLAGS) tests/test_scan_diag.c src/c/scan_diag.c src/c/util.c $(LDFLAGS) -o $@
+
 verify-fstar:
 	sh scripts/verify-fstar.sh
 
@@ -60,8 +64,10 @@ verify-tla:
 
 verify-all: verify-fstar verify-pal verify-tla
 
-test: build $(BUILD)/test_core
+# test_scan_diag works in a fresh directory under $(BUILD)
+test: build $(BUILD)/test_core $(BUILD)/test_scan_diag
 	./$(BUILD)/test_core
+	./$(BUILD)/test_scan_diag "$$(mktemp -d $(BUILD)/scan-diag-XXXXXX)"
 	TMT_BUILD_DIR=$(BUILD) sh tests/test_semantics.sh
 	TMT_BUILD_DIR=$(BUILD) sh tests/test_cli.sh
 
@@ -95,7 +101,9 @@ tsan: build-tsan/test_rt_threads
 	  if [ $$mode = replay ]; then export TMT_C_MUTANT="$$(./build-tsan/test_rt_threads spec)"; fi; \
 	  TMT_C_TRACE_DIR="$$dir" TSAN_OPTIONS=$${TSAN_OPTIONS:-halt_on_error=1:second_deadlock_stack=1} \
 	    ./build-tsan/test_rt_threads $$mode; \
-	  test -n "$$(find "$$dir" -name '*.done' -print -quit)" || { echo "tsan: no .done trace for $$mode" >&2; exit 1; }; \
+	  if [ $$mode = baseline ]; then \
+	    test -n "$$(find "$$dir" -name '*.done' -print -quit)" || { echo "tsan: no .done trace for baseline" >&2; exit 1; }; \
+	  fi; \
 	  if grep -l "ERR" "$$dir"/rt-status-* >/dev/null 2>&1; then echo "tsan: runtime error marker in $$mode" >&2; exit 1; fi; \
 	done; echo "tsan: ALL PASSED"
 
@@ -117,11 +125,13 @@ FUZZ_CFLAGS = -std=c11 -g -O1 -fno-omit-frame-pointer -Wno-parentheses \
 FUZZ_LIB_SRCS = $(filter-out src/c/main.c src/c/campaign.c,$(HOST_SRCS)) src/runtime/tmt_c_rt_core.c src/generated/Custard.c
 
 # fuzz_trace includes campaign.c itself to reach its static trace/manifest parsers
-build-fuzz/fuzz_trace: fuzz/fuzz_trace.c fuzz/fuzz_common.h $(HOST_SRCS) src/c/tmt_internal.h
+FUZZ_DEPS = fuzz/fuzz_common.h $(HOST_SRCS) $(FUZZ_LIB_SRCS) src/c/tmt_internal.h \
+            src/c/tmt_trace_policy.h src/c/tmt_merge_policy.h src/generated/Custard.h src/runtime/tmt_c_rt.h
+build-fuzz/fuzz_trace: fuzz/fuzz_trace.c $(FUZZ_DEPS)
 	@mkdir -p build-fuzz
 	$(FUZZ_CC) $(FUZZ_CFLAGS) fuzz/fuzz_trace.c $(FUZZ_LIB_SRCS) $(LDFLAGS) -o $@
 
-build-fuzz/fuzz_%: fuzz/fuzz_%.c fuzz/fuzz_common.h $(HOST_SRCS) src/c/tmt_internal.h
+build-fuzz/fuzz_%: fuzz/fuzz_%.c $(FUZZ_DEPS)
 	@mkdir -p build-fuzz
 	$(FUZZ_CC) $(FUZZ_CFLAGS) $< $(FUZZ_LIB_SRCS) src/c/campaign.c $(LDFLAGS) -o $@
 

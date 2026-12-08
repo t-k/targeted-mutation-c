@@ -501,71 +501,24 @@ static void test_pict_nontty_progress_table(const char *path) {
   printf("PICT non-TTY progress matrix: %d/20 rows + boundaries verified.\n", rows);
 }
 
-/* Build-copy merge policy: exhaustive over every verdict pair (0..16) */
-static void test_build_copy_merge_policy(void) {
-  enum { V_KILLED = 1, V_INPUT_GAP = 2, V_ASSERTION_GAP = 3, V_SOURCE_SURVIVOR = 4, V_UNTESTED = 5,
-         V_WEAKENED = 6, V_UNREACHED = 7, V_NON_VIABLE = 8, V_TIMEOUT = 9, V_UNSTABLE = 10,
-         V_BUILD_ERROR = 11, V_ERROR = 12, V_AUDIT = 13, V_IGNORED = 14, V_PROBED = 15, V_UNEVALUATED = 16 };
-  const uint32_t gaps[] = { V_INPUT_GAP, V_ASSERTION_GAP, V_SOURCE_SURVIVOR, V_UNTESTED, V_WEAKENED, V_PROBED };
-  const uint32_t indeterminate[] = { V_TIMEOUT, V_UNSTABLE, V_BUILD_ERROR, V_ERROR, V_AUDIT, V_UNEVALUATED };
-
-  /* Exact ranks pin the order (a swapped pair or an off-by-one tier would change the merged verdict) */
-  const int expected_rank[17] = { 0, 60, 40, 45, 43, 42, 41, 20, 30, 52, 53, 51, 55, 54, 10, 44, 50 };
-  for (uint32_t v = 0; v <= 16; v++) assert(tmt_copy_verdict_rank(v) == expected_rank[v]);
-  assert(tmt_copy_verdict_rank(17u) == 0);
-  assert(tmt_copy_verdict_rank(UINT32_MAX) == 0);
-
-  for (uint32_t a = 0; a <= 16; a++) {
-    /* Ties keep the current verdict (stable: first copy wins) */
-    assert(!tmt_copy_verdict_replaces(a, a));
-    for (uint32_t b = 0; b <= 16; b++) {
-      bool ab = tmt_copy_verdict_replaces(a, b);
-      bool ba = tmt_copy_verdict_replaces(b, a);
-      /* Distinct verdicts have distinct ranks, so exactly one direction replaces */
-      if (a != b) assert(ab != ba);
-      /* Merging two copies is order independent */
-      uint32_t merged_ab = ab ? b : a;
-      uint32_t merged_ba = ba ? a : b;
-      assert(merged_ab == merged_ba);
-      for (uint32_t c = 0; c <= 16; c++) {
-        /* Associative: folding three copies in any grouping gives the same verdict */
-        uint32_t left = tmt_copy_verdict_replaces(merged_ab, c) ? c : merged_ab;
-        uint32_t bc = tmt_copy_verdict_replaces(b, c) ? c : b;
-        uint32_t right = tmt_copy_verdict_replaces(a, bc) ? bc : a;
-        assert(left == right);
-      }
-    }
-    /* Killed by any copy means killed */
-    if (a != V_KILLED) {
-      assert(tmt_copy_verdict_replaces(a, V_KILLED));
-      assert(!tmt_copy_verdict_replaces(V_KILLED, a));
-    }
+/* Build-copy plan: which copy of a source mutant is evaluated, and how */
+static void test_build_copy_plan(void) {
+  for (uint32_t reached = 0; reached <= 5; reached++) {
+    /* Reachability unknown, or re-verification requested: never trust a one-copy probe */
+    assert(tmt_copy_plan(reached, false, false) == TMT_COPY_PLAN_SOURCE_REPLAY);
+    assert(tmt_copy_plan(reached, false, true) == TMT_COPY_PLAN_SOURCE_REPLAY);
+    assert(tmt_copy_plan(reached, true, true) == TMT_COPY_PLAN_SOURCE_REPLAY);
   }
-  for (size_t g = 0; g < sizeof(gaps) / sizeof(gaps[0]); g++) {
-    /* A copy the tests never ran must not hide a survivor found in another copy */
-    assert(tmt_copy_verdict_replaces(V_UNREACHED, gaps[g]));
-    assert(!tmt_copy_verdict_replaces(gaps[g], V_UNREACHED));
-    assert(tmt_copy_verdict_replaces(V_NON_VIABLE, gaps[g]));
-    for (size_t e = 0; e < sizeof(indeterminate) / sizeof(indeterminate[0]); e++) {
-      /* Fail-closed: an unfinished copy outranks a confirmed survivor */
-      assert(tmt_copy_verdict_replaces(gaps[g], indeterminate[e]));
-      assert(!tmt_copy_verdict_replaces(indeterminate[e], gaps[g]));
-    }
-  }
-  assert(tmt_copy_verdict_replaces(V_UNREACHED, V_NON_VIABLE));
-  assert(tmt_copy_verdict_replaces(V_IGNORED, V_UNREACHED));
-  assert(tmt_copy_verdict_replaces(0u, V_IGNORED));
-
-  assert(tmt_copy_drop_unreached_allowed(true, false));
-  assert(!tmt_copy_drop_unreached_allowed(true, true));
-  assert(!tmt_copy_drop_unreached_allowed(false, false));
-  assert(!tmt_copy_drop_unreached_allowed(false, true));
-
-  for (uint32_t v = 0; v <= 16; v++) {
-    bool expect = !(v == 0u || v == V_ERROR || v == V_UNEVALUATED);
-    assert(tmt_copy_verdict_checkpointable(v) == expect);
-  }
-  printf("Build-copy merge policy: 17x17x17 verdict folds verified.\n");
+  assert(tmt_copy_plan(0, true, false) == TMT_COPY_PLAN_PROBE_FIRST);
+  assert(tmt_copy_plan(1, true, false) == TMT_COPY_PLAN_PROBE_REACHED);
+  /* Two or more running copies: a probe on one of them is not the source mutation */
+  assert(tmt_copy_plan(2, true, false) == TMT_COPY_PLAN_SOURCE_REPLAY);
+  assert(tmt_copy_plan(3, true, false) == TMT_COPY_PLAN_SOURCE_REPLAY);
+  assert(tmt_copy_plan(UINT32_MAX, true, false) == TMT_COPY_PLAN_SOURCE_REPLAY);
+  assert(TMT_COPY_PLAN_PROBE_FIRST != TMT_COPY_PLAN_PROBE_REACHED);
+  assert(TMT_COPY_PLAN_PROBE_REACHED != TMT_COPY_PLAN_SOURCE_REPLAY);
+  assert(TMT_COPY_PLAN_PROBE_FIRST != TMT_COPY_PLAN_SOURCE_REPLAY);
+  printf("Build-copy plan: reached count x trust x verify-unreached verified.\n");
 }
 
 int main(void) {
@@ -579,7 +532,7 @@ int main(void) {
   test_pict_fastpath_table("verification/pict/runtime_fastpath.tsv");
   test_pict_fork_child_trace_table("verification/pict/fork_child_trace.tsv");
   test_pict_nontty_progress_table("verification/pict/nontty_progress.tsv");
-  test_build_copy_merge_policy();
+  test_build_copy_plan();
   printf("test_core: ALL PASSED\n");
   return 0;
 }

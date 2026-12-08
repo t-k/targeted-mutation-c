@@ -841,8 +841,11 @@ static int scan_single_file_direct(const tmt_config *cfg, const char *abs_proj,
   char *orig_dir = dirname(dir_copy);
   const char *cc_args[4 + TMT_PARSE_ARG_MAX] = { "-iquote", orig_dir, "-I", abs_proj };
   int cc_argc = 4;
+  static _Thread_local char resolved[TMT_PARSE_ARG_MAX][TMT_PARSE_ARG_RESOLVED_LEN];
   for (int i = 0; i < cfg->parse_arg_count && i < TMT_PARSE_ARG_MAX; i++) {
-    cc_args[cc_argc++] = cfg->parse_args[i];
+    tmt_resolve_parse_arg(abs_proj, i > 0 ? cfg->parse_args[i - 1] : NULL, cfg->parse_args[i],
+                          resolved[i], sizeof(resolved[i]));
+    cc_args[cc_argc++] = resolved[i];
   }
   int rc = tmt_ast_scan_file(abs_path, rel_path, cc_args, cc_argc, sopts, out);
   if (rc == 0) tmt_scan_summary_add(scan, rel_path, out, cc_args, cc_argc);
@@ -1768,10 +1771,10 @@ worker_done:
 
 /* ---- Build copies: one source mutant compiled into several objects (see tmt_merge_policy.h) ---- */
 
+/* Copies are recognised by source position and replacement. The ID is not part of the key: a
+   conditionally compiled earlier expression shifts the occurrence number (hence the ID) per copy. */
 static int cmp_source_mutant_key(const tmt_mutant *a, const tmt_mutant *b) {
-  int c = strcmp(a->id, b->id);
-  if (c != 0) return c;
-  c = strcmp(a->file, b->file);
+  int c = strcmp(a->file, b->file);
   if (c != 0) return c;
   if (a->start_off != b->start_off) return a->start_off < b->start_off ? -1 : 1;
   if (a->end_off != b->end_off) return a->end_off < b->end_off ? -1 : 1;
@@ -1828,37 +1831,37 @@ static bool mutant_baseline_reached(const tmt_mutant *m, const trace_summary *ba
   return slot->reached || slot->count > 0;
 }
 
-/* Decide which copies of one group still need evaluation; returns how many stay */
-static size_t select_copies_to_evaluate(tmt_mutant_list *mutants, const size_t *group, size_t n,
-                                        const trace_summary *base_ts, bool drop_unreached,
-                                        bool is_source_only, bool *dropped) {
-  /* Already decided (tmt:ignore) or evaluated by rebuilding the source: every copy is the same mutant */
+/* Pick the one copy of a group that is evaluated. *force_source is set when a probe on a single
+   copy would not equal the source mutation (see tmt_merge_policy.h). base_ts == NULL: no baseline
+   was taken (the run already failed), keep the first copy as it is. */
+static size_t pick_copy_to_evaluate(const tmt_mutant_list *mutants, const size_t *group, size_t n,
+                                    const trace_summary *base_ts, bool reach_trusted,
+                                    bool verify_unreached, bool is_source_only, bool *force_source) {
+  *force_source = false;
+  /* Already decided (tmt:ignore, checkpoint) or evaluated by rebuilding the source anyway */
   for (size_t k = 0; k < n; k++) {
     const tmt_mutant *m = &mutants->items[group[k]];
-    if (m->verdict != 0 || mutant_uses_source_replay(m, is_source_only)) {
-      for (size_t j = 0; j < n; j++) dropped[group[j]] = (j != k);
-      return 1;
-    }
+    if (m->verdict != 0 || mutant_uses_source_replay(m, is_source_only)) return k;
   }
-  if (!drop_unreached) return n;
-  size_t reached = 0;
+  if (!base_ts) return 0;
+  uint32_t reached = 0;
+  size_t first_reached = 0;
   for (size_t k = 0; k < n; k++) {
-    if (mutant_baseline_reached(&mutants->items[group[k]], base_ts)) reached++;
+    if (!mutant_baseline_reached(&mutants->items[group[k]], base_ts)) continue;
+    if (reached == 0) first_reached = k;
+    reached++;
   }
-  if (reached == 0) {
-    for (size_t k = 1; k < n; k++) dropped[group[k]] = true;
-    return 1;
-  }
-  for (size_t k = 0; k < n; k++) {
-    if (!mutant_baseline_reached(&mutants->items[group[k]], base_ts)) dropped[group[k]] = true;
-  }
-  return reached;
+  int plan = tmt_copy_plan(reached, reach_trusted, verify_unreached);
+  if (plan == TMT_COPY_PLAN_PROBE_REACHED) return first_reached;
+  if (plan == TMT_COPY_PLAN_SOURCE_REPLAY) *force_source = true;
+  return 0;
 }
 
-/* Before evaluation: keep only the copies whose result can differ. Copies that the baseline never
-   executed (a binary the tests do not run) are dropped when a sibling copy was reached. */
+/* One source compiled into several objects yields several copies of each mutant: keep exactly one
+   per source mutant, so it is evaluated, check-pointed and reported once. */
 static int collapse_build_copies(tmt_mutant_list *mutants, const trace_summary *base_ts,
-                                 bool drop_unreached, bool is_source_only, tmt_stats *stats) {
+                                 bool reach_trusted, bool verify_unreached, bool is_source_only,
+                                 tmt_stats *stats) {
   if (mutants->count < 2) return 0;
   size_t *order = sorted_copy_indices(mutants);
   bool *dropped = (bool *)calloc(mutants->count, sizeof(bool));
@@ -1867,14 +1870,17 @@ static int collapse_build_copies(tmt_mutant_list *mutants, const trace_summary *
     size_t end = copy_group_end(mutants, order, begin);
     size_t n = end - begin;
     if (n > 1) {
-      size_t staying = select_copies_to_evaluate(mutants, order + begin, n, base_ts,
-                                                 drop_unreached, is_source_only, dropped);
-      for (size_t k = begin; k < end; k++) {
-        tmt_mutant *m = &mutants->items[order[k]];
-        m->build_copies = (uint32_t)n;
-        m->no_checkpoint = (staying > 1) ? TMT_COPY_ROW_DEFERRED : 0;
+      bool force_source = false;
+      size_t pick = pick_copy_to_evaluate(mutants, order + begin, n, base_ts, reach_trusted,
+                                          verify_unreached, is_source_only, &force_source);
+      for (size_t k = 0; k < n; k++) dropped[order[begin + k]] = (k != pick);
+      tmt_mutant *kept = &mutants->items[order[begin + pick]];
+      kept->build_copies = (uint32_t)n;
+      if (force_source) {
+        kept->probe_eligible = 0;
+        kept->uses_source_replay = 1;
       }
-      stats->merged_build_copies += (uint32_t)(n - staying);
+      stats->merged_build_copies += (uint32_t)(n - 1);
     }
     begin = end;
   }
@@ -1884,45 +1890,109 @@ static int collapse_build_copies(tmt_mutant_list *mutants, const trace_summary *
   return 0;
 }
 
-/* After evaluation: fold the remaining copies into one finding carrying the strongest verdict */
-static int merge_build_copies(const tmt_config *cfg, const char *ckpt_fp,
-                              tmt_mutant_list *mutants, tmt_stats *stats) {
-  if (mutants->count < 2) return 0;
+/* Order mutants by file, span, rule and replacement (copies keep their relative order) */
+static void sort_mutants_by_source_position(tmt_mutant_list *mutants) {
+  if (mutants->count < 2) return;
   size_t *order = sorted_copy_indices(mutants);
-  bool *dropped = (bool *)calloc(mutants->count, sizeof(bool));
-  if (!order || !dropped) { free(order); free(dropped); return -1; }
-  for (size_t begin = 0; begin < mutants->count; ) {
+  tmt_mutant *sorted = (tmt_mutant *)malloc(mutants->count * sizeof(tmt_mutant));
+  if (order && sorted) {
+    for (size_t i = 0; i < mutants->count; i++) sorted[i] = mutants->items[order[i]];
+    memcpy(mutants->items, sorted, mutants->count * sizeof(tmt_mutant));
+  }
+  free(order);
+  free(sorted);
+}
+
+static const tmt_mutant_list *g_id_sort_list;
+
+static int cmp_group_by_id(const void *pa, const void *pb) {
+  size_t ia = *(const size_t *)pa, ib = *(const size_t *)pb;
+  int c = strcmp(g_id_sort_list->items[ia].id, g_id_sort_list->items[ib].id);
+  if (c != 0) return c;
+  return cmp_source_mutant_key(&g_id_sort_list->items[ia], &g_id_sort_list->items[ib]);
+}
+
+/* IDs are derived per translation unit, so across differently configured compiles of one source
+   they can disagree with the source mutant they name. Make them agree before anything selects by
+   ID (--candidate, --shard, checkpoint, baseline):
+     - every copy of one source mutant gets the same ID (the smallest of its copies' IDs);
+     - source mutants that still share an ID (the same expression in #if / #else arms) keep it for
+       the first position and get a derived ID for each later one.
+   Returns, per mutant, the ordinal of its source mutant in first-appearance order (the shard key),
+   or NULL when out of memory (IDs are then left as scanned). */
+static size_t *normalize_copy_ids(tmt_mutant_list *mutants) {
+  size_t count = mutants->count;
+  if (count == 0) return NULL;
+  size_t *order = sorted_copy_indices(mutants);
+  size_t *ordinal = (size_t *)calloc(count, sizeof(size_t));
+  size_t *firsts = (size_t *)malloc(count * sizeof(size_t));   /* first member of each group */
+  size_t *group_of = (size_t *)malloc(count * sizeof(size_t));
+  size_t *group_begin = (size_t *)malloc((count + 1) * sizeof(size_t));
+  if (!order || !ordinal || !firsts || !group_of || !group_begin) {
+    free(order); free(ordinal); free(firsts); free(group_of); free(group_begin);
+    return NULL;
+  }
+
+  size_t groups = 0;
+  for (size_t begin = 0; begin < count; ) {
     size_t end = copy_group_end(mutants, order, begin);
-    if (end - begin > 1) {
-      size_t first = order[begin];
-      size_t winner = first;
-      double total_duration = 0.0;
-      uint32_t copies = (uint32_t)(end - begin);
-      bool already_persisted = true;
-      for (size_t k = begin; k < end; k++) {
-        const tmt_mutant *m = &mutants->items[order[k]];
-        if (m->no_checkpoint != TMT_COPY_ROW_PERSISTED) already_persisted = false;
-        total_duration += m->duration_sec;
-        if (m->build_copies > copies) copies = m->build_copies;
-        if (tmt_copy_verdict_replaces(mutants->items[winner].verdict, m->verdict)) winner = order[k];
-      }
-      if (winner != first) mutants->items[first] = mutants->items[winner];
-      tmt_mutant *merged = &mutants->items[first];
-      merged->duration_sec = total_duration;
-      merged->build_copies = copies;
-      merged->no_checkpoint = 0;
-      for (size_t k = begin + 1; k < end; k++) dropped[order[k]] = true;
-      stats->merged_build_copies += (uint32_t)(end - begin - 1);
-      if (ckpt_fp && !already_persisted && tmt_copy_verdict_checkpointable(merged->verdict)) {
-        tmt_checkpoint_append(cfg->checkpoint_path, ckpt_fp, merged);
-      }
+    const char *min_id = mutants->items[order[begin]].id;
+    for (size_t k = begin + 1; k < end; k++) {
+      if (strcmp(mutants->items[order[k]].id, min_id) < 0) min_id = mutants->items[order[k]].id;
     }
+    char canonical[sizeof(mutants->items[0].id)];
+    snprintf(canonical, sizeof(canonical), "%s", min_id);
+    for (size_t k = begin; k < end; k++) {
+      memcpy(mutants->items[order[k]].id, canonical, sizeof(canonical));
+      group_of[order[k]] = groups;
+    }
+    /* order[] breaks ties by index, so the group's first entry is its earliest mutant */
+    firsts[groups] = order[begin];
+    group_begin[groups] = begin;
+    groups++;
     begin = end;
   }
-  remove_dropped_mutants(mutants, dropped);
+  group_begin[groups] = count;
+
+  /* Shard key: groups numbered by where they first appear */
+  for (size_t g = 0; g < groups; g++) ordinal[firsts[g]] = 1;
+  size_t next = 0;
+  for (size_t i = 0; i < count; i++) {
+    if (ordinal[i]) ordinal[i] = next++;
+  }
+
+  /* Distinct source mutants sharing an ID: derive a new ID for all but the first position */
+  size_t *by_id = (size_t *)malloc(groups * sizeof(size_t));
+  if (by_id) {
+    memcpy(by_id, firsts, groups * sizeof(size_t));
+    g_id_sort_list = mutants;
+    qsort(by_id, groups, sizeof(size_t), cmp_group_by_id);
+    g_id_sort_list = NULL;
+    for (size_t a = 0; a < groups; ) {
+      size_t b = a + 1;
+      while (b < groups && strcmp(mutants->items[by_id[a]].id, mutants->items[by_id[b]].id) == 0) b++;
+      for (size_t k = a + 1; k < b; k++) {
+        char seed[64], hex[65];
+        int sn = snprintf(seed, sizeof(seed), "%s#position%zu", mutants->items[by_id[a]].id, k - a);
+        tmt_sha256_hex((const uint8_t *)seed, (size_t)sn, hex);
+        hex[16] = '\0';
+        size_t g = group_of[by_id[k]];
+        for (size_t j = group_begin[g]; j < group_begin[g + 1]; j++) {
+          memcpy(mutants->items[order[j]].id, hex, 17);
+        }
+      }
+      a = b;
+    }
+    free(by_id);
+  }
+
+  /* A group's first mutant already holds the group's ordinal; hand it to the other copies */
+  for (size_t i = 0; i < count; i++) ordinal[i] = ordinal[firsts[group_of[i]]];
   free(order);
-  free(dropped);
-  return 0;
+  free(firsts);
+  free(group_of);
+  free(group_begin);
+  return ordinal;
 }
 
 static int cmp_site_position(const void *pa, const void *pb) {
@@ -2011,6 +2081,13 @@ int tmt_run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_stat
     temp_workdir = true;
   }
 
+  /* A reused --work-dir must not carry an earlier build's instrumentation failures into this one */
+  {
+    char stale_failures[1280];
+    snprintf(stale_failures, sizeof(stale_failures), "%s/inst-failures.log", workdir);
+    unlink(stale_failures);
+  }
+
   /* 1. Build target (instrumented via CC=tmt-cc, or plain CC for --source-only) */
   bool empty_since = is_empty_since_sentinel(cfg);
   bool is_source_only = (cfg->profile == TMT_PROFILE_SOURCE_ONLY);
@@ -2058,11 +2135,15 @@ int tmt_run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_stat
     strncat(env_lines, seg, sizeof(env_lines) - strlen(env_lines) - 1);
   }
 
-  char env_parse[32 + TMT_PARSE_ARG_MAX * TMT_PARSE_ARG_LEN] = "TMT_PARSE_ARGS=";
+  static _Thread_local char env_parse[32 + TMT_PARSE_ARG_MAX * (TMT_PARSE_ARG_RESOLVED_LEN + 1)];
+  snprintf(env_parse, sizeof(env_parse), "TMT_PARSE_ARGS=");
   for (int i = 0; i < cfg->parse_arg_count; i++) {
+    char resolved[TMT_PARSE_ARG_RESOLVED_LEN];
+    tmt_resolve_parse_arg(abs_proj, i > 0 ? cfg->parse_args[i - 1] : NULL, cfg->parse_args[i],
+                          resolved, sizeof(resolved));
     size_t used = strlen(env_parse);
     snprintf(env_parse + used, sizeof(env_parse) - used, "%s%s",
-             i > 0 ? (const char[]){ TMT_PARSE_ARG_SEP, '\0' } : "", cfg->parse_args[i]);
+             i > 0 ? (const char[]){ TMT_PARSE_ARG_SEP, '\0' } : "", resolved);
   }
 
   const char *build_env_inst[] = {
@@ -2239,16 +2320,23 @@ int tmt_run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_stat
     tmt_mutant_list_push(&all_mutants, &undo_mutants.items[i]);
   }
   tmt_mutant_list_free(&undo_mutants);
+  /* Manifests arrive in an order that changes from build to build; shards, the checkpoint
+     fingerprint and the report need one that depends on the source alone */
+  sort_mutants_by_source_position(&all_mutants);
+  /* Copies of one source mutant share an ID and a shard, so no shard sees half of a mutant */
+  size_t *source_ordinal = normalize_copy_ids(&all_mutants);
   for (size_t i = 0; i < all_mutants.count; i++) {
     tmt_mutant *m = &all_mutants.items[i];
     if (rule_filtered(cfg, m->rule)) { stats->scan.filtered_by_rule++; continue; }
+    size_t shard_key = source_ordinal ? source_ordinal[i] : i;
     if ((cfg->candidate_filter[0] && strncmp(m->id, cfg->candidate_filter, strlen(cfg->candidate_filter)) != 0) ||
-        (cfg->shard_count > 0 && ((int)(i % (size_t)cfg->shard_count) + 1) != cfg->shard_index)) {
+        (cfg->shard_count > 0 && ((int)(shard_key % (size_t)cfg->shard_count) + 1) != cfg->shard_index)) {
       stats->scan.filtered_by_selection++;
       continue;
     }
     tmt_mutant_list_push(mutants, m);
   }
+  free(source_ordinal);
   tmt_mutant_list_free(&all_mutants);
 
   /* Detect instrumentation failures logged by tmt-cc (only relevant when tmt-cc was used) */
@@ -2275,7 +2363,7 @@ int tmt_run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_stat
         snprintf(mutants->items[i].detail, sizeof(mutants->items[i].detail),
                  "%s", obj_mismatch ? "linked object SHA-256 mismatch with sidecar" : "instrumentation failed for target source");
       }
-      merge_build_copies(cfg, NULL, mutants, stats);
+      (void)collapse_build_copies(mutants, NULL, false, false, is_source_only, stats);
       compute_stats(mutants, stats);
     }
     if (temp_workdir) rm_rf_dir(workdir);
@@ -2582,7 +2670,7 @@ int tmt_run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_stat
                base_ts.any_missing_done ? 1 : 0, base_ts.any_corrupt_done ? 1 : 0,
                base_ts.any_error_marker ? 1 : 0, base_ts.any_overflow_or_reentrant ? 1 : 0);
     }
-    merge_build_copies(cfg, NULL, mutants, stats);
+    (void)collapse_build_copies(mutants, NULL, false, false, is_source_only, stats);
     compute_stats(mutants, stats);
     stats->total_sec = tmt_now_sec() - t_start;
     trace_summary_free(&base_ts);
@@ -2614,10 +2702,9 @@ int tmt_run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_stat
   }
 
   /* 3b. One source compiled into several objects yields several copies of each mutant: evaluate
-     only the copies whose verdict can differ (see tmt_merge_policy.h) */
-  bool drop_unreached_copies = tmt_copy_drop_unreached_allowed(
-      tmt_baseline_shortcuts_allowed(false, any_fork_incomplete), cfg->verify_unreached);
-  if (collapse_build_copies(mutants, &base_ts, drop_unreached_copies, is_source_only, stats) != 0) {
+     one per source mutant (see tmt_merge_policy.h) */
+  if (collapse_build_copies(mutants, &base_ts, tmt_baseline_shortcuts_allowed(false, any_fork_incomplete),
+                            cfg->verify_unreached, is_source_only, stats) != 0) {
     stats->baseline_failed = true;
     snprintf(stats->baseline_error, sizeof(stats->baseline_error), "out of memory grouping build copies");
     trace_summary_free(&base_ts);
@@ -2630,7 +2717,7 @@ int tmt_run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_stat
   if (stats->merged_build_copies > 0 && !cfg->quiet) {
     fprintf(stderr,
             "[tmtc] note: %u duplicate mutant copie(s) from sources compiled into several objects were folded "
-            "into their reached copy\n", stats->merged_build_copies);
+            "into one finding per source mutant\n", stats->merged_build_copies);
   }
 
   /* 4. Apply checkpoint with full fingerprint (only when --checkpoint is configured) */
@@ -2669,12 +2756,6 @@ int tmt_run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_stat
       if (temp_workdir) rm_rf_dir(workdir);
       return 1;
     }
-  }
-
-  /* Copies restored from a merged checkpoint row need no second row after they are merged again */
-  for (size_t i = 0; i < mutants->count; i++) {
-    tmt_mutant *m = &mutants->items[i];
-    if (m->no_checkpoint == TMT_COPY_ROW_DEFERRED && m->verdict != 0) m->no_checkpoint = TMT_COPY_ROW_PERSISTED;
   }
 
   double mutant_timeout = cfg->timeout_sec > 0.0 ? cfg->timeout_sec : (5.0 + 5.0 * stats->baseline_sec);
@@ -2889,11 +2970,6 @@ int tmt_run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_stat
         if (mutants->items[j].verdict == 0) mutants->items[j].verdict = TMT_V_UNEVALUATED;
       }
     }
-  }
-
-  /* 5a. Fold copies that had to be evaluated separately into one finding (strongest verdict wins) */
-  if (merge_build_copies(cfg, cfg->checkpoint_path[0] ? ckpt_fp : NULL, mutants, stats) != 0 && !cfg->quiet) {
-    fprintf(stderr, "[tmtc] warning: out of memory merging build copies; duplicate findings may remain\n");
   }
 
   /* 5b. --audit N: cross-check up to N probe-evaluated mutants against isolated source rebuild */

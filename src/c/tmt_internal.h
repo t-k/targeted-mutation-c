@@ -132,12 +132,7 @@ typedef struct tmt_mutant_s {
   char detail[256];
   double duration_sec;
   uint32_t build_copies;     /* number of compiled copies of this source mutant (0/1 = single) */
-  uint8_t no_checkpoint;     /* TMT_COPY_ROW_*: non-zero while several copies share this ID */
 } tmt_mutant;
-
-/* Copies of one source mutant share an ID, so per-copy checkpoint rows would be ambiguous */
-#define TMT_COPY_ROW_DEFERRED  1 /* the merged verdict is written once all copies are evaluated */
-#define TMT_COPY_ROW_PERSISTED 2 /* the merged verdict was already restored from the checkpoint */
 
 typedef struct tmt_mutant_list_s {
   tmt_mutant *items;
@@ -300,6 +295,10 @@ void tmt_sha256_hex(const uint8_t *data, size_t len, char out[65]);
 int tmt_sha256_file_hex(const char *path, char out[65]);
 uint64_t tmt_fnv1a64(const void *data, size_t len);
 void tmt_sanitize_terminal(const char *in, char *out, size_t out_cap);
+/* --parse-arg with its relative path (if any) made absolute against the project root */
+#define TMT_PARSE_ARG_RESOLVED_LEN (4096 + TMT_PARSE_ARG_LEN)
+void tmt_resolve_parse_arg(const char *abs_proj, const char *prev_arg, const char *arg,
+                           char *out, size_t out_cap);
 int tmt_edit_distance(const char *a, const char *b);
 bool tmt_glob_match(const char *pattern, const char *text);
 bool tmt_path_matches_pattern(const char *abs_proj, const char *raw_pat, const char *rel_path);

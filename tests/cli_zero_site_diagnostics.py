@@ -164,6 +164,13 @@ def test_parse_arg_supplies_include_path():
     assert res.returncode == 0 and rep["summary"]["mutants_total"] >= 2, res
     assert rep["scan"]["parse_errors"] == 0, rep
 
+    # A relative path means "relative to the project", wherever tmtc is started from
+    res = run(["list", "--dir", proj, "--no-config", "--format", "json", "--parse-arg", "-Iruntime", "src/a.c"],
+              cwd=scratch)
+    rep = json.loads(res.stdout)
+    assert res.returncode == 0 and rep["summary"]["mutants_total"] >= 2, res
+    assert rep["scan"]["parse_errors"] == 0, rep
+
     # tmt.toml parse_arg is the default; analyze needs it for the direct header scan too
     with open(os.path.join(proj, "tmt.toml"), "w") as f:
         f.write(f'parse_arg = "-I{proj}/runtime"\n')
@@ -218,6 +225,17 @@ def test_failed_instrumented_compile_is_not_silent():
     assert res.returncode == 3, res
     assert rep["evaluation"] == "incomplete", rep
     assert "could not instrument a target source (first: a.c instrumented-compile-failed)" in res.stderr, res
+
+    # A kept --work-dir: the failure is reported again while it lasts, and is gone once the build is fixed
+    work = os.path.join(proj, "kept-work")
+    args = ["analyze", "--dir", proj, "--no-config", "--work-dir", work, "--build-cmd", "$CC -std=c11 a.c -o a_bin",
+            "--test-cmd", "./a_bin", "--format", "json", "a.c"]
+    res = run(args, env=env)
+    assert res.returncode == 3, res
+    res = run(args)
+    rep = json.loads(res.stdout)
+    assert res.returncode == 0 and rep["evaluation"] == "complete", res
+    assert rep["summary"]["killed"] == rep["summary"]["mutants_total"] >= 2, rep
 
 
 with open(pict_tsv, newline="") as f:

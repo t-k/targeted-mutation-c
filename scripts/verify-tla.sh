@@ -18,7 +18,4 @@ fi
 "$tla" -deadlock -workers auto -cleanup \
   -config verification/tla/ForkTraceSoundness.cfg \
   verification/tla/ForkTraceSoundness.tla
-"$tla" -deadlock -workers auto -cleanup \
-  -config verification/tla/BuildCopyMerge.cfg \
-  verification/tla/BuildCopyMerge.tla
-echo "TLA+ CampaignState, RuntimePublish, RunnerLifecycle, ForkTraceSoundness, and BuildCopyMerge verified successfully."
+echo "TLA+ CampaignState, RuntimePublish, RunnerLifecycle, and ForkTraceSoundness verified successfully."

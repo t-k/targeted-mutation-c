@@ -10,3 +10,4 @@ docs.local/
 *.so
 *.dylib
 .DS_Store
+build-mt/
