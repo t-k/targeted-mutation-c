@@ -5,6 +5,10 @@
  * Usage: test_scan_diag <empty scratch dir>
  */
 #define _POSIX_C_SOURCE 200809L
+#define _XOPEN_SOURCE 700
+#ifdef __APPLE__
+#define _DARWIN_C_SOURCE
+#endif
 
 #include "tmt_internal.h"
 
@@ -109,8 +113,17 @@ static void test_parse_arg_resolution(void) {
   expect_resolved(NULL, "-idirafterlate", "-idirafter/proj/late");
   expect_resolved("-include", "cfg.h", "/proj/cfg.h");
   expect_resolved("-imacros", "m.h", "/proj/m.h");
-  expect_resolved(NULL, "-includecfg.h", "-include/proj/cfg.h");
-  expect_resolved(NULL, "-imacrosm.h", "-imacros/proj/m.h");
+  /* Joined -include / -imacros are prefixes of other options and stay as given */
+  expect_resolved(NULL, "-includecfg.h", "-includecfg.h");
+  expect_resolved(NULL, "-include-pch", "-include-pch");
+  expect_resolved("-include-pch", "pre.pch", "pre.pch");
+  expect_resolved(NULL, "-imacrosm.h", "-imacrosm.h");
+  /* Sysroot-relative and option-looking values are not project paths */
+  expect_resolved(NULL, "-I=/usr/include", "-I=/usr/include");
+  expect_resolved("-I", "=/usr/include", "=/usr/include");
+  expect_resolved(NULL, "-isystem=inc", "-isystem=inc");
+  expect_resolved(NULL, "-I-", "-I-");
+  expect_resolved(NULL, "-idirafterlate/x", "-idirafter/proj/late/x");
   /* Not paths: left exactly as given */
   expect_resolved(NULL, "-DX=inc", "-DX=inc");
   expect_resolved("-DX", "inc", "inc");
@@ -362,10 +375,19 @@ static void test_record_round_trip(const char *root) {
   assert(tmt_scan_record_write(twice, BUILD_A, "/proj/src/a.c", "src/a.c", &parsed, joined, 1) == 0);
   assert(tmt_scan_record_write(twice, BUILD_A, "/proj/src/a.c", "src/a.c", &parsed, args, 1) == 0);
   assert(count_records(twice) == 4);
+  /* ...and so is the same command run from another directory (a relative -I means another path) */
+  char here[4096];
+  assert(getcwd(here, sizeof(here)));
+  assert(chdir(root) == 0);
+  assert(tmt_scan_record_write(twice, BUILD_A, "/proj/src/a.c", "src/a.c", &parsed, args, 2) == 0);
+  assert(chdir(here) == 0);
+  assert(count_records(twice) == 5);
+  assert(tmt_scan_record_write(twice, BUILD_A, "/proj/src/a.c", "src/a.c", &parsed, args, 1) == 0);
+  assert(count_records(twice) == 5);
   tmt_scan_summary both;
   memset(&both, 0, sizeof(both));
   tmt_scan_records_load(twice, BUILD_A, &both);
-  assert(both.files_scanned == 4 && both.parse_error_files == 1 && both.parse_errors == 2);
+  assert(both.files_scanned == 5 && both.parse_error_files == 1 && both.parse_errors == 2);
   assert(strcmp(both.parser_args, "-Iinc -DX") == 0 && both.args_from_error_file);
 
   /* Another source and another build add their own records */
@@ -660,8 +682,10 @@ int main(int argc, char **argv) {
   test_argument_joining();
   test_aggregation();
   test_utf8_truncation();
-  test_record_round_trip(argv[1]);
-  test_record_parsing(argv[1]);
+  char root[4096];
+  assert(realpath(argv[1], root));
+  test_record_round_trip(root);
+  test_record_parsing(root);
   test_warning();
   test_notable();
   test_text();

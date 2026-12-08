@@ -106,6 +106,8 @@ static int wait_cp_child(pid_t pid) {
   }
 }
 
+/* Copies keep modification times (-p): the build outputs must stay older than the mutated source
+   (see wait_past_outputs_built_second) */
 static int run_cp(const char *src, const char *dst) {
   if (tmt_runner_interrupted(NULL)) return -1;
 #ifdef __APPLE__
@@ -120,9 +122,9 @@ static int run_cp(const char *src, const char *dst) {
     int devnull = open("/dev/null", O_WRONLY);
     if (devnull >= 0) { dup2(devnull, STDERR_FILENO); close(devnull); }
 #ifdef __APPLE__
-    execl("/bin/cp", "cp", "-c", "-R", src, dst, (char *)NULL);
+    execl("/bin/cp", "cp", "-c", "-Rp", src, dst, (char *)NULL);
 #else
-    execl("/bin/cp", "cp", "--reflink=auto", "-R", src, dst, (char *)NULL);
+    execl("/bin/cp", "cp", "--reflink=auto", "-Rp", src, dst, (char *)NULL);
 #endif
     _exit(127);
   }
@@ -134,7 +136,7 @@ static int run_cp(const char *src, const char *dst) {
   if (pid < 0) return -1;
   if (pid == 0) {
     setpgid(0, 0);
-    execl("/bin/cp", "cp", "-R", src, dst, (char *)NULL);
+    execl("/bin/cp", "cp", "-Rp", src, dst, (char *)NULL);
     _exit(127);
   }
   setpgid(pid, pid);

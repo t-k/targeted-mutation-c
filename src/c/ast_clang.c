@@ -1,10 +1,16 @@
 #define _POSIX_C_SOURCE 200809L
+#define _XOPEN_SOURCE 700
+#ifdef __APPLE__
+#define _DARWIN_C_SOURCE
+#endif
 
 #include "tmt_internal.h"
 
 #include <clang-c/Index.h>
 #include <ctype.h>
+#include <dirent.h>
 #include <dlfcn.h>
+#include <limits.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
@@ -61,6 +67,55 @@ typedef struct libclang_api_s {
 
 static libclang_api g_lc;
 static int g_lc_loaded = 0;
+#ifdef __APPLE__
+/* Compiler builtin headers (stdbool.h, stddef.h, ...) shipped next to the loaded libclang, and
+   the macOS SDK; both empty when not found */
+static char g_builtin_include[PATH_MAX];
+static char g_macos_sdk[PATH_MAX];
+
+/* <libdir>/clang/<version>/include of the libclang that was loaded. A dlopen()ed libclang does
+   not always find its own resource directory (Homebrew LLVM), and then every #include of a
+   compiler-provided header is a fatal parse error. */
+static void locate_builtin_include(const char *lib_path) {
+  char resolved[PATH_MAX];
+  if (!realpath(lib_path, resolved)) return;
+  char *slash = strrchr(resolved, '/');
+  if (!slash) return;
+  *slash = '\0';
+  char clang_dir[PATH_MAX];
+  if (snprintf(clang_dir, sizeof(clang_dir), "%s/clang", resolved) >= (int)sizeof(clang_dir)) return;
+  DIR *d = opendir(clang_dir);
+  if (!d) return;
+  struct dirent *de;
+  while ((de = readdir(d)) != NULL) {
+    if (de->d_name[0] == '.') continue;
+    char probe[PATH_MAX], inc[PATH_MAX];
+    if (snprintf(inc, sizeof(inc), "%s/%s/include", clang_dir, de->d_name) >= (int)sizeof(inc)) continue;
+    if (snprintf(probe, sizeof(probe), "%s/stddef.h", inc) >= (int)sizeof(probe)) continue;
+    /* Several versions side by side: take the highest name */
+    if (access(probe, R_OK) == 0 && strcmp(inc, g_builtin_include) > 0) {
+      snprintf(g_builtin_include, sizeof(g_builtin_include), "%s", inc);
+    }
+  }
+  closedir(d);
+}
+
+static void locate_macos_sdk(void) {
+  const char *env_sdk = getenv("SDKROOT");
+  const char *candidates[] = {
+    env_sdk,
+    "/Library/Developer/CommandLineTools/SDKs/MacOSX.sdk",
+    "/Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX.sdk",
+  };
+  for (size_t i = 0; i < sizeof(candidates) / sizeof(candidates[0]); i++) {
+    if (!candidates[i] || !candidates[i][0] || strlen(candidates[i]) >= sizeof(g_macos_sdk)) continue;
+    if (access(candidates[i], R_OK) == 0) {
+      snprintf(g_macos_sdk, sizeof(g_macos_sdk), "%s", candidates[i]);
+      return;
+    }
+  }
+}
+#endif
 
 static int load_libclang(void) {
   if (g_lc_loaded) return g_lc.handle ? 0 : -1;
@@ -94,6 +149,10 @@ static int load_libclang(void) {
       /* Verify modern libclang with clang_getCursorBinaryOperatorKind */
       if (dlsym(h, "clang_getCursorBinaryOperatorKind") != NULL) {
         g_lc.handle = h;
+#ifdef __APPLE__
+        locate_builtin_include(candidates[i]);
+        locate_macos_sdk();
+#endif
         break;
       }
       dlclose(h);
@@ -708,19 +767,13 @@ int tmt_ast_scan_file(const char *abs_path, const char *rel_path,
   }
   (void)has_sysroot;
 #ifdef __APPLE__
-  if (!has_sysroot) {
-    const char *sdk = "/Library/Developer/CommandLineTools/SDKs/MacOSX.sdk";
-    if (access(sdk, R_OK) == 0) {
-      eff_args[eff_argc++] = "-isysroot";
-      eff_args[eff_argc++] = sdk;
-    }
+  if (!has_sysroot && g_macos_sdk[0]) {
+    eff_args[eff_argc++] = "-isysroot";
+    eff_args[eff_argc++] = g_macos_sdk;
   }
-  {
-    const char *res_inc = "/opt/homebrew/opt/llvm@22/lib/clang/22/include";
-    if (access(res_inc, R_OK) == 0) {
-      eff_args[eff_argc++] = "-isystem";
-      eff_args[eff_argc++] = res_inc;
-    }
+  if (g_builtin_include[0]) {
+    eff_args[eff_argc++] = "-isystem";
+    eff_args[eff_argc++] = g_builtin_include;
   }
 #endif
 

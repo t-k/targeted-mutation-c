@@ -77,6 +77,14 @@ A runtime probe switches one compiled copy, which equals the source mutation onl
 
 Mutants are ordered by source position, and `--shard` splits source mutants, not compiled copies.
 
+Consequences and limits:
+
+- Such projects need `--test-cmd` even when `--test-file-cmd` is used, because a rebuild is judged by the full command.
+- Variable-margin mutants (`comparison-margin`) depend on the probe's run-time limit check and are reported `non-viable` for sources that run in several executables.
+- Which copies run is taken from the baseline. If a test starts a second executable only when the first one's output changes, a one-copy probe can still differ from the source mutation; run with `--verify-unreached` to have every multi-copy mutant judged by a rebuild.
+- Copies are matched by position and replacement text. The same source compiled with different operand types (different `-D` type selections) yields different replacement casts and is not merged.
+- The same expression in `#if` / `#else` arms gets one ID per arm, numbered among the arms the run can see; narrowing `--lines` to a later arm changes which arm holds the original ID.
+
 ## Exit Codes
 
 | Code | Meaning |

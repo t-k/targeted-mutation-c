@@ -1831,6 +1831,18 @@ static bool mutant_baseline_reached(const tmt_mutant *m, const trace_summary *ba
   return slot->reached || slot->count > 0;
 }
 
+static bool mutant_list_has_build_copies(const tmt_mutant_list *mutants) {
+  if (mutants->count < 2) return false;
+  size_t *order = sorted_copy_indices(mutants);
+  if (!order) return true; /* cannot tell: assume the stricter requirements apply */
+  bool found = false;
+  for (size_t i = 1; i < mutants->count && !found; i++) {
+    found = cmp_source_mutant_key(&mutants->items[order[i - 1]], &mutants->items[order[i]]) == 0;
+  }
+  free(order);
+  return found;
+}
+
 /* Pick the one copy of a group that is evaluated. *force_source is set when a probe on a single
    copy would not equal the source mutation (see tmt_merge_policy.h). base_ts == NULL: no baseline
    was taken (the run already failed), keep the first copy as it is. */
@@ -1876,7 +1888,14 @@ static int collapse_build_copies(tmt_mutant_list *mutants, const trace_summary *
       for (size_t k = 0; k < n; k++) dropped[order[begin + k]] = (k != pick);
       tmt_mutant *kept = &mutants->items[order[begin + pick]];
       kept->build_copies = (uint32_t)n;
-      if (force_source) {
+      if (force_source && kept->rule == TMT_RULE_CMP_MARGIN) {
+        /* The probe refuses a margin at the type's limit at run time; rewritten source would wrap
+           or overflow there instead, so this rule cannot be judged by a rebuild */
+        kept->verdict = TMT_V_NON_VIABLE;
+        snprintf(kept->evidence, sizeof(kept->evidence), "static");
+        snprintf(kept->detail, sizeof(kept->detail),
+                 "variable-margin mutants need a probe; not evaluated for a source that runs in several executables");
+      } else if (force_source) {
         kept->probe_eligible = 0;
         kept->uses_source_replay = 1;
       }
@@ -1919,7 +1938,7 @@ static int cmp_group_by_id(const void *pa, const void *pb) {
      - source mutants that still share an ID (the same expression in #if / #else arms) keep it for
        the first position and get a derived ID for each later one.
    Returns, per mutant, the ordinal of its source mutant in first-appearance order (the shard key),
-   or NULL when out of memory (IDs are then left as scanned). */
+   or NULL when the list is empty or memory ran out. */
 static size_t *normalize_copy_ids(tmt_mutant_list *mutants) {
   size_t count = mutants->count;
   if (count == 0) return NULL;
@@ -1963,7 +1982,11 @@ static size_t *normalize_copy_ids(tmt_mutant_list *mutants) {
 
   /* Distinct source mutants sharing an ID: derive a new ID for all but the first position */
   size_t *by_id = (size_t *)malloc(groups * sizeof(size_t));
-  if (by_id) {
+  if (!by_id) {
+    free(order); free(ordinal); free(firsts); free(group_of); free(group_begin);
+    return NULL;
+  }
+  {
     memcpy(by_id, firsts, groups * sizeof(size_t));
     g_id_sort_list = mutants;
     qsort(by_id, groups, sizeof(size_t), cmp_group_by_id);
@@ -2325,10 +2348,18 @@ int tmt_run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_stat
   sort_mutants_by_source_position(&all_mutants);
   /* Copies of one source mutant share an ID and a shard, so no shard sees half of a mutant */
   size_t *source_ordinal = normalize_copy_ids(&all_mutants);
+  if (!source_ordinal && all_mutants.count > 0) {
+    stats->baseline_failed = true;
+    snprintf(stats->baseline_error, sizeof(stats->baseline_error), "out of memory normalising mutant IDs");
+    tmt_mutant_list_free(&all_mutants);
+    tmt_site_list_free(&sites);
+    if (temp_workdir) rm_rf_dir(workdir);
+    return 1;
+  }
   for (size_t i = 0; i < all_mutants.count; i++) {
     tmt_mutant *m = &all_mutants.items[i];
     if (rule_filtered(cfg, m->rule)) { stats->scan.filtered_by_rule++; continue; }
-    size_t shard_key = source_ordinal ? source_ordinal[i] : i;
+    size_t shard_key = source_ordinal[i];
     if ((cfg->candidate_filter[0] && strncmp(m->id, cfg->candidate_filter, strlen(cfg->candidate_filter)) != 0) ||
         (cfg->shard_count > 0 && ((int)(shard_key % (size_t)cfg->shard_count) + 1) != cfg->shard_index)) {
       stats->scan.filtered_by_selection++;
@@ -2453,10 +2484,18 @@ int tmt_run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_stat
       break;
     }
   }
+  /* A source compiled into several objects is judged by rebuilding it once the tests turn out to
+     run more than one copy, which is only known after the baseline: be ready for it */
+  bool has_build_copies = mutant_list_has_build_copies(mutants);
+  if (has_build_copies) any_source_replay_needed = true;
   if (any_source_replay_needed && !cfg->test_cmd[0]) {
     stats->baseline_failed = true;
     snprintf(stats->baseline_error, sizeof(stats->baseline_error),
-             "source-replay mutants require --test-cmd (cannot evaluate source-replay with --test-file-cmd alone)");
+             "%s",
+             has_build_copies
+               ? "a target source is compiled into several objects; its mutants may be judged by rebuilding "
+                 "the source, which requires --test-cmd (--test-file-cmd alone is not enough)"
+               : "source-replay mutants require --test-cmd (cannot evaluate source-replay with --test-file-cmd alone)");
     if (temp_workdir) rm_rf_dir(workdir);
     tmt_site_list_free(&sites);
     return 1;
@@ -2740,7 +2779,8 @@ int tmt_run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_stat
       sb_appendf(&fp_in, "|TF:%s:%d", tf_cov[ti].rel_path, tf_cov[ti].has_missing_fork_done ? 1 : 0);
     }
     for (size_t i = 0; i < mutants->count; i++) {
-      sb_appendf(&fp_in, "|%s:%u", mutants->items[i].id, mutants->items[i].line);
+      sb_appendf(&fp_in, "|%s:%u:%c", mutants->items[i].id, mutants->items[i].line,
+                 mutants->items[i].probe_eligible ? 'p' : 's');
     }
     tmt_sha256_hex((const uint8_t *)fp_in.data, fp_in.len, ckpt_fp);
     sb_free(&fp_in);

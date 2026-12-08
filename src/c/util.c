@@ -377,8 +377,11 @@ void tmt_sanitize_terminal(const char *in, char *out, size_t out_cap) {
   out[j] = '\0';
 }
 
-/* Options whose value is a path, in the forms "-I dir" (value in the next argument) and "-Idir" */
+/* Options whose value is a path. All take it as the next argument ("-I dir"); the first
+   K_JOINED_PATH_OPTIONS are also rewritten in their joined form ("-Idir"). The joined forms of
+   -include / -imacros are left alone: they are prefixes of other options (-include-pch). */
 static const char *const k_path_options[] = { "-I", "-iquote", "-isystem", "-idirafter", "-include", "-imacros" };
+#define K_JOINED_PATH_OPTIONS 4
 
 static const char *path_option_named(const char *arg) {
   for (size_t i = 0; i < sizeof(k_path_options) / sizeof(k_path_options[0]); i++) {
@@ -388,11 +391,16 @@ static const char *path_option_named(const char *arg) {
 }
 
 static const char *path_option_prefix(const char *arg) {
-  for (size_t i = 0; i < sizeof(k_path_options) / sizeof(k_path_options[0]); i++) {
+  for (size_t i = 0; i < K_JOINED_PATH_OPTIONS; i++) {
     size_t len = strlen(k_path_options[i]);
     if (strncmp(arg, k_path_options[i], len) == 0 && arg[len] != '\0') return k_path_options[i];
   }
   return NULL;
+}
+
+/* "/abs" is already absolute, "=dir" is relative to the sysroot, "-..." is another option */
+static bool is_project_relative(const char *value) {
+  return value[0] != '/' && value[0] != '=' && value[0] != '-';
 }
 
 /* libclang resolves relative paths against the process's directory, which differs between a
@@ -401,12 +409,12 @@ static const char *path_option_prefix(const char *arg) {
 void tmt_resolve_parse_arg(const char *abs_proj, const char *prev_arg, const char *arg,
                            char *out, size_t out_cap) {
   if (prev_arg && path_option_named(prev_arg) && !path_option_named(arg)) {
-    if (arg[0] != '/') snprintf(out, out_cap, "%s/%s", abs_proj, arg);
+    if (is_project_relative(arg)) snprintf(out, out_cap, "%s/%s", abs_proj, arg);
     else snprintf(out, out_cap, "%s", arg);
     return;
   }
   const char *prefix = path_option_prefix(arg);
-  if (prefix && arg[strlen(prefix)] != '/') {
+  if (prefix && is_project_relative(arg + strlen(prefix))) {
     snprintf(out, out_cap, "%s%s/%s", prefix, abs_proj, arg + strlen(prefix));
     return;
   }

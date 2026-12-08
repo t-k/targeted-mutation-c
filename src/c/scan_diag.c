@@ -7,6 +7,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <unistd.h>
 
 /* Records are a few hundred bytes; anything larger in the work directory is not one */
 #define SCAN_RECORD_MAX_BYTES (64 * 1024)
@@ -93,11 +94,17 @@ int tmt_scan_record_write(const char *workdir, uint64_t build_id, const char *ab
   snprintf(dir, sizeof(dir), "%s/scan", workdir);
   tmt_mkdir_p(dir);
 
-  /* One record per distinct compile of a source: the same file compiled with other flags can
-     parse differently, and a clean parse must not erase the record of a failed one */
+  /* One record per distinct compile of a source: the same file compiled with other flags, or from
+     another directory (relative -I), can parse differently, and a clean parse must not erase the
+     record of a failed one */
   tmt_strbuf key;
   sb_init(&key);
   sb_append_str(&key, abs_path);
+  char cwd[4096];
+  if (getcwd(cwd, sizeof(cwd))) {
+    sb_append(&key, "\x1e", 1);
+    sb_append_str(&key, cwd);
+  }
   for (int i = 0; i < cc_argc; i++) {
     sb_append(&key, "\x1f", 1);
     sb_append_str(&key, cc_args[i]);

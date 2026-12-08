@@ -1,4 +1,8 @@
 #define _POSIX_C_SOURCE 200809L
+#define _XOPEN_SOURCE 700
+#ifdef __APPLE__
+#define _DARWIN_C_SOURCE
+#endif
 
 #include "tmt_internal.h"
 
@@ -454,9 +458,16 @@ static void finalize_link_manifest(const char *workdir, uint64_t build_id,
     fprintf(stderr, "[tmt-cc] WARNING: %d linked object(s) differed from instrumented sidecar\n", mismatched);
   }
 
+  /* Keyed by where the binary lands: `-o app` run in two directories is two binaries */
   char out_sha[65];
   const char *ob = out_bin ? out_bin : "a.out";
-  tmt_sha256_hex((const uint8_t *)ob, strlen(ob), out_sha);
+  char cwd[PATH_MAX];
+  tmt_strbuf out_key;
+  sb_init(&out_key);
+  if (ob[0] != '/' && getcwd(cwd, sizeof(cwd))) sb_appendf(&out_key, "%s/", cwd);
+  sb_append_str(&out_key, ob);
+  tmt_sha256_hex((const uint8_t *)out_key.data, out_key.len, out_sha);
+  sb_free(&out_key);
   char mpath[1280];
   snprintf(mpath, sizeof(mpath), "%s/%016" PRIx64 "-%.8s.tsv", mdir, build_id, out_sha);
   tmt_write_file_atomic(mpath, manifest.data ? manifest.data : "", manifest.len);

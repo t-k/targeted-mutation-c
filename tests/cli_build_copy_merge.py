@@ -165,6 +165,52 @@ def test_cross_binary_oracle_is_not_a_kill():
     assert rep["summary"]["probe_replays"] == 0, ctx
 
 
+def test_same_binary_name_in_two_directories():
+    """`-o app` run in two directories is two binaries: both copies must be known, or the second
+    link's manifest replaces the first and a one-copy probe is trusted again."""
+    proj = os.path.join(scratch, "same_name")
+    write_project(proj, [PRINT_MAIN, PRINT_MAIN])
+    build_cmd = ("mkdir -p a b && (cd a && $CC -std=c11 ../lib.c ../main1.c -o app) && "
+                 "(cd b && $CC -std=c11 ../lib.c ../main2.c -o app)")
+    rc, rep = analyze(proj, build_cmd, 'test "$(./a/app)" = "$(./b/app)"', [])
+    got = verdict_map(rep)
+    ctx = f"rc={rc} report={json.dumps(rep)}"
+    assert got and all(f.get("build_copies") == 2 for f in rep["findings"]), ctx
+    assert set(class_map(got).values()) == {"survived"}, ctx
+
+
+def test_selective_tests_alone_cannot_judge_copies():
+    """Copies may have to be judged by rebuilding the source, which runs --test-cmd: without one the
+    run must stop instead of treating an empty command as a passing test."""
+    proj = os.path.join(scratch, "selective_only")
+    build_cmd = write_project(proj, [STRONG_MAIN, STRONG_MAIN])
+    os.makedirs(os.path.join(proj, "tests"), exist_ok=True)
+    with open(os.path.join(proj, "tests", "one.t"), "w") as f:
+        f.write("x\n")
+    base = [tmtc, "analyze", "--dir", proj, "--no-config", "--test-file-cmd", "./bin1 && ./bin2",
+            "--test-files", "tests/*.t", "--format", "json", "--quiet"]
+    res = subprocess.run(base + ["--build-cmd", build_cmd, "lib.c"], capture_output=True, text=True, timeout=300)
+    rep = json.loads(res.stdout)
+    assert res.returncode == 1 and rep["evaluation"] == "baseline-failed", res
+    assert "several objects" in rep["error"] and "--test-cmd" in rep["error"], rep
+    # With the full command given, the same run is judged (both copies run: by source rebuild)
+    res = subprocess.run(base + ["--build-cmd", build_cmd, "--test-cmd", "./bin1 && ./bin2", "lib.c"],
+                         capture_output=True, text=True, timeout=300)
+    rep = json.loads(res.stdout)
+    assert res.returncode == 0 and rep["summary"]["killed"] == rep["summary"]["mutants_total"] >= 4, res
+    # A single executable needs no --test-cmd
+    single = os.path.join(scratch, "selective_single")
+    single_build = write_project(single, [STRONG_MAIN])
+    os.makedirs(os.path.join(single, "tests"), exist_ok=True)
+    with open(os.path.join(single, "tests", "one.t"), "w") as f:
+        f.write("x\n")
+    res = subprocess.run([tmtc, "analyze", "--dir", single, "--no-config", "--test-file-cmd", "./bin1",
+                          "--test-files", "tests/*.t", "--format", "json", "--quiet", "--build-cmd", single_build,
+                          "lib.c"], capture_output=True, text=True, timeout=300)
+    rep = json.loads(res.stdout)
+    assert res.returncode == 0 and rep["summary"]["killed"] == rep["summary"]["mutants_total"] >= 4, res
+
+
 def test_shards_partition_source_mutants():
     """Every source mutant lands in exactly one shard, however many copies it has."""
     proj = os.path.join(scratch, "shards")
@@ -255,6 +301,8 @@ for idx, row in enumerate(rows, 1):
     run_row(idx, row)
 test_copies_with_tests_of_different_strength()
 test_cross_binary_oracle_is_not_a_kill()
+test_same_binary_name_in_two_directories()
+test_selective_tests_alone_cannot_judge_copies()
 test_shards_partition_source_mutants()
 test_conditional_arms_stay_separate()
 test_copies_with_different_occurrence_numbers_merge()
