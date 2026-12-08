@@ -1,0 +1,9 @@
+build_cmd = "make"
+test_cmd = "./t"
+include = "src/*.c"
+exclude = "gen/*"
+parse_arg = "-Iinc"
+jobs = 4
+profile = "full"
+deterministic = true
+# c

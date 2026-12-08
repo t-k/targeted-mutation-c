@@ -2,7 +2,7 @@
 set -eu
 cd "$(dirname "$0")/.."
 
-TMTC="$(pwd)/build/tmtc"
+TMTC="$(pwd)/${TMT_BUILD_DIR:-build}/tmtc"
 TMPDIR_TEST=$(mktemp -d)
 trap 'rm -rf "$TMPDIR_TEST"' EXIT
 

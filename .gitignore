@@ -1,4 +1,7 @@
 build/
+build-asan/
+build-tsan/
+build-fuzz/
 docs.local/
 .worktree/
 .tmt-c-work/

@@ -1,0 +1,4 @@
+SCAN	0000000000000001	a.c
+COUNTS	3	1	2	0	4	0	0
+ARGS	-iquote /p -std=c11
+DIAG	/p/a.c:1:2: error: x

@@ -28,7 +28,9 @@
 
 typedef struct tmt_rt_state_s {
   pthread_mutex_t mu;
-  uint64_t build_id;
+  /* Written once under mu by tmt_rt_register_build; read lock-free by replay probes of other
+     threads (a module can register while they run), so it must be atomic */
+  _Atomic uint64_t build_id;
   uint32_t expected_sites;
   uint32_t load_seq;
   uint32_t max_touched_site; /* 1 + max site_id written in slots[] */
@@ -672,9 +674,10 @@ void tmt_rt_register_build(uint64_t build_id, uint32_t site_count) {
 }
 
 static int mutant_matches(uint32_t site_id) {
+  uint64_t registered = atomic_load_explicit(&g_rt.build_id, memory_order_relaxed);
   return g_rt.mutant.active && !g_rt.mutant.invalid &&
          g_rt.mutant.site_id == site_id &&
-         (g_rt.mutant.build_id == 0 || g_rt.build_id == 0 || g_rt.mutant.build_id == g_rt.build_id);
+         (g_rt.mutant.build_id == 0 || registered == 0 || g_rt.mutant.build_id == registered);
 }
 
 static void note_site_overflow(void) {

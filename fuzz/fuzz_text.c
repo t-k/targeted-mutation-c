@@ -1,0 +1,71 @@
+/* String helpers fed with attacker-influenced text (source excerpts, paths, diagnostics, CLI typos) */
+#include "tmt_internal.h"
+#include "fuzz_common.h"
+
+/* Plain backtracking reference for the glob matcher; gives up (returns -1) past a step budget */
+static int ref_glob(const char *p, const char *t, long *budget) {
+  if (--*budget < 0) return -1;
+  while (*p) {
+    if (p[0] == '*' && p[1] == '*') {
+      while (*p == '*') p++;
+      if (*p == '/') p++;
+      if (!*p) return 1;
+      for (const char *s = t; ; s++) {
+        int r = ref_glob(p, s, budget);
+        if (r != 0) return r;
+        if (!*s) break;
+      }
+      return 0;
+    } else if (*p == '*') {
+      p++;
+      for (const char *s = t; ; s++) {
+        int r = ref_glob(p, s, budget);
+        if (r != 0) return r;
+        if (!*s || *s == '/') break;
+      }
+      return 0;
+    } else if (*p == '?') {
+      if (!*t || *t == '/') return 0;
+      p++; t++;
+    } else {
+      if (*p != *t) return 0;
+      p++; t++;
+    }
+  }
+  return *t == '\0';
+}
+
+int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
+  char *all = fuzz_dup_cstr(data, size);
+  /* Split at the first newline into (pattern, text) */
+  char *text = strchr(all, '\n');
+  if (text) *text++ = '\0'; else text = all + strlen(all);
+
+  char clean[64];
+  tmt_sanitize_terminal(all, clean, sizeof(clean));
+  for (const unsigned char *p = (const unsigned char *)clean; *p; p++) {
+    /* The sanitizer's contract: no control characters survive */
+    if (*p < 0x20 || *p == 0x7f) abort();
+  }
+  char tiny[1];
+  tmt_sanitize_terminal(all, tiny, sizeof(tiny));
+
+  tmt_strbuf sb;
+  sb_init(&sb);
+  sb_append_json_escaped(&sb, all);
+  sb_free(&sb);
+
+  /* The memoized matcher must agree with plain backtracking wherever that terminates */
+  bool matched = tmt_glob_match(all, text);
+  long budget = 200000;
+  int expected = ref_glob(all, text, &budget);
+  if (expected >= 0 && (expected == 1) != matched) abort();
+  (void)tmt_path_matches_pattern("/proj", all, text);
+  (void)tmt_edit_distance(all, text);
+  (void)tmt_rule_from_name(all);
+
+  char id[32];
+  tmt_compute_mutant_id(all, text, all, (uint32_t)size, text, all, id);
+  free(all);
+  return 0;
+}

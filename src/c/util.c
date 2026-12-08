@@ -395,37 +395,77 @@ int tmt_edit_distance(const char *a, const char *b) {
   return dp[la][lb];
 }
 
-static bool glob_rec(const char *p, const char *t) {
+/* Glob matcher: `**` crosses directories, `*` and `?` stay inside one path component.
+ * Backtracking alone is exponential on patterns such as "*a*a*a...b", so every
+ * (pattern offset, text offset) pair that failed once is remembered and never retried:
+ * the work is bounded by strlen(pattern) * strlen(text) star positions. */
+typedef struct {
+  const char *pat;
+  const char *text;
+  size_t text_span; /* strlen(text) + 1 */
+  unsigned char *failed; /* bitmap over (pattern offset, text offset) */
+} glob_ctx;
+
+static bool glob_failed_before(const glob_ctx *g, const char *p, const char *t) {
+  size_t bit = (size_t)(p - g->pat) * g->text_span + (size_t)(t - g->text);
+  return (g->failed[bit >> 3] >> (bit & 7u)) & 1u;
+}
+
+static void glob_note_failed(glob_ctx *g, const char *p, const char *t) {
+  size_t bit = (size_t)(p - g->pat) * g->text_span + (size_t)(t - g->text);
+  g->failed[bit >> 3] |= (unsigned char)(1u << (bit & 7u));
+}
+
+static bool glob_rec(glob_ctx *g, const char *p, const char *t) {
+  const char *p0 = p, *t0 = t;
+  if (glob_failed_before(g, p0, t0)) return false;
   while (*p) {
     if (p[0] == '*' && p[1] == '*') {
       while (*p == '*') p++;
       if (*p == '/') p++;
       if (!*p) return true;
       for (const char *s = t; ; s++) {
-        if (glob_rec(p, s)) return true;
+        if (glob_rec(g, p, s)) return true;
         if (!*s) break;
       }
-      return false;
+      break;
     } else if (*p == '*') {
       p++;
       for (const char *s = t; ; s++) {
-        if (glob_rec(p, s)) return true;
+        if (glob_rec(g, p, s)) return true;
         if (!*s || *s == '/') break;
       }
-      return false;
+      break;
     } else if (*p == '?') {
-      if (!*t || *t == '/') return false;
+      if (!*t || *t == '/') break;
       p++; t++;
     } else {
-      if (*p != *t) return false;
+      if (*p != *t) break;
       p++; t++;
     }
   }
-  return *t == '\0';
+  if (!*p && *t == '\0') return true;
+  glob_note_failed(g, p0, t0);
+  return false;
 }
 
 bool tmt_glob_match(const char *pattern, const char *text) {
-  return glob_rec(pattern, text);
+  size_t plen = strlen(pattern), tlen = strlen(text);
+  /* Inputs are config patterns and project-relative paths; anything larger is not a path */
+  if (plen > 8192 || tlen > 8192) return false;
+  size_t bits = (plen + 1) * (tlen + 1);
+  unsigned char small[512];
+  size_t bytes = (bits + 7) / 8;
+  unsigned char *map = small;
+  if (bytes > sizeof(small)) {
+    map = malloc(bytes);
+    if (!map) return false;
+  }
+  memset(map, 0, bytes);
+  glob_ctx g = { pattern, text, tlen + 1, map };
+  bool matched = glob_rec(&g, pattern, text);
+  if (map != small) free(map);
+  return matched;
 }
 
 static const char *util_strip_dot_slash(const char *p) {

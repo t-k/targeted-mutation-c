@@ -55,14 +55,32 @@ tmtc analyze \
   --test-cmd 'node --test packages/minifier/test/minifier.test.mjs'
 ```
 
+### When a Run Finds Nothing
+
+A zero-mutant run says why. Every report (`text`, `markdown`, `html`, and the `scan` object in `json`) lists the libclang diagnostics, the compiler arguments handed to the parser, and how many candidates were left out (outside `--lines`, needing `--full`, macro-generated, constant context, unsupported type, rule filters).
+
+- **Parsed cleanly, nothing in scope**: exit `0` with the counts above.
+- **Target did not parse and no site was found**: exit `1` with the diagnostic text. This is a parse failure, not "no applicable rule".
+- **Parse errors but some sites found**: the run continues and the diagnostics are shown as a warning (results may be partial).
+
+`list` and header scans parse without your build flags (only the file's directory and the project root are searched). Pass what libclang needs with `--parse-arg` (repeatable, or `parse_arg = "..."` in `tmt.toml`); the real compiler never receives these:
+
+```sh
+tmtc list --parse-arg -Inative/runtime --parse-arg -Inative/include native/src/pretok.c
+```
+
+### Sources Linked into Several Executables
+
+When one source is compiled into several objects (for example a test binary and a CLI), each source mutant is reported once. The verdict is the strongest evidence any compiled copy produced (`killed` > incomplete > survived > `unreached`), so a binary the tests never run no longer adds `unreached` duplicates or lowers the score. Findings from such sources carry `build_copies` in JSON.
+
 ## Exit Codes
 
 | Code | Meaning |
 |---|---|
 | `0` | Complete run with zero unsuppressed gaps (or `list` / `explain` / `--version` / `--help`) |
-| `1` | CLI/config error, baseline build/test failure, or `--fail-on-empty` / `--require-reached` failure |
+| `1` | CLI/config error, baseline build/test failure, no mutation site because a target failed to parse, or `--fail-on-empty` / `--require-reached` failure |
 | `2` | Complete run (`incomplete == 0`) with unsuppressed gaps or score below `--min-score` |
-| `3` | Incomplete run (`incomplete > 0`: trace integrity error, timeout, unstable, audit disagreement) |
+| `3` | Incomplete run (`incomplete > 0`: trace integrity error, failed instrumented compile, timeout, unstable, audit disagreement) |
 | `130` / `143` | Interrupted by `SIGINT` / `SIGTERM` (child process groups reaped, partial report flushed) |
 
 ## Formal Verification (Maintainers)
@@ -70,8 +88,18 @@ tmtc analyze \
 ```sh
 make verify-fstar   # F* + Pulse proofs (--report_assumes error) & KaRaMeL diff reproducibility
 make verify-pal     # C-with-PAL proofs for all 9 runtime kernels
-make verify-tla     # TLA+ TLC model checking of CampaignState.tla
+make verify-tla     # TLA+ TLC model checking (campaign state, runtime publish, runner lifecycle, fork traces, build-copy merge)
 ```
+
+## Dynamic Analysis (Maintainers)
+
+```sh
+make sanitize       # whole test suite under ASan + UBSan (clang)
+make tsan           # probe runtime under ThreadSanitizer (multi-threaded probes racing registration)
+make fuzz-smoke     # libFuzzer harnesses for every file tmtc reads back; FUZZ_TIME=<sec> per target (default 20)
+```
+
+`make fuzz-smoke` covers `tmt.toml`, checkpoint, baseline, tmt-cc scan records, trace `.done` files, link manifests, and the text helpers (terminal sanitizing, glob matching). It needs a clang with the libFuzzer runtime: Homebrew LLVM on macOS (Apple clang ships none), `clang` on Linux. New inputs and crash artifacts stay under `build-fuzz/`; add a reproducer to `fuzz/corpus/<target>/` when fixing a finding. CI runs all three on every push and pull request.
 
 ## License
 
