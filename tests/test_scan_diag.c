@@ -110,6 +110,7 @@ static void test_parse_arg_resolution(void) {
   expect_resolved("-include", "cfg.h", "/proj/cfg.h");
   expect_resolved("-imacros", "m.h", "/proj/m.h");
   expect_resolved(NULL, "-includecfg.h", "-include/proj/cfg.h");
+  expect_resolved(NULL, "-imacrosm.h", "-imacros/proj/m.h");
   /* Not paths: left exactly as given */
   expect_resolved(NULL, "-DX=inc", "-DX=inc");
   expect_resolved("-DX", "inc", "inc");
@@ -168,6 +169,10 @@ static void test_glob(void) {
   huge[8193] = '\0';
   assert(!tmt_glob_match("*", huge));
   assert(!tmt_glob_match(huge, huge));
+  /* ...even when the pattern alone is oversized and would otherwise match */
+  memset(huge, '*', 8193);
+  assert(!tmt_glob_match(huge, "a"));
+  memset(huge, 'a', 8193);
   huge[8192] = '\0';
   assert(tmt_glob_match("*", huge));
   assert(tmt_glob_match(huge, huge));
@@ -227,7 +232,8 @@ static void test_utf8_truncation(void) {
     assert(sum.diags[0][pad - 1] == 'a');
   }
   /* Complete characters of every length at the very end are kept */
-  const char *whole[] = { "x\xc3\xa9", "x\xe3\x81\x82", "x\xf0\x9f\x98\x80", "plain" };
+  const char *whole[] = { "x\xc3\xa9", "x\xdf\xbf", "x\xe3\x81\x82", "x\xe0\xa0\x80", "x\xef\xbc\x81",
+                          "x\xf0\x9f\x98\x80", "plain" };
   for (size_t i = 0; i < sizeof(whole) / sizeof(whole[0]); i++) {
     const char *diags[] = { whole[i] };
     tmt_site_list bad = make_sites(0, 1, diags, 1);
@@ -237,7 +243,7 @@ static void test_utf8_truncation(void) {
     assert(strcmp(sum.diags[0], whole[i]) == 0);
   }
   /* A two-byte and a three-byte character cut after their first byte(s) */
-  const char *cut[] = { "x\xc3", "x\xe3\x81", "x\xe3" };
+  const char *cut[] = { "x\xc3", "x\xc0", "x\xe3\x81", "x\xe3", "x\xe0\xa0", "x\xf0\x9f\x98", "x\xf0" };
   for (size_t i = 0; i < sizeof(cut) / sizeof(cut[0]); i++) {
     const char *diags[] = { cut[i] };
     tmt_site_list bad = make_sites(0, 1, diags, 1);
@@ -287,6 +293,14 @@ static void test_aggregation(void) {
   assert(sum.out_of_range == 12 && sum.skipped_profile == 4 && sum.skipped_macro == 6);
   assert(sum.skipped_const_ctx == 8 && sum.skipped_unsupported_type == 10);
 
+  /* Only the first parse_diag_count entries are diagnostics; the rest of the array is not read */
+  memset(&sum, 0, sizeof(sum));
+  const char *stale[] = { "real", "stale-1", "stale-2", "stale-3" };
+  tmt_site_list one = make_sites(0, 1, stale, 4);
+  one.parse_diag_count = 1;
+  tmt_scan_summary_add(&sum, "one.c", &one, arg_a, 1);
+  assert(sum.diag_count == 1 && strcmp(sum.diags[0], "real") == 0);
+
   /* Exactly the cap in one file is kept whole */
   memset(&sum, 0, sizeof(sum));
   const char *d4[] = { "x1", "x2", "x3", "x4" };
@@ -305,6 +319,23 @@ static void test_record_round_trip(const char *root) {
   bad.skipped_const_ctx = 4; bad.skipped_unsupported_type = 5;
   const char *args[] = { "-Iinc", "-DX" };
   assert(tmt_scan_record_write(work, BUILD_A, "/proj/src/a.c", "src/a.c", &bad, args, 2) == 0);
+
+  /* Every diagnostic up to the cap is written, and only those the scan counted */
+  char full[1024];
+  make_dir(full, sizeof(full), root, "full");
+  const char *four_diags[] = { "w1", "w2", "w3", "w4" };
+  tmt_site_list four = make_sites(0, 4, four_diags, 4);
+  assert(tmt_scan_record_write(full, BUILD_A, "/proj/src/f.c", "src/f.c", &four, args, 2) == 0);
+  char *full_body = read_sole_record(full);
+  assert(strstr(full_body, "ARGS\t-Iinc -DX\nDIAG\tw1\nDIAG\tw2\nDIAG\tw3\nDIAG\tw4\n"));
+  free(full_body);
+  char partial[1024];
+  make_dir(partial, sizeof(partial), root, "partial");
+  four.parse_diag_count = 2;
+  assert(tmt_scan_record_write(partial, BUILD_A, "/proj/src/f.c", "src/f.c", &four, args, 2) == 0);
+  char *partial_body = read_sole_record(partial);
+  assert(count_occurrences(partial_body, "DIAG\t") == 2 && !strstr(partial_body, "w3"));
+  free(partial_body);
 
   char *body = read_sole_record(work);
   assert(strcmp(body,
@@ -369,8 +400,11 @@ static void test_record_parsing(const char *root) {
 
 #define REC_HEAD "SCAN\t1111222233334444\t"
   /* Shortest accepted name; no trailing newline; more DIAG lines than are kept */
-  write_text(dir, "a.tsv", REC_HEAD "ok.c\nCOUNTS\t1\t9\t0\t0\t0\t0\t0\nARGS\t-DOK\n"
+  /* ...and lines of an unknown kind, and ARGS / DIAG lines that precede the SCAN header */
+  write_text(dir, "a.tsv", "ARGS\t-DEARLY\nDIAG\tearly\n"
+                           REC_HEAD "ok.c\nCOUNTS\t1\t9\t0\t0\t0\t0\t0\nFUTURE\tfield\nARGS\t-DOK\n"
                            "DIAG\td1\nDIAG\td2\nDIAG\td3\nDIAG\td4\nDIAG\td5");
+  write_text(dir, "l.tsv", "ARGS\t-DEARLY\nDIAG\tearly\n" REC_HEAD "early.c\nCOUNTS\t1\t0\t0\t0\t0\t0\t0\n");
   /* Ignored: wrong extension, bare extension, lines before SCAN, missing tab, short COUNTS, no COUNTS */
   write_text(dir, "bb.txt", REC_HEAD "txt.c\nCOUNTS\t1\t1\t0\t0\t0\t0\t0\n");
   write_text(dir, ".tsv", REC_HEAD "hidden.c\nCOUNTS\t1\t1\t0\t0\t0\t0\t0\n");
@@ -412,9 +446,18 @@ static void test_record_parsing(const char *root) {
   tmt_scan_summary sum;
   memset(&sum, 0, sizeof(sum));
   tmt_scan_records_load(work, BUILD_A, &sum);
-  assert(sum.files_scanned == 1 && sum.parse_error_files == 1 && sum.parse_errors == 9);
+  assert(sum.files_scanned == 2 && sum.parse_error_files == 1 && sum.parse_errors == 9);
   assert(strcmp(sum.args_file, "ok.c") == 0 && strcmp(sum.parser_args, "-DOK") == 0);
   assert(sum.diag_count == 4 && strcmp(sum.diags[0], "d1") == 0 && strcmp(sum.diags[3], "d4") == 0);
+  /* The record whose ARGS / DIAG came before its SCAN line contributes neither */
+  tmt_scan_summary early;
+  memset(&early, 0, sizeof(early));
+  char early_work[1024], early_dir[1100];
+  make_dir(early_work, sizeof(early_work), root, "early");
+  make_dir(early_dir, sizeof(early_dir), early_work, "scan");
+  write_text(early_dir, "l.tsv", "ARGS\t-DEARLY\nDIAG\tearly\n" REC_HEAD "early.c\nCOUNTS\t1\t1\t0\t0\t0\t0\t0\n");
+  tmt_scan_records_load(early_work, BUILD_A, &early);
+  assert(early.files_scanned == 1 && early.diag_count == 0 && early.parser_args[0] == '\0');
 
   /* Text read back from the work directory is sanitized again before it can reach a terminal */
   char dirty[1024], dirty_dir[1100];

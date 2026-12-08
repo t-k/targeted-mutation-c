@@ -16,6 +16,7 @@
 #include <string.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
 #ifdef __APPLE__
 #include <sys/clonefile.h>
@@ -279,6 +280,24 @@ int tmt_git_apply_since(tmt_config *cfg, const char *abs_proj,
   return 0;
 }
 
+/* Second in which the project's build outputs were last known to be written (0 = unknown).
+   Written before the worker pool starts, read by the workers. */
+static time_t g_outputs_built_sec;
+
+void tmt_source_replay_outputs_built(void) {
+  g_outputs_built_sec = time(NULL);
+}
+
+/* Every replay clones the project together with the baseline's build outputs. Build tools that
+   compare modification times in whole seconds (GNU make 3.81, the macOS default) skip the rebuild
+   when the mutated source is written in the second those outputs were, and the stale binary then
+   passes for a surviving mutant. Mutated sources are therefore written in a later second. */
+static void wait_past_outputs_built_second(void) {
+  if (g_outputs_built_sec == 0) return;
+  struct timespec pause = { 0, 20 * 1000 * 1000 };
+  while (time(NULL) <= g_outputs_built_sec) nanosleep(&pause, NULL);
+}
+
 int tmt_source_replay_mutant(const tmt_config *cfg, const char *abs_proj, const char *workdir,
                              size_t trial_idx, double timeout_sec, const tmt_mutant *m,
                              uint32_t *out_verdict, char out_evidence[32], char out_detail[256]) {
@@ -323,6 +342,7 @@ int tmt_source_replay_mutant(const tmt_config *cfg, const char *abs_proj, const 
     return -1;
   }
 
+  wait_past_outputs_built_second();
   int patch_rc = -1;
   if (m->rule == TMT_RULE_PR_REVERT) {
     char spec[768];

@@ -1928,4 +1928,8 @@ mkdir -p "$TMPDIR_TEST/s16_build_copies"
 python3 tests/cli_build_copy_merge.py "$TMTC" "$TMPDIR_TEST/s16_build_copies" \
   "$(pwd)/verification/pict/build_copy_merge.tsv"
 
+# S17: source replay must rebuild under build tools with one-second timestamps (GNU make 3.81)
+mkdir -p "$TMPDIR_TEST/s17_source_replay_make"
+python3 tests/cli_source_replay_make.py "$TMTC" "$TMPDIR_TEST/s17_source_replay_make"
+
 echo "test_cli: ALL PASSED"

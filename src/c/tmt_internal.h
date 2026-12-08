@@ -389,6 +389,8 @@ int tmt_checkpoint_append(const char *path, const char *fp, const tmt_mutant *m)
 /* source_replay.c */
 int tmt_git_apply_since(tmt_config *cfg, const char *abs_proj,
                         tmt_mutant_list *undo_mutants, char *err, size_t err_cap);
+/* Call once the project's build outputs exist (after the baseline), before any source replay */
+void tmt_source_replay_outputs_built(void);
 int tmt_source_replay_mutant(const tmt_config *cfg, const char *abs_proj, const char *workdir,
                              size_t trial_idx, double timeout_sec, const tmt_mutant *m,
                              uint32_t *out_verdict, char out_evidence[32], char out_detail[256]);

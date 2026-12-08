@@ -161,7 +161,7 @@ static void load_one_record(char *buf, uint64_t build_id, tmt_scan_summary *sum)
     }
     line = eol ? eol + 1 : NULL;
   }
-  if (!accepted || !counted) return;
+  if (!counted) return; /* COUNTS is only read after an accepted SCAN line */
   summary_add_counts(sum, rel, args, parse_errors, out_of_range, prof, macro, constctx, unsup);
   for (uint32_t i = 0; i < n_diags; i++) summary_add_diag(sum, diags[i]);
 }

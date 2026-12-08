@@ -2761,6 +2761,9 @@ int tmt_run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_stat
   double mutant_timeout = cfg->timeout_sec > 0.0 ? cfg->timeout_sec : (5.0 + 5.0 * stats->baseline_sec);
   if (mutant_timeout < 5.0) mutant_timeout = 5.0;
 
+  /* The baseline build and test have written every output the replays will clone */
+  tmt_source_replay_outputs_built();
+
   /* 5. Evaluate mutants via parallel worker pool (-j N) */
   if (!cfg->report_only && mutants->count > 0) {
     /* F*-verified exact equivalence reuse (--deterministic && !verify_survivors):
