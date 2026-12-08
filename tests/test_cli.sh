@@ -898,8 +898,9 @@ chmod +x "$DIR_L/run_slow.sh"
   --json-out "$DIR_L/partial.json" \
   >/dev/null 2>&1 &
 TMT_PID=$!
-# Wait until trial actually starts before sending SIGTERM
-for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30; do
+# Wait until trial actually starts before sending SIGTERM (up to 10 s: the first source replay
+# waits for the next wall-clock second, and the machine may be busy)
+for _ in $(seq 1 100); do
   [ -f "$DIR_L/.trial_started" ] && break
   sleep 0.1
 done
