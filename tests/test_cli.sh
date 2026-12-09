@@ -1957,4 +1957,17 @@ mkdir -p "$TMPDIR_TEST/s22_sanitizer_replay"
 python3 tests/cli_sanitizer_replay.py "$TMTC" "$TMPDIR_TEST/s22_sanitizer_replay" \
   "$(pwd)/verification/pict/sanitizer_replay.tsv"
 
+# S23: the build's -resource-dir names the builtin headers; libclang does not put its own first
+S23="$TMPDIR_TEST/s23_resource_dir"
+mkdir -p "$S23/res/include"
+printf '#define TMT_FAKE_RESOURCE 1\ntypedef unsigned long size_t;\n' > "$S23/res/include/stddef.h"
+printf '#include <stddef.h>\n#ifndef TMT_FAKE_RESOURCE\n#error builtin headers shadow -resource-dir\n#endif\nint f(int a) { return a < 3; }\n' > "$S23/r.c"
+S23_OUT=$("$TMTC" list --dir "$S23" --no-config --parse-arg -resource-dir --parse-arg "$S23/res" --format json r.c)
+echo "$S23_OUT" | python3 -c '
+import json, sys
+r = json.load(sys.stdin)
+assert r["scan"]["parse_errors"] == 0 and r["summary"]["mutants_total"] > 0, r["scan"]
+'
+echo "[cli] S23 -resource-dir picks the builtin headers verified."
+
 echo "test_cli: ALL PASSED"

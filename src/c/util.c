@@ -518,7 +518,7 @@ static bool equal_ignoring_blanks(const char *s, size_t n, const char *word) {
   size_t i = 0;
   for (;;) {
     while (i < n && isspace((unsigned char)s[i])) i++;
-    while (*word && isspace((unsigned char)*word)) word++;
+    while (isspace((unsigned char)*word)) word++;
     if (i == n || !*word) return i == n && !*word;
     if (s[i] != *word) return false;
     i++;
@@ -563,9 +563,9 @@ bool tmt_ignore_spec_append(char *spec, size_t cap, const char *after_tag) {
 }
 
 /* One entry [p, e): a name, then optionally "@col", then optionally ":replacement". With
-   replacement NULL only entries without a replacement count (covers_all). */
+   replacement NULL only entries without a replacement count, and with rule 0 only "*" (covers_all). */
 static bool ignore_entry_matches(const char *p, const char *e, uint32_t rule, uint32_t col,
-                                 const char *replacement, bool any_rule) {
+                                 const char *replacement) {
   const char *colon = memchr(p, ':', (size_t)(e - p));
   const char *head_end = colon ? colon : e;
   const char *at = memchr(p, '@', (size_t)(head_end - p));
@@ -576,11 +576,11 @@ static bool ignore_entry_matches(const char *p, const char *e, uint32_t rule, ui
   }
   if (span_is(p, name_end, "*")) return true;
   /* tmt_rule_name answers "unknown" for a number that is no rule */
-  return !any_rule && rule >= 1 && rule <= TMT_RULE_PR_REVERT && span_is(p, name_end, tmt_rule_name(rule));
+  return rule >= 1 && rule <= TMT_RULE_PR_REVERT && span_is(p, name_end, tmt_rule_name(rule));
 }
 
 static bool ignore_spec_find(const char *spec, uint32_t rule, uint32_t col, const char *replacement,
-                             bool any_rule, char reason_out[128]) {
+                             char reason_out[128]) {
   reason_out[0] = '\0';
   for (const char *item = spec; *item;) {
     const char *item_end = strchr(item, IGNORE_ITEM_SEP);
@@ -591,11 +591,11 @@ static bool ignore_spec_find(const char *spec, uint32_t rule, uint32_t col, cons
     for (const char *p = item; p < rsep;) {
       const char *end = memchr(p, ',', (size_t)(rsep - p));
       if (!end) end = rsep;
-      while (p < end && *p == ' ') p++;
+      while (*p == ' ') p++; /* stops at the ',' or separator at end at the latest */
       const char *e = p + trim_blank_end(p, (size_t)(end - p));
-      if (ignore_entry_matches(p, e, rule, col, replacement, any_rule)) {
+      if (ignore_entry_matches(p, e, rule, col, replacement)) {
         size_t rl = rsep < item_end ? (size_t)(item_end - rsep - 1) : 0;
-        if (rl > 127) rl = 127;
+        if (rl > 127) rl = 127; /* a SITE2 record may carry a longer one */
         memcpy(reason_out, rsep + 1, rl);
         reason_out[rl] = '\0';
         return true;
@@ -610,45 +610,44 @@ static bool ignore_spec_find(const char *spec, uint32_t rule, uint32_t col, cons
 
 bool tmt_ignore_spec_match(const char *spec, uint32_t rule, uint32_t col, const char *replacement,
                            char reason_out[128]) {
-  return ignore_spec_find(spec, rule, col, replacement ? replacement : "", false, reason_out);
+  return ignore_spec_find(spec, rule, col, replacement ? replacement : "", reason_out);
 }
 
 bool tmt_ignore_spec_covers_all(const char *spec, uint32_t col, char reason_out[128]) {
-  return ignore_spec_find(spec, 0, col, NULL, true, reason_out);
+  return ignore_spec_find(spec, 0, col, NULL, reason_out);
 }
 
-/* An identifier named like an index or a length, compared case-insensitively */
+/* An identifier id[0..n) named like an index or a length, compared case-insensitively */
 static bool name_is_bound(const char *id, size_t n) {
   static const char *const exact[] = { "i", "j", "k", "n", "sizeof", NULL };
+  static const char *const prefixes[] = { "n_", "num_", NULL }; /* n_items, num_rows */
   static const char *const tails[] = { "idx", "index", "pos", "off", "offset", "len", "length", "size",
                                        "count", "cnt", "cap", "capacity", "limit", "end", "nbytes", NULL };
-  char low[64];
-  if (n == 0 || n >= sizeof(low)) return false;
-  for (size_t i = 0; i < n; i++) low[i] = (char)tolower((unsigned char)id[i]);
-  low[n] = '\0';
   for (int e = 0; exact[e]; e++) {
-    if (strcmp(low, exact[e]) == 0) return true;
+    if (strlen(exact[e]) == n && strncasecmp(id, exact[e], n) == 0) return true;
   }
-  /* n_items, num_items */
-  if ((n > 2 && strncmp(low, "n_", 2) == 0) || (n > 4 && strncmp(low, "num_", 4) == 0)) return true;
+  for (int f = 0; prefixes[f]; f++) {
+    size_t pl = strlen(prefixes[f]);
+    if (n > pl && strncasecmp(id, prefixes[f], pl) == 0) return true;
+  }
   for (int t = 0; tails[t]; t++) {
     size_t tl = strlen(tails[t]);
-    if (n >= tl && strcmp(low + n - tl, tails[t]) == 0) return true;
+    if (n >= tl && strncasecmp(id + n - tl, tails[t], tl) == 0) return true;
   }
   return false;
 }
 
 bool tmt_expr_mentions_bound(const char *expr) {
+  bool after_digit = false; /* a name right after a digit is a literal suffix (10u, 0x1f) */
   for (const char *p = expr; *p;) {
     if (isalpha((unsigned char)*p) || *p == '_') {
       const char *start = p;
       while (isalnum((unsigned char)*p) || *p == '_') p++;
-      /* digits after a letter belong to the name; a name right after a digit is a literal suffix */
-      if (start > expr && isdigit((unsigned char)start[-1])) continue;
-      if (name_is_bound(start, (size_t)(p - start))) return true;
+      if (!after_digit && name_is_bound(start, (size_t)(p - start))) return true;
     } else {
       p++;
     }
+    after_digit = isdigit((unsigned char)p[-1]) != 0;
   }
   return false;
 }

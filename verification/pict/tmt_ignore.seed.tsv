@@ -7,3 +7,4 @@ multi	same_line	block	analyze
 bare	previous_code_line	line	analyze
 rule	split_expression	line	analyze
 replacement	same_line	line	analyze
+bare	next_line	line	analyze

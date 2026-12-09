@@ -611,8 +611,9 @@ static void run_sanitizer_replays(const tmt_config *scfg, const char *abs_proj, 
   size_t n = 0;
   for (size_t i = 0; i < mutants->count; i++) {
     const tmt_mutant *m = &mutants->items[i];
-    if (!is_code_survivor(m) || m->rule == TMT_RULE_PR_REVERT) continue;
-    if (tmt_source_replay_excluded(scfg, abs_proj, workdir, m->file)) continue;
+    /* pr-revert mutants are untested-change, not survivors; a source left out of the copy cannot
+       be rebuilt there */
+    if (!is_code_survivor(m) || tmt_source_replay_excluded(scfg, abs_proj, workdir, m->file)) continue;
     todo[n++] = i;
   }
   sanitizer_pool p;

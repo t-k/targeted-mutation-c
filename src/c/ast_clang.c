@@ -399,7 +399,7 @@ static void apply_inline_ignore(const char *src, size_t src_len, uint32_t s_off,
     start = end + 1;
   }
   char reason[128];
-  if (site->ignore_spec[0] && tmt_ignore_spec_covers_all(site->ignore_spec, site->col, reason)) {
+  if (tmt_ignore_spec_covers_all(site->ignore_spec, site->col, reason)) {
     site->ignored = 1;
     snprintf(site->ignore_reason, sizeof(site->ignore_reason), "%s", reason);
   }

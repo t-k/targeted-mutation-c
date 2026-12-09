@@ -8,8 +8,9 @@ unmutated project must pass in the sanitizer build, or the run fails (exit 1).
 get() bounds an index with `i < n`. The tests call get(a, 4, 4) and ignore the result, so the
 boundary mutants `i <= n` and `i < n + 1` read a[4] past a malloc'ed array: they survive the
 plain build and only ASan catches them. over() has `x > 10` with no test at 10: its survivors do
-nothing out of bounds and survive the sanitizer build too. Survivors on `i < n` are flagged as
-out-of-bounds suspects; those on `x > 10` are not. (--source-only has no comparison-margin
+nothing out of bounds and survive the sanitizer build too. big() has `len > 8` with no test at 8
+or 9: its survivors (boundary and threshold) are harmless too, but flagged as out-of-bounds
+suspects for the name. Survivors on `i < n` are flagged; those on `x > 10` are not. (--source-only has no comparison-margin
 mutants, so only `i <= n` reads past the array there.)
 
 Columns:
@@ -39,12 +40,16 @@ SRC = r'''int get(const int *a, int n, int i) {
 int over(int x) {
   return x > 10;
 }
+int big(int len) {
+  return len > 8;
+}
 '''
 
 TEST = r'''#include <stdlib.h>
 #include <string.h>
 int get(const int *a, int n, int i);
 int over(int x);
+int big(int len);
 int main(int argc, char **argv) {
   int *a = malloc(4 * sizeof(int));
   if (!a) return 2;
@@ -54,6 +59,7 @@ int main(int argc, char **argv) {
   volatile int ignored = get(a, 4, 4); /* checked by nothing */
   (void)ignored;
   if (over(0) != 0 || over(20) != 1) bad = 1;
+  if (big(0) != 0 || big(20) != 1) bad = 1;
   /* "bad" makes the unmutated program read out of bounds itself */
   if (argc > 1 && strcmp(argv[1], "bad") == 0) ignored = a[argc + 3];
   free(a);
@@ -143,7 +149,7 @@ for idx, row in enumerate(rows):
     sanitized = config != "none"
     survivors = {"input-gap", "assertion-gap", "probed-survivor", "source-survivor"}
 
-    get_line, over_line = 2, 6
+    get_line, over_line, big_line = 2, 6, 9
     bound_survivors = 0
     for fd in found:
         key = f"{fd['rule']}@{fd['line']}:{fd['col']} ({fd['replacement']}) {fd['verdict']}/{fd['evidence']}"
@@ -163,16 +169,51 @@ for idx, row in enumerate(rows):
             if fd["line"] == over_line:
                 assert not fd.get("out_of_bounds_suspect"), f"{ctx} {key}"
             if fd["verdict"] in survivors:
-                assert fd["line"] == over_line, f"{ctx} unexpected survivor {key}"
+                assert fd["line"] in (over_line, big_line), f"{ctx} unexpected survivor {key}"
+                if fd["line"] == big_line:
+                    assert fd.get("out_of_bounds_suspect") is True, f"{ctx} {key}"
     # --source-only has no comparison-margin mutants: only i <= n then
     assert bound_survivors == (1 if profile == "source_only" else 2), f"{ctx} mutants that read past the array"
-    over_survivors = sum(1 for fd in found if fd["line"] == over_line and fd["verdict"] in survivors)
-    assert over_survivors >= 1, ctx
+    over_survivors = sum(1 for fd in found if fd["line"] in (over_line, big_line) and fd["verdict"] in survivors)
+    assert sum(1 for fd in found if fd["line"] == big_line and fd["rule"] == "integer-threshold"
+               and fd["verdict"] in survivors) >= 1, f"{ctx} a threshold survivor on len"
     if sanitized:
         assert summary["sanitizer_kills"] == bound_survivors, ctx
         assert summary["sanitizer_replays"] == bound_survivors + over_survivors, ctx
     else:
         assert summary["sanitizer_replays"] == 0 and summary["sanitizer_kills"] == 0, ctx
+# Exactly one survivor: --source-only on get() alone leaves only i <= n, which the sanitizer kills
+one = os.path.join(scratch, "one")
+os.makedirs(one)
+with open(os.path.join(one, "f.c"), "w") as f:
+    f.write(SRC.split("int over")[0] + "int over(int x) { return x != 0; }\nint big(int len) { return len != 0; }\n")
+with open(os.path.join(one, "t.c"), "w") as f:
+    f.write(TEST.replace("over(20) != 1", "over(20) != 1 || over(-1) != 1").replace("big(20) != 1", "big(20) != 1 || big(-1) != 1"))
+res = subprocess.run([tmtc, "analyze", "--dir", one, "--no-config", "--format", "json", "--quiet", "--source-only",
+                      "--build-cmd", PLAIN_BUILD, "--test-cmd", "./app",
+                      "--sanitizer-build-cmd", f"$CC {SAN_FLAGS} f.c t.c -o app_san", "--sanitizer-test-cmd", "./app_san",
+                      "f.c"], capture_output=True, text=True, timeout=600)
+rep = json.loads(res.stdout)
+assert res.returncode == 0 and rep["summary"]["sanitizer_replays"] == 1 and rep["summary"]["sanitizer_kills"] == 1, \
+    f"single survivor: rc={res.returncode} {res.stdout[:1500]} {res.stderr[-800:]}"
+
+# --report-only reads the checkpoint and runs nothing, the sanitizer build included
+ck = os.path.join(scratch, "ck")
+os.makedirs(ck)
+for name, text in (("f.c", SRC), ("t.c", TEST)):
+    with open(os.path.join(ck, name), "w") as f:
+        f.write(text)
+base = [tmtc, "analyze", "--dir", ck, "--no-config", "--format", "json", "--quiet", "--build-cmd", PLAIN_BUILD,
+        "--test-cmd", "./app", "--checkpoint", os.path.join(ck, "ck.jsonl")]
+res = subprocess.run(base + ["f.c"], capture_output=True, text=True, timeout=600)
+assert res.returncode == 2, f"checkpoint run: {res.stdout[:800]} {res.stderr[-800:]}"
+res = subprocess.run(base + ["--report-only", "--sanitizer-build-cmd", f"$CC {SAN_FLAGS} f.c t.c -o app_san",
+                             "--sanitizer-test-cmd", "./app_san", "f.c"], capture_output=True, text=True, timeout=600)
+rep = json.loads(res.stdout)
+assert rep["summary"]["sanitizer_replays"] == 0 and all(fd["evidence"] != "sanitizer" for fd in rep["findings"]), \
+    f"report-only: rc={res.returncode} {res.stdout[:1500]} {res.stderr[-800:]}"
+assert not os.path.exists(os.path.join(ck, "app_san")), "report-only built the sanitizer binary"
+
 # The text and markdown reports name the suspects and suggest the sanitizer run
 proj = os.path.join(scratch, "row0")
 for fmt, want in (("text", "out-of-bounds suspect: a bound on an index or length; set sanitizer_build_cmd"),
@@ -181,5 +222,6 @@ for fmt, want in (("text", "out-of-bounds suspect: a bound on an index or length
                           "--build-cmd", PLAIN_BUILD, "--test-cmd", "./app", "f.c"],
                          capture_output=True, text=True, timeout=600)
     assert res.returncode == 2 and want in res.stdout, f"{fmt}: {res.stdout[-2000:]} {res.stderr[-800:]}"
-    assert res.stdout.count("out-of-bounds suspect") == 2, f"{fmt}: {res.stdout[-2000:]}"
+    # get(): i <= n and i < n + 1; big(): its boundary and threshold survivors
+    assert res.stdout.count("out-of-bounds suspect") >= 4, f"{fmt}: {res.stdout[-2000:]}"
 print(f"[cli] S22 sanitizer replay PICT matrix: {len(rows)}/{len(rows)} rows verified.")

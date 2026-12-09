@@ -54,6 +54,14 @@ int main(int argc, char **argv) {
   expect_site(dir, "SITE\t" FIELDS "\t equivalent", 1, "*\x1e" "equivalent", "equivalent");
   expect_site(dir, "SITE\t" FIELDS "\tabc", 1, "*\x1e" "abc", "abc");
   expect_site(dir, "SITE\t" FIELDS, 0, "", "");
+  /* A record cut short (no expression) is not a site */
+  write_manifest(dir, "SITE2\t1\t1\t3\t1\t10\t15\t12\t13\t10\t11\t14\t15\t2\t10\t1\t1\t1\t0\t0000000000000005\tf.c\tf\n");
+  tmt_site_list cut = {0};
+  uint64_t cut_bid = 0;
+  bool cut_mismatch = false;
+  int cut_count = 0;
+  assert(load_manifests(dir, 0xabULL, &cut_bid, &cut, &cut_mismatch, &cut_count) == 0 && cut.count == 0);
+  tmt_site_list_free(&cut);
   printf("test_manifest: ALL PASSED\n");
   return 0;
 }

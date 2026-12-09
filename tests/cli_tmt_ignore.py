@@ -17,9 +17,11 @@ Columns:
              multi (integer-threshold@<b>, logical-operand), superstring (logical-operand, which
              contains the name logical-op), replacement (integer-threshold:b <= 8, one of b's two
              threshold mutants)
-  Placement  same_line (after the code), previous_line (a comment line above it),
-             previous_code_line (after `int z = a;` on the line above: must not apply),
-             split_expression (the expression over two lines, the directive after the second)
+  Placement  same_line (after the code), previous_line (a comment line above it, indented with a
+             tab and blanks), previous_code_line (after `z*=1;` on the line above: must not
+             apply, though its second character is the '*' of a comment), next_line (a comment
+             line below: must not apply), split_expression (the expression over two lines, the
+             directive after the second)
   Comment    line (//) or block (/* */)
   Path       list (libclang scan only) or analyze (built through tmt-cc and run)
 
@@ -86,16 +88,18 @@ for idx, row in enumerate(rows):
     if place == "same_line":
         body = f"  return a < 5 && b <= 7; {text}\n"
     elif place == "previous_line":
-        body = f"  {text}\n  return a < 5 && b <= 7;\n"
+        body = f"\t  {text}\n  return a < 5 && b <= 7;\n"
     elif place == "previous_code_line":
-        body = f"  int z = a; {text}\n  return z < 5 && b <= 7;\n"
+        body = f"  int z = a;\n  z*=1; {text}\n  return z < 5 && b <= 7;\n"
+    elif place == "next_line":
+        body = f"  return a < 5 && b <= 7;\n  {text}\n"
     else:
         body = f"  return a < 5 &&\n         b <= 7; {text}\n"
     with open(os.path.join(proj, "f.c"), "w") as f:
         f.write("int f(int a, int b) {\n" + body + "}\n")
     with open(os.path.join(proj, "t.c"), "w") as f:
         f.write(TEST)
-    code_line = 2 if place in ("same_line", "split_expression") else 3
+    code_line = {"same_line": 2, "split_expression": 2, "next_line": 2, "previous_line": 3}.get(place, 4)
 
     args = [tmtc, path, "--dir", proj, "--no-config", "--full", "--format", "json", "--quiet"]
     if path == "analyze":
@@ -113,7 +117,7 @@ for idx, row in enumerate(rows):
         assert need in rules, f"{ctx} missing {need}"
 
     def on_directive_line(fd):
-        if place == "previous_code_line":
+        if place in ("previous_code_line", "next_line"):
             return False
         if split:
             # The && expression starts on line 2 and ends on line 3, where the directive is

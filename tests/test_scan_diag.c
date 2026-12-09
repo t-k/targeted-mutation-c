@@ -202,6 +202,8 @@ static void test_ignore_directives(void) {
   expect_ignore("[comparison-boundary-x]", CB, 3, "a <= 5", false, "");
   expect_ignore("[unknown]", 0, 3, "x", false, "");
   expect_ignore("[unknown-rule]", CB, 4, "x", false, "");
+  expect_ignore("[pr-revert]", TMT_RULE_PR_REVERT, 4, "x", true, "");
+  expect_ignore("[unknown]", TMT_RULE_PR_REVERT + 1, 4, "x", false, "");
   /* @col: only the site at that 1-based column */
   expect_ignore("[comparison-boundary@19] r", CB, 19, "b < 7", true, "r");
   expect_ignore("[comparison-boundary@19] r", CB, 18, "b < 7", false, "");
@@ -218,6 +220,7 @@ static void test_ignore_directives(void) {
   expect_ignore("[loop-control@x19]", LC, 19, "continue", false, "");
   expect_ignore("[loop-control@19x]", LC, 19, "continue", false, "");
   expect_ignore("[loop-control@-19]", LC, 19, "continue", false, "");
+  expect_ignore("[loop-control@A]", LC, 17, "continue", false, ""); /* 'A' - '0' == 17 */
   expect_ignore("[loop-control@2/]", LC, 19, "continue", false, "");
   expect_ignore("[loop-control@1:]", LC, 20, "continue", false, "");
   expect_ignore("[loop-control@/1]", LC, 1, "continue", false, "");
@@ -253,6 +256,8 @@ static void test_ignore_directives(void) {
   expect_ignore("/", LC, 4, "continue", true, "/");
   expect_ignore(" x/", LC, 4, "continue", true, "x/");
   expect_ignore(" why\t\r", LC, 4, "continue", true, "why");
+  expect_ignore("[loop-control]\t \twhy", LC, 4, "continue", true, "why");
+  expect_ignore(" a\x7f" "b", LC, 4, "continue", true, "a b");
   expect_ignore(" why \t*/", LC, 4, "continue", true, "why");
 
   /* Several directives on a site: each mutant takes the reason of the directive that covers it */
@@ -266,7 +271,14 @@ static void test_ignore_directives(void) {
   char ctl[TMT_IGNORE_SPEC_LEN] = "";
   assert(tmt_ignore_spec_append(ctl, sizeof(ctl), "[loop-control\x1f,comparison-boundary] a\x1e" "b"));
   assert(tmt_ignore_spec_match(ctl, CB, 3, "x", reason) && strcmp(reason, "a b") == 0);
-  assert(tmt_ignore_spec_match(ctl, LC, 3, "x", reason));
+  assert(tmt_ignore_spec_match(ctl, LC, 3, "x", reason) && strcmp(reason, "a b") == 0);
+  /* A SITE2 record may carry a reason longer than 127 bytes: it is cut to fit */
+  for (size_t len = 126; len <= 130; len++) {
+    char rec[256] = "*\x1e";
+    memset(rec + 2, 'r', len);
+    rec[2 + len] = '\0';
+    assert(tmt_ignore_spec_match(rec, CB, 3, "x", reason) && strlen(reason) == (len < 127 ? len : 127));
+  }
   /* A spec that is full refuses further directives rather than cutting one short */
   char small[16] = "";
   assert(tmt_ignore_spec_append(small, sizeof(small), "[*] 1234567890123") && strlen(small) == 15);
@@ -287,8 +299,9 @@ static void test_expr_mentions_bound(void) {
     { "x > 10", false }, { "a < b", false }, { "flag != 0", false }, { "temperature > 30", false },
     { "ii < 3", false }, { "in < 3", false }, { "index2 < 3", false }, { "nx < 3", false },
     { "1u < x", false }, { "x < 10n", false }, { "", false },
-    { "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaalen < 3", false },
-    { "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaalen < 3", true },
+    { "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaalen < 3", true },
+    { "n_ < 3", false }, { "n_x < 3", true }, { "num_ < 3", false }, { "num_x < 3", true }, { "num_xy < 3", true },
+    { "_i < 3", false }, { "sizeo < 3", false }, { "1u < len", true }, { "0x1fend < 3", false }, { "pr_end", true },
     { "n", true }, { "_len", true }, { "endx", false }, { "end", true }, { "len_", false },
   };
   for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
