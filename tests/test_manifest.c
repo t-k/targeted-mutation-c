@@ -293,8 +293,9 @@ int main(int argc, char **argv) {
     }
     /* ... nor a summary with a header-like line and a result row that is no record */
     static const char *const summaries[] = { "FP\tfp2\nRES\tPASS\n", "FP\tfp9\nRES\tparser-smoke\t0\t18\t24\t0\n",
-                                             "FP\tfp9\nRES\tabc\t0\t18\t24\t0\n", "FP\tfp9\nRES\tabc\t17\t18\t24\t0\n" };
-    for (int k = 0; k < 4; k++) {
+                                             "FP\tfp9\nRES\tabc\t0\t18\t24\t0\n", "FP\tfp9\nRES\tabc\t17\t18\t24\t0\n",
+                                             "FP\tfp9\nRES\tparser-smoke\t1\t18\t24\t0\n" };
+    for (int k = 0; k < 5; k++) {
       tf = fopen(link_path, "w");
       assert(tf);
       fputs(summaries[k], tf);
