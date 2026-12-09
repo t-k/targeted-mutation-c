@@ -12,7 +12,7 @@
 #include <fcntl.h>
 #include <dirent.h>
 #include <limits.h>
-#include <fts.h>
+#include <stdatomic.h>
 #include <poll.h>
 #include <pthread.h>
 #include <signal.h>
@@ -34,12 +34,12 @@ static char g_tmp_base[1024];
 static pthread_once_t g_tmp_once = PTHREAD_ONCE_INIT;
 
 static void tmp_base_init(void) {
+  /* Absolute: commands run in other directories than tmtc. A base that does not resolve leaves
+     commands with the inherited TMPDIR (g_tmp_base stays empty). */
   const char *base = getenv("TMPDIR");
   if (!base || !base[0]) base = "/tmp";
-  size_t n = strlen(base);
-  while (n > 1 && base[n - 1] == '/') n--;
-  if (n >= sizeof(g_tmp_base)) n = 0; /* too long to add to: fall back to /tmp */
-  snprintf(g_tmp_base, sizeof(g_tmp_base), "%.*s", (int)(n ? n : 4), n ? base : "/tmp");
+  char real[PATH_MAX];
+  if (realpath(base, real) && strlen(real) < sizeof(g_tmp_base)) snprintf(g_tmp_base, sizeof(g_tmp_base), "%s", real);
 }
 
 const char *tmt_runner_tmp_base(void) {
@@ -51,11 +51,17 @@ void tmt_runner_set_private_tmpdir(bool on) {
   g_private_tmpdir = on;
 }
 
+bool tmt_runner_private_tmpdir(void) {
+  return g_private_tmpdir;
+}
+
 static int cmp_name(const void *a, const void *b) {
   return strcmp(*(char *const *)a, *(char *const *)b);
 }
 
 /* The sorted names of the entries the user owns in dir (at most 200000), or -1 */
+static void free_names(char **names, size_t n);
+
 static int owned_names(const char *dir, char ***out, size_t *count) {
   *out = NULL;
   *count = 0;
@@ -66,22 +72,30 @@ static int owned_names(const char *dir, char ***out, size_t *count) {
   size_t cap = 0, n = 0;
   char **names = NULL;
   struct dirent *de;
-  while ((de = readdir(d)) != NULL && n < 200000) {
+  size_t visited = 0;
+  bool ok = true;
+  while ((de = readdir(d)) != NULL) {
+    if (++visited > 100000) { ok = false; break; } /* too big to compare cheaply */
     if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0) continue;
     struct stat st;
     if (fstatat(dfd, de->d_name, &st, AT_SYMLINK_NOFOLLOW) != 0 || st.st_uid != me) continue;
     if (n == cap) {
       size_t ncap = cap ? cap * 2 : 64;
       char **grown = (char **)realloc(names, ncap * sizeof(char *));
-      if (!grown) break;
+      if (!grown) { ok = false; break; }
       names = grown;
       cap = ncap;
     }
     names[n] = strdup(de->d_name);
-    if (!names[n]) break;
+    if (!names[n]) { ok = false; break; }
     n++;
   }
   closedir(d);
+  if (!ok) {
+    /* A partial list would make old entries look new */
+    free_names(names, n);
+    return -1;
+  }
   if (n > 1) qsort(names, n, sizeof(char *), cmp_name);
   *out = names;
   *count = n;
@@ -147,33 +161,96 @@ size_t tmt_tmp_snapshot_report(tmt_tmp_snapshot snaps[2], FILE *fp) {
   return total;
 }
 
-/* Remove a private TMPDIR and all it holds: links are removed, not followed, and other file
-   systems mounted inside are not entered */
-static void remove_private_tmpdir(const char *dir) {
-  char *paths[] = {(char *)dir, NULL};
-  FTS *fts = fts_open(paths, FTS_PHYSICAL | FTS_NOCHDIR | FTS_XDEV, NULL);
-  if (!fts) return;
-  FTSENT *e;
-  while ((e = fts_read(fts)) != NULL) {
-    switch (e->fts_info) {
-    case FTS_D:
-      chmod(e->fts_accpath, 0700); /* a test may leave a directory it cannot list or empty */
-      break;
-    case FTS_DP:
-    case FTS_DNR:
-      rmdir(e->fts_accpath);
-      break;
-    case FTS_DC:
-    case FTS_ERR:
-    case FTS_NS:
-      break;
-    default:
-      unlink(e->fts_accpath);
-      break;
-    }
-  }
-  fts_close(fts);
+/* Commands whose TMPDIR could not be removed whole (something still wrote there after the
+   command ended), and the first such directory */
+static atomic_uint g_tmp_leftovers;
+static char g_tmp_leftover_path[1100];
+static pthread_mutex_t g_tmp_leftover_mu = PTHREAD_MUTEX_INITIALIZER;
+
+unsigned tmt_runner_tmp_leftovers(char *first, size_t cap) {
+  pthread_mutex_lock(&g_tmp_leftover_mu);
+  if (first && cap) snprintf(first, cap, "%s", g_tmp_leftover_path);
+  pthread_mutex_unlock(&g_tmp_leftover_mu);
+  return atomic_load(&g_tmp_leftovers);
 }
+
+/* Remove the entry name of the directory parent and all it holds. Every step goes through a
+   descriptor of the directory checked before it, so a directory swapped for a link meanwhile is
+   never followed; a directory of another file system (a mount point) is left alone. Returns
+   whether the entry is gone. */
+static bool remove_entry(int parent, const char *name, dev_t dev, int depth) {
+  struct stat st;
+  if (fstatat(parent, name, &st, AT_SYMLINK_NOFOLLOW) != 0) return errno == ENOENT;
+  if (!S_ISDIR(st.st_mode)) return unlinkat(parent, name, 0) == 0 || errno == ENOENT;
+  if (st.st_dev != dev || depth > 512) return false;
+  if (unlinkat(parent, name, AT_REMOVEDIR) == 0) return true;
+  int fd = openat(parent, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+  if (fd < 0 && errno == EACCES) {
+    /* A test may leave a directory it cannot list: make it listable, without following a link */
+    if (fchmodat(parent, name, 0700, AT_SYMLINK_NOFOLLOW) != 0) return false;
+    fd = openat(parent, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+  }
+  if (fd < 0) return false;
+  struct stat fst;
+  if (fstat(fd, &fst) != 0 || fst.st_dev != dev || fst.st_ino != st.st_ino) {
+    close(fd); /* replaced since it was checked */
+    return false;
+  }
+  if ((fst.st_mode & 0700) != 0700) fchmod(fd, fst.st_mode | 0700);
+  DIR *d = fdopendir(fd);
+  if (!d) {
+    close(fd);
+    return false;
+  }
+  bool all = true;
+  /* Names first, then removal: removing while reading a directory may skip entries */
+  for (int pass = 0; pass < 2; pass++) {
+    rewinddir(d);
+    char **names = NULL;
+    size_t n = 0, cap = 0;
+    struct dirent *de;
+    while ((de = readdir(d)) != NULL) {
+      if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0) continue;
+      if (n == cap) {
+        size_t ncap = cap ? cap * 2 : 32;
+        char **grown = (char **)realloc(names, ncap * sizeof(char *));
+        if (!grown) break;
+        names = grown;
+        cap = ncap;
+      }
+      if ((names[n] = strdup(de->d_name)) != NULL) n++;
+    }
+    for (size_t k = 0; k < n; k++) {
+      if (!remove_entry(dirfd(d), names[k], dev, depth + 1)) all = false;
+      free(names[k]);
+    }
+    free(names);
+    if (n == 0) break;
+  }
+  closedir(d);
+  return all && (unlinkat(parent, name, AT_REMOVEDIR) == 0 || errno == ENOENT);
+}
+
+static void remove_private_tmpdir(const char *dir) {
+  const char *slash = strrchr(dir, '/');
+  if (!slash) return;
+  char parent[1100];
+  snprintf(parent, sizeof(parent), "%.*s", (int)(slash - dir), dir);
+  int pfd = open(parent[0] ? parent : "/", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+  if (pfd < 0) return;
+  struct stat st;
+  bool gone = true;
+  if (fstatat(pfd, slash + 1, &st, AT_SYMLINK_NOFOLLOW) == 0) {
+    gone = S_ISDIR(st.st_mode) && remove_entry(pfd, slash + 1, st.st_dev, 0);
+  }
+  close(pfd);
+  if (!gone && atomic_fetch_add(&g_tmp_leftovers, 1) == 0) {
+    pthread_mutex_lock(&g_tmp_leftover_mu);
+    snprintf(g_tmp_leftover_path, sizeof(g_tmp_leftover_path), "%s", dir);
+    pthread_mutex_unlock(&g_tmp_leftover_mu);
+  }
+}
+
 static pthread_mutex_t g_spawn_mu = PTHREAD_MUTEX_INITIALIZER;
 
 static void sig_handler(int sig) {
@@ -253,6 +330,7 @@ static void scan_stderr_rt_err(const char *buf, size_t n, size_t *pos, bool *saw
   *pos = p;
 }
 
+
 static int runner_exec(const char *cmd, const char *cwd, const char *const *extra_env, double timeout_sec,
                        double kill_grace_sec, bool network_none, tmt_proc_result *out, double t0);
 
@@ -271,7 +349,8 @@ int tmt_runner_exec(const char *cmd, const char *cwd, const char *const *extra_e
   bool caller_tmp = false;
   size_t nextra = 0;
   for (; extra_env && extra_env[nextra]; nextra++) caller_tmp |= strncmp(extra_env[nextra], "TMPDIR=", 7) == 0;
-  if (g_private_tmpdir && !caller_tmp && nextra + 2 <= sizeof(with_tmp) / sizeof(with_tmp[0])) {
+  if (g_private_tmpdir && !caller_tmp && tmt_runner_tmp_base()[0] &&
+      nextra + 2 <= sizeof(with_tmp) / sizeof(with_tmp[0])) {
     snprintf(tmpdir, sizeof(tmpdir), "%s/tmt.XXXXXX", tmt_runner_tmp_base());
     if (mkdtemp(tmpdir)) {
       snprintf(tmpdir_env, sizeof(tmpdir_env), "TMPDIR=%s", tmpdir);

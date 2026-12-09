@@ -117,19 +117,28 @@ int tmt_checkpoint_load(const char *path, const char *expected_fp,
 
   bool matched_fp = false;
   bool marked = false; /* records end with "\t." */
+  tmt_strbuf upgraded; /* an FP checkpoint rewritten as FP2, so later appends follow its rule */
+  sb_init(&upgraded);
+  bool upgrade_ok = true;
   char *line = buf;
   while (line && *line) {
     char *nl = strchr(line, '\n');
     if (nl) *nl = '\0';
     bool fp2 = strncmp(line, "FP2\t", 4) == 0;
+    if (!nl && !matched_fp && (fp2 || strncmp(line, "FP\t", 3) == 0)) {
+      /* A header cut short by the first write: no record follows; the next append writes it again */
+      break;
+    }
     if (fp2 || strncmp(line, "FP\t", 3) == 0) {
       if (strcmp(line + (fp2 ? 4 : 3), expected_fp) != 0) {
+        sb_free(&upgraded);
         free(buf);
         if (reset_on_mismatch) { unlink(path); return 0; }
         return -1;
       }
       matched_fp = true;
       marked = fp2;
+      if (!marked) upgrade_ok &= sb_appendf(&upgraded, "FP2\t%s\n", expected_fp) == 0;
     } else if (matched_fp && strncmp(line, "RES\t", 4) == 0) {
       /* A record counts once its mark is written, whatever follows */
       size_t ll = strlen(line);
@@ -139,6 +148,10 @@ int tmt_checkpoint_load(const char *path, const char *expected_fp,
       unsigned v = 0;
       int nf = whole ? sscanf(line + 4, "%31[^\t]\t%u\t%31[^\t]\t%127[^\t\n]\t%15[^\t\n]", id, &v, ev, wit, to_ev) : 0;
       if (marked ? nf == 5 : nf >= 3) {
+        if (!marked) {
+          upgrade_ok &= sb_appendf(&upgraded, "RES\t%s\t%u\t%s\t%s\t%s\t.\n", id, v, ev, nf >= 4 && wit[0] ? wit : "-",
+                                   nf >= 5 && to_ev[0] ? to_ev : "-") == 0;
+        }
         for (size_t i = 0; i < mutants->count; i++) {
           if (strcmp(mutants->items[i].id, id) == 0) {
             mutants->items[i].verdict = (uint32_t)v;
@@ -157,6 +170,9 @@ int tmt_checkpoint_load(const char *path, const char *expected_fp,
     line = nl ? nl + 1 : NULL;
   }
   free(buf);
+  /* An FP checkpoint left as it is takes no appends (see tmt_checkpoint_append) */
+  if (matched_fp && !marked && upgrade_ok && upgraded.data) (void)tmt_write_file_atomic(path, upgraded.data, upgraded.len);
+  sb_free(&upgraded);
   return 0;
 }
 
@@ -179,6 +195,8 @@ int tmt_checkpoint_append(const char *path, const char *fp, const tmt_mutant *m)
     else if (!memchr(head, '\n', want) && want < sizeof(head)) {
       ok = ftruncate(fd, 0) == 0;
       need_hdr = true;
+    } else if (want >= 3 && memcmp(head, "FP\t", 3) == 0) {
+      ok = false; /* the earlier format, which a cut record would pass for whole: loading upgrades it */
     }
   }
   /* After a record cut short, start on a line of its own */

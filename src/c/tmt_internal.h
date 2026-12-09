@@ -140,6 +140,7 @@ typedef struct tmt_mutant_s {
   double duration_sec;
   uint32_t build_copies;     /* number of compiled copies of this source mutant (0/1 = single) */
   uint8_t oob_suspect;       /* a surviving bound on an index or length: may read or write out of bounds */
+  uint8_t ignore_unmatched;  /* a tmt:ignore covers its expression, but none of its entries names this mutant */
   uint8_t sanitizer_result;  /* TMT_SAN_*: how a survivor fared in the sanitizer build */
 } tmt_mutant;
 
@@ -148,6 +149,11 @@ typedef struct tmt_mutant_list_s {
   size_t count;
   size_t cap;
 } tmt_mutant_list;
+
+/* Limits of repeatable target options; more is an error, never dropped */
+#define TMT_INCLUDE_MAX 256
+#define TMT_EXCLUDE_MAX 64
+#define TMT_LINE_RANGE_MAX 1024
 
 typedef struct tmt_line_range_s {
   char path[512];
@@ -197,15 +203,15 @@ typedef struct tmt_config_s {
   char after_abnormal_exit[512];
   char after_failed_trial[512];
   char candidate_filter[64];
-  char include_globs[16][256];
+  char include_globs[TMT_INCLUDE_MAX][256];
   int include_count;
-  char exclude_globs[16][256];
+  char exclude_globs[TMT_EXCLUDE_MAX][256];
   int exclude_count;
   char exclude_rules[16][64];
   int exclude_rule_count;
   char only_rules[16][64];
   int only_rule_count;
-  tmt_line_range line_ranges[32];
+  tmt_line_range line_ranges[TMT_LINE_RANGE_MAX];
   int line_range_count;
   char parse_args[TMT_PARSE_ARG_MAX][TMT_PARSE_ARG_LEN]; /* extra libclang-only arguments */
   int parse_arg_count;
@@ -449,8 +455,13 @@ void tmt_runner_install_signal_handlers(void);
 /* Each command gets a TMPDIR of its own under the inherited one, removed once it ends (the default),
    or the inherited TMPDIR itself */
 void tmt_runner_set_private_tmpdir(bool on);
-/* The directory private TMPDIRs are made in: the inherited TMPDIR, or /tmp */
+/* The directory private TMPDIRs are made in: the inherited TMPDIR, or /tmp, made absolute ("" when
+   it does not resolve: commands then keep the inherited TMPDIR) */
 const char *tmt_runner_tmp_base(void);
+/* Whether commands get a TMPDIR of their own */
+bool tmt_runner_private_tmpdir(void);
+/* How many commands left a TMPDIR that could not be removed whole, and the first of them */
+unsigned tmt_runner_tmp_leftovers(char *first, size_t cap);
 /* The entries the user owns in the temporary directories (the inherited TMPDIR and /tmp), taken
    before a run; after it, the entries that appeared and are still there are named on fp */
 typedef struct tmt_tmp_snapshot_s {

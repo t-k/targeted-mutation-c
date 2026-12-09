@@ -277,14 +277,21 @@ int tmt_config_load_file(tmt_config *cfg, const char *path, char *err, size_t er
         free(buf);
         return -1;
       }
-      if (cfg->include_count >= 16) {
-        snprintf(err, err_cap, "%s:%d: too many include patterns (maximum 16)", path, lineno);
+      if (cfg->include_count >= TMT_INCLUDE_MAX) {
+        snprintf(err, err_cap, "%s:%d: too many include patterns (maximum %d)", path, lineno, TMT_INCLUDE_MAX);
         free(buf);
         return -1;
       }
       snprintf(cfg->include_globs[cfg->include_count++], 256, "%s", v);
     }
-    else if (strcmp(k, "exclude") == 0 && cfg->exclude_count < 16) snprintf(cfg->exclude_globs[cfg->exclude_count++], 256, "%s", v);
+    else if (strcmp(k, "exclude") == 0) {
+      if (cfg->exclude_count >= TMT_EXCLUDE_MAX) {
+        snprintf(err, err_cap, "%s:%d: too many exclude patterns (maximum %d)", path, lineno, TMT_EXCLUDE_MAX);
+        free(buf);
+        return -1;
+      }
+      snprintf(cfg->exclude_globs[cfg->exclude_count++], 256, "%s", v);
+    }
     else if (strcmp(k, "parse_arg") == 0) {
       char where[600];
       snprintf(where, sizeof(where), "%s:%d: ", path, lineno);
@@ -444,8 +451,8 @@ int tmt_cli_parse(int argc, char **argv, tmt_config *cfg, char *err, size_t err_
         cfg->include_count = 0;
         cli_has_include = true;
       }
-      if (cfg->include_count >= 16) {
-        snprintf(err, err_cap, "too many include patterns (maximum 16)");
+      if (cfg->include_count >= TMT_INCLUDE_MAX) {
+        snprintf(err, err_cap, "too many include patterns (maximum %d)", TMT_INCLUDE_MAX);
         return -1;
       }
       snprintf(cfg->include_globs[cfg->include_count++], 256, "%s", val);
@@ -463,13 +470,21 @@ int tmt_cli_parse(int argc, char **argv, tmt_config *cfg, char *err, size_t err_
       }
       if (add_clone_exclude(cfg, argv[++i], "--clone-exclude: ", err, err_cap) != 0) return -1;
     } else if (strcmp(a, "--exclude") == 0 && i + 1 < argc) {
-      if (cfg->exclude_count < 16) snprintf(cfg->exclude_globs[cfg->exclude_count++], 256, "%s", argv[++i]);
-      else i++;
+      if (cfg->exclude_count >= TMT_EXCLUDE_MAX) {
+        snprintf(err, err_cap, "too many --exclude patterns (maximum %d)", TMT_EXCLUDE_MAX);
+        return -1;
+      }
+      snprintf(cfg->exclude_globs[cfg->exclude_count++], 256, "%s", argv[++i]);
     } else if (strcmp(a, "--lines") == 0 && i + 1 < argc) {
       const char *spec = argv[++i];
       const char *colon = strrchr(spec, ':');
       if (!colon) { snprintf(err, err_cap, "invalid --lines '%s' (expected PATH:FIRST[-LAST])", spec); return -1; }
-      if (cfg->line_range_count < 32) {
+      if (cfg->line_range_count >= TMT_LINE_RANGE_MAX) {
+        snprintf(err, err_cap, "too many --lines ranges (maximum %d); join neighbouring lines into one range",
+                 TMT_LINE_RANGE_MAX);
+        return -1;
+      }
+      {
         tmt_line_range *r = &cfg->line_ranges[cfg->line_range_count++];
         size_t plen = (size_t)(colon - spec);
         if (plen >= sizeof(r->path)) plen = sizeof(r->path) - 1;
@@ -635,8 +650,8 @@ int tmt_cli_parse(int argc, char **argv, tmt_config *cfg, char *err, size_t err_
           cfg->include_count = 0;
           cli_has_include = true;
         }
-        if (cfg->include_count >= 16) {
-          snprintf(err, err_cap, "too many target paths/includes (maximum 16)");
+        if (cfg->include_count >= TMT_INCLUDE_MAX) {
+          snprintf(err, err_cap, "too many target paths/includes (maximum %d)", TMT_INCLUDE_MAX);
           return -1;
         }
         snprintf(cfg->include_globs[cfg->include_count++], 256, "%s", a);

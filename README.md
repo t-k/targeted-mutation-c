@@ -138,7 +138,22 @@ Put `// tmt:ignore <reason>` or `/* tmt:ignore <reason> */` at the end of a line
 - An entry with an unknown rule or a malformed column ignores nothing.
 - Only the first `tmt:ignore` of a comment counts, so a reason may mention the tag. Text in string literals is no comment. A block comment over several lines counts on each of them, and one that ends on a line of its own covers the next line.
 
+Each mutant is matched on its own: it is ignored when some entry of a directive covering its expression names its rule (and, if given, its column and replacement). A directive does not ignore a site; one expression usually has mutants of several rules (`prec <= 17` has `comparison-boundary`, `comparison-negation`, `integer-threshold` and `comparison-margin` mutants), and an entry naming one rule leaves the others. A surviving mutant that a directive covers without naming is reported with `ignore_unmatched` (text: a note with the entries that would name it).
+
 Ignored mutants are reported as `ignored` with the reason of the directive that covers them, and are left out of the score.
+
+### Temporary Files (`TMPDIR`)
+
+Every build and test command tmtc runs gets `TMPDIR=<TMPDIR>/tmt.XXXXXX` (an absolute path under the inherited `TMPDIR`, or `/tmp`), removed with all it holds when the command ends. A test that a mutant makes fail or crash before its own cleanup no longer leaves files behind. Removal does not follow links or enter other file systems; when something still writes there after the command ended, the run ends with a warning naming the directory. When the inherited `TMPDIR` lies inside the project, the build copies leave it out.
+
+- `--shared-tmpdir` (`isolate_tmpdir = false` in `tmt.toml`) keeps the inherited `TMPDIR`, for a build and tests that share files through it, or tests that bind Unix sockets under a long `TMPDIR` (the suffix adds 11 bytes to a socket path's 104-byte limit). The mode is part of the checkpoint fingerprint.
+- A test that writes to a fixed path such as `/tmp/name-XXXXXX` is not covered. After the run, entries the user owns that appeared in `TMPDIR` or `/tmp` and are still there are named on stderr (not with `--quiet`).
+
+### Limits
+
+`--include` and target paths take up to 256 patterns, `--exclude` 64 and `--lines` 1024 ranges; more is an error. `--since` stops with an error when the diff changes more than 256 C files or 1024 ranges, rather than leaving the rest out. `list` honours `--since` as `analyze` does.
+
+A run that stops before it can judge any mutant (a failing baseline, a failing copy check, a baseline that left no trace) says why on stderr, also with `--quiet` and a JSON report.
 
 ## Exit Codes
 

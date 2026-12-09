@@ -134,6 +134,18 @@ int main(int argc, char **argv) {
     assert(tmt_checkpoint_load(fresh, "fp2", &ml, false) == 0);
     assert(ml.items[0].verdict == TMT_V_ASSERTION_GAP);
   }
+  /* ... also when the run loads the checkpoint before it appends: a cut header is no mismatch */
+  for (int cut = 0; cut < 3; cut++) {
+    static const char *const heads[] = {"FP2\t", "FP2\tf", "FP\tf"};
+    cf = fopen(fresh, "w");
+    assert(cf);
+    fputs(heads[cut], cf);
+    fclose(cf);
+    ml.items[0].verdict = 0;
+    assert(tmt_checkpoint_load(fresh, "fp2", &ml, false) == 0 && ml.items[0].verdict == 0);
+    assert(tmt_checkpoint_append(fresh, "fp2", &again) == 0);
+    assert(tmt_checkpoint_load(fresh, "fp2", &ml, false) == 0 && ml.items[0].verdict == TMT_V_ASSERTION_GAP);
+  }
   /* A record cut right after its mark counts, before and after the next append */
   cf = fopen(fresh, "w");
   assert(cf);
@@ -156,6 +168,26 @@ int main(int argc, char **argv) {
   assert(ml.items[0].verdict == TMT_V_INPUT_GAP && strcmp(ml.items[0].witness, "add input x == 5") == 0 &&
          strcmp(ml.items[0].timeout_evidence, "diverged") == 0);
   assert(tmt_checkpoint_load(fresh, "other", &ml, false) == -1);
+  /* Loading it rewrote it in the current format, so an append cut before its mark is skipped */
+  size_t ulen = 0;
+  char *ubody = tmt_read_file(fresh, &ulen);
+  char want[200];
+  snprintf(want, sizeof(want), "FP2\tfp2\nRES\tabc\t%u\tobserved\tadd input x == 5\tdiverged\t.\n",
+           (unsigned)TMT_V_INPUT_GAP);
+  assert(ubody && strcmp(ubody, want) == 0);
+  free(ubody);
+  cf = fopen(fresh, "a");
+  assert(cf);
+  fprintf(cf, "RES\tabc\t%u\tobs", (unsigned)TMT_V_KILLED);
+  fclose(cf);
+  ml.items[0].verdict = 0;
+  assert(tmt_checkpoint_load(fresh, "fp2", &ml, false) == 0 && ml.items[0].verdict == TMT_V_INPUT_GAP);
+  /* An append to a checkpoint still in the earlier format is refused */
+  cf = fopen(fresh, "w");
+  assert(cf);
+  fprintf(cf, "FP\tfp2\n");
+  fclose(cf);
+  assert(tmt_checkpoint_append(fresh, "fp2", &again) != 0);
   tmt_mutant_list_free(&ml);
   printf("test_manifest: ALL PASSED\n");
   return 0;

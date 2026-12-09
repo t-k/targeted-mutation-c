@@ -147,12 +147,14 @@ static int run_cp(const char *src, const char *dst) {
    other worktrees (each a full checkout with its own build outputs) */
 static const char *const k_default_clone_excludes[] = { ".git", ".tmt-c-work", ".worktree", ".claude/worktrees", NULL };
 #define DEFAULT_CLONE_EXCLUDE_COUNT ((int)(sizeof(k_default_clone_excludes) / sizeof(k_default_clone_excludes[0])) - 1)
-/* Room for every default, the work directory and the maximum number of --clone-exclude */
-#define CLONE_EXCLUDE_TOTAL (DEFAULT_CLONE_EXCLUDE_COUNT + 1 + TMT_CLONE_EXCLUDE_MAX)
+/* Room for every default, the work directory, the commands' TMPDIRs and the maximum number of
+   --clone-exclude */
+#define CLONE_EXCLUDE_TOTAL (DEFAULT_CLONE_EXCLUDE_COUNT + 2 + TMT_CLONE_EXCLUDE_MAX)
 
 typedef struct {
   char items[CLONE_EXCLUDE_TOTAL][TMT_CLONE_EXCLUDE_LEN];
   int count;
+  int work_idx; /* the work directory's entry, or -1 */
   bool fold_case; /* the project lives on a case-insensitive volume (APFS and HFS+ by default) */
 } clone_exclude_set;
 
@@ -167,6 +169,7 @@ static int exclude_relation(const clone_exclude_set *set, const char *rel) {
 static int build_clone_excludes(const tmt_config *cfg, const char *abs_proj, const char *workdir,
                                 clone_exclude_set *set) {
   set->count = 0;
+  set->work_idx = -1;
   set->fold_case = false;
 #ifdef _PC_CASE_SENSITIVE
   set->fold_case = pathconf(abs_proj, _PC_CASE_SENSITIVE) == 0;
@@ -183,10 +186,20 @@ static int build_clone_excludes(const tmt_config *cfg, const char *abs_proj, con
         tmt_clone_exclude_normalize(abs_work + pl + 1, norm, sizeof(norm), why, sizeof(why)) != 0) {
       return -1;
     }
+    set->work_idx = set->count;
     memcpy(set->items[set->count++], norm, strlen(norm) + 1);
   }
   for (int i = 0; i < cfg->clone_exclude_count; i++) {
     snprintf(set->items[set->count++], TMT_CLONE_EXCLUDE_LEN, "%s", cfg->clone_excludes[i]);
+  }
+  /* The commands' own TMPDIRs, when the inherited TMPDIR lies inside the project: another
+     command's live one is no project content */
+  const char *tmp = tmt_runner_private_tmpdir() ? tmt_runner_tmp_base() : "";
+  if (tmp[0] && strncmp(tmp, abs_proj, pl) == 0 && tmp[pl] == '/') {
+    char norm[TMT_CLONE_EXCLUDE_LEN], why[256];
+    if (tmt_clone_exclude_normalize(tmp + pl + 1, norm, sizeof(norm), why, sizeof(why)) == 0) {
+      memcpy(set->items[set->count++], norm, strlen(norm) + 1);
+    }
   }
   return 0;
 }
@@ -289,12 +302,19 @@ int tmt_git_apply_since(tmt_config *cfg, const char *abs_proj,
 
   bool had_explicit_includes = (cfg->include_count > 0);
   char cur_file[512] = {0};
-  char seen_files[32][512];
+  /* A file or hunk the lists cannot hold is an error: dropping it would leave changed lines out */
+  char (*seen_files)[512] = (char (*)[512])calloc(TMT_INCLUDE_MAX, 512);
   int seen_count = 0;
+  if (!seen_files) {
+    free(diff_out);
+    snprintf(err, err_cap, "out of memory reading the diff for --since");
+    return -1;
+  }
+  const char *overflow = NULL;
   int total_matched_files = 0;
 
   char *line = diff_out;
-  while (line && *line) {
+  while (line && *line && !overflow) {
     char *eol = strchr(line, '\n');
     if (eol) *eol = '\0';
     if (strncmp(line, "+++ b/", 6) == 0) {
@@ -303,10 +323,12 @@ int tmt_git_apply_since(tmt_config *cfg, const char *abs_proj,
       for (int i = 0; i < seen_count; i++) {
         if (strcmp(seen_files[i], cur_file) == 0) { dup = true; break; }
       }
-      if (!dup && seen_count < 32) {
+      if (!dup && (seen_count >= TMT_INCLUDE_MAX || (!had_explicit_includes && cfg->include_count >= TMT_INCLUDE_MAX))) {
+        overflow = "changes more C files than the 256 a run takes";
+      } else if (!dup) {
         snprintf(seen_files[seen_count++], 512, "%s", cur_file);
         total_matched_files++;
-        if (!had_explicit_includes && cfg->include_count < 16) {
+        if (!had_explicit_includes) {
           snprintf(cfg->include_globs[cfg->include_count++], 256, "%s", cur_file);
         }
         if (cfg->undo_changes && undo_mutants) {
@@ -332,7 +354,9 @@ int tmt_git_apply_since(tmt_config *cfg, const char *abs_proj,
         unsigned first = 0, count = 1;
         if (sscanf(plus + 1, "%u,%u", &first, &count) == 2 ||
             sscanf(plus + 1, "%u", &first) == 1) {
-          if (count > 0 && cfg->line_range_count < 32) {
+          if (count > 0 && cfg->line_range_count >= TMT_LINE_RANGE_MAX) {
+            overflow = "has more changed ranges than the 1024 a run takes";
+          } else if (count > 0) {
             tmt_line_range *r = &cfg->line_ranges[cfg->line_range_count++];
             snprintf(r->path, sizeof(r->path), "%s", cur_file);
             r->first = first;
@@ -344,6 +368,12 @@ int tmt_git_apply_since(tmt_config *cfg, const char *abs_proj,
     line = eol ? eol + 1 : NULL;
   }
   free(diff_out);
+  free(seen_files);
+  if (overflow) {
+    snprintf(err, err_cap, "the diff since --since '%.40s' %s; pass a later revision or target paths to narrow it",
+             cfg->since_rev, overflow);
+    return -1;
+  }
 
   /* Also include untracked .c and .h files with full-file line range */
   char *untracked_argv[] = { "git", "-C", (char *)abs_proj, "-c", "core.quotepath=false", "ls-files", "--others", "--exclude-standard", "--", "*.c", "*.h", NULL };
@@ -355,10 +385,17 @@ int tmt_git_apply_since(tmt_config *cfg, const char *abs_proj,
       if (eol) *eol = '\0';
       if (ul[0]) {
         total_matched_files++;
-        if (!had_explicit_includes && cfg->include_count < 16) {
+        if ((!had_explicit_includes && cfg->include_count >= TMT_INCLUDE_MAX) ||
+            cfg->line_range_count >= TMT_LINE_RANGE_MAX) {
+          free(ut_out);
+          snprintf(err, err_cap, "--since: too many changed and untracked C files (maximum %d files, %d ranges); "
+                   "pass target paths to narrow it", TMT_INCLUDE_MAX, TMT_LINE_RANGE_MAX);
+          return -1;
+        }
+        if (!had_explicit_includes) {
           snprintf(cfg->include_globs[cfg->include_count++], 256, "%s", ul);
         }
-        if (cfg->line_range_count < 32) {
+        {
           tmt_line_range *r = &cfg->line_ranges[cfg->line_range_count++];
           snprintf(r->path, sizeof(r->path), "%s", ul);
           r->first = 1;
@@ -477,8 +514,8 @@ bool tmt_source_replay_workdir_exclusion(const tmt_config *cfg, const char *abs_
                                          char *out, size_t cap) {
   clone_exclude_set excludes;
   if (build_clone_excludes(cfg, abs_proj, workdir, &excludes) != 0) return false;
-  if (excludes.count == DEFAULT_CLONE_EXCLUDE_COUNT + cfg->clone_exclude_count) return false;
-  snprintf(out, cap, "%s", excludes.items[DEFAULT_CLONE_EXCLUDE_COUNT]);
+  if (excludes.work_idx < 0) return false;
+  snprintf(out, cap, "%s", excludes.items[excludes.work_idx]);
   return true;
 }
 

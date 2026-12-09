@@ -1001,16 +1001,17 @@ static int collect_target_files(const tmt_config *cfg, const char *abs_proj,
                                 int ext_mode, target_file_list *out, bool *out_rejected_outside) {
   memset(out, 0, sizeof(*out));
   if (out_rejected_outside) *out_rejected_outside = false;
-  const char *patterns[48];
+  const char *patterns[TMT_INCLUDE_MAX + TMT_LINE_RANGE_MAX];
   int n_patterns = 0;
 
   if (cfg->include_count > 0) {
-    for (int i = 0; i < cfg->include_count && n_patterns < 48; i++) {
-      patterns[n_patterns++] = cfg->include_globs[i];
-    }
+    for (int i = 0; i < cfg->include_count; i++) patterns[n_patterns++] = cfg->include_globs[i];
   } else if (cfg->line_range_count > 0) {
-    for (int i = 0; i < cfg->line_range_count && n_patterns < 48; i++) {
-      patterns[n_patterns++] = cfg->line_ranges[i].path;
+    for (int i = 0; i < cfg->line_range_count; i++) {
+      /* one pattern per file, however many ranges it has */
+      bool seen = false;
+      for (int k = 0; k < n_patterns && !seen; k++) seen = strcmp(patterns[k], cfg->line_ranges[i].path) == 0;
+      if (!seen) patterns[n_patterns++] = cfg->line_ranges[i].path;
     }
   }
 
@@ -1140,13 +1141,25 @@ static void format_duration_eta(double sec, char *out, size_t cap) {
 
 int tmt_run_list(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_stats *stats) {
   memset(stats, 0, sizeof(*stats));
-  tmt_config eff_cfg = *cfg_in;
+  /* Large (the target lists): kept off the stack; one run at a time */
+  static tmt_config eff_cfg;
+  eff_cfg = *cfg_in;
   const tmt_config *cfg = &eff_cfg;
   char abs_proj[PATH_MAX];
   if (!realpath(cfg->project_dir, abs_proj)) {
     stats->baseline_failed = true;
     snprintf(stats->baseline_error, sizeof(stats->baseline_error), "project dir not found: %s", cfg->project_dir);
     return 1;
+  }
+  /* --since narrows list as it narrows analyze (pr-revert candidates are analyze's alone) */
+  if (eff_cfg.since_rev[0]) {
+    char gerr[256] = {0};
+    if (tmt_git_apply_since(&eff_cfg, abs_proj, NULL, gerr, sizeof(gerr)) != 0) {
+      stats->baseline_failed = true;
+      snprintf(stats->baseline_error, sizeof(stats->baseline_error), "%s", gerr);
+      return 1;
+    }
+    if (is_empty_since_sentinel(cfg)) return 0;
   }
   normalize_line_ranges(&eff_cfg, abs_proj);
 
@@ -2277,7 +2290,9 @@ static uint32_t count_unique_sites(const tmt_site_list *sites) {
 }
 
 int tmt_run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_stats *stats) {
-  tmt_config eff_cfg = *cfg_in;
+  /* Large (the target lists): kept off the stack; one run at a time */
+  static tmt_config eff_cfg;
+  eff_cfg = *cfg_in;
   const tmt_config *cfg = &eff_cfg;
   memset(stats, 0, sizeof(*stats));
   double t_start = tmt_now_sec();
@@ -2339,8 +2354,9 @@ int tmt_run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_stat
     snprintf(workdir, sizeof(workdir), "%s", cfg->work_dir);
     tmt_mkdir_p(workdir);
   } else {
-    const char *tmp_base = getenv("TMPDIR");
-    if (!tmp_base || !tmp_base[0]) tmp_base = "/tmp";
+    /* Absolute: the build and the tests run in other directories */
+    const char *tmp_base = tmt_runner_tmp_base();
+    if (!tmp_base[0]) tmp_base = "/tmp";
     int wn = snprintf(workdir, sizeof(workdir), "%s/tmt-c-XXXXXX", tmp_base);
     if (wn <= 0 || (size_t)wn >= sizeof(workdir) || !mkdtemp(workdir)) {
       stats->baseline_failed = true;
@@ -3021,6 +3037,8 @@ int tmt_run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_stat
                any_fork_incomplete ? 1 : 0,
                cfg->timeout_sec, cfg->baseline_timeout_sec, cfg->build_timeout_sec,
                cfg->kill_grace_sec, cfg->since_rev);
+    /* A test may behave differently with a TMPDIR of its own */
+    sb_appendf(&fp_in, "|TD%d", cfg->shared_tmpdir ? 1 : 0);
     /* What a rebuilt source mutant's copy leaves out can decide whether it builds */
     for (int ci = 0; ci < cfg->clone_exclude_count; ci++) {
       /* Length-prefixed: an exclusion may itself contain "|CX:" */

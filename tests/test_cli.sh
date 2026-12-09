@@ -1291,16 +1291,16 @@ for sub in ("list", "analyze"):
         assert proc.returncode == 1, f"bad_args ({sub} {bad_args}) expected rc=1, got {proc.returncode}"
         assert expected_msg in proc.stderr, f"bad_args ({sub} {bad_args}) stderr={proc.stderr!r}"
 
-# Regression: empty include or >16 includes in tmt.toml must error with file:line diagnostic
+# Regression: empty include or more includes than the limit (256) in tmt.toml must error with file:line diagnostic
 with open(os.path.join(proj, "tmt.toml"), "w") as tf:
     tf.write(f'build_cmd = "{build_cmd}"\ntest_cmd = "{test_cmd}"\ninclude = ""\n')
 proc = subprocess.run([tmtc, "list", "--dir", proj, "--format", "json"], capture_output=True, text=True)
 assert proc.returncode == 1 and "tmt.toml:3:" in proc.stderr and "must not be empty" in proc.stderr, proc.stderr
 
 with open(os.path.join(proj, "tmt.toml"), "w") as tf:
-    tf.write(f'build_cmd = "{build_cmd}"\ntest_cmd = "{test_cmd}"\n' + "".join(f'include = "d_{k}.c"\n' for k in range(17)))
+    tf.write(f'build_cmd = "{build_cmd}"\ntest_cmd = "{test_cmd}"\n' + "".join(f'include = "d_{k}.c"\n' for k in range(257)))
 proc = subprocess.run([tmtc, "list", "--dir", proj, "--format", "json"], capture_output=True, text=True)
-assert proc.returncode == 1 and "tmt.toml:19:" in proc.stderr and "maximum 16" in proc.stderr, proc.stderr
+assert proc.returncode == 1 and "tmt.toml:259:" in proc.stderr and "maximum 256" in proc.stderr, proc.stderr
 
 # Regression: CLI 16th entry (>2048 bytes total env) is accepted in analyze/list for both include and exclude; 17th entry errors
 with open(os.path.join(proj, "tmt.toml"), "w") as tf:
@@ -1324,11 +1324,14 @@ proc = subprocess.run([tmtc, "analyze", "--dir", proj, "--show-killed", "--forma
 assert proc.returncode == 0, f"16-exc rc={proc.returncode}\n{proc.stderr}"
 assert {f["file"] for f in json.loads(proc.stdout)["findings"]} == {"c.c"}
 
-# 17th entry rejected via positional and via --include
-proc = subprocess.run([tmtc, "list", "--dir", proj, "--format", "json"] + sixteen_args + ["b.c"], capture_output=True, text=True)
-assert proc.returncode == 1 and "maximum 16" in proc.stderr, proc.stderr
-proc = subprocess.run([tmtc, "list", "--dir", proj, "--format", "json"] + sixteen_args + ["--include", "b.c"], capture_output=True, text=True)
-assert proc.returncode == 1 and "maximum 16" in proc.stderr, proc.stderr
+# The entry past the limit (256) is rejected via positional and via --include
+full_args = sixteen_args + [f"dummy_more_{k:03d}.c" for k in range(256 - len(sixteen_args))]
+proc = subprocess.run([tmtc, "list", "--dir", proj, "--format", "json"] + full_args, capture_output=True, text=True)
+assert proc.returncode == 0, proc.stderr
+proc = subprocess.run([tmtc, "list", "--dir", proj, "--format", "json"] + full_args + ["b.c"], capture_output=True, text=True)
+assert proc.returncode == 1 and "maximum 256" in proc.stderr, proc.stderr
+proc = subprocess.run([tmtc, "list", "--dir", proj, "--format", "json"] + full_args + ["--include", "b.c"], capture_output=True, text=True)
+assert proc.returncode == 1 and "maximum 256" in proc.stderr, proc.stderr
 
 print("[cli] S12 16-entry (>2048B) cap, empty/flag validation, mixed order, and --lines regressions verified.")
 PY
@@ -1960,6 +1963,10 @@ python3 tests/cli_sanitizer_replay.py "$TMTC" "$TMPDIR_TEST/s22_sanitizer_replay
 # S24: a TMPDIR of its own per command; leftovers at fixed paths are named; early stops say why
 mkdir -p "$TMPDIR_TEST/s24_tmpdir"
 python3 tests/cli_tmpdir.py "$TMTC" "$TMPDIR_TEST/s24_tmpdir"
+
+# S25: repeatable target options up to their limits, an error beyond; --since takes every hunk
+mkdir -p "$TMPDIR_TEST/s25_limits"
+python3 tests/cli_limits.py "$TMTC" "$TMPDIR_TEST/s25_limits"
 
 # S23: the build's -resource-dir names the builtin headers; libclang does not put its own first
 S23="$TMPDIR_TEST/s23_resource_dir"

@@ -707,7 +707,8 @@ static int map_add_comment(tmt_ignore_map *map, const char *text, size_t len, ui
 }
 
 static bool is_ident_char(char c) {
-  return isalnum((unsigned char)c) || c == '_';
+  /* bytes of UTF-8 sequences: identifiers and preprocessing numbers may hold them (C23) */
+  return isalnum((unsigned char)c) || c == '_' || (unsigned char)c >= 0x80;
 }
 
 /* A backslash, optional blanks (a clang extension) and a newline: a line splice, removed before

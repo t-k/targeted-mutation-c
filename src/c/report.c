@@ -63,6 +63,11 @@ static void emit_text(const tmt_config *cfg, const tmt_mutant_list *mutants,
     if (m->build_copies > 1) {
       fprintf(fp, "  note: source compiled into %u objects; reported once\n", m->build_copies);
     }
+    if (m->ignore_unmatched && is_gap_verdict(m->verdict)) {
+      /* A directive is matched per mutant: say what this one would need */
+      fprintf(fp, "  note: the tmt:ignore here does not cover this mutant; it would need tmt:ignore[%s], [%s@%u] or [%s:%s]\n",
+              tmt_rule_name(m->rule), tmt_rule_name(m->rule), m->col, tmt_rule_name(m->rule), r_c);
+    }
     if (m->oob_suspect) {
       fprintf(fp, "  note: out-of-bounds suspect: a bound on an index or length; %s\n",
               m->sanitizer_result == TMT_SAN_SURVIVED     ? "the sanitizer build did not catch it either"
@@ -137,6 +142,7 @@ static void append_mutant_json(tmt_strbuf *sb, const tmt_mutant *m) {
   }
   if (m->build_copies > 1) sb_appendf(sb, ",\"build_copies\":%u", m->build_copies);
   if (m->oob_suspect) sb_append_str(sb, ",\"out_of_bounds_suspect\":true");
+  if (m->ignore_unmatched) sb_append_str(sb, ",\"ignore_unmatched\":true");
   if (m->sanitizer_result) {
     sb_appendf(sb, ",\"sanitizer\":\"%s\"", m->sanitizer_result == TMT_SAN_SURVIVED ? "survived" : "inconclusive");
   }
@@ -264,8 +270,9 @@ static void emit_markdown(const tmt_config *cfg, const tmt_mutant_list *mutants,
   for (size_t i = 0; i < mutants->count; i++) {
     const tmt_mutant *m = &mutants->items[i];
     if (!is_gap_verdict(m->verdict) || m->suppressed) continue;
-    fprintf(fp, "| `%s`%s | `%s:%u` | `%s` | `%s` -> `%s` | %s |\n",
-            tmt_verdict_name(m->verdict), m->oob_suspect ? " (out-of-bounds suspect)" : "", m->file, m->line,
+    fprintf(fp, "| `%s`%s%s | `%s:%u` | `%s` | `%s` -> `%s` | %s |\n",
+            tmt_verdict_name(m->verdict), m->oob_suspect ? " (out-of-bounds suspect)" : "",
+            m->ignore_unmatched ? " (not covered by the tmt:ignore here)" : "", m->file, m->line,
             tmt_rule_name(m->rule), m->original, m->replacement, m->witness[0] ? m->witness : "-");
   }
   if (cfg->markdown_summary) fprintf(fp, "\n</details>\n");

@@ -299,6 +299,8 @@ static void push_mutant(tmt_mutant_list *out, const tmt_site *s, uint64_t build_
     m.suppressed = 1;
     snprintf(m.evidence, sizeof(m.evidence), "static");
     snprintf(m.detail, sizeof(m.detail), "%s", s->ignored ? s->ignore_reason : reason);
+  } else if (s->ignore_spec[0]) {
+    m.ignore_unmatched = 1;
   }
   tmt_compute_mutant_id(m.file, m.enclosing_fn, m.original, s->occurrence,
                         tmt_rule_name(rule), m.replacement, m.id);

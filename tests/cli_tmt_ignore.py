@@ -180,4 +180,31 @@ for ci, (body, want) in enumerate(CASES):
         assert got == (key in want), f"case {ci} {body!r}: {fd['rule']}@{fd['line']}:{fd['col']} ignored={got}"
         if got and want[key] is not None:
             assert fd.get("detail") == want[key], f"case {ci}: detail {fd.get('detail')!r} want {want[key]!r}"
+
+# A survivor of a rule the directive does not name stays reported, marked as not covered, with
+# the entries that would cover it
+proj = os.path.join(scratch, "unmatched")
+os.makedirs(proj)
+with open(os.path.join(proj, "f.c"), "w") as f:
+    f.write("int f(int prec) {\n  return prec <= 17; // tmt:ignore[comparison-boundary] checked by the caller\n}\n")
+with open(os.path.join(proj, "t.c"), "w") as f:
+    f.write("int f(int);\nint main(void) { return f(0) == 1 && f(40) == 0 ? 0 : 1; }\n")
+reports = {}
+for fmt in ("json", "text", "markdown"):
+    res = subprocess.run([tmtc, "analyze", "--dir", proj, "--no-config", "--format", fmt, "--quiet",
+                          "--build-cmd", "$CC -std=c11 f.c t.c -o app", "--test-cmd", "./app", "f.c"],
+                         capture_output=True, text=True, timeout=600)
+    assert res.returncode == 2, f"unmatched {fmt}: rc={res.returncode} {res.stdout[-1500:]} {res.stderr[-800:]}"
+    reports[fmt] = res.stdout
+found = json.loads(reports["json"])["findings"]
+by_rule = {}
+for fd in found:
+    by_rule.setdefault(fd["rule"], []).append(fd)
+assert all(fd["verdict"] == "ignored" and not fd.get("ignore_unmatched") for fd in by_rule["comparison-boundary"]), found
+thr = [fd for fd in by_rule["integer-threshold"] if fd["verdict"] not in ("killed", "ignored")]
+assert thr and all(fd.get("ignore_unmatched") for fd in thr), found
+assert "the tmt:ignore here does not cover this mutant; it would need tmt:ignore[integer-threshold], " \
+       "[integer-threshold@" in reports["text"] and "[integer-threshold:prec <= 1" in reports["text"], reports["text"]
+assert "(not covered by the tmt:ignore here)" in reports["markdown"], reports["markdown"]
 print(f"[cli] S21 tmt:ignore PICT matrix: {len(rows)}/{len(rows)} rows and {len(CASES)} comment cases verified.")
+print("[cli] S21 a survivor the tmt:ignore on its line does not name is marked, with the entries that would.")

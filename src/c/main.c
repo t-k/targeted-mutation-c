@@ -21,10 +21,10 @@ static void print_help(void) {
     "  --build-cmd <CMD>             Build command (CC=tmt-cc, CXX=tmt-cxx injected; max 8191 bytes)\n"
     "  --test-cmd <CMD>              Test command (max 8191 bytes)\n"
     "  --test-file-cmd <CMD>         Per-file test command template (max 8191 bytes)\n"
-    "  --include <GLOB>              Include C source glob (repeatable, max 16; overrides tmt.toml include)\n"
-    "  [paths...]                    Target files/globs (max 16; overrides tmt.toml include)\n"
-    "  --exclude <GLOB>              Exclude C source glob (repeatable)\n"
-    "  --lines <PATH:FIRST[-LAST]>   Restrict to line range (repeatable)\n"
+    "  --include <GLOB>              Include C source glob (repeatable, max 256; overrides tmt.toml include)\n"
+    "  [paths...]                    Target files/globs (max 256; overrides tmt.toml include)\n"
+    "  --exclude <GLOB>              Exclude C source glob (repeatable, max 64)\n"
+    "  --lines <PATH:FIRST[-LAST]>   Restrict to line range (repeatable, max 1024)\n"
     "  --parse-arg <ARG>             Extra argument for the libclang parser only, e.g. -Iinclude (repeatable, max 16;\n"
     "                                tmt.toml: parse_arg). list and header scans otherwise know only the file's\n"
     "                                directory and the project root\n"
@@ -79,7 +79,8 @@ int main(int argc, char **argv) {
     return tmt_cc_main(argc - 1, argv + 1, true);
   }
 
-  tmt_config cfg;
+  /* Large (the target lists): kept off the stack */
+  static tmt_config cfg;
   tmt_config_init_defaults(&cfg);
   char err[512] = {0};
   /* First pass: parse CLI to get --dir, --config, --no-config, subcommand */
@@ -105,7 +106,7 @@ int main(int argc, char **argv) {
   }
 
   /* Load project config first, then re-apply CLI flags so explicit CLI args always win */
-  tmt_config base_cfg;
+  static tmt_config base_cfg;
   tmt_config_init_defaults(&base_cfg);
   snprintf(base_cfg.project_dir, sizeof(base_cfg.project_dir), "%s", cfg.project_dir);
   snprintf(base_cfg.config_path, sizeof(base_cfg.config_path), "%s", cfg.config_path);
@@ -130,17 +131,39 @@ int main(int argc, char **argv) {
     if (tmt_report_write_all(&cfg, &mutants, &stats) != 0 && rc == 0) rc = 1;
   } else {
     tmt_tmp_snapshot tmp_before[2];
-    tmt_tmp_snapshot_take(tmp_before);
+    memset(tmp_before, 0, sizeof(tmp_before));
+    if (!cfg.quiet) tmt_tmp_snapshot_take(tmp_before);
     rc = tmt_run_analyze(&cfg, &mutants, &stats);
     if (tmt_report_write_all(&cfg, &mutants, &stats) != 0 && rc == 0) rc = 1;
     tmt_tmp_snapshot_report(tmp_before, cfg.quiet ? NULL : stderr);
-    if (stats.baseline_failed) {
-      /* Say why on stderr too, even with --quiet: a JSON report or one written to a file is easily
-         read as a run whose mutants all came out unknown */
-      char clean[600];
-      tmt_sanitize_terminal(stats.baseline_error, clean, sizeof(clean));
-      fprintf(stderr, "targeted-mutation-c: error: the run stopped before judging mutants: %s\n", clean);
+    char left[1100] = "";
+    unsigned nleft = tmt_runner_tmp_leftovers(left, sizeof(left));
+    if (nleft > 0) {
+      char clean[1100];
+      tmt_sanitize_terminal(left, clean, sizeof(clean));
+      fprintf(stderr,
+              "targeted-mutation-c: warning: %u command%s left a TMPDIR that could not be removed whole (first: %s); "
+              "a process the command started may still be writing there\n",
+              nleft, nleft == 1 ? "" : "s", clean);
     }
+    if (!stats.baseline_failed && !stats.interrupted && stats.total_mutants > 0 &&
+        stats.killed + stats.survived == 0 && stats.incomplete > 0) {
+      /* An early stop that leaves every mutant undecided (no trace from the baseline, an
+         instrumented build that failed): the reason is in the findings */
+      const char *why = "";
+      for (size_t i = 0; i < mutants.count && !why[0]; i++) why = mutants.items[i].detail;
+      char clean[300];
+      tmt_sanitize_terminal(why, clean, sizeof(clean));
+      fprintf(stderr, "targeted-mutation-c: error: no mutant could be judged (%u incomplete)%s%s\n", stats.incomplete,
+              clean[0] ? ": " : "", clean);
+    }
+  }
+  if (stats.baseline_failed) {
+    /* Say why on stderr too, even with --quiet: a JSON report or one written to a file is easily
+       read as a run whose mutants all came out unknown */
+    char clean[600];
+    tmt_sanitize_terminal(stats.baseline_error, clean, sizeof(clean));
+    fprintf(stderr, "targeted-mutation-c: error: the run stopped before judging mutants: %s\n", clean);
   }
 
   tmt_mutant_list_free(&mutants);

@@ -405,6 +405,8 @@ static void test_ignore_map(void) {
   expect_map("return x < 0x1.p0'0; // tmt:ignore r\n", "x < 0x1.p0'0", "*\x1er");
   expect_map("return x < .5e-1'0; // tmt:ignore r\n", "x < .5e-1'0", "*\x1er");
   expect_map("return x < 1e+1'0; // tmt:ignore r\n", "x < 1e+1'0", "*\x1er");
+  /* a non-ASCII letter inside a number (stringified by a macro) */
+  expect_map("s = STR(1\xc3\xa9'0); x = a < 1; // tmt:ignore r\n", "a < 1", "*\x1er");
   /* a ' after a number that is not followed by a digit or letter starts a character literal */
   expect_map("c = 1'+'; x = a < 1; // tmt:ignore r\n", "a < 1", "*\x1er");
   /* form feed and vertical tab inside a splice still splice (clang) */
