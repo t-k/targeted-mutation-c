@@ -387,6 +387,10 @@ static void push_linker_token(arg_vec *seq, bool *linker, int cap, const char *t
   }
 }
 
+/* The linker arguments read (response files included): beyond it the link is not followed, with a
+   warning */
+#define TMT_LINK_ARGS_CAP 262144
+
 static void flatten_link_args(const arg_vec *args, arg_vec *seq, bool *linker, int cap) {
   for (int i = 0; i < args->count && seq->count < cap; i++) {
     const char *a = args->items[i];
@@ -411,20 +415,25 @@ static void flatten_link_args(const arg_vec *args, arg_vec *seq, bool *linker, i
       av_push(seq, a);
     }
   }
+  static bool warned = false;
+  if (seq->count >= cap && !warned) {
+    warned = true;
+    fprintf(stderr, "[tmt-cc] WARNING: more than %d linker arguments; those after them are not followed "
+                    "(objects, archives and the output named there)\n", cap);
+  }
 }
 
 /* The objects named to the linker alone (-Wl,obj.o, or in a response file it reads) */
 static void collect_linker_objects(const arg_vec *args, arg_vec *out) {
-  enum { CAP = 4096 };
+  enum { CAP = TMT_LINK_ARGS_CAP };
   arg_vec seq = {0};
   bool *linker = (bool *)calloc(CAP, sizeof(bool));
   if (!linker) return;
   flatten_link_args(args, &seq, linker, CAP);
   for (int i = 0; i < seq.count; i++) {
-    size_t l = strlen(seq.items[i]);
     struct stat st;
-    if (linker[i] && l > 2 && strcmp(seq.items[i] + l - 2, ".o") == 0 && stat(seq.items[i], &st) == 0 &&
-        S_ISREG(st.st_mode)) {
+    if (linker[i] && (has_ext(seq.items[i], ".o") || has_ext(seq.items[i], ".obj") || has_ext(seq.items[i], ".bc")) &&
+        stat(seq.items[i], &st) == 0 && S_ISREG(st.st_mode)) {
       av_push(out, seq.items[i]);
     }
   }
@@ -436,7 +445,7 @@ static void collect_linker_objects(const arg_vec *args, arg_vec *out) {
    the working directory), also given to the linker (-Wl,... / -Xlinker), read in order with
    -Bstatic / -Bdynamic, --push-state / --pop-state, and -static for all */
 static void collect_link_archives(const arg_vec *args, arg_vec *out) {
-  enum { CAP = 4096 };
+  enum { CAP = TMT_LINK_ARGS_CAP };
   arg_vec seq = {0};
   bool *linker = (bool *)calloc(CAP, sizeof(bool));
   if (!linker) return;
@@ -1027,7 +1036,13 @@ static void replace_all(tmt_strbuf *buf, const char *from, const char *to) {
 /* The dependency file of an instrumented compile, made what the plain compile writes: the source is
    the original one, and the runtime header (and its -MP rule) is left out, so the next plain build
    does not depend on where tmtc is installed */
-static void fix_depfile(const char *dep_path, const char *tmp_src, const char *orig_src, const char *rt_dir) {
+static void fix_depfile(const char *dep_path_in, const char *tmp_src, const char *orig_src, const char *rt_dir) {
+  /* Only a regular file is rewritten: -MF/dev/null keeps the device, and a link keeps pointing at
+     its target, which is the file rewritten */
+  char resolved[PATH_MAX];
+  struct stat st;
+  if (!realpath(dep_path_in, resolved) || stat(resolved, &st) != 0 || !S_ISREG(st.st_mode)) return;
+  const char *dep_path = resolved;
   size_t len = 0;
   char *raw = tmt_read_file(dep_path, &len);
   if (!raw) return;
@@ -1551,7 +1566,6 @@ int tmt_cc_main(int argc, char **argv, bool is_cxx) {
   bool passthrough = false;
   bool compile_only = false;
   bool has_dep_gen = false;
-  bool dep_with_system = false;
   for (int i = 0; i < args.count; i++) g_emit_llvm |= strcmp(args.items[i], "-emit-llvm") == 0;
   const char *explicit_mf = NULL;
   const char *explicit_mt = NULL;
@@ -1575,7 +1589,7 @@ int tmt_cc_main(int argc, char **argv, bool is_cxx) {
 
     } else if (strcmp(a, "-MD") == 0 || strcmp(a, "-MMD") == 0) {
       has_dep_gen = true;
-      dep_with_system = strcmp(a, "-MD") == 0; /* system headers too; the last one counts */
+
     } else if (strncmp(a, "-MF", 3) == 0 && a[3]) {
       explicit_mf = a + 3; /* the joined form, -MFdeps/foo.d */
     } else if (strcmp(a, "-MF") == 0 && i + 1 < args.count) {
@@ -1622,7 +1636,7 @@ int tmt_cc_main(int argc, char **argv, bool is_cxx) {
       }
     } else {
       if (has_ext(a, ".c")) av_push(&c_inputs, a);
-      else if (has_ext(a, ".o") || has_ext(a, ".bc")) av_push(&o_inputs, a); /* objects, LLVM bitcode */
+      else if (has_ext(a, ".o") || has_ext(a, ".obj") || has_ext(a, ".bc")) av_push(&o_inputs, a); /* objects, LLVM bitcode */
     }
   }
 
@@ -1633,7 +1647,7 @@ int tmt_cc_main(int argc, char **argv, bool is_cxx) {
      the linker wins (-o tmp -Wl,-o,app writes app) */
   if (!compile_only) {
     static char linker_out[PATH_MAX]; /* one link per process */
-    enum { CAP = 4096 };
+    enum { CAP = TMT_LINK_ARGS_CAP };
     arg_vec seq = {0};
     bool *linker = (bool *)calloc(CAP, sizeof(bool));
     if (linker) flatten_link_args(&args, &seq, linker, CAP); /* response files read too */
@@ -1819,6 +1833,14 @@ int tmt_cc_main(int argc, char **argv, bool is_cxx) {
 
   /* 3. Link command (possibly with direct .c inputs): split-compile in-scope .c, then link + runtime */
   int n_compiled_here = 0;
+  int n_in_scope_c = 0;
+  for (int i = 0; i < args.count; i++) {
+    char abs_src[PATH_MAX], rel_src[512];
+    if (has_ext(args.items[i], ".c") && realpath(args.items[i], abs_src) &&
+        path_in_scope(abs_src, proj_root, inc_env, exc_env, rel_src)) {
+      n_in_scope_c++;
+    }
+  }
   for (int i = 0; i < args.count; i++) {
     const char *a = args.items[i];
     if (has_ext(a, ".c")) {
@@ -1866,7 +1888,10 @@ int tmt_cc_main(int argc, char **argv, bool is_cxx) {
             for (int j = 0; j < abi_flags.count; j++) av_push(&cc_cmd, abi_flags.items[j]);
             char dep_path[1024] = {0};
             if (has_dep_gen) {
-              av_push(&cc_cmd, dep_with_system ? "-MD" : "-MMD");
+              /* -MD / -MMD as the command gives them, in order: GCC takes -MMD if any, clang the last */
+              for (int j = 0; j < args.count; j++) {
+                if (strcmp(args.items[j], "-MD") == 0 || strcmp(args.items[j], "-MMD") == 0) av_push(&cc_cmd, args.items[j]);
+              }
               for (int j = 0; j < args.count; j++) {
                 if (strcmp(args.items[j], "-MP") == 0) {
                   av_push(&cc_cmd, "-MP"); /* phony targets for the headers, as asked */
@@ -1878,7 +1903,7 @@ int tmt_cc_main(int argc, char **argv, bool is_cxx) {
                 char obj_name[1024]; /* where this -c puts the object: foo.o, foo.bc */
                 plain_object_path(NULL, a, obj_name, sizeof(obj_name));
                 default_dep_path(obj_name, dep_path, sizeof(dep_path));
-              } else if (out_path) snprintf(dep_path, sizeof(dep_path), "%s.d", out_path);
+              } else if (out_path) default_dep_path(out_path, dep_path, sizeof(dep_path)); /* build/libfoo.so -> build/libfoo.d */
               else {
                 char bc[512];
                 snprintf(bc, sizeof(bc), "%s", a);
@@ -1943,10 +1968,12 @@ int tmt_cc_main(int argc, char **argv, bool is_cxx) {
         av_free(&in_parse);
       }
     }
-    /* Skip -MD/-MMD/-MF/-MT on final link when already handled per-TU; a -c of several sources
-       keeps them for the sources it still compiles */
-    if (!compile_only && has_dep_gen && (strcmp(a, "-MD") == 0 || strcmp(a, "-MMD") == 0)) continue;
-    if (!compile_only && has_dep_gen && (strcmp(a, "-MF") == 0 || strcmp(a, "-MT") == 0)) { i++; continue; }
+    /* Skip -MD/-MMD/-MF/-MT on final link when already handled per-TU; a command that still
+       compiles sources of its own (a -c of several, a link of a source outside the targets) keeps
+       them for those */
+    bool final_compiles = compile_only || n_compile_sources > n_in_scope_c;
+    if (!final_compiles && has_dep_gen && (strcmp(a, "-MD") == 0 || strcmp(a, "-MMD") == 0)) continue;
+    if (!final_compiles && has_dep_gen && (strcmp(a, "-MF") == 0 || strcmp(a, "-MT") == 0)) { i++; continue; }
     av_push(&final_cmd, a);
   }
 

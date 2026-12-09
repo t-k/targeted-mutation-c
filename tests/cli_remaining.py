@@ -15,6 +15,7 @@ import platform
 import pty
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import time
@@ -1879,7 +1880,77 @@ def section_d34():
     print("[cli] S26 trailing -x, --output, bitcode links, dependency spellings, outputs in response files.")
 
 
+
+# --- D35: Codex review round 24 -------------------------------------------------------------------
+def section_d35():
+    lib = {"foo.c": "#include <s.h>\nint lt(int a, int b) { return a < b; }\n",
+           "bar.c": "int gt(int a, int b) { return a > b; }\n", "sys/s.h": "\n",
+           "main.c": "int lt(int, int);\nint gt(int, int);\nint main(void) { return lt(1, 2) && !lt(2, 2) && gt(2, 1) ? 0 : 1; }\n"}
+
+    def analyze(root, build, test, *extra, paths=("foo.c",)):
+        res = run([tmtc, "analyze", "--dir", root, "--no-config", "--format", "json", *extra,
+                   "--build-cmd", build, "--test-cmd", test, *paths])
+        return res, json.loads(res.stdout) if res.stdout.strip() else None
+
+    def ok(name, rp, res):
+        assert rp and rp["evaluation"] == "complete" and rp["summary"]["killed"] >= 1, \
+            (name, rp and rp.get("error"), rp and rp["summary"], res.stderr[-400:])
+
+    def depfiles(root):
+        found = {}
+        for dirpath, _dirs, names in os.walk(root):
+            for nm in names:
+                if nm.endswith(".d"):
+                    path = os.path.join(dirpath, nm)
+                    with open(path) as f:
+                        found[os.path.relpath(path, root)] = "s.h" in f.read()
+        return found
+
+    def same_depfiles(name, build):
+        plain_root = project(name + "-plain", lib)
+        subprocess.run(build.replace("$CC", real_cc()), shell=True, cwd=plain_root, check=True, capture_output=True)
+        root = project(name, lib)
+        res, rp = analyze(root, build, "./app")
+        ok(name, rp, res)
+        assert depfiles(root) == depfiles(plain_root), (name, depfiles(root), depfiles(plain_root))
+
+    # A joined -MF, and -MF/dev/null: the device is left a device, the file names the source
+    root = project("dep-symlink", lib)
+    os.makedirs(os.path.join(root, "deps"))
+    res, rp = analyze(root, "$CC -isystem sys -MMD -MFdeps/foo.d -c foo.c -o foo.o && $CC -isystem sys -MMD -MF/dev/null -c bar.c -o bar.o && "
+                            "$CC main.c foo.o bar.o -o app", "./app")
+    ok("dep-symlink", rp, res)
+    assert stat.S_ISCHR(os.stat("/dev/null").st_mode)
+    with open(os.path.join(root, "deps", "foo.d")) as f:
+        text = f.read()
+    assert "foo.c" in text and "tu_" not in text, text
+    # Objects named .obj, and bitcode in a linker response file
+    root = project("obj-link", lib)
+    res, rp = analyze(root, "$CC -isystem sys -c foo.c -o foo.obj && $CC main.c bar.c foo.obj -o app", "./app")
+    ok("obj-link", rp, res)
+    assert not os.path.exists(os.path.join(root, "app")), os.listdir(root)
+    if not cc_is_gcc():
+        root = project("bc-rsp", lib)
+        res, rp = analyze(root, "$CC -isystem sys -c -emit-llvm foo.c -o foo.bc && echo foo.bc > objs.rsp && "
+                                "$CC main.c bar.c -Wl,@objs.rsp -o app", "./app")
+        ok("bc-rsp", rp, res)
+    # Dependency files as the plain build writes them: a link that compiles a source outside the
+    # targets, a shared library output, and -MD with -MMD in a -c batch
+    same_depfiles("dep-link-other", "$CC -isystem sys -c foo.c -o foo.o && $CC -MMD main.c bar.c foo.o -o app")
+    same_depfiles("dep-so", "mkdir -p build && $CC -isystem sys -MMD -shared -fPIC foo.c -o build/libfoo.so && "
+                            "$CC -isystem sys main.c bar.c foo.c -o app")
+    same_depfiles("dep-md-mmd", "$CC -c -MD -MMD -isystem sys foo.c bar.c && $CC main.c foo.o bar.o -o app")
+    # More than 4096 linker arguments in a response file, the objects and output after them
+    root = project("big-rsp", lib)
+    with open(os.path.join(root, "link.rsp"), "w") as f:
+        f.write("-L.\n" * 5000 + "main.o foo.o bar.o -o app\n")
+    res, rp = analyze(root, "$CC -isystem sys -c main.c foo.c bar.c && $CC -Wl,@link.rsp", "./app")
+    ok("big-rsp", rp, res)
+    assert not os.path.exists(os.path.join(root, "app")), os.listdir(root)
+    print("[cli] S26 linked and device dependency files, .obj and bitcode links, plain-matching dependency files, big response files.")
+
+
 only = {t for t in os.environ.get("S26_ONLY", "").split(",") if t}
-for tag, fn in (("D1", section_d1), ("D2", section_d2), ("D3", section_d3), ("D8/D9", section_d8_d9), ("D4", section_d4), ("D5", section_d5), ("D6", section_d6), ("D13", section_d13), ("D14", section_d14), ("D15", section_d15), ("D17", section_d17), ("D19", section_d19), ("D20", section_d20), ("D21", section_d21), ("D22", section_d22), ("D23", section_d23), ("D24", section_d24), ("D25", section_d25), ("D26", section_d26), ("D27", section_d27), ("D28", section_d28), ("D29", section_d29), ("D30", section_d30), ("D31", section_d31), ("D32", section_d32), ("D33", section_d33), ("D34", section_d34)):
+for tag, fn in (("D1", section_d1), ("D2", section_d2), ("D3", section_d3), ("D8/D9", section_d8_d9), ("D4", section_d4), ("D5", section_d5), ("D6", section_d6), ("D13", section_d13), ("D14", section_d14), ("D15", section_d15), ("D17", section_d17), ("D19", section_d19), ("D20", section_d20), ("D21", section_d21), ("D22", section_d22), ("D23", section_d23), ("D24", section_d24), ("D25", section_d25), ("D26", section_d26), ("D27", section_d27), ("D28", section_d28), ("D29", section_d29), ("D30", section_d30), ("D31", section_d31), ("D32", section_d32), ("D33", section_d33), ("D34", section_d34), ("D35", section_d35)):
     if not only or any(t in only for t in tag.split("/")):
         fn()
