@@ -145,8 +145,9 @@ static int run_cp(const char *src, const char *dst) {
 
 /* Always left out of the copy: version control, tmtc's work directory and directories that hold
    other worktrees (each a full checkout with its own build outputs) */
-static const char *const k_default_clone_excludes[] = { ".git", ".tmt-c-work", ".worktree", ".claude/worktrees" };
-#define DEFAULT_CLONE_EXCLUDE_COUNT ((int)(sizeof(k_default_clone_excludes) / sizeof(k_default_clone_excludes[0])))
+static const char *const k_default_clone_excludes[] = { ".git", ".tmt-c-work", ".worktree", ".claude/worktrees", NULL };
+#define DEFAULT_CLONE_EXCLUDE_COUNT ((int)(sizeof(k_default_clone_excludes) / sizeof(k_default_clone_excludes[0])) - 1)
+/* Room for every default, the work directory and the maximum number of --clone-exclude */
 #define CLONE_EXCLUDE_TOTAL (DEFAULT_CLONE_EXCLUDE_COUNT + 1 + TMT_CLONE_EXCLUDE_MAX)
 
 typedef struct {
@@ -158,18 +159,18 @@ typedef struct {
 static void build_clone_excludes(const tmt_config *cfg, const char *abs_proj, const char *workdir,
                                  clone_exclude_set *set) {
   set->count = 0;
-  for (int i = 0; i < DEFAULT_CLONE_EXCLUDE_COUNT; i++) {
-    snprintf(set->items[set->count++], TMT_CLONE_EXCLUDE_LEN, "%s", k_default_clone_excludes[i]);
+  for (const char *const *d = k_default_clone_excludes; *d; d++) {
+    snprintf(set->items[set->count++], TMT_CLONE_EXCLUDE_LEN, "%s", *d);
   }
   char abs_work[PATH_MAX];
   size_t pl = strlen(abs_proj);
-  if (workdir && realpath(workdir, abs_work) && strncmp(abs_work, abs_proj, pl) == 0 && abs_work[pl] == '/') {
+  if (realpath(workdir, abs_work) && strncmp(abs_work, abs_proj, pl) == 0 && abs_work[pl] == '/') {
     char norm[TMT_CLONE_EXCLUDE_LEN], why[256];
     if (tmt_clone_exclude_normalize(abs_work + pl + 1, norm, sizeof(norm), why, sizeof(why)) == 0) {
       memcpy(set->items[set->count++], norm, strlen(norm) + 1);
     }
   }
-  for (int i = 0; i < cfg->clone_exclude_count && set->count < CLONE_EXCLUDE_TOTAL; i++) {
+  for (int i = 0; i < cfg->clone_exclude_count; i++) {
     snprintf(set->items[set->count++], TMT_CLONE_EXCLUDE_LEN, "%s", cfg->clone_excludes[i]);
   }
 }
@@ -188,6 +189,12 @@ static void copy_dir_attributes(const char *dst, const struct stat *st) {
   (void)utimensat(AT_FDCWD, dst, times, AT_SYMLINK_NOFOLLOW);
 }
 
+/* dir + "/" + name into out; false when it does not fit (a negative count does not either) */
+static bool join_path(char *out, size_t cap, const char *dir, const char *name) {
+  int n = dir[0] ? snprintf(out, cap, "%s/%s", dir, name) : snprintf(out, cap, "%s", name);
+  return (size_t)n < cap;
+}
+
 /* Clone src_dir (project path rel_dir, "" for the root) into the existing dst_dir. Entries without
    an exclusion at or below them are cloned whole; directories that contain one are copied entry by
    entry so the excluded paths are left out. */
@@ -202,11 +209,8 @@ static int clone_dir_filtered(const char *src_dir, const char *dst_dir, const ch
     const char *name = de->d_name;
     if (strcmp(name, ".") == 0 || strcmp(name, "..") == 0) continue;
     char rel[PATH_MAX], src[PATH_MAX], dst[PATH_MAX];
-    int rn = rel_dir[0] ? snprintf(rel, sizeof(rel), "%s/%s", rel_dir, name) : snprintf(rel, sizeof(rel), "%s", name);
-    int sn = snprintf(src, sizeof(src), "%s/%s", src_dir, name);
-    int dn = snprintf(dst, sizeof(dst), "%s/%s", dst_dir, name);
-    if (rn <= 0 || (size_t)rn >= sizeof(rel) || sn <= 0 || (size_t)sn >= sizeof(src) ||
-        dn <= 0 || (size_t)dn >= sizeof(dst)) {
+    if (!join_path(rel, sizeof(rel), rel_dir, name) || !join_path(src, sizeof(src), src_dir, name) ||
+        !join_path(dst, sizeof(dst), dst_dir, name)) {
       rc = -1;
       break;
     }
@@ -215,9 +219,9 @@ static int clone_dir_filtered(const char *src_dir, const char *dst_dir, const ch
     struct stat st;
     if (relation == TMT_CLONE_DESCEND && lstat(src, &st) == 0 && S_ISDIR(st.st_mode)) {
       if (mkdir(dst, 0700) != 0) { rc = -1; break; }
-      rc = clone_dir_filtered(src, dst, rel, set);
+      int sub_rc = clone_dir_filtered(src, dst, rel, set);
       copy_dir_attributes(dst, &st);
-      if (rc != 0) break;
+      if (sub_rc != 0) { rc = -1; break; }
       continue;
     }
     if (run_cp(src, dst) != 0) { rc = -1; break; }

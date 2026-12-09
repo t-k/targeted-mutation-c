@@ -11,6 +11,10 @@ with the old allowlist and the result with fewer errors is kept.
 Columns:
   Flag      unsigned_char        -funsigned-char; the source refuses to parse without it
             unknown_to_libclang  a flag libclang rejects (the real compiler, a wrapper, drops it)
+            unknown_and_needed_worse / _equal
+                                 that flag plus -funsigned-char, which the source needs: the
+                                 narrow rescan has more (two #error) or as many (one) errors,
+                                 so the full scan, with its one unknown-argument error, is kept
             warning_and_linker   -Werror -Wall -lm: never handed to libclang
             macro_value          -D NAME=VALUE with a separate value; the source needs it
             dependency           -MD -MF prog.d -MQ fake.o: never handed to libclang, fake.o is
@@ -45,10 +49,16 @@ exec {REAL_CC} "$@"
 GUARDS = {
     "unsigned_char": "#ifndef __CHAR_UNSIGNED__\n#error \"needs -funsigned-char\"\n#endif\n",
     "macro_value": "#if !defined(TMT_VAL) || TMT_VAL != 3\n#error \"needs -D TMT_VAL=3\"\n#endif\n",
+    "unknown_and_needed_worse": "#ifndef __CHAR_UNSIGNED__\n#error \"needs -funsigned-char\"\n#error \"still needs it\"\n#endif\n",
+    "unknown_and_needed_equal": "#ifndef __CHAR_UNSIGNED__\n#error \"needs -funsigned-char\"\n#endif\n",
 }
+# The full scan is kept, so libclang's one complaint is the unknown argument
+KEEPS_UNKNOWN_ERROR = {"unknown_and_needed_worse", "unknown_and_needed_equal"}
 FLAGS = {
     "unsigned_char": ["-funsigned-char"],
     "unknown_to_libclang": [UNKNOWN],
+    "unknown_and_needed_worse": [UNKNOWN, "-funsigned-char"],
+    "unknown_and_needed_equal": [UNKNOWN, "-funsigned-char"],
     "warning_and_linker": ["-Werror", "-Wall", "-lm"],
     "macro_value": ["-D", "TMT_VAL=3"],
     "dependency": ["-MD", "-MF", "prog.d", "-MQ", "fake.o"],
@@ -56,6 +66,8 @@ FLAGS = {
 }
 EXPECT_PARSER = {
     "unsigned_char": ["-funsigned-char"],
+    "unknown_and_needed_worse": [UNKNOWN, "-funsigned-char"],
+    "unknown_and_needed_equal": [UNKNOWN, "-funsigned-char"],
     "macro_value": ["-D TMT_VAL=3"],
 }
 NEVER_PARSER = {
@@ -111,7 +123,11 @@ for idx, row in enumerate(rows):
     total = rep["summary"]["mutants_total"]
     assert total >= 3 and rep["summary"]["killed"] == total, ctx
     assert rep["summary"]["probe_replays"] > 0, ctx
-    assert scan["parse_error_files"] == 0 and scan["diagnostics"] == [], ctx
+    if flag in KEEPS_UNKNOWN_ERROR:
+        assert scan["parse_error_files"] == 1 and scan["parse_errors"] == 1, ctx
+        assert len(scan["diagnostics"]) == 1 and UNKNOWN in scan["diagnostics"][0], ctx
+    else:
+        assert scan["parse_error_files"] == 0 and scan["diagnostics"] == [], ctx
     parser = scan["parser_args"]
     for want in EXPECT_PARSER.get(flag, []):
         assert want in parser, f"{ctx} expected {want!r} in parser args {parser!r}"

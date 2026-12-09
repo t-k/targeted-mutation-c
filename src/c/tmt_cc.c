@@ -628,13 +628,14 @@ int tmt_cc_main(int argc, char **argv, bool is_cxx) {
          a flag's separate value is never taken for an input file */
       int nval = 0;
       int cls = tmt_cc_flag_class(a, &nval);
-      const char *val = (nval > 0 && i + 1 < args.count) ? args.items[++i] : NULL;
+      const char *val = nval > 0 ? args.items[i + 1] : NULL; /* items[count] is NULL */
+      if (val) i++;
       arg_vec *dest = cls == TMT_CCF_PARSE ? &clang_parse_flags : cls == TMT_CCF_COMPILE ? &compile_flags : NULL;
       if (dest) {
         av_push(dest, a);
         if (val) av_push(dest, val);
       }
-      if (cls == TMT_CCF_PARSE && tmt_cc_flag_conservative(a)) {
+      if (tmt_cc_flag_conservative(a)) { /* a subset of TMT_CCF_PARSE (test_cc_flags) */
         av_push(&narrow_parse_flags, a);
         if (val) av_push(&narrow_parse_flags, val);
       }

@@ -1,5 +1,5 @@
 # Compiler flags tmt-cc hands to libclang (tests/cli_cc_parse_flags.py)
-Flag: unsigned_char, unknown_to_libclang, warning_and_linker, macro_value, dependency, compile_only
+Flag: unsigned_char, unknown_to_libclang, unknown_and_needed_worse, unknown_and_needed_equal, warning_and_linker, macro_value, dependency, compile_only
 Build: link, compile
 Position: before, after
 ParseArg: none, given
