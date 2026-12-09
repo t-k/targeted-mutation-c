@@ -606,6 +606,46 @@ static void scan_stderr_rt_err(const char *buf, size_t n, size_t *pos, bool *saw
   *pos = p;
 }
 
+/* Whether text says a process was stopped by a signal: make's "*** [target] Killed" (GNU) /
+   "Killed: 9" (BSD) / "Error 137", the drivers' "Killed signal terminated program cc1" (GCC) and
+   "failed due to signal" / "unable to execute command: Killed" (Clang), a shell's "Terminated" or
+   "Segmentation fault" for a recipe line. Source rebuilds run with English messages (LC_MESSAGES=C)
+   so that these are what is printed */
+static bool says_stopped_by_signal(const char *text) {
+  static const char *const k_marks[] = { "] Killed", "Killed: ", "Killed signal", "due to signal",
+                                         "] Terminated", "] Segmentation fault", "Error 137", "Error 143",
+                                         "terminated by signal", "execute command: Killed" };
+  for (size_t i = 0; i < sizeof(k_marks) / sizeof(k_marks[0]); i++) {
+    if (strstr(text, k_marks[i])) return true;
+  }
+  return false;
+}
+
+/* Sticky streaming scan for the signal messages across chunk boundaries: the last bytes of the
+   previous chunk are kept in carry (shorter than the longest mark) */
+static void scan_stderr_signal(const char *buf, size_t n, char *carry, size_t *carry_len, bool *saw) {
+  enum { KEEP = 31, STEP = 512 };
+  if (*saw) return;
+  char joined[KEEP + STEP + 1];
+  for (size_t off = 0; off < n; off += STEP) {
+    size_t c = n - off < STEP ? n - off : STEP;
+    memcpy(joined, carry, *carry_len);
+    memcpy(joined + *carry_len, buf + off, c);
+    size_t jl = *carry_len + c;
+    joined[jl] = '\0';
+    for (size_t i = 0; i < jl; i++) {
+      if (joined[i] == '\0') joined[i] = ' '; /* a NUL in the output would end what strstr reads */
+    }
+    if (says_stopped_by_signal(joined)) {
+      *saw = true;
+      return;
+    }
+    size_t keep = jl < KEEP ? jl : KEEP;
+    memmove(carry, joined + jl - keep, keep);
+    *carry_len = keep;
+  }
+}
+
 
 static int runner_exec(const char *cmd, const char *cwd, const char *const *extra_env, double timeout_sec,
                        double kill_grace_sec, bool network_none, tmt_proc_result *out, double t0);
@@ -783,6 +823,8 @@ static int runner_exec(const char *cmd, const char *cwd, const char *const *extr
 
   size_t err_len = 0;
   size_t rt_err_pos = 0;
+  char sig_carry[32];
+  size_t sig_carry_len = 0;
   bool err_eof = false;
   bool sent_term = false;
   double term_sent_at = 0.0;
@@ -797,6 +839,7 @@ static int runner_exec(const char *cmd, const char *cwd, const char *const *extr
       ssize_t r = read(err_pipe[0], buf, sizeof(buf));
       if (r > 0) {
         scan_stderr_rt_err(buf, (size_t)r, &rt_err_pos, &out->saw_rt_err);
+        scan_stderr_signal(buf, (size_t)r, sig_carry, &sig_carry_len, &out->saw_signal_msg);
         if (err_len + (size_t)r < sizeof(out->stderr_tail)) {
           memcpy(out->stderr_tail + err_len, buf, (size_t)r);
           err_len += (size_t)r;
@@ -890,6 +933,7 @@ static int runner_exec(const char *cmd, const char *cwd, const char *const *extr
       }
       if (r == 0) break;
       scan_stderr_rt_err(buf, (size_t)r, &rt_err_pos, &out->saw_rt_err);
+        scan_stderr_signal(buf, (size_t)r, sig_carry, &sig_carry_len, &out->saw_signal_msg);
       if (err_len + (size_t)r < sizeof(out->stderr_tail)) {
         memcpy(out->stderr_tail + err_len, buf, (size_t)r);
         err_len += (size_t)r;

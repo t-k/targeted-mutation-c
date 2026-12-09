@@ -1463,20 +1463,51 @@ static int walk_test_files(const char *abs_proj, const char *cur_dir, const char
   return rc;
 }
 
-static bool is_build_artifact_file(const char *abs_path) {
+/* Whether a file holds the marker of an instrumented translation unit, or is in this run's log of
+   outputs (an archive of LTO bitcode does not spell the marker out) */
+static bool built_instrumented(const tmt_config *cfg, const char *abs_path) {
+  static const char part1[] = "tmt-c-", part2[] = "instrumented-tu";
+  char mark[32];
+  volatile size_t l1 = sizeof(part1) - 1, l2 = sizeof(part2) - 1;
+  memcpy(mark, part1, l1);
+  memcpy(mark + l1, part2, l2);
+  size_t ml = l1 + l2;
+  size_t len = 0;
+  char *buf = tmt_read_file(abs_path, &len);
+  bool found = false;
+  for (size_t i = 0; buf && i + ml <= len && !found; i++) found = buf[i] == 't' && memcmp(buf + i, mark, ml) == 0;
+  free(buf);
+  if (found || !cfg->outputs_log[0]) return found;
+  char *log = tmt_read_file(cfg->outputs_log, &len);
+  if (!log) return false;
+  size_t pl = strlen(abs_path);
+  for (char *line = log; line && *line;) {
+    char *nl = strchr(line, '\n');
+    if (nl) *nl = '\0';
+    char *tab = strrchr(line, '\t');
+    if (tab && strlen(tab + 1) == pl && strcmp(tab + 1, abs_path) == 0) {
+      found = true;
+      break;
+    }
+    line = nl ? nl + 1 : NULL;
+  }
+  free(log);
+  return found;
+}
+
+static bool is_build_artifact_file(const tmt_config *cfg, const char *abs_path) {
   int fd = open(abs_path, O_RDONLY);
   if (fd < 0) return false;
   unsigned char hdr[8] = {0};
   ssize_t n = read(fd, hdr, sizeof(hdr));
   close(fd);
   if (n < 4) return false;
-  /* Static archives (and thin ones): the objects in them carry the build id too */
-  if (n == 8 && (memcmp(hdr, "!<arch>\n", 8) == 0 || memcmp(hdr, "!<thin>\n", 8) == 0)) return true;
-  /* LLVM bitcode (-flto objects), raw or in its wrapper */
-  if ((hdr[0] == 'B' && hdr[1] == 'C' && hdr[2] == 0xC0 && hdr[3] == 0xDE) ||
-      (hdr[0] == 0xDE && hdr[1] == 0xC0 && hdr[2] == 0x17 && hdr[3] == 0x0B)) {
-    return true;
-  }
+  /* Static archives and LLVM bitcode (-flto objects) this run built: the instrumented objects in
+     them carry the build id. A prebuilt one (a vendored library) is an input like a source */
+  bool archive = n == 8 && (memcmp(hdr, "!<arch>\n", 8) == 0 || memcmp(hdr, "!<thin>\n", 8) == 0);
+  bool bitcode = (hdr[0] == 'B' && hdr[1] == 'C' && hdr[2] == 0xC0 && hdr[3] == 0xDE) ||
+                 (hdr[0] == 0xDE && hdr[1] == 0xC0 && hdr[2] == 0x17 && hdr[3] == 0x0B);
+  if (archive || bitcode) return built_instrumented(cfg, abs_path);
   /* ELF magic (instrumented binaries embed per-build random build_id) */
   if (hdr[0] == 0x7f && hdr[1] == 'E' && hdr[2] == 'L' && hdr[3] == 'F') return true;
   /* Mach-O / Fat Mach-O magic (non-deterministic UUID/codesign + build_id) */
@@ -1585,7 +1616,7 @@ static int walk_checkpoint_inputs(const tmt_config *cfg, const char *workdir,
       char resolved[PATH_MAX];
       const char *eff = realpath(full, resolved) ? resolved : full;
       if (path_matches_output_cfg(cfg, workdir, eff)) continue;
-      if (is_build_artifact_file(eff)) continue;
+      if (is_build_artifact_file(cfg, eff)) continue;
       rc = tfl_push_raw(out, eff, rel);
     }
   }

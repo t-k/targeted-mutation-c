@@ -642,20 +642,6 @@ bool tmt_source_replay_excluded(const tmt_config *cfg, const char *abs_proj, con
          exclude_relation(&excludes, rel_file) == TMT_CLONE_SKIP;
 }
 
-/* Whether a failed build's output says a process of it was stopped by a signal: make's
-   "*** [target] Killed" (GNU) / "Killed: 9" (BSD) / "Error 137", the drivers' "Killed signal
-   terminated program cc1" (GCC) and "failed due to signal" / "unable to execute command: Killed"
-   (Clang), a shell's "Terminated" or "Segmentation fault" for a recipe line */
-static bool build_stopped_by_signal(const char *out) {
-  static const char *const k_marks[] = { "] Killed", "Killed: ", "Killed signal", "due to signal",
-                                         "] Terminated", "] Segmentation fault", "Error 137", "Error 143",
-                                         "terminated by signal", "execute command: Killed" };
-  for (size_t i = 0; i < sizeof(k_marks) / sizeof(k_marks[0]); i++) {
-    if (strstr(out, k_marks[i])) return true;
-  }
-  return false;
-}
-
 /* The end of the failing command's output in the copy check (which runs alone, with m == NULL) */
 static char g_check_tail[200];
 
@@ -760,7 +746,14 @@ int tmt_source_replay_mutant(const tmt_config *cfg, const char *abs_proj, const 
   char env_cc[512], env_cxx[512];
   snprintf(env_cc, sizeof(env_cc), "CC=%s", real_cc);
   snprintf(env_cxx, sizeof(env_cxx), "CXX=%s", real_cxx);
-  const char *benv[] = { env_cc, env_cxx, NULL };
+  /* Messages in English, the rest of the locale as it was: whether a process of the build was
+     stopped by a signal is read from what make and the compiler drivers print (LC_ALL would
+     override LC_MESSAGES: its value moves to LANG, and an empty LC_ALL counts as unset) */
+  char env_lang[300] = "";
+  const char *lc_all = getenv("LC_ALL");
+  bool move_all = lc_all && lc_all[0];
+  if (move_all) snprintf(env_lang, sizeof(env_lang), "LANG=%s", lc_all);
+  const char *benv[] = { env_cc, env_cxx, "LC_MESSAGES=C", move_all ? "LC_ALL=" : NULL, move_all ? env_lang : NULL, NULL };
 
   tmt_proc_result bres;
   if (tmt_runner_exec(cfg->build_cmd, iso_dir, benv, cfg->build_timeout_sec, cfg->kill_grace_sec, false, &bres) != 0 || bres.spawn_failed) {
@@ -797,7 +790,7 @@ int tmt_source_replay_mutant(const tmt_config *cfg, const char *abs_proj, const 
     snprintf(out_detail, 256, "isolated build command failed to execute (exit=%d)", bres.exit_code);
     return -1;
   }
-  if (bres.exit_code != 0 && build_stopped_by_signal(bres.stderr_tail)) {
+  if (bres.exit_code != 0 && bres.saw_signal_msg) {
     /* A compiler killed under make (out of memory, a stop from outside): make exits 2 and only its
        message tells; that is no compiler that rejected the mutant */
     iso_rm_rf(iso_dir);

@@ -456,7 +456,9 @@ int tmt_report_write_all(const tmt_config *cfg, const tmt_mutant_list *mutants,
                          const tmt_stats *stats) {
   int rc = 0;
   if (cfg->out_path[0]) {
-    if (write_format_file(cfg, mutants, stats, cfg->out_path, cfg->format == TMT_FMT_AUTO ? TMT_FMT_TEXT : cfg->format) != 0) rc = -1;
+    /* a file gets text unless a format is named (--markdown-summary names Markdown) */
+    int file_fmt = cfg->format != TMT_FMT_AUTO ? cfg->format : cfg->markdown_summary ? TMT_FMT_MARKDOWN : TMT_FMT_TEXT;
+    if (write_format_file(cfg, mutants, stats, cfg->out_path, file_fmt) != 0) rc = -1;
   } else {
     tmt_report_emit(cfg, mutants, stats, stdout, cfg->format);
     if (fflush(stdout) != 0 || ferror(stdout)) {

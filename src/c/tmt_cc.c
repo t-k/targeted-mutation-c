@@ -319,8 +319,35 @@ static bool holds_instrumented_code(const char *path, struct stat *checked) {
 
 static void record_output(const char *path, const struct stat *checked);
 
-/* The static archives a link takes, by path (lib.a) or as -lname / -l:file in a -L directory (or
-   the working directory; -lname takes a shared library first when the directory has one) */
+/* The archive -lname (or -l:file) names in the search directories, into path ("" when none): a
+   directory with a shared library of that name gives the shared one unless static is set */
+static void resolve_link_lib(const char *const *dirs, int nd, const char *name, bool static_only, char *path,
+                             size_t cap) {
+  path[0] = '\0';
+  bool exact = name[0] == ':';
+  for (int d = 0; d < nd; d++) {
+    if (!exact && !static_only) {
+      static const char *const exts[] = { ".so", ".dylib", ".tbd" };
+      for (size_t e = 0; e < sizeof(exts) / sizeof(exts[0]); e++) {
+        char so[PATH_MAX];
+        struct stat sst;
+        int sn = snprintf(so, sizeof(so), "%s/lib%s%s", dirs[d], name, exts[e]);
+        if (sn > 0 && (size_t)sn < sizeof(so) && stat(so, &sst) == 0) return; /* the shared one */
+      }
+    }
+    char cand[PATH_MAX];
+    int cn = exact ? snprintf(cand, sizeof(cand), "%s/%s", dirs[d], name + 1)
+                   : snprintf(cand, sizeof(cand), "%s/lib%s.a", dirs[d], name);
+    struct stat st;
+    if (cn <= 0 || (size_t)cn >= sizeof(cand) || stat(cand, &st) != 0) continue;
+    if (S_ISREG(st.st_mode) && has_ext(cand, ".a")) snprintf(path, cap, "%s", cand);
+    return; /* the first directory that has it decides */
+  }
+}
+
+/* The static archives a link takes: by path (lib.a), or as -lname / -l:file in a -L directory (or
+   the working directory), also inside -Wl,... and -Xlinker, read in order with -Bstatic /
+   -Bdynamic (and -static for all) */
 static void collect_link_archives(const arg_vec *args, arg_vec *out) {
   const char *dirs[64];
   int nd = 0;
@@ -330,49 +357,49 @@ static void collect_link_archives(const arg_vec *args, arg_vec *out) {
     else if (strncmp(a, "-L", 2) == 0 && a[2]) dirs[nd++] = a + 2;
   }
   dirs[nd++] = ".";
-  bool all_static = false; /* -static: every -l is an archive */
+  bool all_static = false;
   for (int i = 0; i < args->count; i++) all_static |= strcmp(args->items[i], "-static") == 0;
-  bool bstatic = false;    /* -Wl,-Bstatic up to the next -Wl,-Bdynamic */
+  bool bstatic = false;
+  char path[PATH_MAX];
   for (int i = 0; i < args->count; i++) {
     const char *a = args->items[i];
-    char path[PATH_MAX];
-    path[0] = '\0';
-    if (strncmp(a, "-Wl,", 4) == 0 || (strcmp(a, "-Xlinker") == 0 && i + 1 < args->count)) {
-      const char *v = a[1] == 'W' ? a + 4 : args->items[i + 1];
-      const char *st = strstr(v, "-Bstatic"), *dy = strstr(v, "-Bdynamic");
-      if (st && (!dy || dy < st)) bstatic = true;
-      else if (dy) bstatic = false;
+    const char *linker = NULL;
+    if (strncmp(a, "-Wl,", 4) == 0) linker = a + 4;
+    else if (strcmp(a, "-Xlinker") == 0 && i + 1 < args->count) linker = args->items[++i];
+    if (linker) {
+      /* comma-separated linker arguments, in order */
+      char tok[PATH_MAX];
+      const char *p = linker;
+      while (*p) {
+        const char *c = strchr(p, ',');
+        size_t tl = c ? (size_t)(c - p) : strlen(p);
+        if (tl < sizeof(tok)) {
+          memcpy(tok, p, tl);
+          tok[tl] = '\0';
+          if (strcmp(tok, "-Bstatic") == 0 || strcmp(tok, "-static") == 0 || strcmp(tok, "-dn") == 0 ||
+              strcmp(tok, "-non_shared") == 0) {
+            bstatic = true;
+          } else if (strcmp(tok, "-Bdynamic") == 0 || strcmp(tok, "-dy") == 0 || strcmp(tok, "-call_shared") == 0) {
+            bstatic = false;
+          } else if (strncmp(tok, "-l", 2) == 0 && tok[2]) {
+            resolve_link_lib(dirs, nd, tok + 2, all_static || bstatic, path, sizeof(path));
+            if (path[0]) av_push(out, path);
+          } else if (tok[0] != '-' && has_ext(tok, ".a")) {
+            av_push(out, tok);
+          }
+        }
+        p += tl;
+        if (*p == ',') p++;
+      }
       continue;
     }
     if (a[0] != '-' && has_ext(a, ".a")) {
-      snprintf(path, sizeof(path), "%s", a);
+      av_push(out, a);
     } else if (strncmp(a, "-l", 2) == 0 && (a[2] || i + 1 < args->count)) {
       const char *name = a[2] ? a + 2 : args->items[++i];
-      bool exact = name[0] == ':';
-      for (int d = 0; d < nd && !path[0]; d++) {
-        if (!exact && !all_static && !bstatic) {
-          static const char *const exts[] = { ".so", ".dylib", ".tbd" };
-          bool shared = false;
-          for (size_t e = 0; e < sizeof(exts) / sizeof(exts[0]) && !shared; e++) {
-            char so[PATH_MAX];
-            struct stat sst;
-            int sn = snprintf(so, sizeof(so), "%s/lib%s%s", dirs[d], name, exts[e]);
-            shared = sn > 0 && (size_t)sn < sizeof(so) && stat(so, &sst) == 0;
-          }
-          if (shared) break; /* the linker takes the shared library from this directory */
-        }
-        char cand[PATH_MAX];
-        int cn = exact ? snprintf(cand, sizeof(cand), "%s/%s", dirs[d], name + 1)
-                       : snprintf(cand, sizeof(cand), "%s/lib%s.a", dirs[d], name);
-        struct stat st;
-        if (cn > 0 && (size_t)cn < sizeof(cand) && stat(cand, &st) == 0 && S_ISREG(st.st_mode) && has_ext(cand, ".a")) {
-          snprintf(path, sizeof(path), "%s", cand);
-        } else if (cn > 0 && (size_t)cn < sizeof(cand) && stat(cand, &st) == 0) {
-          break; /* found, but not an archive */
-        }
-      }
+      resolve_link_lib(dirs, nd, name, all_static || bstatic, path, sizeof(path));
+      if (path[0]) av_push(out, path);
     }
-    if (path[0]) av_push(out, path);
   }
 }
 
@@ -667,6 +694,20 @@ static void fix_depfile(const char *dep_path, const char *tmp_src, const char *o
   free(buf);
 }
 
+/* Whether bytes hold the marker every instrumented translation unit carries */
+static bool member_has_marker(const char *data, size_t len) {
+  static const char part1[] = "tmt-c-", part2[] = "instrumented-tu";
+  char mark[32];
+  volatile size_t l1 = sizeof(part1) - 1, l2 = sizeof(part2) - 1;
+  memcpy(mark, part1, l1);
+  memcpy(mark + l1, part2, l2);
+  size_t ml = l1 + l2;
+  for (size_t i = 0; i + ml <= len; i++) {
+    if (data[i] == 't' && memcmp(data + i, mark, ml) == 0) return true;
+  }
+  return false;
+}
+
 /* The sidecars of the objects in a static archive the link takes: each member's bytes are the object
    ar was given, so the sidecar whose OBJ line has the member's SHA-256 is that object's. Reads the
    common ar format (BSD "#1/N" and GNU long names); a thin archive holds no member bytes and is
@@ -729,8 +770,10 @@ static int add_archive_members(const char *workdir, const char *archive, tmt_str
     }
     char sha[65];
     tmt_sha256_hex((const uint8_t *)data, clen, sha);
+    bool matched = false;
     for (int i = 0; i < sc_shas.count; i++) {
       if (strcmp(sc_shas.items[i], sha) != 0) continue;
+      matched = true;
       if (!manifest) {
         found++;
         break;
@@ -747,6 +790,13 @@ static int add_archive_members(const char *workdir, const char *archive, tmt_str
         free(sc);
       }
       break;
+    }
+    if (!matched && manifest && member_has_marker(data, clen)) {
+      /* Instrumented, but not the bytes tmt-cc wrote (strip --strip-debug, objcopy): its sites
+         cannot be known, so the run is incomplete rather than missing them */
+      sb_appendf(manifest, "MISMATCH\t%s (member at %zu)\n", archive, off);
+      fprintf(stderr, "[tmt-cc] WARNING: %s holds an instrumented object changed after it was compiled "
+                      "(stripped?); its mutants cannot be judged\n", archive);
     }
     off += 60 + (size_t)size + ((size_t)size & 1u);
   }

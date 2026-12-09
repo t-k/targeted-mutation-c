@@ -141,7 +141,8 @@ for idx, row in enumerate(rows):
     if config != "none" and unmutated == "fails":
         assert res.returncode == 1, ctx
         assert "sanitizer_build_cmd" in res.stdout + res.stderr, ctx
-        assert "build failed" in res.stdout + res.stderr if config == "build" else "tests failed" in res.stdout + res.stderr, ctx
+        want = "build failed" if config == "build" else "tests failed"
+        assert want in res.stdout + res.stderr, (want, ctx)
         continue
 
     assert res.returncode == 2, ctx  # over() keeps reported survivors

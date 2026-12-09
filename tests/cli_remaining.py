@@ -996,7 +996,73 @@ def section_d23():
     print("[cli] S26 return(a) < b is instrumented and rewritten apart from the keyword; --audit agrees on its margins.")
 
 
+
+# --- D24: archives behind -Wl, stripped members, prebuilt archives; a signal under make -j -----------
+def section_d24():
+    lib = {"foo.c": "int lt(int a, int b) { return a < b; }\n",
+           "main.c": "int lt(int, int);\nint main(void) { return lt(1, 2) && !lt(2, 2) ? 0 : 1; }\n"}
+    # -lfoo inside -Wl,...: a link of a plain archive and the instrumented one
+    root = project("wl-archive", lib)
+    res = run([tmtc, "analyze", "--dir", root, "--no-config", "--format", "json",
+               "--build-cmd", "$CC -c foo.c -o foo.o && cc -c main.c -o main.o && ar rcs libfoo.a foo.o && "
+                              "ar rcs libmain.a main.o && $CC -o app libmain.a -L. -Wl,-lfoo", "--test-cmd", "./app", "foo.c"])
+    rp = json.loads(res.stdout)
+    assert rp["summary"]["sites"] >= 1 and rp["summary"]["killed"] >= 1 and rp["summary"]["incomplete"] == 0, \
+        (rp["summary"], res.stderr[-400:])
+    assert not os.path.exists(os.path.join(root, "libfoo.a")), os.listdir(root)
+    # A member stripped after compiling: its sites cannot be known, so the run is incomplete
+    root = project("stripped-archive", dict(lib, **{"bar.c": "int gt(int a, int b) { return a > b; }\n",
+                                                    "main.c": "int lt(int, int);\nint gt(int, int);\n"
+                                                              "int main(void) { return lt(1, 2) && gt(2, 1) ? 0 : 1; }\n"}))
+    res = run([tmtc, "analyze", "--dir", root, "--no-config", "--format", "json",
+               "--build-cmd", "$CC -g -c foo.c -o foo.o && ar rcs libfoo.a foo.o && strip -S libfoo.a && "
+                              "$CC main.c bar.c -L. -lfoo -o app", "--test-cmd", "./app", "foo.c", "bar.c"])
+    rp = json.loads(res.stdout)
+    assert res.returncode in (1, 3) and rp["evaluation"] != "complete", (res.returncode, rp["evaluation"], res.stderr[-400:])
+    # A prebuilt archive is an input of the checkpoint: replacing it is a mismatch, not old verdicts
+    root = project("prebuilt-archive", {"c.c": "int lt3(int a) { return a < 3; }\n",
+                                        "t.c": "int lt3(int);\nint fixture_value(void);\n"
+                                               "int main(void) { return lt3(fixture_value()) && !lt3(3) ? 0 : 1; }\n"})
+    vendor = os.path.join(root, "vendor")
+    os.makedirs(vendor)
+    fix_src = os.path.join(scratch, "fix.c")  # outside the project: only the archive changes there
+    with open(fix_src, "w") as f:
+        f.write("int fixture_value(void) { return 1; }\n")
+    subprocess.run(f"cc -c {fix_src} -o fix.o && ar rcs libfixture.a fix.o && rm fix.o", shell=True, cwd=vendor, check=True)
+    ckpt = os.path.join(scratch, "prebuilt.ckpt")
+    args = [tmtc, "analyze", "--dir", root, "--no-config", "--format", "json", "--checkpoint", ckpt,
+            "--build-cmd", "$CC c.c t.c -Lvendor -lfixture -o app", "--test-cmd", "./app", "c.c"]
+    res = run(args)
+    assert res.returncode in (0, 2), res.stderr[-400:]
+    res = run(args)
+    assert res.returncode in (0, 2), ("an unchanged project resumes", res.stderr[-400:])
+    with open(fix_src, "w") as f:
+        f.write("int fixture_value(void) { return 2; }\n")
+    subprocess.run(f"cc -c {fix_src} -o fix.o && ar rcs libfixture.a fix.o && rm fix.o", shell=True, cwd=vendor, check=True)
+    res = run(args)
+    assert res.returncode == 1 and "fingerprint mismatch" in res.stderr, (res.returncode, res.stderr[-400:])
+    # A compiler killed under make -j while another job prints more than the kept tail
+    root = project("make-j-killed", dict(lib, Makefile=(
+        "app: a b main.c foo.c\n\t$(CC) main.c foo.c -o app\n"
+        "a:\n\t@case \"$$PWD\" in */iso-*) kill -9 $$$$;; esac; true\n"
+        "b:\n\t@case \"$$PWD\" in */iso-*) sleep 1; i=0; while [ $$i -lt 200 ]; do "
+        "echo 'warning: a line of another job that fills the tail of the output' >&2; i=$$((i+1)); done;; esac; true\n"
+        ".PHONY: a b\n")))
+    res = run([tmtc, "analyze", "--dir", root, "--no-config", "--format", "json", "--source-only",
+               "--build-cmd", 'make -j2 CC="$CC"', "--test-cmd", "./app", "foo.c"])
+    verdicts = {f["verdict"] for f in json.loads(res.stdout)["findings"]}
+    assert "non-viable" not in verdicts and "error" in verdicts, (verdicts, res.stderr[-400:])
+    # --markdown-summary with --out writes Markdown to the file
+    root = project("md-out", lib)
+    out = os.path.join(scratch, "md-out.md")
+    res = run([tmtc, "analyze", "--dir", root, "--no-config", "--markdown-summary", "--out", out,
+               "--build-cmd", "$CC main.c foo.c -o app", "--test-cmd", "./app", "foo.c"])
+    body = open(out).read()
+    assert body.lstrip().startswith("#") and "|" in body, body[:300]
+    print("[cli] S26 archives behind -Wl and stripped or prebuilt ones, a signal under make -j, Markdown to --out.")
+
+
 only = {t for t in os.environ.get("S26_ONLY", "").split(",") if t}
-for tag, fn in (("D1", section_d1), ("D2", section_d2), ("D3", section_d3), ("D8/D9", section_d8_d9), ("D4", section_d4), ("D5", section_d5), ("D6", section_d6), ("D13", section_d13), ("D14", section_d14), ("D15", section_d15), ("D17", section_d17), ("D19", section_d19), ("D20", section_d20), ("D21", section_d21), ("D22", section_d22), ("D23", section_d23)):
+for tag, fn in (("D1", section_d1), ("D2", section_d2), ("D3", section_d3), ("D8/D9", section_d8_d9), ("D4", section_d4), ("D5", section_d5), ("D6", section_d6), ("D13", section_d13), ("D14", section_d14), ("D15", section_d15), ("D17", section_d17), ("D19", section_d19), ("D20", section_d20), ("D21", section_d21), ("D22", section_d22), ("D23", section_d23), ("D24", section_d24)):
     if not only or any(t in only for t in tag.split("/")):
         fn()
