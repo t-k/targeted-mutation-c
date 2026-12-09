@@ -482,14 +482,34 @@ int tmt_clone_exclude_relation(const char *rel, const char (*excludes)[TMT_CLONE
   return relation;
 }
 
-/* The reason after a directive, without the end of a block comment or trailing spaces */
+/* Length of s[0..n) without trailing blanks */
+static size_t trim_blank_end(const char *s, size_t n) {
+  while (n > 0 && (s[n - 1] == ' ' || s[n - 1] == '\t' || s[n - 1] == '\r')) n--;
+  return n;
+}
+
+/* The reason after a directive, without the end of a block comment or trailing blanks */
 static void ignore_reason_copy(const char *text, char out[128]) {
   snprintf(out, 128, "%s", text);
-  size_t n = strlen(out);
-  while (n > 0 && (out[n - 1] == ' ' || out[n - 1] == '\t' || out[n - 1] == '\r')) n--;
-  if (n >= 2 && out[n - 2] == '*' && out[n - 1] == '/') n -= 2;
-  while (n > 0 && (out[n - 1] == ' ' || out[n - 1] == '\t')) n--;
+  size_t n = trim_blank_end(out, strlen(out));
+  if (n >= 2 && memcmp(out + n - 2, "*/", 2) == 0) n = trim_blank_end(out, n - 2);
   out[n] = '\0';
+}
+
+/* [s, e) is a decimal column (at most 9 digits) equal to col */
+static bool span_is_column(const char *s, const char *e, uint32_t col) {
+  if (s == e || e - s > 9) return false;
+  uint32_t v = 0;
+  for (; s < e; s++) {
+    if (*s < '0' || *s > '9') return false;
+    v = v * 10u + (uint32_t)(*s - '0');
+  }
+  return v == col;
+}
+
+static bool span_is(const char *s, const char *e, const char *word) {
+  size_t n = strlen(word);
+  return (size_t)(e - s) == n && memcmp(s, word, n) == 0;
 }
 
 bool tmt_ignore_directive_applies(const char *after_tag, uint32_t col, bool *all, uint32_t *rule_mask,
@@ -504,33 +524,18 @@ bool tmt_ignore_directive_applies(const char *after_tag, uint32_t col, bool *all
   }
   const char *close = strchr(after_tag + 1, ']');
   if (!close) return false;
-  const char *p = after_tag + 1;
-  while (p < close) {
+  /* Comma-separated entries "name" or "name@col"; blanks around them are ignored */
+  for (const char *p = after_tag + 1; p < close;) {
     const char *end = memchr(p, ',', (size_t)(close - p));
     if (!end) end = close;
-    while (p < end && *p == ' ') p++;
-    const char *e = end;
-    while (e > p && e[-1] == ' ') e--;
-    char entry[64];
-    size_t len = (size_t)(e - p);
-    if (len > 0 && len < sizeof(entry)) {
-      memcpy(entry, p, len);
-      entry[len] = '\0';
-      char *at = strchr(entry, '@');
-      bool col_ok = true;
-      if (at) {
-        *at = '\0';
-        char *num_end = NULL;
-        unsigned long want = strtoul(at + 1, &num_end, 10);
-        col_ok = at[1] >= '0' && at[1] <= '9' && *num_end == '\0' && want == col;
-      }
-      if (col_ok) {
-        if (strcmp(entry, "*") == 0) {
-          *all = true;
-        } else {
-          uint32_t r = tmt_rule_from_name(entry);
-          if (r != 0 && r < 32) *rule_mask |= 1u << r;
-        }
+    while (*p == ' ') p++; /* stops at the ',' or ']' that ends the entry at the latest */
+    const char *e = p + trim_blank_end(p, (size_t)(end - p));
+    const char *at = memchr(p, '@', (size_t)(e - p));
+    const char *name_end = at ? at : e;
+    if (!at || span_is_column(at + 1, e, col)) {
+      if (span_is(p, name_end, "*")) *all = true;
+      for (uint32_t r = 1; r <= TMT_RULE_PR_REVERT; r++) {
+        if (span_is(p, name_end, tmt_rule_name(r))) *rule_mask |= 1u << r;
       }
     }
     p = end + 1;

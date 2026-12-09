@@ -201,6 +201,29 @@ static void test_ignore_directives(void) {
   expect_ignore(" why*/", 4, true, true, 0, " why");
   expect_ignore(" a*/b ", 4, true, true, 0, " a*/b");
   expect_ignore(" */", 4, true, true, 0, "");
+  expect_ignore("*/", 4, true, true, 0, "");
+  expect_ignore("/", 4, true, true, 0, "/");
+  expect_ignore(" x/", 4, true, true, 0, " x/");
+  expect_ignore(" why\t\r", 4, true, true, 0, " why");
+  expect_ignore(" why \t*/", 4, true, true, 0, " why");
+  /* Columns: digits only, at most 9 of them */
+  expect_ignore("[loop-control@000000019]", 19, true, false, RB(TMT_RULE_LOOP_CONTROL), "");
+  expect_ignore("[loop-control@0000000019]", 19, false, false, 0, "");
+  expect_ignore("[loop-control@0]", 0, true, false, RB(TMT_RULE_LOOP_CONTROL), "");
+  expect_ignore("[loop-control@9]", 9, true, false, RB(TMT_RULE_LOOP_CONTROL), "");
+  expect_ignore("[loop-control@1/]", 1, false, false, 0, "");
+  expect_ignore("[loop-control@1:]", 1, false, false, 0, "");
+  expect_ignore("[loop-control@/1]", 1, false, false, 0, "");
+  expect_ignore("[loop-control@:1]", 1, false, false, 0, "");
+  expect_ignore("[loop-control @ 19 ]", 19, false, false, 0, "");
+  /* Non-digits next to '0'..'9' whose wrapped value would equal the column; an empty column */
+  expect_ignore("[loop-control@2/]", 19, false, false, 0, "");
+  expect_ignore("[loop-control@1:]", 20, false, false, 0, "");
+  expect_ignore("[loop-control@]", 0, false, false, 0, "");
+  /* "unknown" is what tmt_rule_name returns for a number that is no rule */
+  expect_ignore("[unknown]", 4, false, false, 0, "");
+  expect_ignore("[pr-revert, comparison-boundary]", 4, true, false,
+                RB(TMT_RULE_PR_REVERT) | RB(TMT_RULE_CMP_BOUNDARY), "");
   expect_ignore("[comparison-boundary", 4, false, false, 0, "");
   expect_ignore("[]", 4, false, false, 0, "");
   /* An entry too long to be a rule name is skipped, not cut short into one */
