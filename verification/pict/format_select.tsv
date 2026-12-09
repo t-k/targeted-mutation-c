@@ -1,0 +1,17 @@
+Format	Stdout	Summary
+none	pipe	yes
+none	tty	no
+none	pipe	no
+json	pipe	no
+markdown	tty	yes
+json	tty	yes
+text	pipe	yes
+text	pipe	no
+text	tty	yes
+json	tty	no
+json	pipe	yes
+markdown	tty	no
+markdown	pipe	yes
+text	tty	no
+none	tty	yes
+markdown	pipe	no

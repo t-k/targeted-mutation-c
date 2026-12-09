@@ -1,0 +1,4 @@
+# Report format on stdout (tests/cli_remaining.py)
+Format: none, text, json, markdown
+Stdout: tty, pipe
+Summary: yes, no

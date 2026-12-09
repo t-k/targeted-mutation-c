@@ -1,0 +1,4 @@
+Format	Stdout	Summary
+none	pipe	yes
+none	tty	no
+none	pipe	no

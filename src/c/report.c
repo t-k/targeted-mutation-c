@@ -335,7 +335,8 @@ int tmt_report_emit(const tmt_config *cfg, const tmt_mutant_list *mutants,
                     const tmt_stats *stats, FILE *stream, int fmt) {
   int eff = fmt;
   if (eff == TMT_FMT_AUTO) {
-    eff = isatty(fileno(stream)) ? TMT_FMT_TEXT : TMT_FMT_JSON;
+    /* --markdown-summary asks for Markdown, also when the output goes to a pipe */
+    eff = cfg && cfg->markdown_summary ? TMT_FMT_MARKDOWN : isatty(fileno(stream)) ? TMT_FMT_TEXT : TMT_FMT_JSON;
   }
   switch (eff) {
     case TMT_FMT_JSON:     emit_json(mutants, stats, stream); break;
