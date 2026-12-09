@@ -78,3 +78,37 @@ for r in rows("format_select.tsv"):
     got = kind_of(stdout_of(args, r["Stdout"] == "tty"))
     assert got == want, f"format {r}: got {got}"
 print("[cli] S26 --markdown-summary gives Markdown on a pipe; --format always wins.")
+
+# --- D2: a signal during the baseline is an interrupted run, not a failed baseline ---------------
+import signal
+import time
+
+lib_files = {"lib.c": "int lib_ge(int x) {\n  return x >= 5;\n}\n",
+             "main.c": "int lib_ge(int x);\nint main(void) { return lib_ge(4) == 0 && lib_ge(5) == 1 ? 0 : 1; }\n"}
+cases = [("test", signal.SIGTERM, 143), ("build", signal.SIGINT, 130)]
+for stage, sig, code in cases:
+    root = project(f"sig-{stage}", lib_files)
+    marker = os.path.join(scratch, f"sig-{stage}.started")
+    hold = f'touch "{marker}"; sleep 60'
+    build = "$CC -std=c11 main.c lib.c -o app" + (f"; {hold}" if stage == "build" else "")
+    test = (f"{hold}; " if stage == "test" else "") + "./app"
+    outs = {k: os.path.join(scratch, f"sig-{stage}.{k}") for k in ("json", "jsonl", "sarif")}
+    pr = subprocess.Popen([tmtc, "analyze", "--dir", root, "--no-config", "--quiet", "--format", "json",
+                           "--json-out", outs["json"], "--jsonl-out", outs["jsonl"], "--sarif-out", outs["sarif"],
+                           "--build-cmd", build, "--test-cmd", test, "lib.c"],
+                          stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    deadline = time.time() + 120
+    while not os.path.exists(marker) and time.time() < deadline and pr.poll() is None:
+        time.sleep(0.1)
+    assert os.path.exists(marker), f"{stage}: never started: {pr.communicate()}"
+    pr.send_signal(sig)
+    out_txt, err_txt = pr.communicate(timeout=120)
+    assert pr.returncode == code, f"{stage}: rc={pr.returncode} {out_txt[:300]} {err_txt[-300:]}"
+    assert json.loads(out_txt)["evaluation"] == "interrupted", out_txt[:300]
+    assert json.load(open(outs["json"]))["evaluation"] == "interrupted"
+    summary = [s for s in (json.loads(l) for l in open(outs["jsonl"]) if l.strip()) if s.get("type") == "summary"][0]
+    assert summary["type"] == "summary" and summary["evaluation"] == "interrupted", summary
+    inv = json.load(open(outs["sarif"]))["runs"][0]["invocations"][0]
+    assert inv["executionSuccessful"] is False and inv.get("exitSignalNumber") == int(sig), inv
+    assert "the run stopped before judging mutants" not in err_txt, err_txt[-300:]
+print("[cli] S26 a signal during the baseline build or test ends the run as interrupted (128+N) in every report.")

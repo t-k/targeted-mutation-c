@@ -2293,7 +2293,28 @@ static uint32_t count_unique_sites(const tmt_site_list *sites) {
   return unique;
 }
 
+static int run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_stats *stats);
+
 int tmt_run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_stats *stats) {
+  int rc = run_analyze(cfg_in, mutants, stats);
+  uint32_t sig_code = 0;
+  if (stats->baseline_failed && tmt_runner_interrupted(&sig_code)) {
+    /* A signal stops the command running in the baseline (build, test, copy check), which then
+       fails: an interrupted run, not a failed baseline (verification/tla/RunOutcome.tla) */
+    stats->baseline_failed = false;
+    stats->baseline_error[0] = '\0';
+    stats->interrupted = true;
+    stats->interrupted_code = sig_code;
+    for (size_t j = 0; j < mutants->count; j++) {
+      if (mutants->items[j].verdict == 0) mutants->items[j].verdict = TMT_V_UNEVALUATED;
+    }
+    compute_stats(mutants, stats);
+    rc = (int)TmtCTypes_compute_exit_code(sig_code, false, stats->incomplete, 0, false, false);
+  }
+  return rc;
+}
+
+static int run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_stats *stats) {
   /* Large (the target lists): kept off the stack; one run at a time */
   static tmt_config eff_cfg;
   eff_cfg = *cfg_in;

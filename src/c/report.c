@@ -221,8 +221,16 @@ static void emit_sarif(const tmt_mutant_list *mutants, const tmt_stats *stats, F
   sb_appendf(&sb,
     "{\"$schema\":\"https://json.schemastore.org/sarif-2.1.0.json\",\"version\":\"2.1.0\","
     "\"runs\":[{\"tool\":{\"driver\":{\"name\":\"targeted-mutation-c\",\"version\":\"%s\"}},"
-    "\"invocations\":[{\"executionSuccessful\":%s}],\"results\":[",
+    "\"invocations\":[{\"executionSuccessful\":%s",
     TMT_VERSION, (!stats->baseline_failed && !stats->interrupted && stats->incomplete == 0) ? "true" : "false");
+  if (stats->interrupted && stats->interrupted_code > 128) {
+    /* Stopped by a signal: interrupted_code is the exit code, 128+N */
+    unsigned signo = stats->interrupted_code - 128u;
+    const char *sig_name = signo == 2 ? "SIGINT" : signo == 15 ? "SIGTERM" : NULL;
+    sb_appendf(&sb, ",\"exitCode\":%u,\"exitSignalNumber\":%u", stats->interrupted_code, signo);
+    if (sig_name) sb_appendf(&sb, ",\"exitSignalName\":\"%s\"", sig_name);
+  }
+  sb_append_str(&sb, "}],\"results\":[");
   bool first = true;
   for (size_t i = 0; i < mutants->count; i++) {
     const tmt_mutant *m = &mutants->items[i];
