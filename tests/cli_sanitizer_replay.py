@@ -232,9 +232,13 @@ res = subprocess.run(base + san + ["--report-only", "f.c"], capture_output=True,
 assert sanitizer_kills(res.stdout) == first and json.loads(res.stdout)["summary"]["sanitizer_replays"] == 0, \
     f"report-only: rc={res.returncode} {res.stdout[:1500]} {res.stderr[-800:]}"
 assert not os.path.exists(marker), "report-only ran the sanitizer tests"
-# Resuming the finished run checks the sanitizer setting again and keeps its kills
+# Resuming the finished run checks the sanitizer setting again and keeps its kills, --audit included
 res = subprocess.run(base + san + ["f.c"], capture_output=True, text=True, timeout=600)
 assert res.returncode == 2 and sanitizer_kills(res.stdout) == first, f"resume: {res.stdout[:1500]} {res.stderr[-800:]}"
+assert os.path.exists(marker), "the resumed run did not check the sanitizer build"
+res = subprocess.run(base + san + ["--audit", "20", "f.c"], capture_output=True, text=True, timeout=600)
+assert sanitizer_kills(res.stdout) == first and "audit-disagreement" not in res.stdout, \
+    f"resume with --audit: rc={res.returncode} {res.stdout[:2000]} {res.stderr[-800:]}"
 # Another sanitizer test command: the checkpoint does not match (no kill from `false`)
 res = subprocess.run(base + san[:2] + ["--sanitizer-test-cmd", "false", "f.c"], capture_output=True, text=True,
                      timeout=600)
@@ -245,6 +249,20 @@ res = subprocess.run(base[:-2] + san[:2] + ["--sanitizer-test-cmd", "false", "f.
                      text=True, timeout=600)
 assert res.returncode == 1 and "sanitizer_build_cmd" in res.stdout and not sanitizer_kills(res.stdout), \
     f"failing sanitizer tests: rc={res.returncode} {res.stdout[:1500]}"
+
+# With every candidate ignored nothing can be re-run: the sanitizer build is not even checked
+ign = os.path.join(scratch, "ignored")
+os.makedirs(ign)
+with open(os.path.join(ign, "f.c"), "w") as f:
+    f.write("// tmt:ignore[*] all checked elsewhere\n".join([""] + [ln + "\n" for ln in SRC.splitlines()]))
+with open(os.path.join(ign, "t.c"), "w") as f:
+    f.write(TEST)
+res = subprocess.run([tmtc, "analyze", "--dir", ign, "--no-config", "--format", "json", "--quiet",
+                      "--build-cmd", PLAIN_BUILD, "--test-cmd", "./app",
+                      "--sanitizer-build-cmd", "false", "f.c"], capture_output=True, text=True, timeout=600)
+rep = json.loads(res.stdout)
+assert res.returncode == 0 and rep["summary"]["ignored"] > 0 and rep["summary"]["ignored"] == rep["summary"]["mutants_total"], \
+    f"all ignored: rc={res.returncode} {res.stdout[:1500]} {res.stderr[-800:]}"
 
 # The text and markdown reports name the suspects and suggest the sanitizer run
 proj = os.path.join(scratch, "row0")

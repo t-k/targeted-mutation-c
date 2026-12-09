@@ -290,6 +290,72 @@ static void test_ignore_directives(void) {
   assert(!tmt_ignore_spec_append(exact, sizeof(exact), ""));
 }
 
+/* The spec a site src[start, end) gets from the directives of src */
+static void map_spec(const char *src, const char *site_text, char spec[TMT_IGNORE_SPEC_LEN]) {
+  tmt_ignore_map map;
+  assert(tmt_ignore_map_build(src, strlen(src), &map) == 0);
+  const char *at = strstr(src, site_text);
+  assert(at);
+  spec[0] = '\0';
+  tmt_ignore_map_apply(&map, (size_t)(at - src), (size_t)(at - src) + strlen(site_text), spec, TMT_IGNORE_SPEC_LEN);
+  tmt_ignore_map_free(&map);
+}
+
+static void expect_map(const char *src, const char *site_text, const char *want_spec) {
+  char spec[TMT_IGNORE_SPEC_LEN];
+  map_spec(src, site_text, spec);
+  if (strcmp(spec, want_spec) != 0) {
+    fprintf(stderr, "map '%s' site '%s': '%s' want '%s'\n", src, site_text, spec, want_spec);
+    assert(0);
+  }
+}
+
+static void test_ignore_map(void) {
+  /* same line, line above (comment only), not the line below, not a code line above */
+  expect_map("x = a < 1; // tmt:ignore r\n", "a < 1", "*\x1er");
+  expect_map("// tmt:ignore r\nx = a < 1;\n", "a < 1", "*\x1er");
+  expect_map("\t  /* tmt:ignore r */  \nx = a < 1;\n", "a < 1", "*\x1er");
+  expect_map("x = a < 1;\n// tmt:ignore r\n", "a < 1", "");
+  expect_map("y = 0; // tmt:ignore r\nx = a < 1;\n", "a < 1", "");
+  expect_map("/* c */ y = 0; // tmt:ignore r\nx = a < 1;\n", "a < 1", "");
+  expect_map("// tmt:ignore r\n\nx = a < 1;\n", "a < 1", "");
+  /* a site over several lines takes the directives of each */
+  expect_map("x = a < 1 &&\n  b < 2; // tmt:ignore[logical-op] r\n", "a < 1 &&\n  b < 2", "logical-op\x1er");
+  expect_map("x = a < 1 && // tmt:ignore[logical-op] r\n  b < 2;\n", "a < 1 &&", "logical-op\x1er");
+  expect_map("x = a < 1 && // tmt:ignore[logical-op] r\n  b < 2;\n", "b < 2", "");
+  /* the first tag of a comment only, the whole comment */
+  expect_map("x = a < 1; // tmt:ignore[*] about tmt:ignore\n", "a < 1", "*\x1e" "about tmt:ignore");
+  expect_map("x = a < 1; /* tmt:ignore[a] p */ /* tmt:ignore[b] q */\n", "a < 1", "a\x1ep\x1f" "b\x1eq");
+  expect_map("/* tmt:ignore r\n   more */\nx = a < 1;\n", "a < 1", "*\x1er    more");
+  expect_map("/* x\n tmt:ignore r */ y = a < 1;\n", "a < 1", "*\x1er");
+  expect_map("/* tmt:ignore r", "tmt", "*\x1er");
+  /* literals hold no comments */
+  expect_map("s = \"// tmt:ignore\"; x = a < 1;\n", "a < 1", "");
+  expect_map("s = \"x\\\n// tmt:ignore\";\nx = a < 1;\n", "a < 1", "");
+  expect_map("c = '\"'; x = a < 1; // tmt:ignore r\n", "a < 1", "*\x1er");
+  expect_map("s = \"\\\"\"; x = a < 1; // tmt:ignore r\n", "a < 1", "*\x1er");
+  expect_map("s = \"unterminated\nx = a < 1; // tmt:ignore r\n", "a < 1", "*\x1er");
+  expect_map("c = u8'a'; x = a < 1; // tmt:ignore r\n", "a < 1", "*\x1er");
+  /* digit separators and exponents are part of the number */
+  expect_map("x = a < 1'000; // tmt:ignore r\n", "a < 1'000", "*\x1er");
+  expect_map("x = a < 0x1'F; // tmt:ignore r\n", "a < 0x1'F", "*\x1er");
+  expect_map("x = a < 1e+5'0; // tmt:ignore r\n", "a < 1e", "*\x1er");
+  expect_map("x = a < .5'0; // tmt:ignore r\n", "a < .5", "*\x1er");
+  /* a line comment continued by a backslash covers the next line too */
+  expect_map("// tmt:ignore r \\\nstill comment\nx = a < 1;\n", "a < 1", "*\x1er \\ still comment");
+  /* a full spec drops the directives that do not fit */
+  char big[600];
+  snprintf(big, sizeof(big), "x = a < 1; /* tmt:ignore %0100d */ /* tmt:ignore %0100d */ /* tmt:ignore %0100d */\n",
+           1, 2, 3);
+  char spec[TMT_IGNORE_SPEC_LEN];
+  map_spec(big, "a < 1", spec);
+  assert(strlen(spec) == 2 * (2 + 100) + 1);
+  /* an empty file has one line and no directive */
+  tmt_ignore_map map;
+  assert(tmt_ignore_map_build("", 0, &map) == 0 && map.nlines == 1 && map.ndir == 0);
+  tmt_ignore_map_free(&map);
+}
+
 static void test_expr_mentions_bound(void) {
   static const struct { const char *expr; bool want; } cases[] = {
     { "i < n", true }, { "j <= 3", true }, { "k > 0", true },
@@ -1044,6 +1110,7 @@ int main(int argc, char **argv) {
   test_clone_excludes();
   test_ignore_directives();
   test_expr_mentions_bound();
+  test_ignore_map();
   test_cc_flags();
   test_argument_joining();
   test_aggregation();

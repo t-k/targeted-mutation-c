@@ -136,7 +136,7 @@ Put `// tmt:ignore <reason>` or `/* tmt:ignore <reason> */` at the end of a line
 - `rule@col` limits an entry to the expression at that column, and `*@col` ignores every rule there.
 - `rule:replacement` limits an entry to the mutant with that replacement, copied from the report's `replacement` (blanks do not matter), for a site with two mutants of one rule. It combines with a column as `rule@col:replacement`. A replacement containing `,` or `]` cannot be named.
 - An entry with an unknown rule or a malformed column ignores nothing.
-- Only the first `tmt:ignore` of a comment counts, so a reason may mention the tag. Text in string literals is no comment.
+- Only the first `tmt:ignore` of a comment counts, so a reason may mention the tag. Text in string literals is no comment. A block comment over several lines counts on each of them, and one that ends on a line of its own covers the next line.
 
 Ignored mutants are reported as `ignored` with the reason of the directive that covers them, and are left out of the score.
 

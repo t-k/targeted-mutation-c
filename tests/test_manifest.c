@@ -63,6 +63,29 @@ int main(int argc, char **argv) {
   int cut_count = 0;
   assert(load_manifests(dir, 0xabULL, &cut_bid, &cut, &cut_mismatch, &cut_count) == 0 && cut.count == 0);
   tmt_site_list_free(&cut);
+  /* A later checkpoint record replaces an earlier one whole: a sanitizer kill drops the survivor's
+     witness */
+  char ck[700];
+  snprintf(ck, sizeof(ck), "%s/ck.jsonl", dir);
+  FILE *cf = fopen(ck, "w");
+  assert(cf);
+  fprintf(cf, "FP\tfp1\nRES\tabc\t%u\treplayed\tadd input where lhs == 5\tdiverged\nRES\tabc\t%u\tsanitizer\t-\t-\n",
+          (unsigned)TMT_V_INPUT_GAP, (unsigned)TMT_V_KILLED);
+  fclose(cf);
+  tmt_mutant_list ml = {0};
+  tmt_mutant mm;
+  memset(&mm, 0, sizeof(mm));
+  snprintf(mm.id, sizeof(mm.id), "abc");
+  tmt_mutant_list_push(&ml, &mm);
+  assert(tmt_checkpoint_load(ck, "fp1", &ml, false) == 0);
+  assert(ml.items[0].verdict == TMT_V_KILLED && strcmp(ml.items[0].evidence, "sanitizer") == 0);
+  assert(ml.items[0].witness[0] == '\0' && ml.items[0].timeout_evidence[0] == '\0');
+  /* Appending reports a checkpoint it cannot write */
+  char ro[700];
+  snprintf(ro, sizeof(ro), "%s/missing-dir/ck.jsonl", dir);
+  assert(tmt_checkpoint_append(ro, "fp1", &ml.items[0]) != 0);
+  assert(tmt_checkpoint_append(ck, "fp1", &ml.items[0]) == 0);
+  tmt_mutant_list_free(&ml);
   printf("test_manifest: ALL PASSED\n");
   return 0;
 }

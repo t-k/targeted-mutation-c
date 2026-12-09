@@ -136,12 +136,12 @@ int tmt_checkpoint_load(const char *path, const char *expected_fp,
           if (strcmp(mutants->items[i].id, id) == 0) {
             mutants->items[i].verdict = (uint32_t)v;
             snprintf(mutants->items[i].evidence, sizeof(mutants->items[i].evidence), "%s", ev);
-            if (nf >= 4 && wit[0] && strcmp(wit, "-") != 0) {
-              snprintf(mutants->items[i].witness, sizeof(mutants->items[i].witness), "%s", wit);
-            }
-            if (nf >= 5 && to_ev[0] && strcmp(to_ev, "-") != 0) {
-              snprintf(mutants->items[i].timeout_evidence, sizeof(mutants->items[i].timeout_evidence), "%s", to_ev);
-            }
+            /* A later record replaces an earlier one whole (a sanitizer kill after its survivor) */
+            bool has_wit = nf >= 4 && wit[0] && strcmp(wit, "-") != 0;
+            bool has_to = nf >= 5 && to_ev[0] && strcmp(to_ev, "-") != 0;
+            snprintf(mutants->items[i].witness, sizeof(mutants->items[i].witness), "%s", has_wit ? wit : "");
+            snprintf(mutants->items[i].timeout_evidence, sizeof(mutants->items[i].timeout_evidence), "%s",
+                     has_to ? to_ev : "");
             break;
           }
         }
@@ -168,8 +168,8 @@ int tmt_checkpoint_append(const char *path, const char *fp, const tmt_mutant *m)
              m->witness[0] ? m->witness : "-",
              m->timeout_evidence[0] ? m->timeout_evidence : "-");
   ssize_t w = write(fd, sb.data, sb.len);
-  (void)w;
+  bool complete = w >= 0 && (size_t)w == sb.len;
   sb_free(&sb);
-  close(fd);
-  return 0;
+  if (close(fd) != 0) complete = false;
+  return complete ? 0 : -1;
 }

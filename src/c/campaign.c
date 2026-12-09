@@ -669,7 +669,10 @@ static void run_sanitizer_replays(const tmt_config *scfg, const char *abs_proj, 
       m->interval_str[0] = '\0';
       m->timeout_evidence[0] = '\0';
       /* A later line for the same mutant wins when the checkpoint is read back */
-      tmt_checkpoint_append(scfg->checkpoint_path, ckpt_fp, m);
+      if (tmt_checkpoint_append(scfg->checkpoint_path, ckpt_fp, m) != 0 && !scfg->quiet) {
+        fprintf(stderr, "targeted-mutation-c: warning: could not record a sanitizer kill in the checkpoint '%s'\n",
+                scfg->checkpoint_path);
+      }
     }
   }
   uint32_t sig = 0;
@@ -681,6 +684,12 @@ static void run_sanitizer_replays(const tmt_config *scfg, const char *abs_proj, 
   free(p.evidence);
   free(p.done);
   free(todo);
+}
+
+/* A mutant the sanitizer build may re-run (see run_sanitizer_replays): a survivor, or a pending
+   mutant that may become one */
+static bool sanitizer_may_rerun(const tmt_mutant *m) {
+  return m->rule != TMT_RULE_CMP_MARGIN && (m->verdict == 0 || is_code_survivor(m));
 }
 
 /* A surviving bound on an index or a length: worth a sanitizer run when there was none */
@@ -3031,14 +3040,19 @@ int tmt_run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_stat
                    !tmt_source_replay_excluded(cfg, abs_proj, workdir, m->file);
     }
   }
-  bool check_sanitizer = sanitizer_cfg && mutants->count > 0;
+  bool check_sanitizer = false;
+  for (size_t j = 0; sanitizer_cfg && j < mutants->count && !check_sanitizer; j++) {
+    check_sanitizer = sanitizer_may_rerun(&mutants->items[j]);
+  }
   if (check_copy || check_sanitizer) {
-    /* Every source a mutant may rewrite (pending ones, --audit, survivors re-run in the sanitizer
-       build), so an incremental build recompiles them in the check too */
+    /* Every source a mutant may rewrite (pending ones, survivors re-run in the sanitizer build,
+       killed ones --audit may pick), so an incremental build recompiles them in the check too */
     const char **touch = (const char **)calloc(mutants->count + 1, sizeof(char *));
     size_t ntouch = 0;
     for (size_t j = 0; touch && j < mutants->count; j++) {
       const tmt_mutant *m = &mutants->items[j];
+      bool audited = cfg->audit_count > 0 && m->verdict == TMT_V_KILLED;
+      if (m->verdict != 0 && !is_code_survivor(m) && !audited) continue;
       bool seen = false;
       for (size_t k = 0; k < ntouch && !seen; k++) seen = strcmp(touch[k], m->file) == 0;
       if (!seen) touch[ntouch++] = m->file;
@@ -3301,6 +3315,8 @@ int tmt_run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_stat
       }
       tmt_mutant *m = &mutants->items[i];
       if (!m->probe_eligible || m->rule == TMT_RULE_PR_REVERT) continue;
+      /* A sanitizer kill (restored from a checkpoint) has no probe verdict to cross-check */
+      if (strcmp(m->evidence, "sanitizer") == 0) continue;
       bool probe_killed = (m->verdict == TMT_V_KILLED);
       bool probe_survived = (m->verdict == TMT_V_INPUT_GAP || m->verdict == TMT_V_ASSERTION_GAP ||
                              m->verdict == TMT_V_PROBED_SURVIVOR);

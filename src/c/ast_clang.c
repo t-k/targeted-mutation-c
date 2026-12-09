@@ -218,6 +218,7 @@ typedef struct scan_ctx_s {
   CXFile main_file;
   const char *src;
   size_t src_len;
+  tmt_ignore_map ignores;
   const char *rel_path;
   const tmt_scan_opts *opts;
   tmt_site_list *out;
@@ -359,73 +360,11 @@ static bool line_in_ranges(const scan_ctx *ctx, uint32_t line) {
   return false;
 }
 
-/* Append the tmt:ignore directive in one comment's text (the first one only: the reason may
-   mention the tag again) to the site's spec */
-static void collect_ignore_directive(const char *text, size_t len, tmt_site *site) {
-  char buf[1024];
-  if (len >= sizeof(buf)) len = sizeof(buf) - 1;
-  memcpy(buf, text, len);
-  buf[len] = '\0';
-  const char *tag = strstr(buf, "tmt:ignore");
-  if (tag) (void)tmt_ignore_spec_append(site->ignore_spec, sizeof(site->ignore_spec), tag + 10);
-}
-
-/* Walk the comments of one line src[start, end), collecting their directives into site when it is
-   not NULL, and return whether the line holds anything besides blanks and comments. String and
-   character literals are skipped, so "//" inside them starts no comment. A block comment still open
-   at the end of the line ends there. */
-static bool scan_line_comments(const char *src, size_t start, size_t end, tmt_site *site) {
-  bool code = false;
-  size_t i = start;
-  while (i < end) {
-    char c = src[i];
-    if (c == '/' && i + 1 < end && src[i + 1] == '/') {
-      if (site) collect_ignore_directive(src + i + 2, end - (i + 2), site);
-      break;
-    }
-    if (c == '/' && i + 1 < end && src[i + 1] == '*') {
-      size_t body = i + 2, close = body;
-      while (close + 1 < end && !(src[close] == '*' && src[close + 1] == '/')) close++;
-      if (close + 1 >= end) close = end; /* unterminated on this line */
-      if (site) collect_ignore_directive(src + body, close - body, site);
-      i = close + 2;
-      continue;
-    }
-    if (c == '"' || c == '\'') {
-      code = true;
-      for (i++; i < end && src[i] != c; i++) {
-        if (src[i] == '\\') i++;
-      }
-      i++;
-      continue;
-    }
-    if (c != ' ' && c != '\t' && c != '\r') code = true;
-    i++;
-  }
-  return code;
-}
-
-/* A tmt:ignore directive applies to every site on its line (an expression over several lines is
-   on each of them) and, from a line holding only the comment, to the sites on the next line. The
-   directives are kept on the site and matched per mutant (tmt_ignore_spec_match); site->ignored
-   is set when they cover every mutant of the site. */
-static void apply_inline_ignore(const char *src, size_t src_len, uint32_t s_off, tmt_site *site) {
-  if (s_off > src_len) s_off = (uint32_t)src_len;
-  size_t e_off = site->end_off > s_off && site->end_off <= src_len ? site->end_off : s_off;
-  size_t first = s_off;
-  while (first > 0 && src[first - 1] != '\n') first--;
-
-  if (first > 0) {
-    size_t prev_end = first - 1, prev_start = prev_end;
-    while (prev_start > 0 && src[prev_start - 1] != '\n') prev_start--;
-    if (!scan_line_comments(src, prev_start, prev_end, NULL)) (void)scan_line_comments(src, prev_start, prev_end, site);
-  }
-  for (size_t start = first; start <= e_off && start < src_len;) {
-    size_t end = start;
-    while (end < src_len && src[end] != '\n') end++;
-    (void)scan_line_comments(src, start, end, site);
-    start = end + 1;
-  }
+/* Set the site's tmt:ignore directives (see tmt_ignore_map) and mark it ignored when they cover
+   every mutant of it. Directives are matched per mutant (tmt_ignore_spec_match). */
+static void apply_inline_ignore(const tmt_ignore_map *map, uint32_t s_off, tmt_site *site) {
+  size_t e_off = site->end_off > s_off ? site->end_off : s_off;
+  tmt_ignore_map_apply(map, s_off, e_off, site->ignore_spec, sizeof(site->ignore_spec));
   char reason[128];
   if (tmt_ignore_spec_covers_all(site->ignore_spec, site->col, reason)) {
     site->ignored = 1;
@@ -686,20 +625,20 @@ static enum CXChildVisitResult ast_visit(CXCursor cursor, CXCursor parent, CXCli
                   }
                   if (ev) g_lc.EvalResult_dispose(ev);
                 }
-                apply_inline_ignore(ctx->src, ctx->src_len, s_off, &site);
+                apply_inline_ignore(&ctx->ignores, s_off, &site);
                 tmt_site_list_push(ctx->out, &site);
               }
             } else if (is_logic) {
               site.rule = TMT_RULE_LOGICAL_OP;
               site.op = (bk == CXBinaryOperator_LAnd) ? 1u : 2u;
               site.probe_eligible = (ctx->opts->profile == TMT_PROFILE_SOURCE_ONLY) ? 0 : 1;
-              apply_inline_ignore(ctx->src, ctx->src_len, s_off, &site);
+              apply_inline_ignore(&ctx->ignores, s_off, &site);
               tmt_site_list_push(ctx->out, &site);
             } else if (is_arith || is_bit) {
               site.rule = is_arith ? TMT_RULE_ARITH_OP : TMT_RULE_BITWISE_OP;
               site.op = (uint32_t)bk;
               site.probe_eligible = 0; /* evaluated via isolated source replay */
-              apply_inline_ignore(ctx->src, ctx->src_len, s_off, &site);
+              apply_inline_ignore(&ctx->ignores, s_off, &site);
               tmt_site_list_push(ctx->out, &site);
             }
           }
@@ -730,7 +669,7 @@ static enum CXChildVisitResult ast_visit(CXCursor cursor, CXCursor parent, CXCli
         snprintf(site.file, sizeof(site.file), "%s", ctx->rel_path);
         snprintf(site.enclosing_fn, sizeof(site.enclosing_fn), "%s", ctx->current_fn);
         snprintf(site.expr_text, sizeof(site.expr_text), "%s", kind == CXCursor_BreakStmt ? "break" : "continue");
-        apply_inline_ignore(ctx->src, ctx->src_len, s_off, &site);
+        apply_inline_ignore(&ctx->ignores, s_off, &site);
         tmt_site_list_push(ctx->out, &site);
       }
     }
@@ -827,12 +766,19 @@ int tmt_ast_scan_file(const char *abs_path, const char *rel_path,
   ctx.main_file = g_lc.getFile(tu, abs_path);
   ctx.src = src;
   ctx.src_len = src_len;
+  if (tmt_ignore_map_build(src, src_len, &ctx.ignores) != 0) {
+    g_lc.disposeTranslationUnit(tu);
+    g_lc.disposeIndex(idx);
+    free(src);
+    return -1;
+  }
   ctx.rel_path = rel_path;
   ctx.opts = opts;
   ctx.out = out;
 
   CXCursor root = g_lc.getTranslationUnitCursor(tu);
   g_lc.visitChildren(root, ast_visit, &ctx);
+  tmt_ignore_map_free(&ctx.ignores);
 
   g_lc.disposeTranslationUnit(tu);
   g_lc.disposeIndex(idx);

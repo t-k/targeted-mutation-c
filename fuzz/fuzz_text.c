@@ -102,6 +102,22 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
   }
   (void)tmt_ignore_spec_match(spec, (uint32_t)size % 20, col, all, reason);
 
+  /* A file's directive map: lines in range, specs within their buffer */
+  tmt_ignore_map map;
+  if (tmt_ignore_map_build((const char *)data, size, &map) == 0) {
+    for (size_t d = 0; d < map.ndir; d++) {
+      if (map.dirs[d].first_line < 1 || map.dirs[d].first_line > map.dirs[d].last_line ||
+          map.dirs[d].last_line > map.nlines) {
+        abort();
+      }
+    }
+    char site_spec[TMT_IGNORE_SPEC_LEN] = "";
+    size_t s0 = size ? data[0] % (size + 1) : 0;
+    tmt_ignore_map_apply(&map, s0, size, site_spec, sizeof(site_spec));
+    if (strlen(site_spec) >= sizeof(site_spec)) abort();
+    tmt_ignore_map_free(&map);
+  }
+
   char id[32];
   tmt_compute_mutant_id(all, text, all, (uint32_t)size, text, all, id);
   free(all);

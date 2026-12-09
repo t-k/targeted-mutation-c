@@ -148,14 +148,29 @@ CASES = [
     ("  return a < 5 && b <= 7; /* tmt:ignore[logical-op] r */ /* tmt:ignore[logical-operand] q */\n",
      {("logical-op", 2): "r", ("logical-operand", 2): "q"}),
     ("  return a < 5 /* tmt:ignore[comparison-negation] r */ && b <= 7;\n", {("comparison-negation", 2): "r"}),
+    # A block comment over two lines: one directive (the second tag is in its reason) on both lines
+    ("  return a < 5 /* tmt:ignore[comparison-boundary] r\n   tmt:ignore in the reason */ && b <= 7;\n",
+     {("comparison-boundary", 2): None, ("comparison-boundary", 3): None}),
+    # The tag on the closing line of a block comment that code follows
+    ("  /* note\n  tmt:ignore[comparison-negation] r */ return a < 5 && b <= 7;\n",
+     {("comparison-negation", 3): "r"}),
+    # A multi-line comment directly above the code
+    ("  /* tmt:ignore[comparison-boundary] r\n     more */\n  return a < 5 && b <= 7;\n",
+     {("comparison-boundary", 4): None}),
+    # A string continued onto the next line holds no comment
+    ("  const char *s = \"x\\\n// tmt:ignore\"; (void)s;\n  return a < 5 && b <= 7;\n", {}),
+    # A digit separator is no character literal (C23)
+    ("  return a < 1'000 && b <= 7; // tmt:ignore equivalent\n",
+     {(r, 2): "equivalent" for r in ("comparison-boundary", "comparison-negation", "integer-threshold",
+                                     "logical-op", "logical-operand")}),
 ]
 for ci, (body, want) in enumerate(CASES):
     proj = os.path.join(scratch, f"case{ci}")
     os.makedirs(proj)
     with open(os.path.join(proj, "f.c"), "w") as f:
         f.write("int f(int a, int b) {\n" + body + "}\n")
-    res = subprocess.run([tmtc, "list", "--dir", proj, "--no-config", "--full", "--format", "json", "f.c"],
-                         capture_output=True, text=True, timeout=300)
+    res = subprocess.run([tmtc, "list", "--dir", proj, "--no-config", "--full", "--format", "json",
+                          "--parse-arg", "-std=c2x", "f.c"], capture_output=True, text=True, timeout=300)
     assert res.returncode == 0, f"case {ci}: {res.stdout[:800]} {res.stderr[-800:]}"
     found = json.loads(res.stdout)["findings"]
     assert found, f"case {ci}: no findings"
@@ -163,6 +178,6 @@ for ci, (body, want) in enumerate(CASES):
         key = (fd["rule"], fd["line"])
         got = fd["verdict"] == "ignored"
         assert got == (key in want), f"case {ci} {body!r}: {fd['rule']}@{fd['line']}:{fd['col']} ignored={got}"
-        if got:
+        if got and want[key] is not None:
             assert fd.get("detail") == want[key], f"case {ci}: detail {fd.get('detail')!r} want {want[key]!r}"
 print(f"[cli] S21 tmt:ignore PICT matrix: {len(rows)}/{len(rows)} rows and {len(CASES)} comment cases verified.")

@@ -352,6 +352,26 @@ bool tmt_ignore_spec_match(const char *spec, uint32_t rule, uint32_t col, const 
                            char reason_out[128]);
 /* Every mutant at col is covered, whatever its rule or replacement */
 bool tmt_ignore_spec_covers_all(const char *spec, uint32_t col, char reason_out[128]);
+
+/* The tmt:ignore directives of a source file. Only comments hold directives (not string or
+   character literals), and only the first tag of a comment counts. A directive covers the sites
+   on every line its comment spans and, when the comment ends on a line holding nothing else
+   (code-free), the sites starting on the next line. */
+typedef struct tmt_ignore_directive_s {
+  uint32_t first_line, last_line; /* 1-based lines of the comment */
+  char *item;                     /* spec item */
+} tmt_ignore_directive;
+typedef struct tmt_ignore_map_s {
+  size_t nlines;
+  size_t *line_start;             /* offset of each line */
+  uint8_t *code;                  /* per line: holds something besides comments and blanks */
+  size_t ndir;
+  tmt_ignore_directive *dirs;
+} tmt_ignore_map;
+int tmt_ignore_map_build(const char *src, size_t len, tmt_ignore_map *map);
+void tmt_ignore_map_free(tmt_ignore_map *map);
+/* Append the directives covering a site src[start_off, end_off) to spec (cap bytes) */
+void tmt_ignore_map_apply(const tmt_ignore_map *map, size_t start_off, size_t end_off, char *spec, size_t cap);
 bool tmt_glob_match(const char *pattern, const char *text);
 bool tmt_path_matches_pattern(const char *abs_proj, const char *raw_pat, const char *rel_path);
 const char *tmt_rule_name(uint32_t rule);
