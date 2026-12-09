@@ -257,7 +257,11 @@ static size_t skip_literal(const char *text, size_t k, size_t n) {
   char c = text[k];
   if (c == '"' || c == '\'') {
     size_t j = k + 1;
-    while (j < n && text[j] != c && text[j] != '\n') j += text[j] == '\\' && j + 1 < n ? 2 : 1;
+    while (j < n && text[j] != c && text[j] != '\n') {
+      /* a backslash splices the next line on, after LF or CR LF */
+      if (text[j] == '\\' && j + 2 < n && text[j + 1] == '\r' && text[j + 2] == '\n') j += 3;
+      else j += text[j] == '\\' && j + 1 < n ? 2 : 1;
+    }
     return j < n ? j + 1 : n;
   }
   if (c == '/' && k + 1 < n && text[k + 1] == '*') {

@@ -49,7 +49,8 @@ def section_d1():
 
     def stdout_of(args, tty):
         if not tty:
-            return run(args).stdout
+            res = run(args)
+            return res.returncode, res.stdout
         master, slave = pty.openpty()
         pr = subprocess.Popen(args, stdout=slave, stderr=subprocess.DEVNULL)
         os.close(slave)
@@ -62,9 +63,9 @@ def section_d1():
             if not data:
                 break
             chunks.append(data)
-        pr.wait(timeout=60)
+        rc = pr.wait(timeout=60)
         os.close(master)
-        return b"".join(chunks).decode(errors="replace")
+        return rc, b"".join(chunks).decode(errors="replace")
 
 
     def kind_of(text):
@@ -84,8 +85,24 @@ def section_d1():
         args.append("x.c")
         want = r["Format"] if r["Format"] != "none" else ("markdown" if r["Summary"] == "yes"
                                                           else ("text" if r["Stdout"] == "tty" else "json"))
-        got = kind_of(stdout_of(args, r["Stdout"] == "tty"))
+        rc, text = stdout_of(args, r["Stdout"] == "tty")
+        got = kind_of(text)
+        # an empty stdout is no text report: text and JSON name the site, Markdown has its table
+        assert rc == 0 and text.strip(), f"format {r}: rc={rc} {text[:300]!r}"
+        assert {"json": '"file":"x.c"', "text": "1 sites", "markdown": "| Sites | 1 |"}.get(want, "") in text, \
+            f"format {r}: {text[:300]!r}"
         assert got == want, f"format {r}: got {got}"
+    # A survivor with || in it keeps the five cells of its Markdown row
+    or_proj = project("md-or", {"o.c": "int either(int a, int b) {\n  return a || b;\n}\n",
+                                "t.c": "int either(int a, int b);\nint main(void) { return either(1, 1) == 1 ? 0 : 1; }\n"})
+    res = run([tmtc, "analyze", "--dir", or_proj, "--no-config", "--format", "markdown", "--mutators", "full",
+               "--build-cmd", "$CC -std=c11 o.c t.c -o app", "--test-cmd", "./app", "o.c"])
+    assert res.returncode == 2, res.stderr[-600:]
+    rows_or = [l for l in res.stdout.splitlines() if l.startswith("| `") and "a \\|\\| b" in l]
+    assert rows_or, res.stdout[-1500:]
+    for line in rows_or:
+        cells = re.split(r"(?<!\\)\|", line)[1:-1]
+        assert len(cells) == 5, (line, cells)
     print("[cli] S26 --markdown-summary gives Markdown on a pipe; --format always wins.")
 
 
@@ -220,7 +237,7 @@ def section_d8_d9():
 # --- D4: up to 256 --parse-arg, all of them reach libclang in list and in tmt-cc ----------------
 def section_d4():
     # All 256, the last one needed for a site to appear
-    gate = "defined(TMT_P1) && defined(TMT_P128) && defined(TMT_P256)"
+    gate = " && ".join(f"defined(TMT_P{i})" for i in range(1, 257))
     root = project("parse-args", {
         "p.c": f"#if {gate}\nint seen(int a) {{\n  return a < 3;\n}}\n#endif\nint always(int a) {{\n  return a > 7;\n}}\n",
         "main.c": "int always(int a);\nint main(void) { return always(8) == 1 ? 0 : 1; }\n"})
@@ -390,14 +407,16 @@ def section_d5():
     for keep in (False, True):
         root = project("outs-wl-o" + ("-keep" if keep else ""), two_files)
         res = run([tmtc, "analyze", "--dir", root, "--no-config", "--format", "json", "--timeout-as-killed",
-                   "--build-cmd", "$CC -std=c11 m1.c one.c -Wl,-o,one && $CC -std=c11 m2.c two.c -Xlinker -o -Xlinker two",
+                   "--build-cmd", "$CC -std=c11 m1.c one.c -Wl,-rpath,/usr/lib,-o,one && "
+                                  "$CC -std=c11 m2.c two.c -Xlinker -o -Xlinker two && "
+                                  "$CC -std=c11 m2.c two.c -Wl,-o -Wl,three",
                    "--test-cmd", "./one && ./two", "one.c", "two.c"] + (["--keep-instrumented-outputs"] if keep else []))
         assert res.returncode in (0, 2), res.stderr[-600:]
         rep = json.loads(res.stdout)
         assert rep["evaluation"] == "complete", (rep.get("error"), res.stderr[-600:])
         files = {f["file"] for f in rep["findings"] if f["verdict"] == "killed"}
         assert files == {"one.c", "two.c"}, (rep["findings"], res.stderr[-600:])
-        for prog in ("one", "two"):
+        for prog in ("one", "two", "three"):
             assert os.path.exists(os.path.join(root, prog)) == keep, (prog, keep, res.stderr[-600:])
     # A build that moves the directory it wrote into: noted as well
     root = project("outs-mvdir", lib_files)
@@ -671,6 +690,19 @@ def section_d15():
     # <command-line> for a -D macro)
     assert re.search(r"first: lib\.c\s+instrumented-compile-failed: [^\n]*error:", res.stderr), \
         res.stderr[-800:]
+    # A compiler (launcher) whose last line has no line break: still quoted
+    root = project("rt-compile-error-eof", lib_files)
+    shim = os.path.join(root, "shim-cc")
+    real = "/usr/bin/clang" if sys.platform == "darwin" else "cc"
+    with open(shim, "w") as f:
+        f.write("#!/bin/sh\nfor a in \"$@\"; do case \"$a\" in */inst/tu_*) printf 'shim: error: no line break' >&2; exit 1;; esac; done\n"
+                f"exec {real} \"$@\"\n")
+    os.chmod(shim, 0o755)
+    res = run([tmtc, "analyze", "--dir", root, "--no-config", "--format", "json", "--timeout-as-killed",
+               "--build-cmd", "$CC -std=c11 main.c lib.c -o app", "--test-cmd", "./app", "lib.c"],
+              env=dict(os.environ, TMT_REAL_CC=shim))
+    assert res.returncode == 3, res.stderr[-800:]
+    assert "instrumented-compile-failed: shim: error: no line break" in res.stderr, res.stderr[-800:]
     print("[cli] S26 a project header named tmt_c_rt.h is its own; a failed instrumented compile quotes the compiler.")
 
 

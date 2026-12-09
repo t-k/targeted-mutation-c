@@ -934,11 +934,30 @@ int tmt_cc_main(int argc, char **argv, bool is_cxx) {
   if (!compile_only && !out_path) {
     for (int i = 0; i < args.count; i++) {
       const char *a = args.items[i];
-      if (strncmp(a, "-Wl,-o,", 7) == 0 && a[7] && !strchr(a + 7, ',')) {
-        out_path = a + 7;
-      } else if (strcmp(a, "-Wl,-o") == 0 && i + 1 < args.count && strncmp(args.items[i + 1], "-Wl,", 4) == 0 &&
-                 args.items[i + 1][4] && !strchr(args.items[i + 1] + 4, ',')) {
-        out_path = args.items[i + 1] + 4;
+      if (strncmp(a, "-Wl,", 4) == 0) {
+        /* -Wl,a,b,...: "-o" then the name, anywhere in the list (-Wl,-rpath,/x,-o,app) */
+        const char *p = a + 4;
+        while (*p) {
+          const char *e = strchr(p, ',');
+          size_t len = e ? (size_t)(e - p) : strlen(p);
+          if (len == 2 && p[0] == '-' && p[1] == 'o') {
+            /* the name next in the list, or first in the next -Wl, (-Wl,-o -Wl,app) */
+            const char *v = e ? e + 1 : (i + 1 < args.count && strncmp(args.items[i + 1], "-Wl,", 4) == 0
+                                             ? args.items[i + 1] + 4 : NULL);
+            if (!v || !*v || *v == ',') break;
+            const char *ve = strchr(v, ',');
+            size_t vl = ve ? (size_t)(ve - v) : strlen(v);
+            char *name = (char *)malloc(vl + 1); /* lives as long as the process */
+            if (name) {
+              memcpy(name, v, vl);
+              name[vl] = '\0';
+              out_path = name;
+            }
+            break;
+          }
+          if (!e) break;
+          p = e + 1;
+        }
       } else if (strcmp(a, "-Xlinker") == 0 && i + 3 < args.count && strcmp(args.items[i + 1], "-o") == 0 &&
                  strcmp(args.items[i + 2], "-Xlinker") == 0) {
         out_path = args.items[i + 3];

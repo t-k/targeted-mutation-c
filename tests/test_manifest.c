@@ -161,6 +161,9 @@ static void test_multiline_source_mutant(void) {
   /* A string spliced over two lines: its line break would be counted twice, refused */
   static const char src18[] = "int g(const char *s, int c) {\n  return (s == \"a\\\nb\") && c;\n}\n";
   apply_refused(src18, "(s == \"a\\\nb\") && c", "(s == \"a\\ b\") && c", "!!((s == \"a\\ b\"))");
+  /* The same spliced after CR LF: the literal is read to its end, and refused */
+  static const char src20[] = "int g(const char *s, int c) {\r\n  return (s == \"a\\\r\nb\") && c;\r\n}\r\n";
+  apply_refused(src20, "(s == \"a\\\r\nb\") && c", "(s == \"a\\  b\") && c", "!!((s == \"a\\  b\"))");
   /* A line comment that mentions the block opener: split, so -Wcomment has nothing to say */
   static const char src19[] = "int g(int a, int b, int c) {\n  return (a // see /* here\n + b) && c;\n}\n";
   apply_one(src19, "(a // see /* here\n + b) && c", "(a // see /* here  + b) && c", "!!((a // see /* here  + b))",

@@ -11,6 +11,17 @@
 #include <unistd.h>
 
 /* Why a survivor was not re-run in the sanitizer build */
+/* A Markdown table cell: "|" (as in a || b) would end the cell, even in a code span */
+static const char *md_cell(const char *s, char *buf, size_t cap) {
+  size_t o = 0;
+  for (const char *p = s; *p && o + 3 < cap; p++) {
+    if (*p == '|') buf[o++] = '\\';
+    buf[o++] = *p;
+  }
+  buf[o] = '\0';
+  return buf;
+}
+
 static const char *sanitizer_skip_reason(const tmt_mutant *m) {
   switch (m->sanitizer_skip) {
     case TMT_SAN_SKIP_EXCLUDED: return "its source is left out of the copy (--clone-exclude)";
@@ -335,11 +346,14 @@ static void emit_markdown(const tmt_config *cfg, const tmt_mutant_list *mutants,
   for (size_t i = 0; i < mutants->count; i++) {
     const tmt_mutant *m = &mutants->items[i];
     if (!is_gap_verdict(m->verdict) || m->suppressed) continue;
+    char orig_cell[2 * sizeof(m->original)], repl_cell[2 * sizeof(m->replacement)], wit_cell[2 * sizeof(m->witness)];
     fprintf(fp, "| `%s`%s%s%s | `%s:%u` | `%s` | `%s` -> `%s` | %s |\n",
             tmt_verdict_name(m->verdict), m->oob_suspect ? " (out-of-bounds suspect)" : "",
             m->limit_suspect ? " (limit guard suspect)" : "",
             m->ignore_unmatched ? " (not covered by the tmt:ignore here)" : "", m->file, m->line,
-            tmt_rule_name(m->rule), m->original, m->replacement, m->witness[0] ? m->witness : "-");
+            tmt_rule_name(m->rule), md_cell(m->original, orig_cell, sizeof(orig_cell)),
+            md_cell(m->replacement, repl_cell, sizeof(repl_cell)),
+            m->witness[0] ? md_cell(m->witness, wit_cell, sizeof(wit_cell)) : "-");
   }
   if (cfg->markdown_summary) fprintf(fp, "\n</details>\n");
   emit_scan_markdown(stats, fp);
