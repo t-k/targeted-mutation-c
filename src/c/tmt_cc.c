@@ -209,7 +209,7 @@ static bool output_written(const out_state *before, const char *path) {
 
 /* Whether a file holds instrumented code: every instrumented translation unit carries the
    marker instrument.c writes (a program of plain sources does not, whatever it links) */
-static bool holds_instrumented_code(const char *path) {
+static bool holds_instrumented_code(const char *path, struct stat *checked) {
   /* Put together at run time: tmtc's own binary must not hold the marker */
   static const char part1[] = "tmt-c-", part2[] = "instrumented-tu";
   char mark[32];
@@ -219,6 +219,10 @@ static bool holds_instrumented_code(const char *path) {
   size_t ml = l1 + l2;
   int fd = open(path, O_RDONLY | O_CLOEXEC);
   if (fd < 0) return false;
+  if (fstat(fd, checked) != 0) {
+    close(fd);
+    return false;
+  }
   char buf[65536 + 32];
   size_t keep = 0;
   bool found = false;
@@ -236,13 +240,20 @@ static bool holds_instrumented_code(const char *path) {
   return found;
 }
 
-static void record_output(const char *path) {
+/* checked: the file that was looked at (holds_instrumented_code), or NULL; when the path now names
+   another file (a build replaced it meanwhile), nothing is recorded */
+static void record_output(const char *path, const struct stat *checked) {
   const char *log = getenv("TMT_OUTPUTS_LOG");
   if (!log || !log[0] || !path) return;
   char abs_path[PATH_MAX];
   if (!realpath(path, abs_path) || strpbrk(abs_path, "\t\n\r")) return;
   struct stat st;
   if (lstat(abs_path, &st) != 0 || !S_ISREG(st.st_mode)) return;
+  if (checked && (st.st_dev != checked->st_dev || st.st_ino != checked->st_ino || st.st_size != checked->st_size ||
+                  TMT_STAT_MTIME(st).tv_sec != TMT_STAT_MTIME(*checked).tv_sec ||
+                  TMT_STAT_MTIME(st).tv_nsec != TMT_STAT_MTIME(*checked).tv_nsec)) {
+    return;
+  }
   int fd = open(log, O_WRONLY | O_APPEND | O_NOFOLLOW);
   if (fd < 0) return;
   char line[PATH_MAX + 160];
@@ -783,7 +794,7 @@ int tmt_cc_main(int argc, char **argv, bool is_cxx) {
     if (strcmp(a, "-E") == 0 || strcmp(a, "-M") == 0 || strcmp(a, "-MM") == 0 ||
         strcmp(a, "-fsyntax-only") == 0 || strcmp(a, "--version") == 0 ||
         strcmp(a, "-dumpversion") == 0 || strncmp(a, "-print-", 7) == 0 ||
-        strcmp(a, "-S") == 0) {
+        strcmp(a, "-S") == 0 || strcmp(a, "-###") == 0) {
       passthrough = true;
     } else if (strcmp(a, "-c") == 0) {
       compile_only = true;
@@ -796,7 +807,7 @@ int tmt_cc_main(int argc, char **argv, bool is_cxx) {
     } else if (strcmp(a, "-o") == 0 && i + 1 < args.count) {
       out_path = args.items[++i];
     } else if (a[0] == '-' && a[1] == 'o' && a[2] != '\0' && strcmp(a, "-object") != 0 &&
-               strncmp(a, "-objcmt-", 8) != 0) {
+               strncmp(a, "-objcmt-", 8) != 0 && strncmp(a, "-object-file-name", 17) != 0) {
       out_path = a + 2; /* the joined form, -oapp (-obj.o too: clang reads it as -o bj.o) */
     } else if (strcmp(a, "-target") == 0 || strcmp(a, "-arch") == 0) {
       av_push(&abi_flags, a);
@@ -935,7 +946,7 @@ int tmt_cc_main(int argc, char **argv, bool is_cxx) {
           if (rc == 0) {
             if (output_written(&obj_before, obj_path)) {
               write_obj_sidecar(workdir, obj_path, &sites, base_id);
-              record_output(obj_path);
+              record_output(obj_path, NULL);
             }
             if (has_dep_gen) {
               char dep_path[1024];
@@ -1092,11 +1103,14 @@ int tmt_cc_main(int argc, char **argv, bool is_cxx) {
   out_state link_before = output_state(link_out);
   int rc = run_argv_sync(final_cmd.items);
   if (rc == 0) {
-    finalize_link_manifest(workdir, build_id, &linked_objs, out_path);
+    /* A link that wrote nothing leaves the manifest of the program there as it was */
+    bool wrote = compile_only || output_written(&link_before, link_out);
+    if (wrote) finalize_link_manifest(workdir, build_id, &linked_objs, out_path);
     /* Only a program that holds instrumented code (from an object, or an archive member the link
        pulled in): one of plain sources, such as a generator, is left whatever it links */
-    if (!compile_only && output_written(&link_before, link_out) && holds_instrumented_code(link_out)) {
-      record_output(link_out);
+    struct stat checked;
+    if (!compile_only && wrote && holds_instrumented_code(link_out, &checked)) {
+      record_output(link_out, &checked);
     }
   }
 

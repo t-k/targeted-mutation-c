@@ -2512,8 +2512,9 @@ static void settle_instrumented_outputs(const tmt_config *cfg, const char *log_p
   }
   const out_entry **removed = (const out_entry **)calloc(n ? n : 1, sizeof(*removed));
   const out_entry **kept = (const out_entry **)calloc(n ? n : 1, sizeof(*kept));
-  size_t nremoved = 0, nkept = 0;
-  for (size_t i = 0; removed && kept && i < n; i++) {
+  const out_entry **gone = (const out_entry **)calloc(n ? n : 1, sizeof(*gone));
+  size_t nremoved = 0, nkept = 0, ngone = 0;
+  for (size_t i = 0; removed && kept && gone && i < n; i++) {
     const out_entry *e = &entries[i];
     bool later = false; /* the last record of a path is the one that counts */
     for (size_t j = i + 1; j < n && !later; j++) later = strcmp(entries[j].path, e->path) == 0;
@@ -2530,6 +2531,10 @@ static void settle_instrumented_outputs(const tmt_config *cfg, const char *log_p
       if (!realpath(dir, real_dir) || strcmp(real_dir, dir) != 0) continue;
     }
     struct stat st;
+    if (lstat(e->path, &st) != 0 && errno == ENOENT) {
+      gone[ngone++] = e; /* removed, or renamed (built as app.tmp, then moved to app) */
+      continue;
+    }
     if (lstat(e->path, &st) != 0 || !S_ISREG(st.st_mode) || (unsigned long long)st.st_dev != e->dev ||
         (unsigned long long)st.st_ino != e->ino || (long long)st.st_size != e->size ||
         (long long)TMT_STAT_MTIME(st).tv_sec != e->sec || (long)TMT_STAT_MTIME(st).tv_nsec != e->nsec) {
@@ -2553,8 +2558,17 @@ static void settle_instrumented_outputs(const tmt_config *cfg, const char *log_p
             "before using %s for anything else\n",
             nkept, nkept == 1 ? "" : "s", nkept == 1 ? "is" : "are", names, nkept == 1 ? "it" : "them");
   }
+  if (ngone > 0 && !cfg->quiet) {
+    name_some(abs_proj, gone, ngone, names, sizeof(names));
+    fprintf(stderr,
+            "targeted-mutation-c: note: %zu instrumented build output%s %s no longer where the build wrote %s (%s); "
+            "if the build renamed %s, the new name%s still hold%s instrumented code: rebuild before using %s\n",
+            ngone, ngone == 1 ? "" : "s", ngone == 1 ? "is" : "are", ngone == 1 ? "it" : "them", names,
+            ngone == 1 ? "it" : "them", ngone == 1 ? "" : "s", ngone == 1 ? "s" : "", ngone == 1 ? "it" : "them");
+  }
   free(removed);
   free(kept);
+  free(gone);
   free(entries);
   free(buf);
 }
@@ -3338,7 +3352,7 @@ static int run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_s
         base_ts.any_missing_done = true;
       }
       if (fts.any_missing_done) {
-        if (!base_ts.any_missing_done) {
+        if (base_ts.missing_done_pid == 0) {
           base_ts.missing_done_pid = fts.missing_done_pid;
           snprintf(base_ts.missing_done_prog, sizeof(base_ts.missing_done_prog), "%s", fts.missing_done_prog);
         }
@@ -3929,7 +3943,11 @@ static int run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_s
   compute_stats(mutants, stats);
   stats->total_sec = tmt_now_sec() - t_start;
 
-  if (cfg->write_baseline_path[0]) {
+  /* A signal that came after the mutants (the wrapper then reports the run interrupted) */
+  uint32_t late_sig = 0;
+  if (cfg->write_baseline_path[0] && tmt_runner_interrupted(&late_sig)) {
+    fprintf(stderr, "targeted-mutation-c: the baseline is not written: the run was interrupted\n");
+  } else if (cfg->write_baseline_path[0]) {
     char berr[256];
     if (tmt_baseline_write(cfg->write_baseline_path, mutants, cfg->replace_baseline, stats, berr, sizeof(berr)) != 0) {
       fprintf(stderr, "targeted-mutation-c: %s\n", berr);

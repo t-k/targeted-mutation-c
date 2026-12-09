@@ -64,6 +64,23 @@ static void apply_one(const char *src, const char *expr_in_src, const char *orig
   free(out);
 }
 
+/* A rewrite that cannot be told right is refused (the mutant is not rebuilt) */
+static void apply_refused(const char *src, const char *expr_in_src, const char *original, const char *replacement) {
+  tmt_mutant m;
+  memset(&m, 0, sizeof(m));
+  const char *at = strstr(src, expr_in_src);
+  assert(at);
+  m.start_off = (uint32_t)(at - src);
+  m.end_off = m.start_off + (uint32_t)strlen(expr_in_src);
+  snprintf(m.original, sizeof(m.original), "%s", original);
+  snprintf(m.replacement, sizeof(m.replacement), "%s", replacement);
+  char *out = NULL;
+  size_t out_len = 0;
+  int rc = tmt_apply_single_source_mutant(src, strlen(src), &m, &out, &out_len);
+  if (rc == 0) fprintf(stderr, "unexpected rewrite:\n%s\n", out);
+  assert(rc != 0);
+}
+
 static void test_multiline_source_mutant(void) {
   static const char src[] = "int f(int x) {\n  return x < // why\n         10;\n}\n";
   static const char expr[] = "x < // why\n         10";
@@ -123,6 +140,18 @@ static void test_multiline_source_mutant(void) {
   static const char src12[] = "int g(int a, int b, int c) {\n  return (a // why\tbecause\n + b) && c;\n}\n";
   apply_one(src12, "(a // why\tbecause\n + b) && c", "(a // why because  + b) && c", "!!((a // why because  + b))",
             "int g(int a, int b, int c) {\n  return !!((a /* why because*/  + b))\n;\n}\n");
+  /* Two comments, one the start of the other ("// a" and "// a +n"): which is which cannot be told */
+  static const char src13[] = "int g(int n, int flag) {\n  return (1 // a\n+n // a +n\n) && flag;\n}\n";
+  apply_refused(src13, "(1 // a\n+n // a +n\n) && flag", "(1 // a +n // a +n ) && flag", "!!((1 // a +n // a +n ))");
+  /* A space and a tab character literal read the same flattened: refused */
+  static const char src14[] = "int g(int x, int f) {\n  return x < (f ? ' ' : '\t');\n}\n";
+  apply_refused(src14, "x < (f ? ' ' : '\t')", "x < (f ? ' ' : ' ')", "x < ((int)((f ? ' ' : ' ')) + 1)");
+  /* A __LINE__ written on the first line of a span over two lines would read another line */
+  static const char src15[] = "int g(void) {\n  return 1 &&\n    (__LINE__ == 3);\n}\n";
+  apply_refused(src15, "1 &&\n    (__LINE__ == 3)", "1 &&     (__LINE__ == 3)", "!!((__LINE__ == 3))");
+  /* One the rewrite leaves in place (the replacement's tail) stays on its line */
+  apply_one(src15, "1 &&\n    (__LINE__ == 3)", "1 &&     (__LINE__ == 3)", "(__LINE__ == 3)",
+            "int g(void) {\n  return \n(__LINE__ == 3);\n}\n");
   /* An expression that ends the buffer */
   static const char src3[] = "a\n< 10";
   apply_one(src3, "a\n< 10", "a < 10", "a <= 10", "a\n<= 10");
@@ -186,6 +215,10 @@ static void test_margin_source_form(void) {
               "__extension__ ({ int __tmt_margin_l = (0), __tmt_margin_r = (tmt_l_); __tmt_margin_r == (-__INT_MAX__ - 1) ? "
               "__tmt_margin_l < __tmt_margin_r : __tmt_margin_l < (int)(__tmt_margin_r - 1); })");
   margin_case(TMT_DOM_I32, TMT_OP_LT, 1, "0 < __tmt_margin_r", "0 < ((int)(__tmt_margin_r) - 1)", NULL);
+  /* "//" inside a string is not a comment: the form is made */
+  margin_case(TMT_DOM_I32, TMT_OP_LT, 2, "idx < (\"a//\"[i] + 4)", "idx < ((int)((\"a//\"[i] + 4)) + 1)",
+              "__extension__ ({ int __tmt_margin_l = (idx), __tmt_margin_r = ((\"a//\"[i] + 4)); __tmt_margin_r == __INT_MAX__ ? "
+              "__tmt_margin_l < __tmt_margin_r : __tmt_margin_l < (int)(__tmt_margin_r + 1); })");
   /* A comment in the expression, a replacement of another shape, another rule: no form */
   margin_case(TMT_DOM_U64, TMT_OP_LT, 2, "i < // why n", "i < // why ((unsigned long long)(n) + 1ULL)", NULL);
   margin_case(TMT_DOM_U64, TMT_OP_LT, 2, "i < n", "i <= n", NULL);

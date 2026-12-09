@@ -358,6 +358,32 @@ def section_d5():
     assert res.returncode in (0, 2), res.stderr[-600:]
     assert os.path.isfile(os.path.join(root, "plain")) and os.path.isfile(os.path.join(root, "lib.o")), res.stderr[-400:]
     assert not os.path.exists(os.path.join(root, "app")), res.stderr[-400:]
+    # The same link again under -### writes nothing: the program keeps its manifest, every mutant
+    # judged as without it
+    def verdicts(build):
+        root = project("outs-relink-" + str(abs(hash(build)) % 1000), lib_files)
+        res = run([tmtc, "analyze", "--dir", root, "--no-config", "--format", "json", "--timeout-as-killed",
+                   "--build-cmd", build, "--test-cmd", "./app", "lib.c"])
+        assert res.returncode in (0, 2), res.stderr[-600:]
+        return sorted((f["replacement"], f["verdict"]) for f in json.loads(res.stdout)["findings"]), res
+    plain, _ = verdicts("$CC -std=c11 main.c lib.c -o app")
+    dry, res = verdicts("$CC -std=c11 main.c lib.c -o app && $CC -### -std=c11 main.c lib.c -o app 2>/dev/null")
+    assert dry == plain and not any(v == "unreached" for _, v in dry), (plain, dry, res.stderr[-400:])
+    # -object-file-name= is a debug option, not -o: the object is still lib.o and recorded
+    root = project("outs-objname", lib_files)
+    res = run([tmtc, "analyze", "--dir", root, "--no-config", "--format", "json", "--timeout-as-killed",
+               "--build-cmd", "$CC -std=c11 -c lib.c -object-file-name=dbg/lib.o 2>/dev/null || "
+                              "$CC -std=c11 -c lib.c; $CC -std=c11 main.c lib.o -o app",
+               "--test-cmd", "./app", "lib.c"])
+    assert res.returncode in (0, 2), res.stderr[-600:]
+    assert not os.path.exists(os.path.join(root, "lib.o")), res.stderr[-400:]
+    # A build that renames its output: the run says the new name is still instrumented
+    root = project("outs-rename", lib_files)
+    res = run([tmtc, "analyze", "--dir", root, "--no-config", "--format", "json", "--timeout-as-killed",
+               "--build-cmd", "$CC -std=c11 main.c lib.c -o app.tmp && mv app.tmp app",
+               "--test-cmd", "./app", "lib.c"])
+    assert res.returncode in (0, 2), res.stderr[-600:]
+    assert "no longer where the build wrote it (app.tmp)" in res.stderr, res.stderr[-600:]
     # A program of sources outside the targets (a generator) is plain: it is left
     files = dict(lib_files)
     files["gen.c"] = "int main(void) { return 0; }\n"
@@ -543,7 +569,8 @@ def section_d14():
     files = dict(lib_files)
     # child: uses the library, says it is ready, then waits to be stopped
     files["child.c"] = ("#define _POSIX_C_SOURCE 200809L\n#include <stdio.h>\n#include <unistd.h>\nint lib_lt(int x);\n"
-                        "int main(void) { int ok = lib_lt(3) == 1; printf(\"%d\\n\", ok); fflush(stdout);"
+                        "int only_child(int x);\n"
+                        "int main(void) { int ok = lib_lt(3) == 1 && only_child(7) == 1 && only_child(6) == 0; printf(\"%d\\n\", ok); fflush(stdout);"
                         " for (;;) pause(); }\n")
     # parent: starts the child (fork + exec), reads its answer, stops it with SIGTERM, checks it
     files["parent.c"] = ("#define _POSIX_C_SOURCE 200809L\n#include <signal.h>\n#include <stdio.h>\n#include <sys/wait.h>\n#include <unistd.h>\n"
@@ -554,15 +581,20 @@ def section_d14():
                          " kill(p, SIGTERM); int st; waitpid(p, &st, 0);"
                          " return c == '1' && lib_lt(10) == 0 ? 0 : 1; }\n")
     files["lib.c"] = "int lib_lt(int x) {\n  return x < 10;\n}\n"
+    # A site only the child has: its mutants are judged through the child's trace
+    files["only.c"] = "int only_child(int x) {\n  return x >= 7;\n}\n"
     root = project("exec-child", files)
-    build = "$CC -std=c11 child.c lib.c -o child && $CC -std=c11 parent.c lib.c -o parent"
+    build = "$CC -std=c11 child.c lib.c only.c -o child && $CC -std=c11 parent.c lib.c -o parent"
     res = run([tmtc, "analyze", "--dir", root, "--no-config", "--format", "json", "--timeout-as-killed",
-               "--build-cmd", build, "--test-cmd", "./parent", "lib.c"])
+               "--build-cmd", build, "--test-cmd", "./parent", "lib.c", "only.c"])
     assert res.returncode in (0, 2), res.stderr[-800:]
     rep = json.loads(res.stdout)
     assert rep["evaluation"] == "complete" and rep["summary"]["incomplete"] == 0, (rep["summary"], res.stderr[-800:])
     assert "1 started by a traced process" in res.stderr, res.stderr[-800:]
     assert any(f["verdict"] == "killed" for f in rep["findings"]), rep["findings"]
+    child_only = [f for f in rep["findings"] if f["file"] == "only.c"]
+    assert child_only and all(f["verdict"] == "killed" for f in child_only), child_only
+    assert all(f.get("evidence") == "replayed" for f in child_only), child_only
     # Started by the test command itself and stopped there: the trace is incomplete, and the
     # message names the program
     res = run([tmtc, "analyze", "--dir", root, "--no-config", "--format", "json", "--timeout-as-killed",
@@ -572,7 +604,17 @@ def section_d14():
     assert res.returncode == 3, res.stderr[-800:]
     detail = json.loads(res.stdout)["findings"][0].get("detail", "")
     assert "no .done from child (pid " in detail, detail
-    print("[cli] S26 a traced program a traced program started and stopped with a signal does not spoil the trace;"
+    # The same per test file: the name is kept there too
+    os.makedirs(os.path.join(root, "tests"), exist_ok=True)
+    with open(os.path.join(root, "tests", "one.t"), "w") as f:
+        f.write("x\n")
+    stop = "rm -f out.txt; ./child > out.txt & while [ ! -s out.txt ]; do sleep 0.05; done; kill $!; wait; true"
+    res = run([tmtc, "analyze", "--dir", root, "--no-config", "--format", "json", "--timeout-as-killed",
+               "--build-cmd", build, "--test-cmd", stop, "--test-files", "tests/*.t", "--test-file-cmd", stop, "lib.c"])
+    assert res.returncode == 3, res.stderr[-800:]
+    detail = json.loads(res.stdout)["findings"][0].get("detail", "")
+    assert "no .done from child (pid " in detail, detail
+    print("[cli] S26 a program a traced program started and stopped with a signal does not spoil the trace;"
           " one the test command started is named.")
 
 

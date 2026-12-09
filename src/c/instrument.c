@@ -279,16 +279,18 @@ static size_t skip_literal(const char *text, size_t k, size_t n) {
    NULL when out of memory. */
 static char *block_line_comments(const char *src, size_t s0, size_t s1, const char *part, size_t plen,
                                  size_t extra, size_t *out_len) {
-  /* The line comments of the span: offsets in src and lengths up to their line break; and its
-     literals that hold a tab or carriage return */
-  size_t starts[64], lens[64], nc = 0;
-  size_t lit_starts[64], lit_lens[64], nl = 0;
-  for (size_t k = s0; k + 1 < s1 && nc < 64;) {
+  /* The line comments of the span (offsets in src, lengths up to their line break) and its string
+     and character literals. A text of part that could be more than one of them, with other bytes
+     each (a comment that starts another, ' ' and a tab literal), cannot be told apart: NULL then,
+     and the mutant is not rebuilt rather than rebuilt wrong */
+  enum { CAP = 64 };
+  size_t starts[CAP], lens[CAP], nc = 0;
+  size_t lit_starts[CAP], lit_lens[CAP], nl = 0;
+  for (size_t k = s0; k + 1 < s1;) {
     size_t j = skip_literal(src, k, s1);
     if (j != k) {
-      bool ws = false;
-      for (size_t q = k; q < j; q++) ws |= src[q] == '\t' || src[q] == '\r';
-      if (ws && (src[k] == '"' || src[k] == '\'') && nl < 64) {
+      if (src[k] == '"' || src[k] == '\'') {
+        if (nl == CAP) return NULL;
         lit_starts[nl] = k;
         lit_lens[nl++] = j - k;
       }
@@ -296,6 +298,7 @@ static char *block_line_comments(const char *src, size_t s0, size_t s1, const ch
       continue;
     }
     if (src[k] == '/' && src[k + 1] == '/') {
+      if (nc == CAP) return NULL;
       size_t e = k;
       while (e < s1 && src[e] != '\n' && src[e] != '\r') e++;
       starts[nc] = k;
@@ -314,10 +317,19 @@ static char *block_line_comments(const char *src, size_t s0, size_t s1, const ch
     size_t j = skip_literal(part, k, plen);
     if (j != k) {
       const char *from = part + k;
-      for (size_t c = 0; c < nl && from == part + k && (part[k] == '"' || part[k] == '\''); c++) {
-        bool same = lit_lens[c] == j - k;
-        for (size_t q = 0; same && q < j - k; q++) same = flat_char(part[k + q]) == flat_char(src[lit_starts[c] + q]);
-        if (same) from = src + lit_starts[c];
+      if (part[k] == '"' || part[k] == '\'') {
+        const char *found = NULL;
+        for (size_t c = 0; c < nl; c++) {
+          bool same = lit_lens[c] == j - k;
+          for (size_t q = 0; same && q < j - k; q++) same = flat_char(part[k + q]) == flat_char(src[lit_starts[c] + q]);
+          if (!same) continue;
+          if (found && memcmp(found, src + lit_starts[c], j - k) != 0) {
+            free(out);
+            return NULL;
+          }
+          found = src + lit_starts[c];
+        }
+        if (found) from = found;
       }
       memcpy(out + len, from, j - k);
       len += j - k;
@@ -328,9 +340,14 @@ static char *block_line_comments(const char *src, size_t s0, size_t s1, const ch
     if (part[k] == '/' && k + 1 < plen && part[k + 1] == '/') {
       for (size_t c = 0; c < nc; c++) {
         /* The recorded text has its tabs as spaces */
-        bool same = lens[c] > best && k + lens[c] <= plen;
+        bool same = k + lens[c] <= plen;
         for (size_t q = 0; same && q < lens[c]; q++) same = flat_char(part[k + q]) == flat_char(src[starts[c] + q]);
-        if (same) best = lens[c];
+        if (!same) continue;
+        if (best != 0 && best != lens[c]) {
+          free(out);
+          return NULL;
+        }
+        best = lens[c];
       }
     }
     if (best == 0) {
@@ -391,6 +408,10 @@ int tmt_apply_single_source_mutant(const char *src, size_t src_len,
     }
     for (uint32_t k = 0; k < rlens[0]; k++) lost -= lost > 0 && repl[k] == '\n';
     if (flattened) {
+      /* Written on the first line of the span, a __LINE__ in it would read another line */
+      for (uint32_t k = 0; k + 8 <= rlens[0]; k++) {
+        if (memcmp(repl + k, "__LINE__", 8) == 0) return -1;
+      }
       size_t wlen = 0;
       with_breaks = block_line_comments(src, starts[0], ends[0], repl, rlens[0], lost, &wlen);
       if (!with_breaks) return -1;
@@ -483,7 +504,17 @@ int tmt_margin_source_form(const tmt_mutant *m, char *out, size_t cap) {
   size_t olen = strlen(orig);
   /* An expression a comment cuts: the form puts it on one line. (One cut at the record's length
      does not get here: its replacement, some 30 bytes longer, is cut too and loses its suffix.) */
-  if (olen == 0 || strstr(orig, "//") || strstr(orig, "/*")) return -1;
+  if (olen == 0) return -1;
+  /* A comment (not a "//" in a string) would swallow what follows it on the one line */
+  for (size_t k = 0; k < olen;) {
+    size_t j = skip_literal(orig, k, olen);
+    if (j != k && (orig[k] == '"' || orig[k] == '\'')) {
+      k = j;
+      continue;
+    }
+    if (orig[k] == '/' && k + 1 < olen && (orig[k + 1] == '/' || orig[k + 1] == '*')) return -1;
+    k++;
+  }
   /* The temporaries take names reserved for the implementation, which no operand can name */
   if (strstr(orig, "__tmt_margin")) return -1;
   const char *ty = m->dom == TMT_DOM_I32 ? "int" : m->dom == TMT_DOM_U32 ? "unsigned int" :
