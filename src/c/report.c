@@ -64,9 +64,11 @@ static void emit_text(const tmt_config *cfg, const tmt_mutant_list *mutants,
       fprintf(fp, "  note: source compiled into %u objects; reported once\n", m->build_copies);
     }
     if (m->oob_suspect) {
-      fprintf(fp, "  note: out-of-bounds suspect: a bound on an index or length%s\n",
-              cfg->sanitizer_build_cmd[0] ? "; the sanitizer build did not catch it either"
-                                          : "; set sanitizer_build_cmd to re-run survivors under ASan/UBSan");
+      fprintf(fp, "  note: out-of-bounds suspect: a bound on an index or length; %s\n",
+              m->sanitizer_result == TMT_SAN_SURVIVED     ? "the sanitizer build did not catch it either"
+              : m->sanitizer_result == TMT_SAN_INCONCLUSIVE ? "the sanitizer build could not judge it"
+              : cfg->sanitizer_build_cmd[0]                 ? "not re-run in the sanitizer build"
+                                                            : "set sanitizer_build_cmd to re-run survivors under ASan/UBSan");
     }
     fprintf(fp, "\n");
   }
@@ -89,8 +91,8 @@ static void emit_text(const tmt_config *cfg, const tmt_mutant_list *mutants,
       stats->total_sec);
   }
   if (cfg->sanitizer_build_cmd[0]) {
-    fprintf(fp, "sanitizer build: %u survivors re-run, %u killed there\n", stats->sanitizer_replays,
-            stats->sanitizer_kills);
+    fprintf(fp, "sanitizer build: %u survivors re-run, %u killed there, %u not judged\n", stats->sanitizer_replays,
+            stats->sanitizer_kills, stats->sanitizer_inconclusive);
   }
   emit_scan_text(stats, fp);
 }
@@ -135,6 +137,9 @@ static void append_mutant_json(tmt_strbuf *sb, const tmt_mutant *m) {
   }
   if (m->build_copies > 1) sb_appendf(sb, ",\"build_copies\":%u", m->build_copies);
   if (m->oob_suspect) sb_append_str(sb, ",\"out_of_bounds_suspect\":true");
+  if (m->sanitizer_result) {
+    sb_appendf(sb, ",\"sanitizer\":\"%s\"", m->sanitizer_result == TMT_SAN_SURVIVED ? "survived" : "inconclusive");
+  }
   sb_appendf(sb, ",\"duration_sec\":%.4f}", m->duration_sec);
 }
 
@@ -158,14 +163,14 @@ static void emit_json(const tmt_mutant_list *mutants, const tmt_stats *stats, FI
     "\"unreached\":%u,\"non_viable\":%u,\"ignored\":%u,\"incomplete\":%u,"
     "\"timed_out\":%u,\"kill_grace_exited\":%u,\"forced_kills\":%u,\"unevaluated\":%u,"
     "\"probe_replays\":%u,\"source_replays\":%u,\"avoided_replays\":%u,"
-    "\"sanitizer_replays\":%u,\"sanitizer_kills\":%u,"
+    "\"sanitizer_replays\":%u,\"sanitizer_kills\":%u,\"sanitizer_inconclusive\":%u,"
     "\"merged_build_copies\":%u,\"interrupted\":%s,\"score\":",
     stats->total_sites, stats->total_mutants, stats->killed + stats->survived,
     stats->killed, stats->survived, stats->reported_gaps, stats->suppressed_gaps,
     stats->unreached, stats->non_viable, stats->ignored, stats->incomplete,
     stats->timed_out, stats->grace_exited, stats->forced_kills, stats->unevaluated,
     stats->probe_replays, stats->source_replays, stats->avoided_replays,
-    stats->sanitizer_replays, stats->sanitizer_kills,
+    stats->sanitizer_replays, stats->sanitizer_kills, stats->sanitizer_inconclusive,
     stats->merged_build_copies, stats->interrupted ? "true" : "false");
   if (denom > 0) sb_appendf(&sb, "%.2f", 100.0 * (double)stats->killed / (double)denom);
   else sb_append_str(&sb, "null");
@@ -186,7 +191,8 @@ static void emit_jsonl(const tmt_mutant_list *mutants, const tmt_stats *stats, F
   tmt_strbuf sb;
   sb_init(&sb);
   sb_appendf(&sb, "{\"type\":\"summary\",\"schema\":1,\"evaluation\":%s,\"killed\":%u,\"survived\":%u,\"incomplete\":%u,\"timed_out\":%u,\"kill_grace_exited\":%u,\"forced_kills\":%u}\n",
-             stats->baseline_failed ? "\"baseline-failed\"" : (stats->incomplete > 0 ? "\"incomplete\"" : "\"complete\""),
+             stats->baseline_failed ? "\"baseline-failed\"" :
+             (stats->interrupted ? "\"interrupted\"" : (stats->incomplete > 0 ? "\"incomplete\"" : "\"complete\"")),
              stats->killed, stats->survived, stats->incomplete,
              stats->timed_out, stats->grace_exited, stats->forced_kills);
   for (size_t i = 0; i < mutants->count; i++) {
@@ -204,7 +210,7 @@ static void emit_sarif(const tmt_mutant_list *mutants, const tmt_stats *stats, F
     "{\"$schema\":\"https://json.schemastore.org/sarif-2.1.0.json\",\"version\":\"2.1.0\","
     "\"runs\":[{\"tool\":{\"driver\":{\"name\":\"targeted-mutation-c\",\"version\":\"%s\"}},"
     "\"invocations\":[{\"executionSuccessful\":%s}],\"results\":[",
-    TMT_VERSION, (!stats->baseline_failed && stats->incomplete == 0) ? "true" : "false");
+    TMT_VERSION, (!stats->baseline_failed && !stats->interrupted && stats->incomplete == 0) ? "true" : "false");
   bool first = true;
   for (size_t i = 0; i < mutants->count; i++) {
     const tmt_mutant *m = &mutants->items[i];

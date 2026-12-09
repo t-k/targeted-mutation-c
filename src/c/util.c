@@ -538,17 +538,9 @@ static char *copy_printable(char *p, const char *text, size_t n) {
   return p;
 }
 
-bool tmt_ignore_spec_append(char *spec, size_t cap, const char *after_tag) {
-  const char *entries = "*", *entries_end = entries + 1, *reason_src = after_tag;
-  if (after_tag[0] == '[') {
-    const char *close = strchr(after_tag + 1, ']');
-    if (!close) return false;
-    entries = after_tag + 1;
-    entries_end = close;
-    reason_src = close + 1;
-  }
-  char reason[128];
-  ignore_reason_copy(reason_src, reason);
+/* Append the item "<entries>\x1e<reason>" to spec, or nothing when it does not fit */
+static bool spec_append_item(char *spec, size_t cap, const char *entries, const char *entries_end,
+                             const char *reason) {
   size_t used = strlen(spec);
   size_t elen = (size_t)(entries_end - entries);
   size_t need = (used ? 1 : 0) + elen + 1 + strlen(reason);
@@ -560,6 +552,27 @@ bool tmt_ignore_spec_append(char *spec, size_t cap, const char *after_tag) {
   p = copy_printable(p, reason, strlen(reason));
   *p = '\0';
   return true;
+}
+
+bool tmt_ignore_spec_append(char *spec, size_t cap, const char *after_tag) {
+  const char *entries = "*", *entries_end = entries + 1, *reason_src = after_tag;
+  if (after_tag[0] == '[') {
+    const char *close = strchr(after_tag + 1, ']');
+    if (!close) return false;
+    entries = after_tag + 1;
+    entries_end = close;
+    reason_src = close + 1;
+  }
+  char reason[128];
+  ignore_reason_copy(reason_src, reason);
+  return spec_append_item(spec, cap, entries, entries_end, reason);
+}
+
+bool tmt_ignore_spec_append_all(char *spec, size_t cap, const char *reason) {
+  static const char star[] = "*";
+  char copy[128];
+  snprintf(copy, sizeof(copy), "%s", reason);
+  return spec_append_item(spec, cap, star, star + 1, copy);
 }
 
 /* One entry [p, e): a name, then optionally "@col", then optionally ":replacement". With

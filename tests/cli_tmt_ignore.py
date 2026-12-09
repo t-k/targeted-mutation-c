@@ -136,4 +136,33 @@ for idx, row in enumerate(rows):
             assert fd["verdict"] == "killed", f"{ctx} {fd['rule']}@{fd['col']} verdict {fd['verdict']}"
     if path == "analyze":
         assert rep["summary"]["ignored"] == expected_ignored, ctx
-print(f"[cli] S21 tmt:ignore PICT matrix: {len(rows)}/{len(rows)} rows verified.")
+
+# Only comments hold directives, and only the first tag of a comment counts; a line that starts
+# with a comment but holds code is no comment line
+CASES = [
+    # (body, {(rule, line): reason} expected ignored; anything else must not be)
+    ("  return a < 5 && b <= 7; // tmt:ignore[comparison-boundary] tracked under tmt:ignore policy\n",
+     {("comparison-boundary", 2): "tracked under tmt:ignore policy"}),
+    ("  /* lead */ int z = a; // tmt:ignore whole line\n  return z < 5 && b <= 7;\n", {}),
+    ("  const char *s = \"// tmt:ignore\"; (void)s;\n  return a < 5 && b <= 7;\n", {}),
+    ("  return a < 5 && b <= 7; /* tmt:ignore[logical-op] r */ /* tmt:ignore[logical-operand] q */\n",
+     {("logical-op", 2): "r", ("logical-operand", 2): "q"}),
+    ("  return a < 5 /* tmt:ignore[comparison-negation] r */ && b <= 7;\n", {("comparison-negation", 2): "r"}),
+]
+for ci, (body, want) in enumerate(CASES):
+    proj = os.path.join(scratch, f"case{ci}")
+    os.makedirs(proj)
+    with open(os.path.join(proj, "f.c"), "w") as f:
+        f.write("int f(int a, int b) {\n" + body + "}\n")
+    res = subprocess.run([tmtc, "list", "--dir", proj, "--no-config", "--full", "--format", "json", "f.c"],
+                         capture_output=True, text=True, timeout=300)
+    assert res.returncode == 0, f"case {ci}: {res.stdout[:800]} {res.stderr[-800:]}"
+    found = json.loads(res.stdout)["findings"]
+    assert found, f"case {ci}: no findings"
+    for fd in found:
+        key = (fd["rule"], fd["line"])
+        got = fd["verdict"] == "ignored"
+        assert got == (key in want), f"case {ci} {body!r}: {fd['rule']}@{fd['line']}:{fd['col']} ignored={got}"
+        if got:
+            assert fd.get("detail") == want[key], f"case {ci}: detail {fd.get('detail')!r} want {want[key]!r}"
+print(f"[cli] S21 tmt:ignore PICT matrix: {len(rows)}/{len(rows)} rows and {len(CASES)} comment cases verified.")

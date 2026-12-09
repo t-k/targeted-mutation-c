@@ -1968,6 +1968,12 @@ import json, sys
 r = json.load(sys.stdin)
 assert r["scan"]["parse_errors"] == 0 and r["summary"]["mutants_total"] > 0, r["scan"]
 '
-echo "[cli] S23 -resource-dir picks the builtin headers verified."
+S23_OUT=$("$TMTC" list --dir "$S23" --no-config --parse-arg "-resource-dir=$S23/res" --format json r.c)
+echo "$S23_OUT" | python3 -c '
+import json, sys
+r = json.load(sys.stdin)
+assert r["scan"]["parse_errors"] == 0 and r["summary"]["mutants_total"] > 0, r["scan"]
+'
+echo "[cli] S23 -resource-dir (and -resource-dir=) picks the builtin headers verified."
 
 echo "test_cli: ALL PASSED"

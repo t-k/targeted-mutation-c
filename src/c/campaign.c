@@ -444,7 +444,7 @@ static int load_manifests(const char *workdir, uint64_t expected_build_id,
           /* any reason ignored every mutant of the site: the same as a bare directive */
           if (n >= 23 && strcmp(ign, "-") != 0) {
             char item[TMT_IGNORE_SPEC_LEN] = "";
-            (void)tmt_ignore_spec_append(item, sizeof(item), ign);
+            (void)tmt_ignore_spec_append_all(item, sizeof(item), ign);
             snprintf(ign, sizeof(ign), "%s", item);
           }
         }
@@ -605,15 +605,20 @@ static void *sanitizer_worker(void *arg) {
 
 /* Rebuild each survivor with the sanitizer build and run its tests: a failure there kills it */
 static void run_sanitizer_replays(const tmt_config *scfg, const char *abs_proj, const char *workdir,
-                                  tmt_mutant_list *mutants, double timeout, tmt_stats *stats) {
+                                  tmt_mutant_list *mutants, double timeout, const char *ckpt_fp,
+                                  tmt_stats *stats) {
   size_t *todo = (size_t *)calloc(mutants->count + 1, sizeof(size_t));
   if (!todo) return;
   size_t n = 0;
   for (size_t i = 0; i < mutants->count; i++) {
     const tmt_mutant *m = &mutants->items[i];
     /* pr-revert mutants are untested-change, not survivors; a source left out of the copy cannot
-       be rebuilt there */
-    if (!is_code_survivor(m) || tmt_source_replay_excluded(scfg, abs_proj, workdir, m->file)) continue;
+       be rebuilt there. A comparison-margin mutant is rebuilt as a raw n + 1 / n - 1 that can
+       overflow where the probe guards that end, so the sanitizer could kill it on the overflow. */
+    if (!is_code_survivor(m) || m->rule == TMT_RULE_CMP_MARGIN ||
+        tmt_source_replay_excluded(scfg, abs_proj, workdir, m->file)) {
+      continue;
+    }
     todo[n++] = i;
   }
   sanitizer_pool p;
@@ -646,7 +651,13 @@ static void run_sanitizer_replays(const tmt_config *scfg, const char *abs_proj, 
       if (!p.done[k]) continue;
       tmt_mutant *m = &mutants->items[todo[k]];
       stats->sanitizer_replays++;
-      if (p.verdicts[k] != TMT_V_KILLED) continue;
+      if (p.verdicts[k] != TMT_V_KILLED) {
+        /* The tests passed there, or the build failed, timed out or could not run */
+        bool passed = p.verdicts[k] == TMT_V_SOURCE_SURVIVOR || p.verdicts[k] == TMT_V_UNTESTED_CHANGE;
+        m->sanitizer_result = passed ? TMT_SAN_SURVIVED : TMT_SAN_INCONCLUSIVE;
+        if (!passed) stats->sanitizer_inconclusive++;
+        continue;
+      }
       stats->sanitizer_kills++;
       snprintf(m->detail, sizeof(m->detail), "%s in the sanitizer build, which the tests survived without it (%s)",
                strcmp(p.evidence[k], "replayed-crash") == 0 ? "crashed" : "failed", tmt_verdict_name(m->verdict));
@@ -657,6 +668,8 @@ static void run_sanitizer_replays(const tmt_config *scfg, const char *abs_proj, 
       m->witness[0] = '\0';
       m->interval_str[0] = '\0';
       m->timeout_evidence[0] = '\0';
+      /* A later line for the same mutant wins when the checkpoint is read back */
+      tmt_checkpoint_append(scfg->checkpoint_path, ckpt_fp, m);
     }
   }
   uint32_t sig = 0;
@@ -2942,6 +2955,12 @@ int tmt_run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_stat
     if (tmt_source_replay_workdir_exclusion(cfg, abs_proj, workdir, work_excl, sizeof(work_excl))) {
       sb_appendf(&fp_in, "|WX%zu:%s", strlen(work_excl), work_excl);
     }
+    /* Sanitizer kills are kept in the checkpoint: they hold only for the same sanitizer build */
+    if (cfg->sanitizer_build_cmd[0]) {
+      const char *stest = cfg->sanitizer_test_cmd[0] ? cfg->sanitizer_test_cmd : cfg->test_cmd;
+      sb_appendf(&fp_in, "|SB%zu:%s|ST%zu:%s", strlen(cfg->sanitizer_build_cmd), cfg->sanitizer_build_cmd,
+                 strlen(stest), stest);
+    }
     for (size_t ti = 0; ti < tf_count; ti++) {
       sb_appendf(&fp_in, "|TF:%s:%d", tf_cov[ti].rel_path, tf_cov[ti].has_missing_fork_done ? 1 : 0);
     }
@@ -3000,9 +3019,8 @@ int tmt_run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_stat
   /* The baseline ran in the project itself. With paths left out of the build copies, check that
      the unmutated project still builds and passes there before blaming any mutant. With a
      sanitizer build, check that the unmutated project passes in it before survivors are re-run
-     there, so a failure in it can only come from the mutant. */
-  bool any_pending = false;
-  for (size_t j = 0; j < mutants->count && !any_pending; j++) any_pending = mutants->items[j].verdict == 0;
+     there, so a failure in it can only come from the mutant. That holds on a resumed run too, whose
+     survivors come from the checkpoint. */
   bool check_copy = false;
   if (!cfg->report_only && cfg->clone_exclude_count > 0) {
     /* --audit rebuilds probed mutants in such copies too */
@@ -3013,14 +3031,14 @@ int tmt_run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_stat
                    !tmt_source_replay_excluded(cfg, abs_proj, workdir, m->file);
     }
   }
-  bool check_sanitizer = !cfg->report_only && sanitizer_cfg && any_pending;
+  bool check_sanitizer = sanitizer_cfg && mutants->count > 0;
   if (check_copy || check_sanitizer) {
-    /* The sources mutants will rewrite, so an incremental build recompiles them in the check too */
+    /* Every source a mutant may rewrite (pending ones, --audit, survivors re-run in the sanitizer
+       build), so an incremental build recompiles them in the check too */
     const char **touch = (const char **)calloc(mutants->count + 1, sizeof(char *));
     size_t ntouch = 0;
     for (size_t j = 0; touch && j < mutants->count; j++) {
       const tmt_mutant *m = &mutants->items[j];
-      if (m->verdict != 0) continue;
       bool seen = false;
       for (size_t k = 0; k < ntouch && !seen; k++) seen = strcmp(touch[k], m->file) == 0;
       if (!seen) touch[ntouch++] = m->file;
@@ -3314,7 +3332,7 @@ int tmt_run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_stat
   /* 5c. Re-run survivors with the sanitizer build: an out-of-bounds access or undefined behaviour
      the tests do not check still fails there */
   if (sanitizer_cfg && !stats->interrupted) {
-    run_sanitizer_replays(sanitizer_cfg, abs_proj, workdir, mutants, sanitizer_timeout(mutant_timeout), stats);
+    run_sanitizer_replays(sanitizer_cfg, abs_proj, workdir, mutants, sanitizer_timeout(mutant_timeout), ckpt_fp, stats);
   }
   free(sanitizer_cfg);
   mark_out_of_bounds_suspects(mutants);

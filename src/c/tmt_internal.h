@@ -52,6 +52,10 @@ typedef struct tmt_strbuf_s {
 
 #define TMT_IGNORE_SPEC_LEN 256
 
+#define TMT_SAN_NOT_RUN 0
+#define TMT_SAN_SURVIVED 1     /* its tests passed in the sanitizer build too */
+#define TMT_SAN_INCONCLUSIVE 2 /* the sanitizer build failed, timed out or could not run */
+
 typedef struct tmt_site_s {
   uint32_t site_id;          /* runtime slot index within build */
   uint32_t rule;             /* primary rule (1..17) */
@@ -136,6 +140,7 @@ typedef struct tmt_mutant_s {
   double duration_sec;
   uint32_t build_copies;     /* number of compiled copies of this source mutant (0/1 = single) */
   uint8_t oob_suspect;       /* a surviving bound on an index or length: may read or write out of bounds */
+  uint8_t sanitizer_result;  /* TMT_SAN_*: how a survivor fared in the sanitizer build */
 } tmt_mutant;
 
 typedef struct tmt_mutant_list_s {
@@ -284,6 +289,7 @@ typedef struct tmt_stats_s {
   uint32_t avoided_replays;
   uint32_t sanitizer_replays; /* survivors rebuilt with sanitizer_build_cmd */
   uint32_t sanitizer_kills;   /* of those, the ones the sanitizer build killed */
+  uint32_t sanitizer_inconclusive; /* of those, the ones it could not judge */
   uint32_t skipped_prior_killed;
   bool interrupted;
   uint32_t interrupted_code;
@@ -340,6 +346,8 @@ int tmt_clone_exclude_relation(const char *rel, const char (*excludes)[TMT_CLONE
    whole. A site keeps the directives that apply to it as a spec: items "<entries>\x1e<reason>"
    joined by "\x1f" (a bare directive has the entries "*"). */
 bool tmt_ignore_spec_append(char *spec, size_t cap, const char *after_tag);
+/* Append an item covering every mutant with this reason, taken as it is (scan records before 0.4.0) */
+bool tmt_ignore_spec_append_all(char *spec, size_t cap, const char *reason);
 bool tmt_ignore_spec_match(const char *spec, uint32_t rule, uint32_t col, const char *replacement,
                            char reason_out[128]);
 /* Every mutant at col is covered, whatever its rule or replacement */

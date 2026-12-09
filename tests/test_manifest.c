@@ -48,11 +48,12 @@ int main(int argc, char **argv) {
   expect_site(dir, "SITE2\t" FIELDS "\tcomparison-boundary\x1e" "boundary only", 0,
               "comparison-boundary\x1e" "boundary only", "");
   expect_site(dir, "SITE2\t" FIELDS "\t*@11\x1e" "x\x1f*@10\x1e" "here", 1, "*@11\x1e" "x\x1f*@10\x1e" "here", "here");
-  /* SITE (before 0.4.0): any reason ignores the whole site; one that reads as hex is
-     still a reason */
+  /* SITE (before 0.4.0): any reason ignores the whole site, taken as it is */
   expect_site(dir, "SITE\t" FIELDS "\t-", 0, "", "");
   expect_site(dir, "SITE\t" FIELDS "\t equivalent", 1, "*\x1e" "equivalent", "equivalent");
   expect_site(dir, "SITE\t" FIELDS "\tabc", 1, "*\x1e" "abc", "abc");
+  /* A reason that reads as a selector is still a reason */
+  expect_site(dir, "SITE\t" FIELDS "\t[equivalent] proof", 1, "*\x1e" "[equivalent] proof", "[equivalent] proof");
   expect_site(dir, "SITE\t" FIELDS, 0, "", "");
   /* A record cut short (no expression) is not a site */
   write_manifest(dir, "SITE2\t1\t1\t3\t1\t10\t15\t12\t13\t10\t11\t14\t15\t2\t10\t1\t1\t1\t0\t0000000000000005\tf.c\tf\n");

@@ -115,9 +115,11 @@ sanitizer_test_cmd = "./test_bin"   # default: test_cmd
 
 (or `--sanitizer-build-cmd` / `--sanitizer-test-cmd`). After the normal evaluation, each survivor is rebuilt with that command in a copy of the project and tested again. A failure there kills it, reported with evidence `sanitizer`. The summary counts `sanitizer_replays` and `sanitizer_kills`.
 
-- Before any mutant, the unmutated project is built and tested the same way. If that fails, the run stops with exit 1, since a failure would not be the mutant's.
+- Before any mutant (also when resuming from a checkpoint), the unmutated project is built and tested the same way. If that fails, the run stops with exit 1, since a failure would not be the mutant's.
 - The copy starts from the project's own build outputs, so the command has to rebuild what the sanitizer must instrument (`make -B`, or a separate build directory).
-- The sanitizer tests get three times the per-mutant timeout. A timeout keeps the mutant a survivor.
+- The sanitizer tests get three times the per-mutant timeout. A timeout, or a build that fails, keeps the mutant a survivor (counted in `sanitizer_inconclusive`).
+- `comparison-margin` survivors are not re-run: the rebuilt source adds 1 to the bound without the overflow guard the probe has, so the sanitizer could kill them on that overflow alone.
+- Sanitizer kills are written to the checkpoint. A checkpoint is only reused with the same sanitizer commands.
 
 Survivors that move a bound on something named like an index or a length (`i`, `idx`, `len`, `n_items`, `buf->size`, `sizeof ...`) are flagged as out-of-bounds suspects (`out_of_bounds_suspect` in JSON, a note in the text and Markdown reports). Without a sanitizer run, the note suggests one.
 
@@ -134,6 +136,7 @@ Put `// tmt:ignore <reason>` or `/* tmt:ignore <reason> */` at the end of a line
 - `rule@col` limits an entry to the expression at that column, and `*@col` ignores every rule there.
 - `rule:replacement` limits an entry to the mutant with that replacement, copied from the report's `replacement` (blanks do not matter), for a site with two mutants of one rule. It combines with a column as `rule@col:replacement`. A replacement containing `,` or `]` cannot be named.
 - An entry with an unknown rule or a malformed column ignores nothing.
+- Only the first `tmt:ignore` of a comment counts, so a reason may mention the tag. Text in string literals is no comment.
 
 Ignored mutants are reported as `ignored` with the reason of the directive that covers them, and are left out of the score.
 

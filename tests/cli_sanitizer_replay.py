@@ -6,8 +6,10 @@ test_cmd) once more; a failure there kills them with evidence "sanitizer". Befor
 unmutated project must pass in the sanitizer build, or the run fails (exit 1).
 
 get() bounds an index with `i < n`. The tests call get(a, 4, 4) and ignore the result, so the
-boundary mutants `i <= n` and `i < n + 1` read a[4] past a malloc'ed array: they survive the
-plain build and only ASan catches them. over() has `x > 10` with no test at 10: its survivors do
+boundary mutant `i <= n` reads a[4] past a malloc'ed array: it survives the plain build and only
+ASan catches it. The comparison-margin mutant `i < n + 1` reads there too, but margin mutants are
+not re-run (their raw n + 1 rewrite could overflow where the probe guards that end): it stays a
+flagged survivor. over() has `x > 10` with no test at 10: its survivors do
 nothing out of bounds and survive the sanitizer build too. big() has `len > 8` with no test at 8
 or 9: its survivors (boundary and threshold) are harmless too, but flagged as out-of-bounds
 suspects for the name. Survivors on `i < n` are flagged; those on `x > 10` are not. (--source-only has no comparison-margin
@@ -154,7 +156,11 @@ for idx, row in enumerate(rows):
     for fd in found:
         key = f"{fd['rule']}@{fd['line']}:{fd['col']} ({fd['replacement']}) {fd['verdict']}/{fd['evidence']}"
         repl = "".join(fd["replacement"].split())
-        reads_past = fd["line"] == get_line and repl in ("i<=n", "i<((int)(n)+1)")
+        if fd["line"] == get_line and repl == "i<((int)(n)+1)":
+            assert fd["verdict"] in survivors and fd.get("out_of_bounds_suspect") is True, f"{ctx} {key}"
+            assert "sanitizer" not in fd and fd["evidence"] != "sanitizer", f"{ctx} {key}"
+            continue
+        reads_past = fd["line"] == get_line and repl == "i<=n"
         if reads_past:
             bound_survivors += 1
             if sanitized:
@@ -172,14 +178,15 @@ for idx, row in enumerate(rows):
                 assert fd["line"] in (over_line, big_line), f"{ctx} unexpected survivor {key}"
                 if fd["line"] == big_line:
                     assert fd.get("out_of_bounds_suspect") is True, f"{ctx} {key}"
-    # --source-only has no comparison-margin mutants: only i <= n then
-    assert bound_survivors == (1 if profile == "source_only" else 2), f"{ctx} mutants that read past the array"
+                assert fd.get("sanitizer") == ("survived" if sanitized else None), f"{ctx} {key}"
+    assert bound_survivors == 1, f"{ctx} the mutant that reads past the array"
     over_survivors = sum(1 for fd in found if fd["line"] in (over_line, big_line) and fd["verdict"] in survivors)
     assert sum(1 for fd in found if fd["line"] == big_line and fd["rule"] == "integer-threshold"
                and fd["verdict"] in survivors) >= 1, f"{ctx} a threshold survivor on len"
     if sanitized:
         assert summary["sanitizer_kills"] == bound_survivors, ctx
         assert summary["sanitizer_replays"] == bound_survivors + over_survivors, ctx
+        assert summary["sanitizer_inconclusive"] == 0, ctx
     else:
         assert summary["sanitizer_replays"] == 0 and summary["sanitizer_kills"] == 0, ctx
 # Exactly one survivor: --source-only on get() alone leaves only i <= n, which the sanitizer kills
@@ -197,22 +204,47 @@ rep = json.loads(res.stdout)
 assert res.returncode == 0 and rep["summary"]["sanitizer_replays"] == 1 and rep["summary"]["sanitizer_kills"] == 1, \
     f"single survivor: rc={res.returncode} {res.stdout[:1500]} {res.stderr[-800:]}"
 
-# --report-only reads the checkpoint and runs nothing, the sanitizer build included
+# Checkpoints keep sanitizer kills; --report-only reads them back and runs nothing. A checkpoint
+# made with another sanitizer setting (or none) is not reused. The marker is written by every
+# sanitizer test run, wherever its copy is.
 ck = os.path.join(scratch, "ck")
 os.makedirs(ck)
 for name, text in (("f.c", SRC), ("t.c", TEST)):
     with open(os.path.join(ck, name), "w") as f:
         f.write(text)
+marker = os.path.join(scratch, "ck-marker")
+san = ["--sanitizer-build-cmd", f"$CC {SAN_FLAGS} f.c t.c -o app_san",
+       "--sanitizer-test-cmd", f"./app_san && touch {shlex.quote(marker)}"]
 base = [tmtc, "analyze", "--dir", ck, "--no-config", "--format", "json", "--quiet", "--build-cmd", PLAIN_BUILD,
         "--test-cmd", "./app", "--checkpoint", os.path.join(ck, "ck.jsonl")]
-res = subprocess.run(base + ["f.c"], capture_output=True, text=True, timeout=600)
-assert res.returncode == 2, f"checkpoint run: {res.stdout[:800]} {res.stderr[-800:]}"
-res = subprocess.run(base + ["--report-only", "--sanitizer-build-cmd", f"$CC {SAN_FLAGS} f.c t.c -o app_san",
-                             "--sanitizer-test-cmd", "./app_san", "f.c"], capture_output=True, text=True, timeout=600)
-rep = json.loads(res.stdout)
-assert rep["summary"]["sanitizer_replays"] == 0 and all(fd["evidence"] != "sanitizer" for fd in rep["findings"]), \
+
+
+def sanitizer_kills(stdout):
+    return sorted(fd["id"] for fd in json.loads(stdout)["findings"] if fd["evidence"] == "sanitizer")
+
+
+res = subprocess.run(base + san + ["f.c"], capture_output=True, text=True, timeout=600)
+assert res.returncode == 2 and len(sanitizer_kills(res.stdout)) == 1, f"checkpoint run: {res.stdout[:1500]} {res.stderr[-800:]}"
+first = sanitizer_kills(res.stdout)
+assert os.path.exists(marker)
+os.unlink(marker)
+res = subprocess.run(base + san + ["--report-only", "f.c"], capture_output=True, text=True, timeout=600)
+assert sanitizer_kills(res.stdout) == first and json.loads(res.stdout)["summary"]["sanitizer_replays"] == 0, \
     f"report-only: rc={res.returncode} {res.stdout[:1500]} {res.stderr[-800:]}"
-assert not os.path.exists(os.path.join(ck, "app_san")), "report-only built the sanitizer binary"
+assert not os.path.exists(marker), "report-only ran the sanitizer tests"
+# Resuming the finished run checks the sanitizer setting again and keeps its kills
+res = subprocess.run(base + san + ["f.c"], capture_output=True, text=True, timeout=600)
+assert res.returncode == 2 and sanitizer_kills(res.stdout) == first, f"resume: {res.stdout[:1500]} {res.stderr[-800:]}"
+# Another sanitizer test command: the checkpoint does not match (no kill from `false`)
+res = subprocess.run(base + san[:2] + ["--sanitizer-test-cmd", "false", "f.c"], capture_output=True, text=True,
+                     timeout=600)
+assert res.returncode == 1 and "checkpoint" in (res.stdout + res.stderr).lower(), \
+    f"mismatch: rc={res.returncode} {res.stdout[:1500]} {res.stderr[-800:]}"
+# A fresh run whose sanitizer tests fail on their own stops before any kill
+res = subprocess.run(base[:-2] + san[:2] + ["--sanitizer-test-cmd", "false", "f.c"], capture_output=True,
+                     text=True, timeout=600)
+assert res.returncode == 1 and "sanitizer_build_cmd" in res.stdout and not sanitizer_kills(res.stdout), \
+    f"failing sanitizer tests: rc={res.returncode} {res.stdout[:1500]}"
 
 # The text and markdown reports name the suspects and suggest the sanitizer run
 proj = os.path.join(scratch, "row0")
@@ -224,4 +256,10 @@ for fmt, want in (("text", "out-of-bounds suspect: a bound on an index or length
     assert res.returncode == 2 and want in res.stdout, f"{fmt}: {res.stdout[-2000:]} {res.stderr[-800:]}"
     # get(): i <= n and i < n + 1; big(): its boundary and threshold survivors
     assert res.stdout.count("out-of-bounds suspect") >= 4, f"{fmt}: {res.stdout[-2000:]}"
+# A margin survivor is named as not re-run when a sanitizer build is set
+res = subprocess.run([tmtc, "analyze", "--dir", proj, "--no-config", "--format", "text", "--quiet",
+                      "--build-cmd", PLAIN_BUILD, "--test-cmd", "./app",
+                      "--sanitizer-build-cmd", f"$CC {SAN_FLAGS} f.c t.c -o app_san", "--sanitizer-test-cmd", "./app_san",
+                      "f.c"], capture_output=True, text=True, timeout=600)
+assert "not re-run in the sanitizer build" in res.stdout and "did not catch it either" in res.stdout, res.stdout[-2500:]
 print(f"[cli] S22 sanitizer replay PICT matrix: {len(rows)}/{len(rows)} rows verified.")

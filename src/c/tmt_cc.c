@@ -564,7 +564,7 @@ static int scan_source(const char *workdir, uint64_t build_id, const char *abs_s
   /* Only the first TMT_SCAN_DIAG_MAX diagnostics are kept, so drop rejected flags in rounds */
   arg_vec kept = {0};
   for (int i = 0; i < full->count; i++) av_push(&kept, full->items[i]);
-  for (int round = 0; round < 8 && rc == 0 && sites->parse_errors > 0; round++) {
+  for (int round = 0; round < 32 && rc == 0 && sites->parse_errors > 0; round++) {
     arg_vec pruned = {0};
     if (!drop_rejected_flags(&kept, sites, &pruned)) {
       av_free(&pruned);

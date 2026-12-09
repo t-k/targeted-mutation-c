@@ -359,22 +359,50 @@ static bool line_in_ranges(const scan_ctx *ctx, uint32_t line) {
   return false;
 }
 
-/* Append the tmt:ignore directives in src[start, end) (one line) to the site's spec */
-static void collect_ignore_directives(const char *src, size_t start, size_t end, tmt_site *site) {
+/* Append the tmt:ignore directive in one comment's text (the first one only: the reason may
+   mention the tag again) to the site's spec */
+static void collect_ignore_directive(const char *text, size_t len, tmt_site *site) {
   char buf[1024];
-  size_t len = end - start;
   if (len >= sizeof(buf)) len = sizeof(buf) - 1;
-  memcpy(buf, src + start, len);
+  memcpy(buf, text, len);
   buf[len] = '\0';
-  for (const char *tag = strstr(buf, "tmt:ignore"); tag; tag = strstr(tag + 10, "tmt:ignore")) {
-    (void)tmt_ignore_spec_append(site->ignore_spec, sizeof(site->ignore_spec), tag + 10);
-  }
+  const char *tag = strstr(buf, "tmt:ignore");
+  if (tag) (void)tmt_ignore_spec_append(site->ignore_spec, sizeof(site->ignore_spec), tag + 10);
 }
 
-/* A line holding only a comment (the comment directly above code) */
-static bool line_is_comment_only(const char *src, size_t start, size_t end) {
-  while (start < end && (src[start] == ' ' || src[start] == '\t')) start++;
-  return end - start >= 2 && src[start] == '/' && (src[start + 1] == '/' || src[start + 1] == '*');
+/* Walk the comments of one line src[start, end), collecting their directives into site when it is
+   not NULL, and return whether the line holds anything besides blanks and comments. String and
+   character literals are skipped, so "//" inside them starts no comment. A block comment still open
+   at the end of the line ends there. */
+static bool scan_line_comments(const char *src, size_t start, size_t end, tmt_site *site) {
+  bool code = false;
+  size_t i = start;
+  while (i < end) {
+    char c = src[i];
+    if (c == '/' && i + 1 < end && src[i + 1] == '/') {
+      if (site) collect_ignore_directive(src + i + 2, end - (i + 2), site);
+      break;
+    }
+    if (c == '/' && i + 1 < end && src[i + 1] == '*') {
+      size_t body = i + 2, close = body;
+      while (close + 1 < end && !(src[close] == '*' && src[close + 1] == '/')) close++;
+      if (close + 1 >= end) close = end; /* unterminated on this line */
+      if (site) collect_ignore_directive(src + body, close - body, site);
+      i = close + 2;
+      continue;
+    }
+    if (c == '"' || c == '\'') {
+      code = true;
+      for (i++; i < end && src[i] != c; i++) {
+        if (src[i] == '\\') i++;
+      }
+      i++;
+      continue;
+    }
+    if (c != ' ' && c != '\t' && c != '\r') code = true;
+    i++;
+  }
+  return code;
 }
 
 /* A tmt:ignore directive applies to every site on its line (an expression over several lines is
@@ -390,12 +418,12 @@ static void apply_inline_ignore(const char *src, size_t src_len, uint32_t s_off,
   if (first > 0) {
     size_t prev_end = first - 1, prev_start = prev_end;
     while (prev_start > 0 && src[prev_start - 1] != '\n') prev_start--;
-    if (line_is_comment_only(src, prev_start, prev_end)) collect_ignore_directives(src, prev_start, prev_end, site);
+    if (!scan_line_comments(src, prev_start, prev_end, NULL)) (void)scan_line_comments(src, prev_start, prev_end, site);
   }
   for (size_t start = first; start <= e_off && start < src_len;) {
     size_t end = start;
     while (end < src_len && src[end] != '\n') end++;
-    collect_ignore_directives(src, start, end, site);
+    (void)scan_line_comments(src, start, end, site);
     start = end + 1;
   }
   char reason[128];
@@ -751,7 +779,9 @@ int tmt_ast_scan_file(const char *abs_path, const char *rel_path,
   bool has_sysroot = false, has_resource_dir = false;
   for (int i = 0; i < cc_argc; i++) {
     if (strcmp(cc_args[i], "-isysroot") == 0) has_sysroot = true;
-    if (strcmp(cc_args[i], "-resource-dir") == 0) has_resource_dir = true;
+    if (strcmp(cc_args[i], "-resource-dir") == 0 || strncmp(cc_args[i], "-resource-dir=", 14) == 0) {
+      has_resource_dir = true;
+    }
     eff_args[eff_argc++] = cc_args[i];
   }
   (void)has_sysroot;
