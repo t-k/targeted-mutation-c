@@ -213,6 +213,16 @@ for case, extra_build, test_cmd in (("fixture", "", "./app && test -f fixtures/e
     assert "clone_exclude" in rep["error"], ctx
     assert ("build failed" if case == "header" else "tests failed") in rep["error"], ctx
     assert rep["summary"]["killed"] == 0 and rep["summary"]["non_viable"] == 0, ctx
+# --audit rebuilds probed mutants in such copies, so the copy is checked for it too
+need = os.path.join(scratch, "need-audit")
+make_project(need, "absent")
+write(os.path.join(need, "fixtures/expected.txt"), "x\n")
+res = run([tmtc, "analyze", "--dir", need, "--no-config", "--format", "json", "--quiet", "--audit", "4",
+           "--build-cmd", "$CC -std=c11 main.c lib.c -o app", "--test-cmd", "./app && test -f fixtures/expected.txt",
+           "--clone-exclude", "fixtures", "lib.c"])
+ctx = f"audit: rc={res.returncode} {res.stderr[-800:]} {res.stdout[:1200]}"
+rep = json.loads(res.stdout)
+assert res.returncode == 1 and rep["evaluation"] == "baseline-failed" and "clone_exclude" in rep["error"], ctx
 print("[cli] S19 a path the build or tests need is reported before any mutant runs.")
 
 # Exclusions are length-prefixed in the fingerprint: one exclusion "a|CX:b" is not "a" plus "b"

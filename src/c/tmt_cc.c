@@ -227,7 +227,7 @@ static void write_obj_sidecar(const char *workdir, const char *obj_path,
     const tmt_site *s = &sites->items[i];
     char expr_clean[256];
     tmt_sanitize_terminal(s->expr_text, expr_clean, sizeof(expr_clean));
-    sb_appendf(&sb, "SITE\t%u\t%u\t%u\t%u\t%u\t%u\t%u\t%u\t%u\t%u\t%u\t%u\t%u\t%u\t%u\t%u\t%u\t%u\t%016" PRIx64 "\t%s\t%s\t%s\t%x\t%s\n",
+    sb_appendf(&sb, "SITE2\t%u\t%u\t%u\t%u\t%u\t%u\t%u\t%u\t%u\t%u\t%u\t%u\t%u\t%u\t%u\t%u\t%u\t%u\t%016" PRIx64 "\t%s\t%s\t%s\t%x\t%s\n",
                base_id + (uint32_t)i,
                s->rule, s->dom, s->op,
                s->start_off, s->end_off, s->op_start_off, s->op_end_off,

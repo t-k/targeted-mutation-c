@@ -419,17 +419,31 @@ static int load_manifests(const char *workdir, uint64_t expected_build_id,
         }
       } else if (strncmp(line, "MISMATCH\t", 9) == 0) {
         file_mismatch = true;
-      } else if (strncmp(line, "SITE\t", 5) == 0) {
+      } else if (strncmp(line, "SITE\t", 5) == 0 || strncmp(line, "SITE2\t", 6) == 0) {
+        /* SITE2 (0.4.0+) adds the tmt:ignore rule mask before the reason */
+        bool v2 = line[4] == '2';
+        const char *fields = line + (v2 ? 6 : 5);
         tmt_site s;
         memset(&s, 0, sizeof(s));
         unsigned sid, rule, dom, op, so, eo, oso, oeo, lso, leo, rso, reo, ln, cl, occ, pe, rc, isu;
         unsigned long long rconst = 0;
         unsigned ign_mask = 0;
         char file[512] = {0}, fn[128] = {0}, expr[256] = {0}, ign[128] = {0};
-        int n = sscanf(line + 5,
-          "%u\t%u\t%u\t%u\t%u\t%u\t%u\t%u\t%u\t%u\t%u\t%u\t%u\t%u\t%u\t%u\t%u\t%u\t%llx\t%511[^\t]\t%127[^\t]\t%255[^\t]\t%x\t%127[^\n]",
-          &sid, &rule, &dom, &op, &so, &eo, &oso, &oeo, &lso, &leo, &rso, &reo, &ln, &cl, &occ,
-          &pe, &rc, &isu, &rconst, file, fn, expr, &ign_mask, ign);
+        int n;
+        if (v2) {
+          n = sscanf(fields,
+            "%u\t%u\t%u\t%u\t%u\t%u\t%u\t%u\t%u\t%u\t%u\t%u\t%u\t%u\t%u\t%u\t%u\t%u\t%llx\t%511[^\t]\t%127[^\t]\t%255[^\t]\t%x\t%127[^\n]",
+            &sid, &rule, &dom, &op, &so, &eo, &oso, &oeo, &lso, &leo, &rso, &reo, &ln, &cl, &occ,
+            &pe, &rc, &isu, &rconst, file, fn, expr, &ign_mask, ign);
+        } else {
+          /* Before 0.4.0: a reason other than "-" ignored every mutant of the site */
+          n = sscanf(fields,
+            "%u\t%u\t%u\t%u\t%u\t%u\t%u\t%u\t%u\t%u\t%u\t%u\t%u\t%u\t%u\t%u\t%u\t%u\t%llx\t%511[^\t]\t%127[^\t]\t%255[^\t]\t%127[^\n]",
+            &sid, &rule, &dom, &op, &so, &eo, &oso, &oeo, &lso, &leo, &rso, &reo, &ln, &cl, &occ,
+            &pe, &rc, &isu, &rconst, file, fn, expr, ign);
+          if (n >= 23 && strcmp(ign, "-") != 0) ign_mask = 0xffffffffu;
+          if (n >= 22) n++; /* the same field count as SITE2 from here on */
+        }
         if (n >= 22) {
           s.site_id = sid;
           s.rule = rule;
@@ -2817,7 +2831,8 @@ int tmt_run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_stat
   /* The baseline ran in the project itself. With paths left out of the build copies, check that
      the unmutated project still builds and passes there before blaming any mutant. */
   if (!cfg->report_only && cfg->clone_exclude_count > 0) {
-    bool any_source = false;
+    /* --audit rebuilds probed mutants in such copies too */
+    bool any_source = cfg->audit_count > 0 && cfg->test_cmd[0];
     for (size_t j = 0; j < mutants->count && !any_source; j++) {
       const tmt_mutant *m = &mutants->items[j];
       any_source = m->verdict == 0 && (!m->probe_eligible || is_source_only || m->rule == TMT_RULE_PR_REVERT) &&

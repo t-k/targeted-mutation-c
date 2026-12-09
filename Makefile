@@ -49,6 +49,10 @@ $(BUILD)/test_core: tests/test_core.c src/c/tmt_trace_policy.h src/c/tmt_merge_p
 	@mkdir -p $(BUILD)
 	$(CC) $(CFLAGS) tests/test_core.c src/runtime/tmt_c_rt_core.c src/runtime/tmt_c_rt.c $(BUILD)/Custard.o -lm -lpthread -o $@
 
+# Includes campaign.c to reach its static manifest reader
+$(BUILD)/test_manifest: tests/test_manifest.c src/c/campaign.c $(filter-out $(BUILD)/main.o $(BUILD)/campaign.o,$(HOST_OBJS)) $(RT_OBJS) $(BUILD)/Custard.o
+	$(CC) $(CFLAGS) tests/test_manifest.c $(filter-out $(BUILD)/main.o $(BUILD)/campaign.o,$(HOST_OBJS)) $(RT_OBJS) $(BUILD)/Custard.o $(LDFLAGS) -o $@
+
 $(BUILD)/test_scan_diag: tests/test_scan_diag.c src/c/scan_diag.c src/c/util.c src/c/cc_flags.c src/c/tmt_internal.h
 	@mkdir -p $(BUILD)
 	$(CC) $(CFLAGS) tests/test_scan_diag.c src/c/scan_diag.c src/c/util.c src/c/cc_flags.c $(LDFLAGS) -o $@
@@ -65,9 +69,10 @@ verify-tla:
 verify-all: verify-fstar verify-pal verify-tla
 
 # test_scan_diag works in a fresh directory under $(BUILD)
-test: build $(BUILD)/test_core $(BUILD)/test_scan_diag
+test: build $(BUILD)/test_core $(BUILD)/test_scan_diag $(BUILD)/test_manifest
 	./$(BUILD)/test_core
 	./$(BUILD)/test_scan_diag "$$(mktemp -d $(BUILD)/scan-diag-XXXXXX)"
+	./$(BUILD)/test_manifest "$$(mktemp -d $(BUILD)/manifest-XXXXXX)"
 	TMT_BUILD_DIR=$(BUILD) sh tests/test_semantics.sh
 	TMT_BUILD_DIR=$(BUILD) sh tests/test_cli.sh
 
