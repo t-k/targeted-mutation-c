@@ -187,7 +187,7 @@ int main(int argc, char **argv) {
   /* ... nor a file where another run's header follows this run's records */
   cf = fopen(fresh, "w");
   assert(cf);
-  fprintf(cf, "FP2\tfp2\nRES\tabc\t%u\treplayed\t-\t-\t.\nFP2\tother\nRES\tabc\t%u\treplayed\t-\t-\t.\n",
+  fprintf(cf, "FP2\tfp2\nRES\tabc\t%u\treplayed\t-\t-\t.\nFP2\toth\nRES\tabc\t%u\treplayed\t-\t-\t.\n",
           (unsigned)TMT_V_SOURCE_SURVIVOR, (unsigned)TMT_V_KILLED);
   fclose(cf);
   assert(tmt_checkpoint_load(fresh, "fp2", &ml, false) == -1);
@@ -196,6 +196,19 @@ int main(int argc, char **argv) {
   ml.items[0].evidence[0] = '\0';
   assert(tmt_checkpoint_load(fresh, "fp2", &ml, true) == 0 && file_size(fresh) == 0);
   assert(ml.items[0].verdict == 0 && ml.items[0].evidence[0] == '\0');
+  /* A header cut short within this run's fingerprint is written again whole, and the record after
+     it loads */
+  cf = fopen(fresh, "w");
+  assert(cf);
+  fputs("FP2\tfp", cf);
+  fclose(cf);
+  assert(tmt_checkpoint_load(fresh, "fp2", &ml, false) == 0);
+  assert(tmt_checkpoint_append(fresh, "fp2", &again) == 0);
+  ml.items[0].verdict = 0;
+  assert(tmt_checkpoint_load(fresh, "fp2", &ml, false) == 0 && ml.items[0].verdict == again.verdict);
+  ml.items[0].verdict = 0;
+  ml.items[0].evidence[0] = '\0';
+  unlink(fresh);
   /* An append under another fingerprint (a run that started on the same empty file) changes nothing */
   assert(tmt_checkpoint_append(fresh, "fp2", &again) == 0);
   size_t blen = 0;
@@ -259,9 +272,10 @@ int main(int argc, char **argv) {
     fclose(tf);
     assert(tmt_checkpoint_load(link_path, "fp2", &ml, true) == -1);
     assert(file_size(link_path) == (long)strlen("FPS\tframe_time_ms\n60\t16.6\n"));
-    /* ... nor one line without a newline: "FPS\t60" on reset, "FP2\t16.6 ms" on append */
-    static const char *const one_line[] = { "FPS\t60", "FP2\t16.6 ms" };
-    for (int k = 0; k < 2; k++) {
+    /* ... nor one line, with or without a newline, that only looks like a header: "FPS\t60",
+       "FP2\t16.6 ms", "FP2\t60" (60 is not this run's fingerprint, nor as long as one) */
+    static const char *const one_line[] = { "FPS\t60", "FP2\t16.6 ms", "FP2\t60", "FP2\t60\n" };
+    for (int k = 0; k < 4; k++) {
       tf = fopen(link_path, "w");
       assert(tf);
       fputs(one_line[k], tf);
