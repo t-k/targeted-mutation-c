@@ -35,7 +35,7 @@ static void print_help(void) {
     "  --sanitizer-build-cmd <CMD>   Rebuild each survivor with this command (e.g. an ASan+UBSan build) and test it\n"
     "                                again; a failure kills it (evidence: sanitizer). tmt.toml: sanitizer_build_cmd\n"
     "  --sanitizer-test-cmd <CMD>    Test command for that build (default: --test-cmd; tmt.toml: sanitizer_test_cmd)\n"
-    "  --mutators <PROFILE>          targeted | full | conventional | source-only\n"
+    "  --mutators <PROFILE>          targeted | logic | full | conventional | source-only\n"
     "  --full / --source-only        Profile shorthands\n"
     "  --deterministic               Skip provable survivors via F* interval algebra\n"
     "  --verify-survivors            Force probe replay of all survivors\n"

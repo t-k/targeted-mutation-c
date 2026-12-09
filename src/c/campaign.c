@@ -764,6 +764,8 @@ static void mark_out_of_bounds_suspects(tmt_mutant_list *mutants) {
     bool bound_rule = m->rule == TMT_RULE_CMP_BOUNDARY || m->rule == TMT_RULE_CMP_MARGIN ||
                       m->rule == TMT_RULE_INT_THRESHOLD;
     m->oob_suspect = is_code_survivor(m) && bound_rule && tmt_expr_mentions_bound(m->original);
+    /* A guard against a huge limit (SIZE_MAX - k, 1 TiB): only an input at the limit tells it apart */
+    m->limit_suspect = is_code_survivor(m) && bound_rule && tmt_expr_mentions_limit(m->original);
   }
 }
 

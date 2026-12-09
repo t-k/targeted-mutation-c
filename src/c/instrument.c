@@ -365,7 +365,9 @@ void tmt_expand_site_mutants(const tmt_site *s, uint64_t build_id, int profile,
     push_mutant(out, s, build_id, TMT_RULE_CMP_NEGATION, neg, 0, repl, desc, probe);
 
     /* Constant integer threshold K-1 / K+1 (checked in common type T before generating) */
-    if (s->rhs_is_const && s->op >= TMT_OP_LT && s->op <= TMT_OP_GE &&
+    if (profile == TMT_PROFILE_LOGIC) {
+      /* logic: no literal threshold or margin mutants */
+    } else if (s->rhs_is_const && s->op >= TMT_OP_LT && s->op <= TMT_OP_GE &&
         s->dom >= TMT_DOM_I32 && s->dom <= TMT_DOM_U64) {
       bool can_dec = false, can_inc = false;
       uint64_t k_dec = 0, k_inc = 0;

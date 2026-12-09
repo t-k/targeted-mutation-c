@@ -716,6 +716,48 @@ bool tmt_expr_mentions_bound(const char *expr) {
   return false;
 }
 
+bool tmt_expr_mentions_limit(const char *expr) {
+  for (const char *p = expr; *p;) {
+    if (isalpha((unsigned char)*p) || *p == '_') {
+      /* An all-uppercase name holding MAX (SIZE_MAX, UINT32_MAX, ARENA_MAX_BYTES) */
+      const char *start = p;
+      bool upper = true;
+      while (isalnum((unsigned char)*p) || *p == '_') {
+        if (islower((unsigned char)*p)) upper = false;
+        p++;
+      }
+      if (upper) {
+        for (const char *q = start; q + 3 <= p; q++) {
+          if (memcmp(q, "MAX", 3) == 0) return true;
+        }
+      }
+    } else if (isdigit((unsigned char)*p)) {
+      /* An integer literal of 2^31 or more (a floating literal is not one) */
+      const char *start = p;
+      bool hex = p[0] == '0' && (p[1] == 'x' || p[1] == 'X');
+      if (hex) p += 2;
+      const char *digits = p;
+      while (hex ? isxdigit((unsigned char)*p) : isdigit((unsigned char)*p)) p++;
+      const char *end_digits = p;
+      bool floating = *p == '.' || (!hex && (*p == 'e' || *p == 'E')) || (hex && (*p == 'p' || *p == 'P'));
+      while (isalnum((unsigned char)*p) || *p == '.') p++; /* suffixes (u, ULL), the rest of a float */
+      if (floating || end_digits == digits) continue;
+      (void)start;
+      unsigned long long v = 0;
+      bool big = false;
+      for (const char *q = digits; q < end_digits && !big; q++) {
+        unsigned d = isdigit((unsigned char)*q) ? (unsigned)(*q - '0') : (unsigned)(tolower((unsigned char)*q) - 'a' + 10);
+        if (v > (0xFFFFFFFFFFFFFFFFULL - d) / (hex ? 16u : 10u)) big = true;
+        else v = v * (hex ? 16u : 10u) + d;
+      }
+      if (big || v >= 0x80000000ULL) return true;
+    } else {
+      p++;
+    }
+  }
+  return false;
+}
+
 /* ---- tmt:ignore directives of a whole file ---- */
 
 static uint32_t map_line_of(const tmt_ignore_map *map, size_t off) {

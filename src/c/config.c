@@ -321,6 +321,7 @@ int tmt_config_load_file(tmt_config *cfg, const char *path, char *err, size_t er
       if (strcmp(v, "full") == 0) cfg->profile = TMT_PROFILE_FULL;
       else if (strcmp(v, "source-only") == 0) cfg->profile = TMT_PROFILE_SOURCE_ONLY;
       else if (strcmp(v, "conventional") == 0) cfg->profile = TMT_PROFILE_CONVENTIONAL;
+      else if (strcmp(v, "logic") == 0) cfg->profile = TMT_PROFILE_LOGIC;
       else cfg->profile = TMT_PROFILE_TARGETED;
     } else {
       snprintf(err, err_cap, "%s:%d: unknown config key '%s'", path, lineno, k);
@@ -508,6 +509,7 @@ int tmt_cli_parse(int argc, char **argv, tmt_config *cfg, char *err, size_t err_
       else if (strcmp(v, "full") == 0) cfg->profile = TMT_PROFILE_FULL;
       else if (strcmp(v, "conventional") == 0) cfg->profile = TMT_PROFILE_CONVENTIONAL;
       else if (strcmp(v, "source-only") == 0) cfg->profile = TMT_PROFILE_SOURCE_ONLY;
+      else if (strcmp(v, "logic") == 0) cfg->profile = TMT_PROFILE_LOGIC;
       else { snprintf(err, err_cap, "unknown --mutators profile '%s'", v); return -1; }
     } else if (strcmp(a, "--full") == 0) {
       cfg->profile = TMT_PROFILE_FULL;

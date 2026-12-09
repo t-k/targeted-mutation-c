@@ -477,6 +477,25 @@ static void test_expr_mentions_bound(void) {
   }
 }
 
+static void test_expr_mentions_limit(void) {
+  static const struct { const char *expr; bool want; } cases[] = {
+    { "cap > SIZE_MAX - sizeof(femu_arena_chunk_t)", true }, { "wire_bytes.len > (size_t)UINT32_MAX", true },
+    { "(uint64_t)size > FEMU_ARENA_MAX_TOTAL_BYTES", true }, { "n < INT_MAX", true }, { "x <= MAX", true },
+    { "(uint64_t)size > 1099511627776", true }, { "x > 2147483648", true }, { "x > 2147483647", false },
+    { "x >= 0xFFFFFFFF", true }, { "x >= 0x7fffffff", false }, { "x < 4294967296ULL", true }, { "x < 0x80000000u", true },
+    { "x > 10", false }, { "i < n", false }, { "max_len > 3", false }, { "MaxLen > 3", false }, { "x < MAXIMUM", true },
+    { "x < LIMIT", false }, { "x < MIN", false }, { "x < 1e10", false }, { "x < 3.0e12", false }, { "", false },
+    { "var2147483648 < 3", false }, { "x < 99999999999999999999999", true }, { "a_MAX_b < 3", false },
+  };
+  for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+    bool got = tmt_expr_mentions_limit(cases[i].expr);
+    if (got != cases[i].want) {
+      fprintf(stderr, "limit '%s': %d/%d\n", cases[i].expr, got, cases[i].want);
+      assert(0);
+    }
+  }
+}
+
 static void test_clone_excludes(void) {
   expect_clone_norm("build/fuzz", "build/fuzz");
   expect_clone_norm("./build//fuzz/", "build/fuzz");
@@ -1260,6 +1279,7 @@ int main(int argc, char **argv) {
   test_terminal_utf8();
   test_ignore_directives();
   test_expr_mentions_bound();
+  test_expr_mentions_limit();
   test_ignore_map();
   test_cc_flags();
   test_argument_joining();

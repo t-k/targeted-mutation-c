@@ -126,3 +126,37 @@ verdicts = {(f["rule"], f["replacement"]): (f["verdict"], f.get("evidence")) for
 assert rep["summary"]["source_replays"] > 0, rep["summary"]
 assert all(v == "killed" for v, _ in verdicts.values()), verdicts
 print("[cli] S26 a source rebuild keeps the line comment and the line break of a multi-line expression.")
+
+# --- D8/D9: the logic profile, and survivors that guard against a huge limit -----------------------
+root = project("limits", {
+    "g.c": "#include <stddef.h>\n#include <stdint.h>\n"
+           "int fits(size_t cap) {\n  return cap > SIZE_MAX - 32 ? 0 : 1;\n}\n"
+           "int small(int x) {\n  return x < 10;\n}\n"
+           "int below(int x, int y) {\n  return x < y;\n}\n",
+    "main.c": "#include <stddef.h>\nint fits(size_t cap);\nint small(int x);\nint below(int x, int y);\n"
+              "int main(void) { return fits(1) == 1 && small(3) == 1 && below(1, 2) == 1 ? 0 : 1; }\n"})
+res = run([tmtc, "analyze", "--dir", root, "--no-config", "--format", "json", "--quiet", "--timeout-as-killed",
+           "--build-cmd", "$CC -std=c11 main.c g.c -o app", "--test-cmd", "./app", "g.c"])
+rep = json.loads(res.stdout)
+alive = [f for f in rep["findings"] if f["verdict"] in ("input-gap", "assertion-gap", "probed-survivor", "source-survivor")]
+guards = [f for f in alive if f.get("limit_guard_suspect")]
+assert guards and all("SIZE_MAX" in f["original"] for f in guards), [(f["original"], f["rule"]) for f in alive]
+assert any("x < 10" in f["original"] for f in alive) and not any(
+    f.get("limit_guard_suspect") for f in alive if "SIZE_MAX" not in f["original"]), alive
+res = run([tmtc, "analyze", "--dir", root, "--no-config", "--format", "text", "--timeout-as-killed",
+           "--build-cmd", "$CC -std=c11 main.c g.c -o app", "--test-cmd", "./app", "g.c"])
+assert "limit guard suspect" in res.stdout, res.stdout[-800:]
+
+def rules_of(args):
+    r = run([tmtc, "list", "--dir", root, "--format", "json"] + args + ["g.c"])
+    assert r.returncode == 0, r.stderr[-400:]
+    return {f["rule"] for f in json.loads(r.stdout)["findings"]}
+
+assert {"integer-threshold", "comparison-margin"} <= rules_of(["--no-config"])
+logic = rules_of(["--no-config", "--mutators", "logic"])
+assert logic and not logic & {"integer-threshold", "comparison-margin"} and "comparison-boundary" in logic, logic
+with open(os.path.join(root, "tmt.toml"), "w") as f:
+    f.write('profile = "logic"\n')
+assert rules_of([]) == logic
+os.remove(os.path.join(root, "tmt.toml"))
+print("[cli] S26 --mutators logic leaves out threshold and margin mutants; huge-limit guards are flagged.")

@@ -34,6 +34,7 @@
 #define TMT_PROFILE_FULL         1
 #define TMT_PROFILE_CONVENTIONAL 2
 #define TMT_PROFILE_SOURCE_ONLY  3
+#define TMT_PROFILE_LOGIC        4 /* targeted without the literal threshold rules */
 
 /* Output formats */
 #define TMT_FMT_AUTO     0
@@ -140,6 +141,7 @@ typedef struct tmt_mutant_s {
   double duration_sec;
   uint32_t build_copies;     /* number of compiled copies of this source mutant (0/1 = single) */
   uint8_t oob_suspect;       /* a surviving bound on an index or length: may read or write out of bounds */
+  uint8_t limit_suspect;     /* a surviving guard against a limit near a type's maximum */
   uint8_t ignore_unmatched;  /* a tmt:ignore covers its expression, but none of its entries names this mutant */
   uint8_t sanitizer_result;  /* TMT_SAN_*: how a survivor fared in the sanitizer build */
 } tmt_mutant;
@@ -508,6 +510,9 @@ int tmt_source_replay_check_copy(const tmt_config *cfg, const char *abs_proj, co
 /* An expression comparing something named like an index or a length (i, idx, len, n_items, buf->size,
    sizeof ...): a survivor there may read or write out of bounds without any test noticing */
 bool tmt_expr_mentions_bound(const char *expr);
+/* An expression comparing with a limit near a type's maximum (SIZE_MAX, UINT32_MAX, a name holding
+   MAX, an integer literal of 2^31 or more): a survivor there takes a huge input to tell apart */
+bool tmt_expr_mentions_limit(const char *expr);
 /* The work directory's own exclusion (project-relative) when it lies inside the project */
 bool tmt_source_replay_workdir_exclusion(const tmt_config *cfg, const char *abs_proj, const char *workdir,
                                          char *out, size_t cap);

@@ -527,7 +527,8 @@ static enum CXChildVisitResult ast_visit(CXCursor cursor, CXCursor parent, CXCli
     bool is_bit = (bk == CXBinaryOperator_And || bk == CXBinaryOperator_Or ||
                    bk == CXBinaryOperator_Xor || bk == CXBinaryOperator_Shl || bk == CXBinaryOperator_Shr);
 
-    bool want = (cmp_op != 0) || (ctx->opts->profile != TMT_PROFILE_TARGETED && (is_logic || is_arith || is_bit));
+    bool narrow = ctx->opts->profile == TMT_PROFILE_TARGETED || ctx->opts->profile == TMT_PROFILE_LOGIC;
+    bool want = (cmp_op != 0) || (!narrow && (is_logic || is_arith || is_bit));
     if (!want && (is_logic || is_arith || is_bit)) {
       unsigned pline = 0;
       g_lc.getExpansionLocation(start_loc, NULL, &pline, NULL, NULL);
@@ -645,7 +646,8 @@ static enum CXChildVisitResult ast_visit(CXCursor cursor, CXCursor parent, CXCli
         }
       }
     }
-  } else if (ctx->opts->profile != TMT_PROFILE_TARGETED && ctx->current_fn[0] != '\0' &&
+  } else if (ctx->opts->profile != TMT_PROFILE_TARGETED && ctx->opts->profile != TMT_PROFILE_LOGIC &&
+             ctx->current_fn[0] != '\0' &&
              (kind == CXCursor_BreakStmt || kind == CXCursor_ContinueStmt)) {
     unsigned line = 0, col = 0, s_off = 0, e_off = 0;
     g_lc.getSpellingLocation(start_loc, NULL, &line, &col, &s_off);
