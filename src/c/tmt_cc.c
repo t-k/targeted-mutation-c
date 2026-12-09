@@ -570,6 +570,15 @@ static void record_output_kept(const char *path, const struct stat *checked, boo
 
 /* The object a -c compile of src writes: out_path, or the source's name with .o in the working
    directory */
+/* The dependency file -MD writes beside an object: its name with the extension replaced by .d
+   (build/foo.obj -> build/foo.d) */
+static void default_dep_path(const char *obj, char *dep, size_t cap) {
+  const char *slash = strrchr(obj, '/');
+  const char *dot = strrchr(obj, '.');
+  size_t stem = dot && (!slash || dot > slash + 1) ? (size_t)(dot - obj) : strlen(obj);
+  snprintf(dep, cap, "%.*s.d", (int)stem, obj);
+}
+
 /* -emit-llvm: a -c writes LLVM bitcode, named foo.bc */
 static bool g_emit_llvm = false;
 
@@ -691,7 +700,7 @@ static void collect_compile_sources(const arg_vec *args, arg_vec *srcs) {
     if (a[0] == '-') {
       int value_args = 0;
       (void)tmt_cc_flag_class(a, &value_args);
-      bool takes_value = value_args > 0 || strcmp(a, "-x") == 0 || strcmp(a, "-o") == 0;
+      bool takes_value = value_args > 0 || strcmp(a, "-x") == 0 || strcmp(a, "-o") == 0 || strcmp(a, "--output") == 0;
       if (takes_value) i++;
       continue;
     }
@@ -1566,7 +1575,9 @@ int tmt_cc_main(int argc, char **argv, bool is_cxx) {
 
     } else if (strcmp(a, "-MD") == 0 || strcmp(a, "-MMD") == 0) {
       has_dep_gen = true;
-      if (strcmp(a, "-MD") == 0) dep_with_system = true; /* system headers too */
+      dep_with_system = strcmp(a, "-MD") == 0; /* system headers too; the last one counts */
+    } else if (strncmp(a, "-MF", 3) == 0 && a[3]) {
+      explicit_mf = a + 3; /* the joined form, -MFdeps/foo.d */
     } else if (strcmp(a, "-MF") == 0 && i + 1 < args.count) {
       explicit_mf = args.items[++i];
     } else if (strcmp(a, "-MT") == 0 && i + 1 < args.count) {
@@ -1611,7 +1622,7 @@ int tmt_cc_main(int argc, char **argv, bool is_cxx) {
       }
     } else {
       if (has_ext(a, ".c")) av_push(&c_inputs, a);
-      else if (has_ext(a, ".o")) av_push(&o_inputs, a);
+      else if (has_ext(a, ".o") || has_ext(a, ".bc")) av_push(&o_inputs, a); /* objects, LLVM bitcode */
     }
   }
 
@@ -1622,49 +1633,31 @@ int tmt_cc_main(int argc, char **argv, bool is_cxx) {
      the linker wins (-o tmp -Wl,-o,app writes app) */
   if (!compile_only) {
     static char linker_out[PATH_MAX]; /* one link per process */
-    const char *tok[512];
-    size_t tlen[512];
-    size_t nt = 0;
-    for (int i = 0; i < args.count && nt < 512; i++) {
-      const char *a = args.items[i];
-      if (strncmp(a, "-Wl,", 4) == 0) {
-        for (const char *p = a + 4; nt < 512;) {
-          const char *e = strchr(p, ',');
-          tok[nt] = p;
-          tlen[nt++] = e ? (size_t)(e - p) : strlen(p);
-          if (!e) break;
-          p = e + 1;
-        }
-      } else if (strcmp(a, "-Xlinker") == 0 && i + 1 < args.count) {
-        tok[nt] = args.items[++i];
-        tlen[nt] = strlen(tok[nt]);
-        nt++;
-      }
-    }
-    for (size_t t = 0; t < nt; t++) {
+    enum { CAP = 4096 };
+    arg_vec seq = {0};
+    bool *linker = (bool *)calloc(CAP, sizeof(bool));
+    if (linker) flatten_link_args(&args, &seq, linker, CAP); /* response files read too */
+    for (int t = 0; linker && t < seq.count; t++) {
+      if (!linker[t]) continue;
+      const char *tk = seq.items[t];
       const char *v = NULL;
-      size_t vl = 0;
-      if (((tlen[t] == 2 && memcmp(tok[t], "-o", 2) == 0) || (tlen[t] == 8 && memcmp(tok[t], "--output", 8) == 0)) &&
-          t + 1 < nt) {
-        v = tok[t + 1];
-        vl = tlen[t + 1];
-        t++;
-      } else if (tlen[t] > 9 && memcmp(tok[t], "--output=", 9) == 0) {
-        v = tok[t] + 9;
-        vl = tlen[t] - 9;
+      if ((strcmp(tk, "-o") == 0 || strcmp(tk, "--output") == 0) && t + 1 < seq.count && linker[t + 1]) {
+        v = seq.items[++t];
+      } else if (strncmp(tk, "--output=", 9) == 0 && tk[9]) {
+        v = tk + 9;
       }
 #ifndef __APPLE__
-      else if (tlen[t] > 2 && tok[t][0] == '-' && tok[t][1] == 'o' && tok[t][2] != '-') {
-        v = tok[t] + 2;
-        vl = tlen[t] - 2;
+      else if (tk[0] == '-' && tk[1] == 'o' && tk[2] && tk[2] != '-') {
+        v = tk + 2;
       }
 #endif
-      if (v && vl > 0 && vl < sizeof(linker_out)) {
-        memcpy(linker_out, v, vl); /* the last one counts, as for the linker */
-        linker_out[vl] = '\0';
+      if (v && v[0] && strlen(v) < sizeof(linker_out)) {
+        snprintf(linker_out, sizeof(linker_out), "%s", v); /* the last one counts, as for the linker */
         out_path = linker_out;
       }
     }
+    free(linker);
+    av_free(&seq);
   }
 
   /* A link of archives alone (cc -o tests libmain.a libfoo.a) needs the runtime when one of them holds
@@ -1776,11 +1769,7 @@ int tmt_cc_main(int argc, char **argv, bool is_cxx) {
           if (out_path) {
             snprintf(obj_path, sizeof(obj_path), "%s", out_path);
           } else {
-            char base_copy[512];
-            snprintf(base_copy, sizeof(base_copy), "%s", c_inputs.items[0]);
-            char *bn = basename(base_copy);
-            size_t bl = strlen(bn);
-            snprintf(obj_path, sizeof(obj_path), "%.*s.o", (int)(bl > 2 ? bl - 2 : bl), bn);
+            plain_object_path(NULL, c_inputs.items[0], obj_path, sizeof(obj_path)); /* foo.o, foo.bc */
             av_push(&cc_cmd, "-o");
             av_push(&cc_cmd, obj_path);
           }
@@ -1799,10 +1788,7 @@ int tmt_cc_main(int argc, char **argv, bool is_cxx) {
             if (has_dep_gen) {
               char dep_path[1024];
               if (explicit_mf) snprintf(dep_path, sizeof(dep_path), "%s", explicit_mf);
-              else {
-                size_t ol = strlen(obj_path);
-                snprintf(dep_path, sizeof(dep_path), "%.*s.d", (int)(ol > 2 ? ol - 2 : ol), obj_path);
-              }
+              else default_dep_path(obj_path, dep_path, sizeof(dep_path));
               fix_depfile(dep_path, tmp_c, c_inputs.items[0], rt_dir);
             }
             free(inst_src); free(src); tmt_site_list_free(&sites);
@@ -1888,13 +1874,15 @@ int tmt_cc_main(int argc, char **argv, bool is_cxx) {
                 }
               }
               if (explicit_mf) snprintf(dep_path, sizeof(dep_path), "%s", explicit_mf);
-              else if (out_path) snprintf(dep_path, sizeof(dep_path), "%s.d", out_path);
+              else if (compile_only) {
+                char obj_name[1024]; /* where this -c puts the object: foo.o, foo.bc */
+                plain_object_path(NULL, a, obj_name, sizeof(obj_name));
+                default_dep_path(obj_name, dep_path, sizeof(dep_path));
+              } else if (out_path) snprintf(dep_path, sizeof(dep_path), "%s.d", out_path);
               else {
                 char bc[512];
                 snprintf(bc, sizeof(bc), "%s", a);
-                char *bn = basename(bc);
-                size_t bl = strlen(bn);
-                snprintf(dep_path, sizeof(dep_path), "%.*s.d", (int)(bl > 2 ? bl - 2 : bl), bn);
+                default_dep_path(basename(bc), dep_path, sizeof(dep_path)); /* foo.c -> foo.d */
               }
               av_push(&cc_cmd, "-MF");
               av_push(&cc_cmd, dep_path);
@@ -1973,6 +1961,8 @@ int tmt_cc_main(int argc, char **argv, bool is_cxx) {
   }
   char rt_archive[1024];
   if (!compile_only && ensure_runtime_archive(rt_cc, workdir, rt_dir, &abi_flags, rt_archive) == 0) {
+    /* not read in an -x language still in effect after the last input */
+    if (lang_at(&args, args.count)) av_push(&final_cmd, "-x"), av_push(&final_cmd, "none");
     av_push(&final_cmd, rt_archive);
     av_push(&final_cmd, "-lm");
     av_push(&final_cmd, "-lpthread");

@@ -1824,7 +1824,62 @@ def section_d33():
     print("[cli] S26 -x with values and none, escaped dependency files, failing launchers, linked objects, response files, -emit-llvm.")
 
 
+
+# --- D34: Codex review round 23 -------------------------------------------------------------------
+def section_d34():
+    lib = {"foo.c": "int lt(int a, int b) { return a < b; }\n",
+           "bar.c": "int gt(int a, int b) { return a > b; }\n",
+           "main.c": "int lt(int, int);\nint gt(int, int);\nint main(void) { return lt(1, 2) && !lt(2, 2) && gt(2, 1) ? 0 : 1; }\n"}
+
+    def analyze(root, build, test, *extra, paths=("foo.c",)):
+        res = run([tmtc, "analyze", "--dir", root, "--no-config", "--format", "json", *extra,
+                   "--build-cmd", build, "--test-cmd", test, *paths])
+        return res, json.loads(res.stdout) if res.stdout.strip() else None
+
+    def ok(name, rp, res):
+        assert rp and rp["evaluation"] == "complete" and rp["summary"]["killed"] >= 1, \
+            (name, rp and rp.get("error"), rp and rp["summary"], res.stderr[-400:])
+
+    # -x c in effect to the end of a link, and --output with -x c
+    root = project("x-trailing", lib)
+    res, rp = analyze(root, "$CC -x c main.c foo.c bar.c -o app", "./app")
+    ok("x-trailing", rp, res)
+    root = project("x-long-output", lib)
+    res, rp = analyze(root, "mkdir -p build && $CC -x c -c --output build/foo.o foo.c && $CC main.c bar.c build/foo.o -o app",
+                      "./app")
+    ok("x-long-output", rp, res)
+    # LLVM bitcode compiled alone and in a batch, then linked as .bc
+    if not cc_is_gcc():
+        for name, build in (("bc-single", "$CC -c -emit-llvm foo.c && test -f foo.bc && $CC -c -emit-llvm bar.c -o bar.bc && "
+                                          "$CC main.c foo.bc bar.bc -o app"),
+                            ("bc-batch", "$CC -c -emit-llvm foo.c bar.c && $CC main.c foo.bc bar.bc -o app")):
+            root = project(name, lib)
+            res, rp = analyze(root, build, "./app")
+            ok(name, rp, res)
+    # Dependency files under joined -MF, an object named .obj, and -MD then -MMD; a Makefile reads them
+    root = project("deps-spellings", dict(lib, **{
+        "foo.c": "#include <s.h>\nint lt(int a, int b) { return a < b; }\n", "sys/s.h": "\n",
+        "Makefile": "app: main.c bar.c build/foo.o\n\t$(CC) main.c bar.c build/foo.o -o app\n"
+                    "build/foo.o: foo.c\n\tmkdir -p build deps && $(CC) -isystem sys -MD -MMD -MFdeps/foo.d -c foo.c -o build/foo.o\n"
+                    "-include deps/foo.d\n"}))
+    res, rp = analyze(root, 'make CC="$CC" && $CC -isystem sys -MMD -c foo.c -o build/x.obj', "./app")
+    ok("deps-spellings", rp, res)
+    for dep in ("deps/foo.d", "build/x.d"):
+        with open(os.path.join(root, dep)) as f:
+            text = f.read()
+        assert "foo.c" in text and "tu_" not in text and "s.h" not in text, (dep, text)
+    plain = subprocess.run("make && ./app", shell=True, cwd=root, capture_output=True, text=True)
+    assert plain.returncode == 0, plain.stdout + plain.stderr
+    # The output named in a linker response file: judged, and removed at the end
+    root = project("rsp-output", lib)
+    res, rp = analyze(root, "$CC -c main.c foo.c bar.c && echo '-o app main.o foo.o bar.o' > link.rsp && $CC -Wl,@link.rsp",
+                      "./app")
+    ok("rsp-output", rp, res)
+    assert not os.path.exists(os.path.join(root, "app")), os.listdir(root)
+    print("[cli] S26 trailing -x, --output, bitcode links, dependency spellings, outputs in response files.")
+
+
 only = {t for t in os.environ.get("S26_ONLY", "").split(",") if t}
-for tag, fn in (("D1", section_d1), ("D2", section_d2), ("D3", section_d3), ("D8/D9", section_d8_d9), ("D4", section_d4), ("D5", section_d5), ("D6", section_d6), ("D13", section_d13), ("D14", section_d14), ("D15", section_d15), ("D17", section_d17), ("D19", section_d19), ("D20", section_d20), ("D21", section_d21), ("D22", section_d22), ("D23", section_d23), ("D24", section_d24), ("D25", section_d25), ("D26", section_d26), ("D27", section_d27), ("D28", section_d28), ("D29", section_d29), ("D30", section_d30), ("D31", section_d31), ("D32", section_d32), ("D33", section_d33)):
+for tag, fn in (("D1", section_d1), ("D2", section_d2), ("D3", section_d3), ("D8/D9", section_d8_d9), ("D4", section_d4), ("D5", section_d5), ("D6", section_d6), ("D13", section_d13), ("D14", section_d14), ("D15", section_d15), ("D17", section_d17), ("D19", section_d19), ("D20", section_d20), ("D21", section_d21), ("D22", section_d22), ("D23", section_d23), ("D24", section_d24), ("D25", section_d25), ("D26", section_d26), ("D27", section_d27), ("D28", section_d28), ("D29", section_d29), ("D30", section_d30), ("D31", section_d31), ("D32", section_d32), ("D33", section_d33), ("D34", section_d34)):
     if not only or any(t in only for t in tag.split("/")):
         fn()

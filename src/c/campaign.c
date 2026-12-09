@@ -3083,8 +3083,17 @@ static int run_analyze_locked(const tmt_config *cfg_in, tmt_mutant_list *mutants
     }
     int ln = snprintf(run_cfg.outputs_log, sizeof(run_cfg.outputs_log), "%s/tmt-c-outputs-XXXXXX", tmp_base);
     int fd = ln > 0 && (size_t)ln < sizeof(run_cfg.outputs_log) ? mkstemp(run_cfg.outputs_log) : -1;
+    if (fd < 0 && strcmp(tmp_base, "/tmp") != 0) { /* TMPDIR full or not writable */
+      snprintf(run_cfg.outputs_log, sizeof(run_cfg.outputs_log), "/tmp/tmt-c-outputs-XXXXXX");
+      fd = mkstemp(run_cfg.outputs_log);
+    }
     if (fd >= 0) close(fd);
-    else run_cfg.outputs_log[0] = '\0';
+    else {
+      run_cfg.outputs_log[0] = '\0';
+      fprintf(stderr, "targeted-mutation-c: warning: cannot create the log of build outputs in %s or /tmp (%s); "
+                      "instrumented outputs the build writes are not removed at the end, so rebuild before using them\n",
+              tmp_base, strerror(errno));
+    }
   }
   int rc = run_analyze(&run_cfg, mutants, stats);
   if (run_cfg.outputs_log[0]) {
