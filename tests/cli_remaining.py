@@ -268,3 +268,23 @@ res = run([tmtc, "analyze", "--dir", root, "--format", "json", "--quiet", "--tim
            "--build-cmd", "$CC -std=c11 main.c lib.c -o app", "--test-cmd", "./app", "lib.c"])
 assert res.returncode == 0 and not os.path.exists(os.path.join(root, "app")) and "removed" not in res.stderr, res.stderr[-400:]
 print("[cli] S26 instrumented outputs in the project are removed at the end unless kept; others are left alone.")
+
+# --- D6: the leftover warning leaves out tmtc's own names and groups names that differ by a random suffix ---
+root = project("leftover", lib_files)
+base = os.path.join(scratch, "leftover-tmp")
+os.makedirs(base)
+made = ["femu-exec-kp8yd0i2", "femu-exec-xb_7kur_", "tmt.Ab12Cd", "tmt-c-Xy12Zq", "tmt-c-outputs-Qw34Er", "plain.txt"]
+mk = " ".join(f'"{base}/{n}"' for n in made)
+res = run([tmtc, "analyze", "--dir", root, "--no-config", "--format", "json", "--timeout-as-killed",
+           "--build-cmd", "$CC -std=c11 main.c lib.c -o app",
+           "--test-cmd", f'[ -e "{base}/plain.txt" ] || touch {mk}; ./app', "lib.c"],
+          env=dict(os.environ, TMPDIR=base))
+assert res.returncode == 0, res.stderr[-600:]
+# (another warning may name /tmp, where other processes on the machine work)
+warn = [l for l in res.stderr.splitlines() if f"appeared in {base} " in l]
+assert len(warn) == 1, res.stderr[-800:]
+w = warn[0]
+assert "3 entries appeared in" in w and "femu-exec-* (2)" in w and "plain.txt" in w, w
+assert "tmt." not in w.split("(", 1)[1].split(")")[0] and "tmt-c-" not in w, w
+assert "other processes" in w, w
+print("[cli] S26 the leftover warning leaves out tmtc's own names, groups random suffixes, and names other processes.")

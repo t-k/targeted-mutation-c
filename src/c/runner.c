@@ -10,6 +10,7 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <ctype.h>
 #include <dirent.h>
 #include <limits.h>
 #include <stdatomic.h>
@@ -242,6 +243,40 @@ void tmt_tmp_snapshot_take(tmt_tmp_snapshot snaps[2]) {
   }
 }
 
+/* The length of the random part ending name after its last '-', '_' or '.' (as mkstemp's XXXXXX or
+   Python's mkdtemp make it: 6 to 12 letters, digits or '_', one of them a digit, '_' or capital),
+   or 0 when the name has none */
+static size_t random_suffix_len(const char *name) {
+  size_t len = strlen(name);
+  for (size_t cut = 6; cut <= 12 && cut < len; cut++) {
+    char sep = name[len - cut - 1];
+    if (sep != '-' && sep != '.' && sep != '_') continue;
+    const char *suf = name + len - cut;
+    bool ok = true, marked = false;
+    for (size_t i = 0; i < cut && ok; i++) {
+      unsigned char c = (unsigned char)suf[i];
+      ok = isalnum(c) || c == '_';
+      marked = marked || isdigit(c) || c == '_' || isupper(c);
+    }
+    if (ok && marked) return cut;
+  }
+  return 0;
+}
+
+/* tmtc's own temporary names (a command's tmt.XXXXXX, a run's tmt-c-XXXXXX, tmt-c-outputs-XXXXXX),
+   left by another run at the same time or reported on their own when they could not be removed */
+static bool own_tmp_name(const char *name) {
+  static const char *const prefixes[] = { "tmt.", "tmt-c-outputs-", "tmt-c-" };
+  for (size_t i = 0; i < sizeof(prefixes) / sizeof(prefixes[0]); i++) {
+    size_t pl = strlen(prefixes[i]);
+    if (strncmp(name, prefixes[i], pl) != 0 || strlen(name + pl) != 6) continue;
+    bool alnum = true;
+    for (const char *p = name + pl; *p && alnum; p++) alnum = isalnum((unsigned char)*p) != 0;
+    if (alnum) return true;
+  }
+  return false;
+}
+
 size_t tmt_tmp_snapshot_report(tmt_tmp_snapshot snaps[2], FILE *fp) {
   size_t total = 0;
   for (int k = 0; k < 2; k++) {
@@ -249,30 +284,48 @@ size_t tmt_tmp_snapshot_report(tmt_tmp_snapshot snaps[2], FILE *fp) {
     char **now = NULL;
     size_t nnow = 0;
     if (owned_names(snaps[k].dir, &now, &nnow) == 0) {
-      size_t fresh = 0;
-      char shown[400] = "";
-      size_t used = 0;
-      for (size_t i = 0; i < nnow; i++) {
+      /* Names that differ only by a random suffix make one group, "femu-exec-* (2)" */
+      typedef struct { const char *name; size_t stem; size_t count; } group;
+      group *groups = (group *)calloc(nnow ? nnow : 1, sizeof(*groups));
+      size_t ngroups = 0, fresh = 0;
+      for (size_t i = 0; groups && i < nnow; i++) {
         if (snaps[k].count &&
             bsearch(&now[i], snaps[k].names, snaps[k].count, sizeof(char *), cmp_name)) {
           continue;
         }
-        if (fresh < 5 && used + 1 < sizeof(shown)) {
-          int w = snprintf(shown + used, sizeof(shown) - used, "%s%s", fresh ? ", " : "", now[i]);
-          if (w > 0) used = used + (size_t)w < sizeof(shown) ? used + (size_t)w : sizeof(shown) - 1;
-        }
+        if (own_tmp_name(now[i])) continue;
         fresh++;
+        size_t rnd = random_suffix_len(now[i]);
+        size_t stem = rnd ? strlen(now[i]) - rnd : strlen(now[i]);
+        size_t g = 0;
+        while (g < ngroups && !(rnd && groups[g].stem == stem && groups[g].stem < strlen(groups[g].name) &&
+                                strncmp(groups[g].name, now[i], stem) == 0)) {
+          g++;
+        }
+        if (g == ngroups) groups[ngroups++] = (group){ now[i], stem, 0 };
+        groups[g].count++;
       }
       if (fresh > 0 && fp) {
+        char shown[400] = "";
+        size_t used = 0;
+        for (size_t g = 0; g < ngroups && g < 5 && used + 1 < sizeof(shown); g++) {
+          int w = groups[g].count > 1
+                      ? snprintf(shown + used, sizeof(shown) - used, "%s%.*s* (%zu)", g ? ", " : "",
+                                 (int)groups[g].stem, groups[g].name, groups[g].count)
+                      : snprintf(shown + used, sizeof(shown) - used, "%s%s", g ? ", " : "", groups[g].name);
+          if (w > 0) used = used + (size_t)w < sizeof(shown) ? used + (size_t)w : sizeof(shown) - 1;
+        }
         char clean[400];
         tmt_sanitize_terminal(shown, clean, sizeof(clean));
         fprintf(fp,
                 "targeted-mutation-c: warning: %zu entr%s appeared in %s during the run and %s still there (%s%s). "
                 "A test that creates them under a fixed path instead of $TMPDIR leaves them behind when a "
-                "mutant makes it fail or crash; builds and tests get a TMPDIR of their own that is removed.\n",
+                "mutant makes it fail or crash; other processes running at the same time also create entries "
+                "there. Builds and tests get a TMPDIR of their own that is removed.\n",
                 fresh, fresh == 1 ? "y" : "ies", snaps[k].dir, fresh == 1 ? "is" : "are", clean,
-                fresh > 5 ? ", ..." : "");
+                ngroups > 5 ? ", ..." : "");
       }
+      free(groups);
       total += fresh;
       free_names(now, nnow);
     }
