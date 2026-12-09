@@ -16,7 +16,7 @@ static void print_help(void) {
     "  targeted-mutation-c [analyze] --build-cmd <CMD> --test-cmd <CMD> [options] [paths...]\n"
     "  targeted-mutation-c list [options] [files...]\n"
     "  targeted-mutation-c explain <ID|FILE:LINE> [--from <REPORT>]\n"
-    "  targeted-mutation-c --list-rules | --version | --help\n\n"
+    "  targeted-mutation-c --list-rules | --version | --help (-h)\n\n"
     "Key options:\n"
     "  --dir <DIR>                   Project root directory (default: .)\n"
     "  --build-cmd <CMD>             Build command (CC=tmt-cc, CXX=tmt-cxx injected; max 8191 bytes)\n"
@@ -58,7 +58,7 @@ static void print_help(void) {
     "  --out <FILE> / --json-out <F> Write report to file\n"
     "  --emit-todos <FILE>           Emit markdown TODO checklist (no overwrite)\n"
     "  --min-score <PCT>             Fail with exit 2 if score < PCT\n"
-    "  --progress / --quiet          Periodic stderr progress (5s vs default 15s; TMT_PROGRESS_INTERVAL_SEC) / quiet\n\n"
+    "  --progress / -q, --quiet      Periodic stderr progress (5s vs default 15s; TMT_PROGRESS_INTERVAL_SEC) / quiet\n\n"
     "More options:\n"
     "  --config <FILE> / --no-config Read this tmt.toml / none (default: tmt.toml, .tmt.toml or .config/tmt.toml in --dir)\n"
     "  --work-dir <DIR>              Keep the work directory here (default: a temporary one, removed)\n"
@@ -86,7 +86,10 @@ static void print_help(void) {
     "  -v, --verbose                 List survivors --baseline hides in the text report too\n"
     "  --markdown-summary            Markdown with the gaps folded in <details> (stdout default: markdown)\n"
     "  --jsonl-out / --sarif-out / --markdown-out / --html-out <FILE>  Write that report to a file too\n"
-    "  --list                        Same as the list subcommand\n",
+    "  --list                        Same as the list subcommand\n\n"
+    "Accepted for parity with the other TMT tools; they change nothing in tmtc (a note on stderr says so):\n"
+    "  --no-weakened-tests, --audit-ignores, --ignore-likely-equivalent, --timeout-recheck <serial|none>,\n"
+    "  --after-abnormal-exit <CMD>, --after-failed-trial <CMD>, --skip-killed-from <FILE>, --sample-prior-killed <N>\n",
     TMT_VERSION);
 }
 
@@ -156,7 +159,8 @@ int main(int argc, char **argv) {
     return 1;
   }
   cfg = base_cfg;
-  if (cfg.noop_options[0] && !cfg.quiet) {
+  if (cfg.noop_options[0]) {
+    /* also with --quiet: a CI job that passes one of them should learn it has no effect */
     fprintf(stderr, "targeted-mutation-c: note: %s %s accepted for parity with the other TMT tools and %s nothing "
                     "in tmtc\n", cfg.noop_options, strchr(cfg.noop_options, ',') ? "are" : "is",
             strchr(cfg.noop_options, ',') ? "change" : "changes");

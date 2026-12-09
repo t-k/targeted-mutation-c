@@ -383,8 +383,10 @@ static bool loc_in_file_offset(CXSourceLocation loc, CXFile expect_file, unsigne
   return true;
 }
 
-/* Verify operator token exists literally in source at expansion range and range does not straddle macro boundary */
-static bool verify_tokens_non_macro(scan_ctx *ctx, CXSourceRange range, const char *expected_op,
+/* Verify operator token exists literally in source at expansion range and range does not straddle macro boundary.
+   The operator is the first top-level expected_op token that starts at or after op_min_off: the end of the
+   left operand, so that in a && b && c the outer node finds its own && and not the one inside a && b */
+static bool verify_tokens_non_macro(scan_ctx *ctx, CXSourceRange range, const char *expected_op, uint32_t op_min_off,
                                     uint32_t *op_start, uint32_t *op_end) {
   CXSourceLocation rstart = g_lc.getRangeStart(range);
   CXSourceLocation rend = g_lc.getRangeEnd(range);
@@ -426,7 +428,9 @@ static bool verify_tokens_non_macro(scan_ctx *ctx, CXSourceRange range, const ch
         g_lc.getExpansionLocation(g_lc.getRangeStart(tr), NULL, NULL, NULL, &os);
         g_lc.getExpansionLocation(g_lc.getRangeEnd(tr), NULL, NULL, NULL, &oe);
         /* Operator token itself must not come from a macro expansion */
-        if (sf && g_lc.File_isEqual(sf, base_file) && so == os && os < oe) {
+        if (os < op_min_off) {
+          /* inside the left operand: not this node's operator */
+        } else if (sf && g_lc.File_isEqual(sf, base_file) && so == os && os < oe) {
           if (op_start) *op_start = os;
           if (op_end) *op_end = oe;
           found_op = true;
@@ -546,11 +550,16 @@ static enum CXChildVisitResult ast_visit(CXCursor cursor, CXCursor parent, CXCli
                              (bk == CXBinaryOperator_LAnd ? "&&" :
                               bk == CXBinaryOperator_LOr ? "||" : NULL);
         uint32_t op_s = 0, op_e = 0;
-        if (!verify_tokens_non_macro(ctx, range, op_str, &op_s, &op_e)) {
+        child_pair cp = { .count = 0 };
+        g_lc.visitChildren(cursor, collect_two_children, &cp);
+        unsigned lhs_end = 0;
+        if (cp.count == 2 &&
+            !loc_in_file_offset(g_lc.getRangeEnd(g_lc.getCursorExtent(cp.c[0])), exp_file, &lhs_end, NULL, NULL)) {
+          lhs_end = 0;
+        }
+        if (!verify_tokens_non_macro(ctx, range, op_str, lhs_end, &op_s, &op_e)) {
           if (in_scope) ctx->out->skipped_macro++;
         } else {
-          child_pair cp = { .count = 0 };
-          g_lc.visitChildren(cursor, collect_two_children, &cp);
           if (cp.count == 2) {
             unsigned ls = 0, le = 0, rs = 0, re = 0;
             CXSourceRange lr = g_lc.getCursorExtent(cp.c[0]);
@@ -653,7 +662,7 @@ static enum CXChildVisitResult ast_visit(CXCursor cursor, CXCursor parent, CXCli
     g_lc.getSpellingLocation(start_loc, NULL, &line, &col, &s_off);
     g_lc.getSpellingLocation(g_lc.getRangeEnd(range), NULL, NULL, NULL, &e_off);
     if (s_off < e_off && e_off <= ctx->src_len &&
-        verify_tokens_non_macro(ctx, range, NULL, NULL, NULL)) {
+        verify_tokens_non_macro(ctx, range, NULL, 0, NULL, NULL)) {
       uint32_t occ = ++ctx->fn_occ_counter;
       if (!line_in_ranges(ctx, line)) {
         ctx->out->skipped_out_of_range++;

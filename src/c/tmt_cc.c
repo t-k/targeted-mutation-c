@@ -887,8 +887,10 @@ int tmt_cc_main(int argc, char **argv, bool is_cxx) {
       explicit_mf = args.items[++i];
     } else if (strcmp(a, "-MT") == 0 && i + 1 < args.count) {
       explicit_mt = args.items[++i];
-    } else if (strcmp(a, "-o") == 0 && i + 1 < args.count) {
+    } else if ((strcmp(a, "-o") == 0 || strcmp(a, "--output") == 0) && i + 1 < args.count) {
       out_path = args.items[++i];
+    } else if (strncmp(a, "--output=", 9) == 0) {
+      out_path = a + 9; /* the driver's long form, which GCC and Clang read as -o */
     } else if (a[0] == '-' && a[1] == 'o' && a[2] != '\0' && strcmp(a, "-object") != 0 &&
                strncmp(a, "-objcmt-", 8) != 0 && strncmp(a, "-object-file-name", 17) != 0) {
       out_path = a + 2; /* the joined form, -oapp (-obj.o too: clang reads it as -o bj.o) */

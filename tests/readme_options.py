@@ -22,8 +22,12 @@ if len(sys.argv) > 3:
     parsed = sorted(set(re.findall(r'strcmp\(a, "(--[a-z][a-z0-9-]*)"\)', open(sys.argv[3], encoding="utf-8").read())))
     noop = {"--no-weakened-tests", "--audit-ignores", "--timeout-recheck", "--after-abnormal-exit", "--after-failed-trial",
             "--skip-killed-from", "--sample-prior-killed", "--ignore-likely-equivalent"}
-    hidden = [o for o in parsed if o not in options and o not in noop]
+    hidden = [o for o in parsed if o not in options]
     assert not hidden, f"options the parser takes but --help does not name: {', '.join(hidden)}"
     undocumented = [o for o in sorted(noop) if not re.search(r"(?<![\w-])" + re.escape(o) + r"(?![a-z0-9-])", code)]
     assert not undocumented, f"options with no effect missing from README.md: {', '.join(undocumented)}"
+    # The one-letter aliases the parser takes are in --help too
+    short = sorted(set(re.findall(r'strcmp\(a, "(-[a-zA-Z])"\)', open(sys.argv[3], encoding="utf-8").read())))
+    missing_short = [o for o in short if not re.search(r"(?<![\w-])" + re.escape(o) + r"(?![\w-])", help_text)]
+    assert not missing_short, f"one-letter options the parser takes but --help does not name: {', '.join(missing_short)}"
 print(f"[cli] README documents all {len(options)} options of --help.")

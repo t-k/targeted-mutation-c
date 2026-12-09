@@ -701,6 +701,22 @@ void tmt_expand_site_mutants(const tmt_site *s, uint64_t build_id, int profile,
          flips this operator alone, the source gets (a || b) */
       char wrapped[sizeof(repl)];
       if (snprintf(wrapped, sizeof(wrapped), "(%s)", repl) < (int)sizeof(wrapped)) snprintf(repl, sizeof(repl), "%s", wrapped);
+    } else {
+      /* The outer || of a || b || c written as "a || b && c" would read a || (b && c): the left
+         operand that holds a || is parenthesized, (a || b) && c, as the probe evaluates it.
+         "||" and "&&" have one length, so the left operand stands where it did */
+      size_t lo = s->lhs_start_off - s->start_off;
+      size_t ll = (s->lhs_end_off > s->lhs_start_off) ? (size_t)(s->lhs_end_off - s->lhs_start_off) : 0;
+      size_t rl = strlen(repl);
+      if (s->lhs_start_off >= s->start_off && ll > 0 && lo + ll <= rl && rl + 2 < sizeof(repl)) {
+        char lhs_text[sizeof(repl)];
+        snprintf(lhs_text, sizeof(lhs_text), "%.*s", (int)ll, repl + lo);
+        if (strstr(lhs_text, "||")) {
+          char wrapped[sizeof(repl)];
+          snprintf(wrapped, sizeof(wrapped), "%.*s(%s)%s", (int)lo, repl, lhs_text, repl + lo + ll);
+          snprintf(repl, sizeof(repl), "%s", wrapped);
+        }
+      }
     }
     snprintf(desc, sizeof(desc), "replace %s with %s", s->op == 1u ? "&&" : "||", flip);
     push_mutant(out, s, build_id, TMT_RULE_LOGICAL_OP, 1u, 0, repl, desc, probe);

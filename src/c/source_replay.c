@@ -764,7 +764,17 @@ int tmt_source_replay_mutant(const tmt_config *cfg, const char *abs_proj, const 
     snprintf(out_detail, 256, "isolated build command failed to execute (exit=%d)", bres.exit_code);
     return -1;
   }
-  if (bres.exit_code != 0 || bres.timed_out) {
+  if (bres.timed_out) {
+    /* Out of time is not a compiler that rejected the mutant: no verdict, and the run is incomplete
+       (a cold rebuild or a loaded machine runs past the limit) */
+    iso_rm_rf(iso_dir);
+    *out_verdict = TMT_V_ERROR;
+    snprintf(out_evidence, 32, "source-replay");
+    snprintf(out_detail, 256, "the build ran past its time limit of %g s (raise it with --build-timeout <SEC> or "
+                              "build_timeout in tmt.toml)", cfg->build_timeout_sec);
+    return 0;
+  }
+  if (bres.exit_code != 0) {
     iso_rm_rf(iso_dir);
     *out_verdict = TMT_V_NON_VIABLE;
     snprintf(out_evidence, 32, "source-replay");
@@ -791,6 +801,11 @@ int tmt_source_replay_mutant(const tmt_config *cfg, const char *abs_proj, const 
     } else {
       *out_verdict = TMT_V_TIMEOUT;
       snprintf(out_evidence, 32, "source-replay");
+      if (!m) {
+        /* the copy check: name the limit (the per-mutant one, from --timeout or the baseline's time) */
+        snprintf(out_detail, 256, "the tests ran past their time limit of %g s (raise it with --timeout <SEC>)",
+                 timeout_sec);
+      }
     }
   } else if (tres.term_sig == 0 && (tres.exit_code == 126 || tres.exit_code == 127)) {
     *out_verdict = TMT_V_ERROR;

@@ -213,15 +213,29 @@ def section_d3():
         assert verdicts.get(key) == ("killed", "source-replay"), (key, verdicts)
     assert all(v == "killed" for v, _ in verdicts.values()), verdicts
     # Flipping the inner && of a && b && c: the source rebuild reads (a || b) && c, as the probe does
-    root = project("chain", {"c.c": "int all3(int a, int b, int c) {\n  return a && b && c;\n}\n",
-                             "t.c": "int all3(int a, int b, int c);\n"
-                                    "int main(void) { return all3(1, 0, 0) == 0 && all3(1, 1, 1) == 1 ? 0 : 1; }\n"})
+    # Both operators of a three-term chain are sites (the outer one was lost when the operator search
+    # matched the && inside the left operand). The tests are chosen so that a wrong parse of the
+    # rewrite gets another verdict: inner && survives, outer && is killed by all3(0, 0, 1); the outer
+    # || written as a || b && c would survive any3(1, 0, 0), (a || b) && c is killed
+    root = project("chain", {"c.c": "int all3(int a, int b, int c) {\n  return a && b && c;\n}\n"
+                                    "int any3(int a, int b, int c) {\n  return a || b || c;\n}\n",
+                             "t.c": "int all3(int a, int b, int c);\nint any3(int a, int b, int c);\n"
+                                    "int main(void) { return all3(1, 0, 0) == 0 && all3(1, 1, 1) == 1 && all3(0, 0, 1) == 0"
+                                    " && any3(0, 0, 0) == 0 && any3(1, 0, 0) == 1 ? 0 : 1; }\n"})
+    expect = {(2, "a&&b"): ("(a || b)", False), (2, "a&&b&&c"): ("(a && b || c)", True),
+              (5, "a||b"): ("a && b", True), (5, "a||b||c"): ("(a || b) && c", True)}
+    seen = {}
     for prof in ("--full", "--source-only"):
         res = run([tmtc, "analyze", "--dir", root, "--no-config", "--format", "json", prof, "--rule", "logical-op",
                    "--build-cmd", "$CC -std=c11 c.c t.c -o app", "--test-cmd", "./app", "c.c"])
         rep = json.loads(res.stdout)
-        inner = [f for f in rep["findings"] if f["original"].replace(" ", "") == "a&&b"]
-        assert len(inner) == 1 and inner[0]["replacement"] == "(a || b)" and inner[0]["verdict"] != "killed", (prof, inner, res.stderr[-400:])
+        got = {(f["line"], f["original"].replace(" ", "")): (f["replacement"], f["verdict"]) for f in rep["findings"]}
+        assert set(got) == set(expect), (prof, got, res.stderr[-400:])
+        for key, (repl, killed) in expect.items():
+            r, v = got[key]
+            assert r == repl and (v == "killed") == killed and v not in ("non-viable", "error", "timeout"), (prof, key, r, v)
+        seen[prof] = {k: v == "killed" for k, (_, v) in got.items()}
+    assert seen["--full"] == seen["--source-only"], seen
     print("[cli] S26 a source rebuild keeps the line comment and the line break of a multi-line expression.")
 
 
@@ -806,7 +820,46 @@ def section_d17():
     print("[cli] S26 a baseline build or test that runs out of time names its limit and how to raise it.")
 
 
+
+# --- D19: the driver's --output / --output= name the output as -o does ----------------------------
+def section_d19():
+    root = project("long-output", lib_files)
+    build = ("$CC -std=c11 -c lib.c --output=custom.o && $CC -std=c11 -c main.c --output mainx.o && "
+             "$CC custom.o mainx.o --output=app1 && $CC custom.o mainx.o --output app2")
+    res = run([tmtc, "analyze", "--dir", root, "--no-config", "--format", "json",
+               "--build-cmd", build, "--test-cmd", "./app1 && ./app2", "lib.c"])
+    rep = json.loads(res.stdout)
+    assert res.returncode in (0, 2) and rep["summary"]["incomplete"] == 0 and rep["findings"], (res.returncode, res.stderr[-600:])
+    # The object kept its name (tmt-cc added no -o lib.o after it), and both programs were removed
+    for name in ("custom.o", "app1", "app2", "lib.o"):
+        assert not os.path.exists(os.path.join(root, name)), (name, os.listdir(root), res.stderr[-400:])
+    assert "custom.o" in res.stderr and "app1" in res.stderr and "app2" in res.stderr, res.stderr[-400:]
+    print("[cli] S26 the compiler driver's --output and --output= name the output as -o does.")
+
+
+
+# --- D20: a source rebuild that runs out of time is no verdict, not a mutant that did not compile -----
+def section_d20():
+    root = project("slow-copy", lib_files)
+    slow_in_copy = 'case "$PWD" in */iso-*) sleep 4;; esac; $CC -std=c11 main.c lib.c -o app'
+    res = run([tmtc, "analyze", "--dir", root, "--no-config", "--format", "json", "--source-only", "--build-timeout", "1",
+               "--build-cmd", slow_in_copy, "--test-cmd", "./app", "lib.c"])
+    rep = json.loads(res.stdout)
+    verdicts = {f["verdict"] for f in rep["findings"]}
+    assert res.returncode == 3 and rep["summary"]["incomplete"] > 0 and "non-viable" not in verdicts, \
+        (res.returncode, rep["summary"], verdicts)
+    assert any("time limit of 1 s (raise it with --build-timeout" in (f.get("detail") or "") for f in rep["findings"]), \
+        [f.get("detail") for f in rep["findings"]]
+    # The copy check (with clone_exclude) names the limit too, and does not blame the excluded path alone
+    os.makedirs(os.path.join(root, "unused"), exist_ok=True)
+    res = run([tmtc, "analyze", "--dir", root, "--no-config", "--format", "json", "--source-only", "--build-timeout", "1",
+               "--clone-exclude", "unused", "--build-cmd", slow_in_copy, "--test-cmd", "./app", "lib.c"])
+    err = json.loads(res.stdout).get("error", "")
+    assert res.returncode == 1 and "time limit of 1 s (raise it with --build-timeout" in err, (res.returncode, err)
+    print("[cli] S26 a source rebuild or copy check that runs out of time names the limit and leaves the run incomplete.")
+
+
 only = {t for t in os.environ.get("S26_ONLY", "").split(",") if t}
-for tag, fn in (("D1", section_d1), ("D2", section_d2), ("D3", section_d3), ("D8/D9", section_d8_d9), ("D4", section_d4), ("D5", section_d5), ("D6", section_d6), ("D13", section_d13), ("D14", section_d14), ("D15", section_d15), ("D17", section_d17)):
+for tag, fn in (("D1", section_d1), ("D2", section_d2), ("D3", section_d3), ("D8/D9", section_d8_d9), ("D4", section_d4), ("D5", section_d5), ("D6", section_d6), ("D13", section_d13), ("D14", section_d14), ("D15", section_d15), ("D17", section_d17), ("D19", section_d19), ("D20", section_d20)):
     if not only or any(t in only for t in tag.split("/")):
         fn()
