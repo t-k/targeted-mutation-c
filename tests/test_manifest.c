@@ -75,6 +75,14 @@ static void test_multiline_source_mutant(void) {
   apply_one(src, expr, expr, "x <= // why\n         10", "int f(int x) {\n  return x <= // why\n         10;\n}\n");
   /* A span that is not the recorded expression: replaced whole, as before */
   apply_one(src, expr, "y < 10", "y <= 10", "int f(int x) {\n  return y <= 10;\n}\n");
+  /* Of the same length but another text: replaced whole too */
+  apply_one(src, expr, "y < // why          10", "y <= // why          10", "int f(int x) {\n  return y <= // why          10;\n}\n");
+  /* A line break before the change and none after it */
+  static const char src2[] = "int g(int a) { return a\n    < 10; }\n";
+  apply_one(src2, "a\n    < 10", "a     < 10", "a     <= 10", "int g(int a) { return a\n    <= 10; }\n");
+  /* An expression that ends the buffer */
+  static const char src3[] = "a\n< 10";
+  apply_one(src3, "a\n< 10", "a < 10", "a <= 10", "a\n<= 10");
 }
 
 /* The overflow-free source of a comparison-margin mutant, for the sanitizer build */
@@ -109,6 +117,24 @@ static void test_margin_source_form(void) {
   margin_case(TMT_DOM_U32, TMT_OP_LE, 1, "x<=y", "x<= ((unsigned int)(y) - 1U)",
               "__extension__ ({ unsigned int tmt_l_ = (x), tmt_r_ = (y); tmt_r_ == 0U ? tmt_l_ <= tmt_r_ : "
               "tmt_l_ <= (unsigned int)(tmt_r_ - 1U); })");
+  /* Each type at both ends */
+  margin_case(TMT_DOM_I32, TMT_OP_LT, 2, "i < n", "i < ((int)(n) + 1)",
+              "__extension__ ({ int tmt_l_ = (i), tmt_r_ = (n); tmt_r_ == __INT_MAX__ ? tmt_l_ < tmt_r_ : "
+              "tmt_l_ < (int)(tmt_r_ + 1); })");
+  margin_case(TMT_DOM_U32, TMT_OP_LT, 2, "i < n", "i < ((unsigned int)(n) + 1U)",
+              "__extension__ ({ unsigned int tmt_l_ = (i), tmt_r_ = (n); tmt_r_ == ~0U ? tmt_l_ < tmt_r_ : "
+              "tmt_l_ < (unsigned int)(tmt_r_ + 1U); })");
+  margin_case(TMT_DOM_I64, TMT_OP_LT, 1, "i < n", "i < ((long long)(n) - 1LL)",
+              "__extension__ ({ long long tmt_l_ = (i), tmt_r_ = (n); tmt_r_ == (-__LONG_LONG_MAX__ - 1LL) ? tmt_l_ < tmt_r_ : "
+              "tmt_l_ < (long long)(tmt_r_ - 1LL); })");
+  margin_case(TMT_DOM_U64, TMT_OP_LT, 1, "i < n", "i < ((unsigned long long)(n) - 1ULL)",
+              "__extension__ ({ unsigned long long tmt_l_ = (i), tmt_r_ = (n); tmt_r_ == 0ULL ? tmt_l_ < tmt_r_ : "
+              "tmt_l_ < (unsigned long long)(tmt_r_ - 1ULL); })");
+  /* A domain or an operator outside the comparisons the probe takes */
+  margin_case(TMT_DOM_I32 - 1, TMT_OP_LT, 2, "i < n", "i < ((unsigned long long)(n) + 1ULL)", NULL);
+  margin_case(TMT_DOM_U64 + 1, TMT_OP_LT, 2, "i < n", "i < ((unsigned long long)(n) + 1ULL)", NULL);
+  margin_case(TMT_DOM_I32, TMT_OP_LT - 1, 2, "i >= n", "i >= ((int)(n) + 1)", NULL);
+  margin_case(TMT_DOM_I32, TMT_OP_GE + 1, 2, "i >= n", "i >= ((int)(n) + 1)", NULL);
   margin_case(TMT_DOM_I64, TMT_OP_GT, 2, "(a > b) > c", "(a > b) > ((long long)(c) + 1LL)",
               "__extension__ ({ long long tmt_l_ = ((a > b)), tmt_r_ = (c); tmt_r_ == __LONG_LONG_MAX__ ? tmt_l_ > tmt_r_ : "
               "tmt_l_ > (long long)(tmt_r_ + 1LL); })");
@@ -125,6 +151,22 @@ static void test_margin_source_form(void) {
   snprintf(orig, sizeof(orig), "%s < n", lhs);
   snprintf(repl, sizeof(repl), "%s < ((unsigned long long)(n) + 1ULL)", lhs);
   margin_case(TMT_DOM_U64, TMT_OP_LT, 2, orig, repl, NULL);
+  /* cap: the form and its terminator fit exactly, or not */
+  {
+    tmt_mutant m;
+    memset(&m, 0, sizeof(m));
+    m.rule = TMT_RULE_CMP_MARGIN;
+    m.dom = TMT_DOM_I32;
+    m.orig_op = TMT_OP_LT;
+    m.mut_op_or_mode = 2;
+    snprintf(m.original, sizeof(m.original), "i < n");
+    snprintf(m.replacement, sizeof(m.replacement), "i < ((int)(n) + 1)");
+    char out[256];
+    assert(tmt_margin_source_form(&m, out, sizeof(out)) == 0);
+    size_t len = strlen(out);
+    assert(tmt_margin_source_form(&m, out, len + 1) == 0);
+    assert(tmt_margin_source_form(&m, out, len) != 0);
+  }
 }
 
 int main(int argc, char **argv) {

@@ -743,14 +743,13 @@ bool tmt_expr_mentions_limit(const char *expr) {
       while (isalnum((unsigned char)*p) || *p == '.') p++; /* suffixes (u, ULL), the rest of a float */
       if (floating || end_digits == digits) continue;
       (void)start;
+      /* Read until the value reaches 2^31: it cannot overflow before that */
       unsigned long long v = 0;
-      bool big = false;
-      for (const char *q = digits; q < end_digits && !big; q++) {
+      for (const char *q = digits; q < end_digits; q++) {
         unsigned d = isdigit((unsigned char)*q) ? (unsigned)(*q - '0') : (unsigned)(tolower((unsigned char)*q) - 'a' + 10);
-        if (v > (0xFFFFFFFFFFFFFFFFULL - d) / (hex ? 16u : 10u)) big = true;
-        else v = v * (hex ? 16u : 10u) + d;
+        v = v * (hex ? 16u : 10u) + d;
+        if (v >= 0x80000000ULL) return true;
       }
-      if (big || v >= 0x80000000ULL) return true;
     } else {
       p++;
     }

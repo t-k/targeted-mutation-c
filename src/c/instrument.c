@@ -353,8 +353,9 @@ int tmt_margin_source_form(const tmt_mutant *m, char *out, size_t cap) {
   }
   const char *orig = m->original;
   size_t olen = strlen(orig);
-  /* A truncated expression, or one a comment cuts: the form puts it on one line */
-  if (olen == 0 || olen + 1 >= sizeof(m->original) || strstr(orig, "//") || strstr(orig, "/*")) return -1;
+  /* An expression a comment cuts: the form puts it on one line. (One cut at the record's length
+     does not get here: its replacement, some 30 bytes longer, is cut too and loses its suffix.) */
+  if (olen == 0 || strstr(orig, "//") || strstr(orig, "/*")) return -1;
   const char *ty = m->dom == TMT_DOM_I32 ? "int" : m->dom == TMT_DOM_U32 ? "unsigned int" :
                    m->dom == TMT_DOM_I64 ? "long long" : "unsigned long long";
   const char *one = m->dom == TMT_DOM_I32 ? "1" : m->dom == TMT_DOM_U32 ? "1U" : m->dom == TMT_DOM_I64 ? "1LL" : "1ULL";
@@ -385,9 +386,9 @@ int tmt_margin_source_form(const tmt_mutant *m, char *out, size_t cap) {
     }
   }
   if (!found) return -1;
-  /* The prefix ends with the operator: what comes before it is the left operand */
+  /* The prefix ends with the operator (it is cut right after it): what comes before is the left
+     operand */
   size_t end = plen, oplen = strlen(op);
-  while (end > 0 && orig[end - 1] == ' ') end--;
   if (end < oplen + 1 || strncmp(orig + end - oplen, op, oplen) != 0) return -1;
   char before = orig[end - oplen - 1];
   if (before == '<' || before == '>' || before == '=' || before == '!') return -1;
