@@ -21,6 +21,8 @@ jobs:
         include:
           - os: ubuntu-24.04
             target: linux-x64
+          - os: ubuntu-24.04-arm
+            target: linux-arm64
           - os: macos-15
             target: darwin-arm64
     steps:
@@ -56,6 +58,23 @@ jobs:
           fi
           cp README.md LICENSE "dist/targeted-mutation-c-$TARGET/"
           tar -czf "dist/targeted-mutation-c-$TARGET.tar.gz" -C dist "targeted-mutation-c-$TARGET"
+
+      - name: Smoke-test the tarball
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          # Unpacked elsewhere, the staged tmtc lists the mutants of a C fixture
+          if [ "$(uname)" = "Darwin" ]; then
+            TMT_LIBCLANG="$(brew --prefix llvm)/lib/libclang.dylib"
+            export TMT_LIBCLANG
+          fi
+          smoke="$RUNNER_TEMP/smoke"
+          mkdir -p "$smoke/unpacked" "$smoke/fixture"
+          tar -xzf "dist/targeted-mutation-c-$TARGET.tar.gz" -C "$smoke/unpacked"
+          printf 'int f(int a) {\n  return a < 3;\n}\n' > "$smoke/fixture/x.c"
+          "$smoke/unpacked/targeted-mutation-c-$TARGET/bin/tmtc" --version
+          "$smoke/unpacked/targeted-mutation-c-$TARGET/bin/tmtc" list --dir "$smoke/fixture" --no-config --format json x.c > "$smoke/list.json"
+          python3 -c 'import json, sys; s = json.load(open(sys.argv[1]))["summary"]; assert s["mutants_total"] > 0, s; print("mutants:", s["mutants_total"])' "$smoke/list.json"
 
       - uses: actions/upload-artifact@v4.6.2
         with:

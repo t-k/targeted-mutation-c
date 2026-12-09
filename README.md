@@ -32,6 +32,8 @@ make test
 make install PREFIX=~/.local
 ```
 
+Prebuilt tarballs for `linux-x64`, `linux-arm64` and `darwin-arm64` are attached to each [GitHub Release](https://github.com/t-k/targeted-mutation-c/releases), with `SHA256SUMS.txt`. They load the system `libclang` at runtime in the same way.
+
 ### Run on a C Project
 
 ```sh
