@@ -1081,14 +1081,18 @@ static int scan_single_file_direct(const tmt_config *cfg, const char *abs_proj,
   char *orig_dir = dirname(dir_copy);
   const char *cc_args[4 + TMT_PARSE_ARG_MAX] = { "-iquote", orig_dir, "-I", abs_proj };
   int cc_argc = 4;
-  static _Thread_local char resolved[TMT_PARSE_ARG_MAX][TMT_PARSE_ARG_RESOLVED_LEN];
-  for (int i = 0; i < cfg->parse_arg_count && i < TMT_PARSE_ARG_MAX; i++) {
+  int nparse = cfg->parse_arg_count < TMT_PARSE_ARG_MAX ? cfg->parse_arg_count : TMT_PARSE_ARG_MAX;
+  char (*resolved)[TMT_PARSE_ARG_RESOLVED_LEN] =
+      nparse > 0 ? (char (*)[TMT_PARSE_ARG_RESOLVED_LEN])malloc((size_t)nparse * TMT_PARSE_ARG_RESOLVED_LEN) : NULL;
+  if (nparse > 0 && !resolved) return -1;
+  for (int i = 0; i < nparse; i++) {
     tmt_resolve_parse_arg(abs_proj, i > 0 ? cfg->parse_args[i - 1] : NULL, cfg->parse_args[i],
                           resolved[i], sizeof(resolved[i]));
     cc_args[cc_argc++] = resolved[i];
   }
   int rc = tmt_ast_scan_file(abs_path, rel_path, cc_args, cc_argc, sopts, out);
   if (rc == 0) tmt_scan_summary_add(scan, rel_path, out, cc_args, cc_argc);
+  free(resolved);
   return rc;
 }
 
@@ -2459,6 +2463,14 @@ static int run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_s
       written = sb_appendf(&tb, "L\t%u\t%u\t%s\n", cfg->line_ranges[i].first, cfg->line_ranges[i].last,
                            cfg->line_ranges[i].path) == 0;
     }
+    /* The libclang-only arguments, resolved against the project (control characters are refused
+       in them, so one per line) */
+    for (int i = 0; i < cfg->parse_arg_count && written; i++) {
+      char resolved[TMT_PARSE_ARG_RESOLVED_LEN];
+      tmt_resolve_parse_arg(abs_proj, i > 0 ? cfg->parse_args[i - 1] : NULL, cfg->parse_args[i],
+                            resolved, sizeof(resolved));
+      written = !strchr(resolved, '\n') && sb_appendf(&tb, "P\t%s\n", resolved) == 0;
+    }
     char targets_path[1100];
     snprintf(targets_path, sizeof(targets_path), "%s/targets-%016" PRIx64 ".tsv", workdir, build_id);
     snprintf(env_targets, sizeof(env_targets), "TMT_TARGETS_FILE=%s", targets_path);
@@ -2478,19 +2490,8 @@ static int run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_s
     }
   }
 
-  static _Thread_local char env_parse[32 + TMT_PARSE_ARG_MAX * (TMT_PARSE_ARG_RESOLVED_LEN + 1)];
-  snprintf(env_parse, sizeof(env_parse), "TMT_PARSE_ARGS=");
-  for (int i = 0; i < cfg->parse_arg_count; i++) {
-    char resolved[TMT_PARSE_ARG_RESOLVED_LEN];
-    tmt_resolve_parse_arg(abs_proj, i > 0 ? cfg->parse_args[i - 1] : NULL, cfg->parse_args[i],
-                          resolved, sizeof(resolved));
-    size_t used = strlen(env_parse);
-    snprintf(env_parse + used, sizeof(env_parse) - used, "%s%s",
-             i > 0 ? (const char[]){ TMT_PARSE_ARG_SEP, '\0' } : "", resolved);
-  }
-
   const char *build_env_inst[] = {
-    env_cc, env_cxx, env_wd, env_pr, env_rt, env_bid, env_prof, env_targets, env_parse, NULL
+    env_cc, env_cxx, env_wd, env_pr, env_rt, env_bid, env_prof, env_targets, NULL
   };
   const char *build_env_plain[] = {
     env_cc, env_cxx, NULL

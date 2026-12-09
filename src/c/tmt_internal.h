@@ -164,9 +164,8 @@ typedef struct tmt_line_range_s {
 } tmt_line_range;
 
 /* --parse-arg / parse_arg: extra arguments for the libclang parser only (never the real compiler) */
-#define TMT_PARSE_ARG_MAX 16
+#define TMT_PARSE_ARG_MAX 256
 #define TMT_PARSE_ARG_LEN 256
-#define TMT_PARSE_ARG_SEP '\x1f' /* separator inside TMT_PARSE_ARGS (control chars are rejected in values) */
 
 /* --clone-exclude / clone_exclude: project paths left out of the copy a source mutant is built in */
 #define TMT_CLONE_EXCLUDE_MAX 16

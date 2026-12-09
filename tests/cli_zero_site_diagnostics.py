@@ -185,10 +185,10 @@ def test_parse_arg_rejects_bad_values():
         f.write("int f(int v) { return v > 1; }\n")
     base = ["list", "--dir", proj, "--no-config"]
 
-    ok = base + sum((["--parse-arg", f"-DA{i}"] for i in range(16)), []) + ["a.c"]
+    ok = base + sum((["--parse-arg", f"-DA{i}"] for i in range(256)), []) + ["a.c"]
     assert run(ok).returncode == 0
-    res = run(base + sum((["--parse-arg", f"-DA{i}"] for i in range(17)), []) + ["a.c"])
-    assert res.returncode == 1 and "too many parse arguments (maximum 16)" in res.stderr, res
+    res = run(base + sum((["--parse-arg", f"-DA{i}"] for i in range(257)), []) + ["a.c"])
+    assert res.returncode == 1 and "too many parse arguments (maximum 256)" in res.stderr, res
 
     assert run(base + ["--parse-arg", "-D" + "x" * 253, "a.c"]).returncode == 0  # 255 bytes
     res = run(base + ["--parse-arg", "-D" + "x" * 254, "a.c"])  # 256 bytes
@@ -202,9 +202,9 @@ def test_parse_arg_rejects_bad_values():
     assert res.returncode == 1 and "--parse-arg requires a value" in res.stderr, res
 
     with open(os.path.join(proj, "tmt.toml"), "w") as f:
-        f.write("\n".join(f'parse_arg = "-DT{i}"' for i in range(17)) + "\n")
+        f.write("\n".join(f'parse_arg = "-DT{i}"' for i in range(257)) + "\n")
     res = run(["list", "--dir", proj, "a.c"])
-    assert res.returncode == 1 and "tmt.toml:17: too many parse arguments" in res.stderr, res
+    assert res.returncode == 1 and "tmt.toml:257: too many parse arguments" in res.stderr, res
 
 
 def test_failed_instrumented_compile_is_not_silent():

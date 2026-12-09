@@ -168,6 +168,15 @@ int main(int argc, char **argv) {
               clean[0] ? ": " : "", clean);
     }
   }
+  if (!cfg.quiet && stats.scan.parse_error_files > 0) {
+    /* Said again last: the scan's own warning scrolls away in a long run */
+    fprintf(stderr,
+            "targeted-mutation-c: warning: libclang could not parse %u target file%s cleanly; mutants in %s may be "
+            "missing. Pass the include paths and defines the build uses with --parse-arg -I<dir> / -D<name> "
+            "(parse_arg in tmt.toml)\n",
+            stats.scan.parse_error_files, stats.scan.parse_error_files == 1 ? "" : "s",
+            stats.scan.parse_error_files == 1 ? "it" : "them");
+  }
   if (stats.baseline_failed) {
     /* Say why on stderr too, even with --quiet: a JSON report or one written to a file is easily
        read as a run whose mutants all came out unknown */

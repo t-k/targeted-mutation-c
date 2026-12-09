@@ -590,16 +590,11 @@ static int scan_source(const char *workdir, uint64_t build_id, const char *abs_s
 }
 
 /* Extra libclang-only arguments from --parse-arg (the real compiler never receives them) */
+/* The campaign's --parse-arg values (the "P" lines of TMT_TARGETS_FILE), put last */
+static arg_vec g_extra_parse_args;
+
 static void append_extra_parse_args(arg_vec *parse_args) {
-  const char *env = getenv("TMT_PARSE_ARGS");
-  if (!env || !env[0]) return;
-  char *copy = strdup(env);
-  if (!copy) return;
-  const char sep[2] = { TMT_PARSE_ARG_SEP, '\0' };
-  for (char *tok = strtok(copy, sep); tok; tok = strtok(NULL, sep)) {
-    av_push(parse_args, tok);
-  }
-  free(copy);
+  for (int i = 0; i < g_extra_parse_args.count; i++) av_push(parse_args, g_extra_parse_args.items[i]);
 }
 
 /* The campaign's targets (TMT_TARGETS_FILE): include and exclude patterns, joined with ':' as
@@ -612,6 +607,7 @@ typedef struct {
 } cc_targets;
 
 static void targets_free(cc_targets *t) {
+  av_free(&g_extra_parse_args);
   free(t->inc);
   free(t->exc);
   free(t->lrs);
@@ -635,6 +631,8 @@ static int load_targets(cc_targets *t) {
     if ((line[0] == 'I' || line[0] == 'E') && line[1] == '\t') {
       tmt_strbuf *sb = line[0] == 'I' ? &inc : &exc;
       if ((sb->len && sb_appendf(sb, ":") != 0) || sb_appendf(sb, "%s", line + 2) != 0) rc = -1;
+    } else if (line[0] == 'P' && line[1] == '\t') {
+      av_push(&g_extra_parse_args, line + 2);
     } else if (line[0] == 'L' && line[1] == '\t') {
       /* "<first>\t<last>\t<path>", the path taken as written (sscanf's "\t" would eat its
          leading blanks) */

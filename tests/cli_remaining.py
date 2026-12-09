@@ -160,3 +160,32 @@ with open(os.path.join(root, "tmt.toml"), "w") as f:
 assert rules_of([]) == logic
 os.remove(os.path.join(root, "tmt.toml"))
 print("[cli] S26 --mutators logic leaves out threshold and margin mutants; huge-limit guards are flagged.")
+
+# --- D4: up to 256 --parse-arg, all of them reach libclang in list and in tmt-cc ----------------
+gate = " && ".join(f"defined(TMT_P{i})" for i in range(1, 21))
+root = project("parse-args", {
+    "p.c": f"#if {gate}\nint seen(int a) {{\n  return a < 3;\n}}\n#endif\nint always(int a) {{\n  return a > 7;\n}}\n",
+    "main.c": "int always(int a);\nint main(void) { return always(8) == 1 ? 0 : 1; }\n"})
+pargs = []
+for i in range(1, 21):
+    pargs += ["--parse-arg", f"-DTMT_P{i}"]
+res = run([tmtc, "list", "--dir", root, "--no-config", "--format", "json"] + pargs + ["p.c"])
+assert res.returncode == 0, res.stderr[-400:]
+assert {f["fn"] for f in json.loads(res.stdout)["findings"]} == {"seen", "always"}, res.stdout[:400]
+res = run([tmtc, "analyze", "--dir", root, "--no-config", "--format", "json", "--quiet", "--timeout-as-killed",
+           "--build-cmd", "$CC -std=c11 main.c p.c -o app", "--test-cmd", "./app"] + pargs + ["p.c"])
+fns = {f["fn"] for f in json.loads(res.stdout)["findings"]}
+assert fns == {"seen", "always"}, f"tmt-cc did not get every parse argument: {fns} {res.stderr[-400:]}"
+too_many = []
+for i in range(257):
+    too_many += ["--parse-arg", f"-DX{i}"]
+res = run([tmtc, "list", "--dir", root, "--no-config", "--format", "json"] + too_many + ["p.c"])
+assert res.returncode == 1 and "too many parse arguments (maximum 256)" in res.stderr, res.stderr[-300:]
+# A file with a header libclang cannot find: the run ends with a warning saying how to fix it
+with open(os.path.join(root, "h.c"), "w") as f:
+    f.write('#include "missing/thing.h"\nint h(int a) {\n  return a < 3;\n}\n')
+res = run([tmtc, "list", "--dir", root, "--no-config", "--format", "json", "h.c"])
+assert "may be missing" in res.stderr and "--parse-arg -I" in res.stderr, res.stderr[-600:]
+res = run([tmtc, "list", "--dir", root, "--no-config", "--format", "json", "--quiet", "h.c"])
+assert "may be missing" not in res.stderr, res.stderr[-300:]
+print("[cli] S26 up to 256 --parse-arg reach list and tmt-cc; parse errors end with a warning.")
