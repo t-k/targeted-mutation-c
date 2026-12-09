@@ -1,20 +1,25 @@
 #!/usr/bin/env python3
 """PICT matrix for tmt:ignore directives (verification/pict/tmt_ignore.tsv).
 
-A directive on a mutant's line or the line before it hides mutants: with no bracket (or "*") every
-mutant on the line, with "[rule,...]" only mutants of those rules, and with "rule@col" (or "*@col")
-only those at that 1-based column. Rule names match whole. The test computes the expected ignored
-set from the directive and compares it with the report, mutant by mutant.
+A directive hides mutants of every expression on its line (an expression over several lines is on
+each of them) and, from a line holding only the comment, of the expressions on the next line. With
+no bracket (or "*") it hides every such mutant, with "[rule,...]" only mutants of those rules,
+"rule@col" / "*@col" only those at that 1-based column, and "rule:replacement" only the mutant
+with that replacement text. Rule names match whole. The test computes the expected ignored set from
+the directive and compares it with the report, mutant by mutant.
 
-The line under test, `  return a < 5 && b <= 7;`, has sites at column 10 (`a < 5` and the whole
-`&&` expression) and column 19 (`b <= 7`).
+The code is `return a < 5 && b <= 7;`: `a < 5` and the `&&` expression start at column 10, and
+`b <= 7` at column 19 (column 10 on its own line when the expression is split).
 
 Columns:
-  Form       bare (no bracket), rule (comparison-boundary), rule_col (comparison-boundary@19),
-             rule_col_miss (comparison-boundary@18), star_col (*@19),
-             multi (integer-threshold@19, logical-operand), superstring (logical-operand, which
-             contains the name logical-op)
-  Placement  same_line (after the code) or previous_line (a comment line above it)
+  Form       bare, rule (comparison-boundary), rule_col (comparison-boundary@<b>),
+             rule_col_miss (comparison-boundary@<b - 1>), star_col (*@<b>),
+             multi (integer-threshold@<b>, logical-operand), superstring (logical-operand, which
+             contains the name logical-op), replacement (integer-threshold:b <= 8, one of b's two
+             threshold mutants)
+  Placement  same_line (after the code), previous_line (a comment line above it),
+             previous_code_line (after `int z = a;` on the line above: must not apply),
+             split_expression (the expression over two lines, the directive after the second)
   Comment    line (//) or block (/* */)
   Path       list (libclang scan only) or analyze (built through tmt-cc and run)
 
@@ -28,29 +33,35 @@ import sys
 
 tmtc, scratch, pict_tsv = sys.argv[1], os.path.realpath(sys.argv[2]), sys.argv[3]
 
-DIRECTIVE = {
-    "bare": "tmt:ignore equivalent",
-    "rule": "tmt:ignore[comparison-boundary] equivalent",
-    "rule_col": "tmt:ignore[comparison-boundary@19] equivalent",
-    "rule_col_miss": "tmt:ignore[comparison-boundary@18] equivalent",
-    "star_col": "tmt:ignore[*@19] equivalent",
-    "multi": "tmt:ignore[integer-threshold@19, logical-operand] equivalent",
-    "superstring": "tmt:ignore[logical-operand] equivalent",
-}
-# (rule, col) -> ignored?  None in a slot means any value
-COVERS = {
-    "bare": lambda rule, col: True,
-    "rule": lambda rule, col: rule == "comparison-boundary",
-    "rule_col": lambda rule, col: rule == "comparison-boundary" and col == 19,
-    "rule_col_miss": lambda rule, col: False,
-    "star_col": lambda rule, col: col == 19,
-    "multi": lambda rule, col: (rule == "integer-threshold" and col == 19) or rule == "logical-operand",
-    "superstring": lambda rule, col: rule == "logical-operand",
-}
 
-CODE = "  return a < 5 && b <= 7;"
-TEST = r'''#include <stdio.h>
-int f(int a, int b);
+def directive(form, b_col):
+    return {
+        "bare": "tmt:ignore equivalent",
+        "rule": "tmt:ignore[comparison-boundary] equivalent",
+        "rule_col": f"tmt:ignore[comparison-boundary@{b_col}] equivalent",
+        "rule_col_miss": f"tmt:ignore[comparison-boundary@{b_col - 1}] equivalent",
+        "star_col": f"tmt:ignore[*@{b_col}] equivalent",
+        "multi": f"tmt:ignore[integer-threshold@{b_col}, logical-operand] equivalent",
+        "superstring": "tmt:ignore[logical-operand] equivalent",
+        "replacement": "tmt:ignore[integer-threshold:b <= 8] equivalent",
+    }[form]
+
+
+def covers(form, b_col, fd):
+    rule, col, repl = fd["rule"], fd["col"], "".join(fd["replacement"].split())
+    return {
+        "bare": True,
+        "rule": rule == "comparison-boundary",
+        "rule_col": rule == "comparison-boundary" and col == b_col,
+        "rule_col_miss": False,
+        "star_col": col == b_col,
+        "multi": (rule == "integer-threshold" and col == b_col) or rule == "logical-operand",
+        "superstring": rule == "logical-operand",
+        "replacement": rule == "integer-threshold" and repl == "b<=8",
+    }[form]
+
+
+TEST = r'''int f(int a, int b);
 int main(void) {
   static const int as[] = { 3, 4, 5, 6 }, bs[] = { 6, 7, 8, 9 };
   for (int i = 0; i < 4; i++)
@@ -68,14 +79,23 @@ for idx, row in enumerate(rows):
     form, place, comment, path = row["Form"], row["Placement"], row["Comment"], row["Path"]
     proj = os.path.join(scratch, f"row{idx}")
     os.makedirs(proj)
-    d = DIRECTIVE[form]
+    split = place == "split_expression"
+    b_col = 10 if split else 19
+    d = directive(form, b_col)
     text = f"// {d}" if comment == "line" else f"/* {d} */"
-    body = f"  {text}\n{CODE}\n" if place == "previous_line" else f"{CODE} {text}\n"
+    if place == "same_line":
+        body = f"  return a < 5 && b <= 7; {text}\n"
+    elif place == "previous_line":
+        body = f"  {text}\n  return a < 5 && b <= 7;\n"
+    elif place == "previous_code_line":
+        body = f"  int z = a; {text}\n  return z < 5 && b <= 7;\n"
+    else:
+        body = f"  return a < 5 &&\n         b <= 7; {text}\n"
     with open(os.path.join(proj, "f.c"), "w") as f:
         f.write("int f(int a, int b) {\n" + body + "}\n")
     with open(os.path.join(proj, "t.c"), "w") as f:
         f.write(TEST)
-    line = 3 if place == "previous_line" else 2
+    code_line = 2 if place in ("same_line", "split_expression") else 3
 
     args = [tmtc, path, "--dir", proj, "--no-config", "--full", "--format", "json", "--quiet"]
     if path == "analyze":
@@ -85,21 +105,31 @@ for idx, row in enumerate(rows):
     ctx = f"row {idx} {row}: rc={res.returncode} stderr={res.stderr[-1200:]} stdout={res.stdout[:1500]}"
     assert res.returncode == 0, ctx
     rep = json.loads(res.stdout)
-    found = [fd for fd in rep["findings"] if fd["line"] == line]
+    found = rep["findings"]
     rules = {(fd["rule"], fd["col"]) for fd in found}
-    # The line holds every kind of mutant the directives name, at both columns
-    for need in (("comparison-boundary", 10), ("comparison-boundary", 19), ("integer-threshold", 19),
+    # Every kind of mutant the directives name is there, at both columns
+    for need in (("comparison-boundary", 10), ("comparison-boundary", b_col), ("integer-threshold", b_col),
                  ("logical-op", 10), ("logical-operand", 10)):
         assert need in rules, f"{ctx} missing {need}"
-    assert len(found) == len(rep["findings"]), ctx
+
+    def on_directive_line(fd):
+        if place == "previous_code_line":
+            return False
+        if split:
+            # The && expression starts on line 2 and ends on line 3, where the directive is
+            return fd["rule"].startswith("logical") or fd["line"] == 3
+        return fd["line"] == code_line
+
+    expected_ignored = 0
     for fd in found:
-        want = COVERS[form](fd["rule"], fd["col"])
+        want = on_directive_line(fd) and covers(form, b_col, fd)
+        expected_ignored += want
         got = fd["verdict"] == "ignored"
-        assert got == want, f"{ctx} {fd['rule']}@{fd['col']} ({fd['replacement']}): ignored={got} want={want}"
+        assert got == want, f"{ctx} {fd['rule']}@{fd['line']}:{fd['col']} ({fd['replacement']}): ignored={got} want={want}"
         if want:
-            assert (fd.get("detail") or "").strip() == "equivalent", ctx
+            assert (fd.get("detail") or "") == "equivalent", f"{ctx} detail {fd.get('detail')!r}"
         elif path == "analyze":
             assert fd["verdict"] == "killed", f"{ctx} {fd['rule']}@{fd['col']} verdict {fd['verdict']}"
     if path == "analyze":
-        assert rep["summary"]["ignored"] == sum(COVERS[form](fd["rule"], fd["col"]) for fd in found), ctx
+        assert rep["summary"]["ignored"] == expected_ignored, ctx
 print(f"[cli] S21 tmt:ignore PICT matrix: {len(rows)}/{len(rows)} rows verified.")

@@ -88,16 +88,19 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
     (void)tmt_clone_exclude_relation(text, set, 1, true);
   }
 
-  /* tmt:ignore directives: a covered site has some rule or all of them, and the reason fits */
-  bool ign_all = false;
-  uint32_t ign_mask = 0;
+  /* tmt:ignore directives: a spec stays within its buffer and free of the characters that end a
+     scan-record field; covering every mutant implies covering any one of them */
+  char spec[TMT_IGNORE_SPEC_LEN] = "";
+  (void)tmt_ignore_spec_append(spec, sizeof(spec), all);
+  (void)tmt_ignore_spec_append(spec, sizeof(spec), text);
+  if (strlen(spec) >= sizeof(spec) || strpbrk(spec, "\t\n\r")) abort();
   char reason[128];
-  if (tmt_ignore_directive_applies(all, (uint32_t)size % 64, &ign_all, &ign_mask, reason)) {
-    if (!ign_all && ign_mask == 0) abort();
+  uint32_t col = (uint32_t)size % 64;
+  if (tmt_ignore_spec_covers_all(spec, col, reason)) {
     if (strlen(reason) >= sizeof(reason)) abort();
-  } else if (ign_all || ign_mask != 0) {
-    abort();
+    if (!tmt_ignore_spec_match(spec, TMT_RULE_CMP_BOUNDARY, col, text, reason)) abort();
   }
+  (void)tmt_ignore_spec_match(spec, (uint32_t)size % 20, col, all, reason);
 
   char id[32];
   tmt_compute_mutant_id(all, text, all, (uint32_t)size, text, all, id);

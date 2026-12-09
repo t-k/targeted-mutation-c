@@ -18,7 +18,7 @@ static void write_manifest(const char *dir, const char *body) {
   fclose(f);
 }
 
-static void expect_site(const char *dir, const char *site_line, uint8_t ignored, uint32_t mask,
+static void expect_site(const char *dir, const char *site_line, uint8_t ignored, const char *spec,
                         const char *reason) {
   char body[1024];
   snprintf(body, sizeof(body), "%s\n", site_line);
@@ -28,11 +28,11 @@ static void expect_site(const char *dir, const char *site_line, uint8_t ignored,
   bool mismatch = false;
   int count = 0;
   assert(load_manifests(dir, 0xabULL, &bid, &sites, &mismatch, &count) == 0);
-  if (sites.count != 1 || sites.items[0].ignored != ignored || sites.items[0].ignore_rule_mask != mask ||
+  if (sites.count != 1 || sites.items[0].ignored != ignored || strcmp(sites.items[0].ignore_spec, spec) != 0 ||
       strcmp(sites.items[0].ignore_reason, reason) != 0) {
-    fprintf(stderr, "'%s': count %zu ignored %u/%u mask %x/%x reason '%s'/'%s'\n", site_line, sites.count,
-            sites.count ? sites.items[0].ignored : 0, ignored, sites.count ? sites.items[0].ignore_rule_mask : 0,
-            mask, sites.count ? sites.items[0].ignore_reason : "", reason);
+    fprintf(stderr, "'%s': count %zu ignored %u/%u spec '%s'/'%s' reason '%s'/'%s'\n", site_line, sites.count,
+            sites.count ? sites.items[0].ignored : 0, ignored, sites.count ? sites.items[0].ignore_spec : "", spec,
+            sites.count ? sites.items[0].ignore_reason : "", reason);
     assert(0);
   }
   assert(sites.items[0].line == 2 && sites.items[0].col == 10 && strcmp(sites.items[0].expr_text, "a < 5") == 0);
@@ -42,16 +42,18 @@ static void expect_site(const char *dir, const char *site_line, uint8_t ignored,
 int main(int argc, char **argv) {
   assert(argc == 2);
   const char *dir = argv[1];
-  /* SITE2: mask, then reason (scanf drops the blanks before it) */
-  expect_site(dir, "SITE2\t" FIELDS "\t0\t-", 0, 0, "");
-  expect_site(dir, "SITE2\t" FIELDS "\tffffffff\t equivalent", 1, 0, "equivalent");
-  expect_site(dir, "SITE2\t" FIELDS "\tffffffff\t-", 1, 0, "");
-  expect_site(dir, "SITE2\t" FIELDS "\t2\t boundary only", 0, 2, "boundary only");
-  /* SITE (before 0.4.0): any reason ignores the whole site; a reason that reads as hex is still a reason */
-  expect_site(dir, "SITE\t" FIELDS "\t-", 0, 0, "");
-  expect_site(dir, "SITE\t" FIELDS "\t equivalent", 1, 0, "equivalent");
-  expect_site(dir, "SITE\t" FIELDS "\tabc", 1, 0, "abc");
-  expect_site(dir, "SITE\t" FIELDS, 0, 0, "");
+  /* SITE2: the site's tmt:ignore directives as a spec ("<entries>\x1e<reason>", joined by \x1f) */
+  expect_site(dir, "SITE2\t" FIELDS "\t-", 0, "", "");
+  expect_site(dir, "SITE2\t" FIELDS "\t*\x1e" "equivalent", 1, "*\x1e" "equivalent", "equivalent");
+  expect_site(dir, "SITE2\t" FIELDS "\tcomparison-boundary\x1e" "boundary only", 0,
+              "comparison-boundary\x1e" "boundary only", "");
+  expect_site(dir, "SITE2\t" FIELDS "\t*@11\x1e" "x\x1f*@10\x1e" "here", 1, "*@11\x1e" "x\x1f*@10\x1e" "here", "here");
+  /* SITE (before 0.4.0): any reason ignores the whole site; one that reads as hex is
+     still a reason */
+  expect_site(dir, "SITE\t" FIELDS "\t-", 0, "", "");
+  expect_site(dir, "SITE\t" FIELDS "\t equivalent", 1, "*\x1e" "equivalent", "equivalent");
+  expect_site(dir, "SITE\t" FIELDS "\tabc", 1, "*\x1e" "abc", "abc");
+  expect_site(dir, "SITE\t" FIELDS, 0, "", "");
   printf("test_manifest: ALL PASSED\n");
   return 0;
 }

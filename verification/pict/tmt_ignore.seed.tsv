@@ -4,3 +4,6 @@ rule	same_line	line	analyze
 bare	same_line	line	list
 superstring	previous_line	line	analyze
 multi	same_line	block	analyze
+bare	previous_code_line	line	analyze
+rule	split_expression	line	analyze
+replacement	same_line	line	analyze

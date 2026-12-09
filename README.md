@@ -106,17 +106,19 @@ Probes and the baseline run in the project itself, so do not rebuild or change t
 
 ### Suppressing Equivalent Mutants (`tmt:ignore`)
 
-Put `// tmt:ignore <reason>` or `/* tmt:ignore <reason> */` at the end of the line, or on the line directly above it. Without brackets every mutant on that line is ignored. When a line holds several mutants, narrow the directive by rule and by the 1-based column shown in the report:
+Put `// tmt:ignore <reason>` or `/* tmt:ignore <reason> */` at the end of a line, or on a line of its own directly above the code. A directive at the end of a line covers every expression on that line, including one that continues over several lines; a directive on its own line covers the expressions on the next line. Without brackets it ignores every mutant there. When a line holds several mutants, narrow the directive by rule, by the 1-based column shown in the report, or by the replacement text:
 
 ```c
   return a < 5 && b <= 7; // tmt:ignore[integer-threshold@19] b <= 8 cannot happen here
+  return i < n;           // tmt:ignore[comparison-margin:i < ((int)(n) - 1)] n is never 0 here
 ```
 
 - `[rule1,rule2]` ignores only mutants of those rules (`integer-threshold`, `logical-operand`, ... as shown in the report). Names match whole.
 - `rule@col` limits an entry to the expression at that column, and `*@col` ignores every rule there.
+- `rule:replacement` limits an entry to the mutant with that replacement, copied from the report's `replacement` (blanks do not matter), for a site with two mutants of one rule. It combines with a column as `rule@col:replacement`. A replacement containing `,` or `]` cannot be named.
 - An entry with an unknown rule or a malformed column ignores nothing.
 
-Ignored mutants are reported as `ignored` with the reason and are left out of the score.
+Ignored mutants are reported as `ignored` with the reason of the directive that covers them, and are left out of the score.
 
 ## Exit Codes
 

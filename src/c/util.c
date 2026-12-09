@@ -488,8 +488,9 @@ static size_t trim_blank_end(const char *s, size_t n) {
   return n;
 }
 
-/* The reason after a directive, without the end of a block comment or trailing blanks */
+/* The reason after a directive, without blanks around it or the end of a block comment */
 static void ignore_reason_copy(const char *text, char out[128]) {
+  while (*text == ' ' || *text == '\t') text++;
   snprintf(out, 128, "%s", text);
   size_t n = trim_blank_end(out, strlen(out));
   if (n >= 2 && memcmp(out + n - 2, "*/", 2) == 0) n = trim_blank_end(out, n - 2);
@@ -512,37 +513,108 @@ static bool span_is(const char *s, const char *e, const char *word) {
   return (size_t)(e - s) == n && memcmp(s, word, n) == 0;
 }
 
-bool tmt_ignore_directive_applies(const char *after_tag, uint32_t col, bool *all, uint32_t *rule_mask,
-                                  char reason_out[128]) {
-  *all = false;
-  *rule_mask = 0;
-  reason_out[0] = '\0';
-  if (after_tag[0] != '[') {
-    *all = true;
-    ignore_reason_copy(after_tag, reason_out);
-    return true;
+/* s[0..n) equals word when blanks are left out of both */
+static bool equal_ignoring_blanks(const char *s, size_t n, const char *word) {
+  size_t i = 0;
+  for (;;) {
+    while (i < n && isspace((unsigned char)s[i])) i++;
+    while (*word && isspace((unsigned char)*word)) word++;
+    if (i == n || !*word) return i == n && !*word;
+    if (s[i] != *word) return false;
+    i++;
+    word++;
   }
-  const char *close = strchr(after_tag + 1, ']');
-  if (!close) return false;
-  /* Comma-separated entries "name" or "name@col"; blanks around them are ignored */
-  for (const char *p = after_tag + 1; p < close;) {
-    const char *end = memchr(p, ',', (size_t)(close - p));
-    if (!end) end = close;
-    while (*p == ' ') p++; /* stops at the ',' or ']' that ends the entry at the latest */
-    const char *e = p + trim_blank_end(p, (size_t)(end - p));
-    const char *at = memchr(p, '@', (size_t)(e - p));
-    const char *name_end = at ? at : e;
-    if (!at || span_is_column(at + 1, e, col)) {
-      if (span_is(p, name_end, "*")) *all = true;
-      for (uint32_t r = 1; r <= TMT_RULE_PR_REVERT; r++) {
-        if (span_is(p, name_end, tmt_rule_name(r))) *rule_mask |= 1u << r;
-      }
-    }
-    p = end + 1;
+}
+
+#define IGNORE_ITEM_SEP '\x1f'
+#define IGNORE_REASON_SEP '\x1e'
+
+/* Copy text into p with control characters (the separators among them) turned into blanks */
+static char *copy_printable(char *p, const char *text, size_t n) {
+  for (size_t i = 0; i < n; i++) {
+    unsigned char c = (unsigned char)text[i];
+    *p++ = (c < 0x20 || c == 0x7f) ? ' ' : (char)c;
   }
-  if (!*all && *rule_mask == 0) return false;
-  ignore_reason_copy(close + 1, reason_out);
+  return p;
+}
+
+bool tmt_ignore_spec_append(char *spec, size_t cap, const char *after_tag) {
+  const char *entries = "*", *entries_end = entries + 1, *reason_src = after_tag;
+  if (after_tag[0] == '[') {
+    const char *close = strchr(after_tag + 1, ']');
+    if (!close) return false;
+    entries = after_tag + 1;
+    entries_end = close;
+    reason_src = close + 1;
+  }
+  char reason[128];
+  ignore_reason_copy(reason_src, reason);
+  size_t used = strlen(spec);
+  size_t elen = (size_t)(entries_end - entries);
+  size_t need = (used ? 1 : 0) + elen + 1 + strlen(reason);
+  if (used + need >= cap) return false;
+  char *p = spec + used;
+  if (used) *p++ = IGNORE_ITEM_SEP;
+  p = copy_printable(p, entries, elen);
+  *p++ = IGNORE_REASON_SEP;
+  p = copy_printable(p, reason, strlen(reason));
+  *p = '\0';
   return true;
+}
+
+/* One entry [p, e): a name, then optionally "@col", then optionally ":replacement". With
+   replacement NULL only entries without a replacement count (covers_all). */
+static bool ignore_entry_matches(const char *p, const char *e, uint32_t rule, uint32_t col,
+                                 const char *replacement, bool any_rule) {
+  const char *colon = memchr(p, ':', (size_t)(e - p));
+  const char *head_end = colon ? colon : e;
+  const char *at = memchr(p, '@', (size_t)(head_end - p));
+  const char *name_end = at ? at : head_end;
+  if (at && !span_is_column(at + 1, head_end, col)) return false;
+  if (colon && (!replacement || !equal_ignoring_blanks(colon + 1, (size_t)(e - colon - 1), replacement))) {
+    return false;
+  }
+  if (span_is(p, name_end, "*")) return true;
+  /* tmt_rule_name answers "unknown" for a number that is no rule */
+  return !any_rule && rule >= 1 && rule <= TMT_RULE_PR_REVERT && span_is(p, name_end, tmt_rule_name(rule));
+}
+
+static bool ignore_spec_find(const char *spec, uint32_t rule, uint32_t col, const char *replacement,
+                             bool any_rule, char reason_out[128]) {
+  reason_out[0] = '\0';
+  for (const char *item = spec; *item;) {
+    const char *item_end = strchr(item, IGNORE_ITEM_SEP);
+    if (!item_end) item_end = item + strlen(item);
+    const char *rsep = memchr(item, IGNORE_REASON_SEP, (size_t)(item_end - item));
+    if (!rsep) rsep = item_end;
+    /* Comma-separated entries; blanks around them are ignored */
+    for (const char *p = item; p < rsep;) {
+      const char *end = memchr(p, ',', (size_t)(rsep - p));
+      if (!end) end = rsep;
+      while (p < end && *p == ' ') p++;
+      const char *e = p + trim_blank_end(p, (size_t)(end - p));
+      if (ignore_entry_matches(p, e, rule, col, replacement, any_rule)) {
+        size_t rl = rsep < item_end ? (size_t)(item_end - rsep - 1) : 0;
+        if (rl > 127) rl = 127;
+        memcpy(reason_out, rsep + 1, rl);
+        reason_out[rl] = '\0';
+        return true;
+      }
+      p = end + 1;
+    }
+    if (!*item_end) break;
+    item = item_end + 1;
+  }
+  return false;
+}
+
+bool tmt_ignore_spec_match(const char *spec, uint32_t rule, uint32_t col, const char *replacement,
+                           char reason_out[128]) {
+  return ignore_spec_find(spec, rule, col, replacement ? replacement : "", false, reason_out);
+}
+
+bool tmt_ignore_spec_covers_all(const char *spec, uint32_t col, char reason_out[128]) {
+  return ignore_spec_find(spec, 0, col, NULL, true, reason_out);
 }
 
 int tmt_edit_distance(const char *a, const char *b) {

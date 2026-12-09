@@ -420,29 +420,33 @@ static int load_manifests(const char *workdir, uint64_t expected_build_id,
       } else if (strncmp(line, "MISMATCH\t", 9) == 0) {
         file_mismatch = true;
       } else if (strncmp(line, "SITE\t", 5) == 0 || strncmp(line, "SITE2\t", 6) == 0) {
-        /* SITE2 (0.4.0+) adds the tmt:ignore rule mask before the reason */
+        /* SITE2 (0.4.0+) carries the site's tmt:ignore directives (a spec, see util.c) in place of
+           the reason */
         bool v2 = line[4] == '2';
         const char *fields = line + (v2 ? 6 : 5);
         tmt_site s;
         memset(&s, 0, sizeof(s));
         unsigned sid, rule, dom, op, so, eo, oso, oeo, lso, leo, rso, reo, ln, cl, occ, pe, rc, isu;
         unsigned long long rconst = 0;
-        unsigned ign_mask = 0;
-        char file[512] = {0}, fn[128] = {0}, expr[256] = {0}, ign[128] = {0};
+        char file[512] = {0}, fn[128] = {0}, expr[256] = {0}, ign[TMT_IGNORE_SPEC_LEN] = {0};
         int n;
         if (v2) {
           n = sscanf(fields,
-            "%u\t%u\t%u\t%u\t%u\t%u\t%u\t%u\t%u\t%u\t%u\t%u\t%u\t%u\t%u\t%u\t%u\t%u\t%llx\t%511[^\t]\t%127[^\t]\t%255[^\t]\t%x\t%127[^\n]",
+            "%u\t%u\t%u\t%u\t%u\t%u\t%u\t%u\t%u\t%u\t%u\t%u\t%u\t%u\t%u\t%u\t%u\t%u\t%llx\t%511[^\t]\t%127[^\t]\t%255[^\t]\t%255[^\t\n]",
             &sid, &rule, &dom, &op, &so, &eo, &oso, &oeo, &lso, &leo, &rso, &reo, &ln, &cl, &occ,
-            &pe, &rc, &isu, &rconst, file, fn, expr, &ign_mask, ign);
+            &pe, &rc, &isu, &rconst, file, fn, expr, ign);
         } else {
           /* Before 0.4.0: a reason other than "-" ignored every mutant of the site */
           n = sscanf(fields,
             "%u\t%u\t%u\t%u\t%u\t%u\t%u\t%u\t%u\t%u\t%u\t%u\t%u\t%u\t%u\t%u\t%u\t%u\t%llx\t%511[^\t]\t%127[^\t]\t%255[^\t]\t%127[^\n]",
             &sid, &rule, &dom, &op, &so, &eo, &oso, &oeo, &lso, &leo, &rso, &reo, &ln, &cl, &occ,
             &pe, &rc, &isu, &rconst, file, fn, expr, ign);
-          if (n >= 23 && strcmp(ign, "-") != 0) ign_mask = 0xffffffffu;
-          if (n >= 22) n++; /* the same field count as SITE2 from here on */
+          /* any reason ignored every mutant of the site: the same as a bare directive */
+          if (n >= 23 && strcmp(ign, "-") != 0) {
+            char item[TMT_IGNORE_SPEC_LEN] = "";
+            (void)tmt_ignore_spec_append(item, sizeof(item), ign);
+            snprintf(ign, sizeof(ign), "%s", item);
+          }
         }
         if (n >= 22) {
           s.site_id = sid;
@@ -461,13 +465,13 @@ static int load_manifests(const char *workdir, uint64_t expected_build_id,
           snprintf(s.file, sizeof(s.file), "%s", file);
           snprintf(s.enclosing_fn, sizeof(s.enclosing_fn), "%s", fn);
           snprintf(s.expr_text, sizeof(s.expr_text), "%s", expr);
-          if (n >= 23) {
-            /* all bits: every mutant of the site; otherwise the rules tmt:ignore listed */
-            if (ign_mask == 0xffffffffu) s.ignored = 1;
-            else s.ignore_rule_mask = ign_mask;
-          }
-          if (n >= 24 && strcmp(ign, "-") != 0) {
-            snprintf(s.ignore_reason, sizeof(s.ignore_reason), "%s", ign);
+          if (n >= 23 && strcmp(ign, "-") != 0) {
+            snprintf(s.ignore_spec, sizeof(s.ignore_spec), "%s", ign);
+            char reason[128];
+            if (tmt_ignore_spec_covers_all(s.ignore_spec, s.col, reason)) {
+              s.ignored = 1;
+              snprintf(s.ignore_reason, sizeof(s.ignore_reason), "%s", reason);
+            }
           }
           tmt_site_list_push(&file_sites, &s);
         }

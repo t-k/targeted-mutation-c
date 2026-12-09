@@ -359,40 +359,49 @@ static bool line_in_ranges(const scan_ctx *ctx, uint32_t line) {
   return false;
 }
 
-/* Apply a // tmt:ignore[...] or block-comment tmt:ignore[...] on the site's line or the line before
-   it (see tmt_ignore_directive_applies) in O(line_len) */
+/* Append the tmt:ignore directives in src[start, end) (one line) to the site's spec */
+static void collect_ignore_directives(const char *src, size_t start, size_t end, tmt_site *site) {
+  char buf[1024];
+  size_t len = end - start;
+  if (len >= sizeof(buf)) len = sizeof(buf) - 1;
+  memcpy(buf, src + start, len);
+  buf[len] = '\0';
+  for (const char *tag = strstr(buf, "tmt:ignore"); tag; tag = strstr(tag + 10, "tmt:ignore")) {
+    (void)tmt_ignore_spec_append(site->ignore_spec, sizeof(site->ignore_spec), tag + 10);
+  }
+}
+
+/* A line holding only a comment (the comment directly above code) */
+static bool line_is_comment_only(const char *src, size_t start, size_t end) {
+  while (start < end && (src[start] == ' ' || src[start] == '\t')) start++;
+  return end - start >= 2 && src[start] == '/' && (src[start + 1] == '/' || src[start + 1] == '*');
+}
+
+/* A tmt:ignore directive applies to every site on its line (an expression over several lines is
+   on each of them) and, from a line holding only the comment, to the sites on the next line. The
+   directives are kept on the site and matched per mutant (tmt_ignore_spec_match); site->ignored
+   is set when they cover every mutant of the site. */
 static void apply_inline_ignore(const char *src, size_t src_len, uint32_t s_off, tmt_site *site) {
   if (s_off > src_len) s_off = (uint32_t)src_len;
-  size_t cur_start = s_off;
-  while (cur_start > 0 && src[cur_start - 1] != '\n') cur_start--;
-  size_t cur_end = s_off;
-  while (cur_end < src_len && src[cur_end] != '\n') cur_end++;
+  size_t e_off = site->end_off > s_off && site->end_off <= src_len ? site->end_off : s_off;
+  size_t first = s_off;
+  while (first > 0 && src[first - 1] != '\n') first--;
 
-  size_t prev_start = 0, prev_end = 0;
-  if (cur_start > 0) {
-    prev_end = cur_start - 1;
-    prev_start = prev_end;
+  if (first > 0) {
+    size_t prev_end = first - 1, prev_start = prev_end;
     while (prev_start > 0 && src[prev_start - 1] != '\n') prev_start--;
+    if (line_is_comment_only(src, prev_start, prev_end)) collect_ignore_directives(src, prev_start, prev_end, site);
   }
-
-  size_t spans[2][2] = { { prev_start, prev_end }, { cur_start, cur_end } };
-  for (int s = 0; s < 2; s++) {
-    if (spans[s][1] <= spans[s][0]) continue;
-    size_t slen = spans[s][1] - spans[s][0];
-    char buf[1024];
-    if (slen >= sizeof(buf)) slen = sizeof(buf) - 1;
-    memcpy(buf, src + spans[s][0], slen);
-    buf[slen] = '\0';
-    const char *tag = strstr(buf, "tmt:ignore");
-    if (!tag) continue;
-    bool all = false;
-    uint32_t mask = 0;
-    char reason[128];
-    if (tmt_ignore_directive_applies(tag + 10, site->col, &all, &mask, reason)) {
-      if (all) site->ignored = 1;
-      site->ignore_rule_mask |= mask;
-      if (!site->ignore_reason[0]) snprintf(site->ignore_reason, sizeof(site->ignore_reason), "%s", reason);
-    }
+  for (size_t start = first; start <= e_off && start < src_len;) {
+    size_t end = start;
+    while (end < src_len && src[end] != '\n') end++;
+    collect_ignore_directives(src, start, end, site);
+    start = end + 1;
+  }
+  char reason[128];
+  if (site->ignore_spec[0] && tmt_ignore_spec_covers_all(site->ignore_spec, site->col, reason)) {
+    site->ignored = 1;
+    snprintf(site->ignore_reason, sizeof(site->ignore_reason), "%s", reason);
   }
 }
 
@@ -739,18 +748,21 @@ int tmt_ast_scan_file(const char *abs_path, const char *rel_path,
     return -1;
   }
   int eff_argc = 0;
-  bool has_sysroot = false;
+  bool has_sysroot = false, has_resource_dir = false;
   for (int i = 0; i < cc_argc; i++) {
     if (strcmp(cc_args[i], "-isysroot") == 0) has_sysroot = true;
+    if (strcmp(cc_args[i], "-resource-dir") == 0) has_resource_dir = true;
     eff_args[eff_argc++] = cc_args[i];
   }
   (void)has_sysroot;
+  (void)has_resource_dir;
 #ifdef __APPLE__
   if (!has_sysroot && g_macos_sdk[0]) {
     eff_args[eff_argc++] = "-isysroot";
     eff_args[eff_argc++] = g_macos_sdk;
   }
-  if (g_builtin_include[0]) {
+  /* The build's own -resource-dir names the builtin headers (stdbool.h, ...) to use instead */
+  if (g_builtin_include[0] && !has_resource_dir) {
     eff_args[eff_argc++] = "-isystem";
     eff_args[eff_argc++] = g_builtin_include;
   }

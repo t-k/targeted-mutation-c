@@ -153,82 +153,129 @@ static void expect_clone_norm(const char *in, const char *want) {
   }
 }
 
-/* tmt:ignore directives: text after the "tmt:ignore" tag, applied to a site at column col */
-static void expect_ignore(const char *after_tag, uint32_t col, bool applies, bool all, uint32_t mask,
+/* tmt:ignore directives: text after the "tmt:ignore" tag, matched against one mutant */
+static void expect_ignore(const char *after_tag, uint32_t rule, uint32_t col, const char *repl, bool want,
                           const char *reason) {
-  bool got_all = true;
-  uint32_t got_mask = 0xdead;
-  char got_reason[128];
-  bool got = tmt_ignore_directive_applies(after_tag, col, &got_all, &got_mask, got_reason);
-  if (got != applies || got_all != all || got_mask != mask || (applies && strcmp(got_reason, reason) != 0)) {
-    fprintf(stderr, "ignore '%s' col %u: applies %d/%d all %d/%d mask %x/%x reason '%s'/'%s'\n", after_tag,
-            col, got, applies, got_all, all, got_mask, mask, got_reason, reason);
+  char spec[TMT_IGNORE_SPEC_LEN] = "";
+  char got_reason[128] = "?";
+  bool appended = tmt_ignore_spec_append(spec, sizeof(spec), after_tag);
+  bool got = appended && tmt_ignore_spec_match(spec, rule, col, repl, got_reason);
+  if (got != want || (want && strcmp(got_reason, reason) != 0)) {
+    fprintf(stderr, "ignore '%s' rule %s col %u repl '%s': %d/%d reason '%s'/'%s'\n", after_tag,
+            tmt_rule_name(rule), col, repl, got, want, got_reason, reason);
     assert(0);
   }
 }
 
-#define RB(r) (1u << (r))
+static void expect_covers_all(const char *after_tag, uint32_t col, bool want) {
+  char spec[TMT_IGNORE_SPEC_LEN] = "";
+  char reason[128];
+  bool got = tmt_ignore_spec_append(spec, sizeof(spec), after_tag) && tmt_ignore_spec_covers_all(spec, col, reason);
+  if (got != want) {
+    fprintf(stderr, "covers_all '%s' col %u: %d/%d\n", after_tag, col, got, want);
+    assert(0);
+  }
+}
+
+#define CB TMT_RULE_CMP_BOUNDARY
+#define CN TMT_RULE_CMP_NEGATION
+#define IT TMT_RULE_INT_THRESHOLD
+#define LC TMT_RULE_LOOP_CONTROL
 
 static void test_ignore_directives(void) {
-  expect_ignore(" equivalent", 3, true, true, 0, " equivalent");
-  expect_ignore("", 3, true, true, 0, "");
-  expect_ignore("[*] why", 3, true, true, 0, " why");
-  expect_ignore("[comparison-boundary] why", 3, true, false, RB(TMT_RULE_CMP_BOUNDARY), " why");
-  /* Names match whole: logical-operand does not cover logical-op (it used to, as a substring) */
-  expect_ignore("[logical-operand]", 3, true, false, RB(TMT_RULE_LOGICAL_OPERAND), "");
-  expect_ignore("[logical-o]", 3, false, false, 0, "");
-  expect_ignore("[comparison-boundary-x]", 3, false, false, 0, "");
+  /* Bare directives and "*" cover every mutant */
+  expect_ignore(" equivalent", CB, 3, "a <= 5", true, "equivalent");
+  expect_ignore("", CB, 3, "a <= 5", true, "");
+  expect_ignore("[*] why", CN, 3, "a >= 5", true, "why");
+  expect_covers_all(" equivalent", 3, true);
+  expect_covers_all("[*] why", 3, true);
+  expect_covers_all("[*@3]", 3, true);
+  expect_covers_all("[*@3]", 4, false);
+  expect_covers_all("[comparison-boundary]", 3, false);
+  expect_covers_all("[*:a <= 5]", 3, false);
+  /* Rule names match whole */
+  expect_ignore("[comparison-boundary] why", CB, 3, "a <= 5", true, "why");
+  expect_ignore("[comparison-boundary] why", CN, 3, "a >= 5", false, "");
+  expect_ignore("[logical-operand]", TMT_RULE_LOGICAL_OP, 3, "a || b", false, "");
+  expect_ignore("[logical-operand]", TMT_RULE_LOGICAL_OPERAND, 3, "(!!(a))", true, "");
+  expect_ignore("[logical-o]", TMT_RULE_LOGICAL_OP, 3, "a || b", false, "");
+  expect_ignore("[comparison-boundary-x]", CB, 3, "a <= 5", false, "");
+  expect_ignore("[unknown]", 0, 3, "x", false, "");
+  expect_ignore("[unknown-rule]", CB, 4, "x", false, "");
   /* @col: only the site at that 1-based column */
-  expect_ignore("[comparison-boundary@19] r", 19, true, false, RB(TMT_RULE_CMP_BOUNDARY), " r");
-  expect_ignore("[comparison-boundary@19] r", 18, false, false, 0, "");
-  expect_ignore("[comparison-boundary@19] r", 191, false, false, 0, "");
-  expect_ignore("[comparison-boundary@1] r", 19, false, false, 0, "");
-  expect_ignore("[*@19]", 19, true, true, 0, "");
-  expect_ignore("[*@19]", 10, false, false, 0, "");
-  /* Malformed columns cover nothing */
-  expect_ignore("[comparison-boundary@]", 19, false, false, 0, "");
-  expect_ignore("[comparison-boundary@x19]", 19, false, false, 0, "");
-  expect_ignore("[comparison-boundary@19x]", 19, false, false, 0, "");
-  expect_ignore("[comparison-boundary@-19]", 19, false, false, 0, "");
-  /* Several entries, spaces around them, empty entries */
-  expect_ignore("[ integer-threshold@19 , logical-operand ] r", 19, true, false,
-                RB(TMT_RULE_INT_THRESHOLD) | RB(TMT_RULE_LOGICAL_OPERAND), " r");
-  expect_ignore("[integer-threshold@19,logical-operand]", 10, true, false, RB(TMT_RULE_LOGICAL_OPERAND), "");
-  expect_ignore("[,,comparison-negation,]", 4, true, false, RB(TMT_RULE_CMP_NEGATION), "");
-  expect_ignore("[unknown-rule]", 4, false, false, 0, "");
-  /* The end of a block comment and trailing spaces are not part of the reason */
-  expect_ignore("[loop-control] why */  ", 4, true, false, RB(TMT_RULE_LOOP_CONTROL), " why");
-  expect_ignore(" why*/", 4, true, true, 0, " why");
-  expect_ignore(" a*/b ", 4, true, true, 0, " a*/b");
-  expect_ignore(" */", 4, true, true, 0, "");
-  expect_ignore("*/", 4, true, true, 0, "");
-  expect_ignore("/", 4, true, true, 0, "/");
-  expect_ignore(" x/", 4, true, true, 0, " x/");
-  expect_ignore(" why\t\r", 4, true, true, 0, " why");
-  expect_ignore(" why \t*/", 4, true, true, 0, " why");
-  /* Columns: digits only, at most 9 of them */
-  expect_ignore("[loop-control@000000019]", 19, true, false, RB(TMT_RULE_LOOP_CONTROL), "");
-  expect_ignore("[loop-control@0000000019]", 19, false, false, 0, "");
-  expect_ignore("[loop-control@0]", 0, true, false, RB(TMT_RULE_LOOP_CONTROL), "");
-  expect_ignore("[loop-control@9]", 9, true, false, RB(TMT_RULE_LOOP_CONTROL), "");
-  expect_ignore("[loop-control@1/]", 1, false, false, 0, "");
-  expect_ignore("[loop-control@1:]", 1, false, false, 0, "");
-  expect_ignore("[loop-control@/1]", 1, false, false, 0, "");
-  expect_ignore("[loop-control@:1]", 1, false, false, 0, "");
-  expect_ignore("[loop-control @ 19 ]", 19, false, false, 0, "");
-  /* Non-digits next to '0'..'9' whose wrapped value would equal the column; an empty column */
-  expect_ignore("[loop-control@2/]", 19, false, false, 0, "");
-  expect_ignore("[loop-control@1:]", 20, false, false, 0, "");
-  expect_ignore("[loop-control@]", 0, false, false, 0, "");
-  /* "unknown" is what tmt_rule_name returns for a number that is no rule */
-  expect_ignore("[unknown]", 4, false, false, 0, "");
-  expect_ignore("[pr-revert, comparison-boundary]", 4, true, false,
-                RB(TMT_RULE_PR_REVERT) | RB(TMT_RULE_CMP_BOUNDARY), "");
-  expect_ignore("[comparison-boundary", 4, false, false, 0, "");
-  expect_ignore("[]", 4, false, false, 0, "");
-  /* An entry too long to be a rule name is skipped, not cut short into one */
-  expect_ignore("[comparison-boundaryxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx,loop-control]", 4,
-                true, false, RB(TMT_RULE_LOOP_CONTROL), "");
+  expect_ignore("[comparison-boundary@19] r", CB, 19, "b < 7", true, "r");
+  expect_ignore("[comparison-boundary@19] r", CB, 18, "b < 7", false, "");
+  expect_ignore("[comparison-boundary@19] r", CB, 191, "b < 7", false, "");
+  expect_ignore("[comparison-boundary@1] r", CB, 19, "b < 7", false, "");
+  expect_ignore("[*@19]", IT, 19, "b <= 8", true, "");
+  expect_ignore("[*@19]", IT, 10, "a < 4", false, "");
+  /* Columns: digits only, at most 9 of them; malformed columns cover nothing */
+  expect_ignore("[loop-control@000000019]", LC, 19, "continue", true, "");
+  expect_ignore("[loop-control@0000000019]", LC, 19, "continue", false, "");
+  expect_ignore("[loop-control@0]", LC, 0, "continue", true, "");
+  expect_ignore("[loop-control@9]", LC, 9, "continue", true, "");
+  expect_ignore("[loop-control@]", LC, 0, "continue", false, "");
+  expect_ignore("[loop-control@x19]", LC, 19, "continue", false, "");
+  expect_ignore("[loop-control@19x]", LC, 19, "continue", false, "");
+  expect_ignore("[loop-control@-19]", LC, 19, "continue", false, "");
+  expect_ignore("[loop-control@2/]", LC, 19, "continue", false, "");
+  expect_ignore("[loop-control@1:]", LC, 20, "continue", false, "");
+  expect_ignore("[loop-control@/1]", LC, 1, "continue", false, "");
+  expect_ignore("[loop-control@:1]", LC, 1, "continue", false, "");
+  expect_ignore("[loop-control @ 19 ]", LC, 19, "continue", false, "");
+  /* :replacement picks one mutant of the site; blanks do not matter */
+  expect_ignore("[integer-threshold:a < 4] equivalent", IT, 10, "a < 4", true, "equivalent");
+  expect_ignore("[integer-threshold:a < 4] equivalent", IT, 10, "a < 6", false, "");
+  expect_ignore("[integer-threshold:a<4]", IT, 10, "a < 4", true, "");
+  expect_ignore("[integer-threshold: a  <  4 ]", IT, 10, "a<4", true, "");
+  expect_ignore("[integer-threshold:a < 4]", IT, 10, "a < 44", false, "");
+  expect_ignore("[integer-threshold:a < 44]", IT, 10, "a < 4", false, "");
+  expect_ignore("[integer-threshold@10:a < 4]", IT, 10, "a < 4", true, "");
+  expect_ignore("[integer-threshold@11:a < 4]", IT, 10, "a < 4", false, "");
+  expect_ignore("[*:a < 4]", IT, 10, "a < 4", true, "");
+  expect_ignore("[integer-threshold:]", IT, 10, "a < 4", false, "");
+  expect_ignore("[integer-threshold:]", IT, 10, "", true, "");
+  /* Several entries, blanks around them, empty entries */
+  expect_ignore("[ integer-threshold@19 , logical-operand ] r", IT, 19, "b <= 8", true, "r");
+  expect_ignore("[integer-threshold@19,logical-operand]", IT, 10, "a < 4", false, "");
+  expect_ignore("[integer-threshold@19,logical-operand]", TMT_RULE_LOGICAL_OPERAND, 10, "(!!(a))", true, "");
+  expect_ignore("[,,comparison-negation,]", CN, 4, "a >= 5", true, "");
+  expect_ignore("[comparison-boundary", CB, 4, "x", false, "");
+  expect_ignore("[]", CB, 4, "x", false, "");
+  expect_ignore("[comparison-boundaryxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx,loop-control]", LC, 4,
+                "continue", true, "");
+  /* The reason: no block-comment end, trailing blanks or leading blanks */
+  expect_ignore("[loop-control] why */  ", LC, 4, "continue", true, "why");
+  expect_ignore(" why*/", LC, 4, "continue", true, "why");
+  expect_ignore(" a*/b ", LC, 4, "continue", true, "a*/b");
+  expect_ignore(" */", LC, 4, "continue", true, "");
+  expect_ignore("*/", LC, 4, "continue", true, "");
+  expect_ignore("/", LC, 4, "continue", true, "/");
+  expect_ignore(" x/", LC, 4, "continue", true, "x/");
+  expect_ignore(" why\t\r", LC, 4, "continue", true, "why");
+  expect_ignore(" why \t*/", LC, 4, "continue", true, "why");
+
+  /* Several directives on a site: each mutant takes the reason of the directive that covers it */
+  char spec[TMT_IGNORE_SPEC_LEN] = "", reason[128];
+  assert(tmt_ignore_spec_append(spec, sizeof(spec), "[comparison-boundary] boundary is equivalent"));
+  assert(tmt_ignore_spec_append(spec, sizeof(spec), "[comparison-negation] negation too"));
+  assert(tmt_ignore_spec_match(spec, CB, 3, "a <= 5", reason) && strcmp(reason, "boundary is equivalent") == 0);
+  assert(tmt_ignore_spec_match(spec, CN, 3, "a >= 5", reason) && strcmp(reason, "negation too") == 0);
+  assert(!tmt_ignore_spec_match(spec, IT, 3, "a < 4", reason));
+  /* Control characters (the separators among them) in a directive become blanks */
+  char ctl[TMT_IGNORE_SPEC_LEN] = "";
+  assert(tmt_ignore_spec_append(ctl, sizeof(ctl), "[loop-control\x1f,comparison-boundary] a\x1e" "b"));
+  assert(tmt_ignore_spec_match(ctl, CB, 3, "x", reason) && strcmp(reason, "a b") == 0);
+  assert(tmt_ignore_spec_match(ctl, LC, 3, "x", reason));
+  /* A spec that is full refuses further directives rather than cutting one short */
+  char small[16] = "";
+  assert(tmt_ignore_spec_append(small, sizeof(small), "[*] 1234567890123") && strlen(small) == 15);
+  assert(!tmt_ignore_spec_append(small, sizeof(small), "[*]"));
+  assert(strlen(small) == 15);
+  char exact[12] = "";
+  assert(!tmt_ignore_spec_append(exact, sizeof(exact), "[*] 1234567890"));
+  assert(tmt_ignore_spec_append(exact, sizeof(exact), "[*] 123456789") && strlen(exact) == 11);
+  assert(!tmt_ignore_spec_append(exact, sizeof(exact), ""));
 }
 
 static void test_clone_excludes(void) {

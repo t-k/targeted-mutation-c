@@ -50,6 +50,8 @@ typedef struct tmt_strbuf_s {
   size_t cap;
 } tmt_strbuf;
 
+#define TMT_IGNORE_SPEC_LEN 256
+
 typedef struct tmt_site_s {
   uint32_t site_id;          /* runtime slot index within build */
   uint32_t rule;             /* primary rule (1..17) */
@@ -70,13 +72,13 @@ typedef struct tmt_site_s {
   uint8_t rhs_is_const;      /* 1 if RHS is constant integer */
   uint8_t is_unsigned;       /* 1 if unsigned domain */
   uint8_t ignored;           /* 1 if a tmt:ignore covers every mutant of the site */
-  uint32_t ignore_rule_mask; /* bit r: tmt:ignore[<rule r>] covers that rule's mutants only */
   uint64_t rhs_const_u64;    /* constant RHS value in common type T */
   char file[512];            /* project-relative or canonical path */
   char enclosing_fn[128];
   char expr_text[256];
   char skip_reason[64];      /* reason if probe_eligible == 0 */
-  char ignore_reason[128];
+  char ignore_reason[128];   /* the reason when ignored is 1 */
+  char ignore_spec[TMT_IGNORE_SPEC_LEN]; /* tmt:ignore directives on the site's lines (see util.c) */
   char stable_key[64];       /* move-resilient prefix hash */
 } tmt_site;
 
@@ -324,12 +326,17 @@ int tmt_clone_exclude_normalize(const char *in, char *out, size_t out_cap, char 
 /* fold_case: compare ASCII letters without case (a case-insensitive volume) */
 int tmt_clone_exclude_relation(const char *rel, const char (*excludes)[TMT_CLONE_EXCLUDE_LEN], int count,
                                bool fold_case);
-/* Apply the tmt:ignore directive in comment text (the text after "tmt:ignore") to a site at column
-   col: no bracket or "*" ignores every mutant, "[rule,rule@col,*@col] reason" the listed rules
-   (at that 1-based column only, when given). Rule names match exactly. Returns true when it
-   covers the site at all; *all and *rule_mask say how much. */
-bool tmt_ignore_directive_applies(const char *after_tag, uint32_t col, bool *all, uint32_t *rule_mask,
-                                  char reason_out[128]);
+/* tmt:ignore directives. A directive (the text after "tmt:ignore") is either a bare reason, which
+   ignores every mutant, or "[entry,...] reason". An entry is "rule", "rule@col", "rule:replacement"
+   or "rule@col:replacement"; "*" stands for every rule, col is the 1-based column shown in the
+   report, and replacement is the mutant's replacement text (blanks do not matter). Rule names match
+   whole. A site keeps the directives that apply to it as a spec: items "<entries>\x1e<reason>"
+   joined by "\x1f" (a bare directive has the entries "*"). */
+bool tmt_ignore_spec_append(char *spec, size_t cap, const char *after_tag);
+bool tmt_ignore_spec_match(const char *spec, uint32_t rule, uint32_t col, const char *replacement,
+                           char reason_out[128]);
+/* Every mutant at col is covered, whatever its rule or replacement */
+bool tmt_ignore_spec_covers_all(const char *spec, uint32_t col, char reason_out[128]);
 bool tmt_glob_match(const char *pattern, const char *text);
 bool tmt_path_matches_pattern(const char *abs_proj, const char *raw_pat, const char *rel_path);
 const char *tmt_rule_name(uint32_t rule);
