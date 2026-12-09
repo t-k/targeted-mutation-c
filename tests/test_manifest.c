@@ -229,6 +229,29 @@ int main(int argc, char **argv) {
       free(ub);
     }
     unlink(link_path);
+    /* Appending through a link to an empty file of the user's writes nothing there */
+    for (int kind = 0; kind < 2; kind++) {
+      FILE *uf = fopen(user_file, "w");
+      assert(uf);
+      fclose(uf);
+      unlink(link_path);
+      assert((kind == 0 ? symlink(user_file, link_path) : link(user_file, link_path)) == 0);
+      tmt_mutant one;
+      memset(&one, 0, sizeof(one));
+      snprintf(one.id, sizeof(one.id), "m-link");
+      one.verdict = 1;
+      assert(tmt_checkpoint_append(link_path, "fp2", &one) != 0);
+      assert(file_size(user_file) == 0);
+    }
+    unlink(link_path);
+    /* Ordinary text put at the checkpoint's name (one name only) is not a checkpoint: not emptied */
+    FILE *tf = fopen(link_path, "w");
+    assert(tf);
+    fputs("notes of the user\n", tf);
+    fclose(tf);
+    assert(tmt_checkpoint_load(link_path, "fp2", &ml, true) == -1);
+    assert(file_size(link_path) == (long)strlen("notes of the user\n"));
+    unlink(link_path);
     unlink(user_file);
   }
   /* The same header again (rewritten after a cut) is no mismatch */

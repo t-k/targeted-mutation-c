@@ -335,8 +335,10 @@ for k in range(2):
     procs.append(subprocess.Popen(
         [tmtc, "analyze", "--dir", root, "--no-config", "--format", "json", "--quiet", "--source-only", "-j", "2",
          "--work-dir", os.path.join(scratch, f"twice-wd{k}"),
-         "--build-cmd", "$CC -std=c11 main.c lib.c -o app",
-         "--test-cmd", 'case "$TMPDIR" in */.tmt-c-work/tmp/run.*/tmt.*) ;; *) exit 1;; esac; sleep 0.2; ./app', "lib.c"],
+         # each run its own program: the linker removes its output before writing it, so a shared
+         # one is briefly missing while the other run rebuilds it
+         "--build-cmd", f"$CC -std=c11 main.c lib.c -o app{k}",
+         "--test-cmd", 'case "$TMPDIR" in */.tmt-c-work/tmp/run.*/tmt.*) ;; *) exit 1;; esac; sleep 0.2; ./app' + str(k), "lib.c"],
         stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=dict(os.environ, TMPDIR=os.path.join(root, "tmp"))))
 for pr in procs:
     out, err = pr.communicate(timeout=600)

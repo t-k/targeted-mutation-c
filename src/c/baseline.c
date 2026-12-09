@@ -173,12 +173,23 @@ static char *read_fd_all(int fd, size_t *out_len) {
   while (len < cap) {
     ssize_t n = pread(fd, buf + len, cap - len, (off_t)len);
     if (n < 0 && errno == EINTR) continue;
-    if (n <= 0) break;
+    if (n < 0) {
+      free(buf);
+      return NULL;
+    }
+    if (n == 0) break;
     len += (size_t)n;
   }
   buf[len] = '\0';
   *out_len = len;
   return buf;
+}
+
+/* A file tmtc may write as a checkpoint: a regular file with no other name (a checkpoint path that
+   is a link may lead to a file of the user's) */
+static bool own_checkpoint_file(int fd) {
+  struct stat st;
+  return fstat(fd, &st) == 0 && S_ISREG(st.st_mode) && st.st_nlink == 1;
 }
 
 /* Empty a checkpoint whose header is not this run's, in place and under the lock: another run
@@ -189,7 +200,8 @@ static bool reset_checkpoint(const char *path, const char *expected_fp) {
   int fd = open(path, O_RDWR | O_NOFOLLOW | O_CLOEXEC);
   if (fd < 0) return errno == ENOENT;
   struct stat st;
-  bool ok = fstat(fd, &st) == 0 && S_ISREG(st.st_mode) && st.st_nlink == 1 && lock_checkpoint(fd);
+  /* The link count checked again once locked: a name added while waiting would lose its bytes */
+  bool ok = own_checkpoint_file(fd) && lock_checkpoint(fd) && own_checkpoint_file(fd) && fstat(fd, &st) == 0;
   if (ok) {
     /* Checked again under the lock, through fd: the file read before may have been rewritten */
     size_t len = 0;
@@ -197,7 +209,10 @@ static bool reset_checkpoint(const char *path, const char *expected_fp) {
     struct stat now;
     bool same = lstat(path, &now) == 0 && now.st_dev == st.st_dev && now.st_ino == st.st_ino;
     if (!buf || !same) ok = false;
-    else if (!(len == 0 || cut_header(buf, len)) && !headers_match(buf, expected_fp)) ok = ftruncate(fd, 0) == 0;
+    else if (!(len == 0 || cut_header(buf, len)) && !headers_match(buf, expected_fp)) {
+      /* Only what reads as a checkpoint (of any version): another file put at its name stays */
+      ok = strncmp(buf, "FP", 2) == 0 && ftruncate(fd, 0) == 0;
+    }
     free(buf);
   }
   close(fd);
@@ -258,11 +273,11 @@ int tmt_checkpoint_load(const char *path, const char *expected_fp,
    it from one cut short by a failed write. */
 int tmt_checkpoint_append(const char *path, const char *fp, const tmt_mutant *m) {
   if (!path || !path[0]) return 0;
-  int fd = open(path, O_CREAT | O_RDWR | O_APPEND | O_CLOEXEC, 0644);
+  int fd = open(path, O_CREAT | O_RDWR | O_APPEND | O_NOFOLLOW | O_CLOEXEC, 0644);
   if (fd < 0) return -1;
   /* One appender at a time, across processes: checking the header and writing it, or a record
      under it, is one step, so two runs started on one empty checkpoint cannot both write */
-  bool ok = lock_checkpoint(fd);
+  bool ok = lock_checkpoint(fd) && own_checkpoint_file(fd);
   struct stat st;
   ok = ok && fstat(fd, &st) == 0;
   bool need_hdr = ok && st.st_size == 0;

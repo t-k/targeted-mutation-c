@@ -2395,6 +2395,8 @@ int tmt_run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_stat
   char env_targets[1100];
   struct stat targets_id; /* the target list as written, removed after the build only if still it */
   memset(&targets_id, 0, sizeof(targets_id));
+  char *targets_text = NULL; /* ... and what it held, which the build must not change */
+  size_t targets_len = 0;
   const char *real_cc = getenv("TMT_REAL_CC");
   const char *real_cxx = getenv("TMT_REAL_CXX");
 #ifdef __APPLE__
@@ -2439,6 +2441,9 @@ int tmt_run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_stat
     snprintf(env_targets, sizeof(env_targets), "TMT_TARGETS_FILE=%s", targets_path);
     written = written && tmt_write_file_atomic(targets_path, tb.data ? tb.data : "", tb.len) == 0 &&
               lstat(targets_path, &targets_id) == 0;
+    targets_len = tb.len;
+    targets_text = written ? strndup(tb.data ? tb.data : "", tb.len) : NULL;
+    written = written && targets_text;
     sb_free(&tb);
     if (!written) {
       stats->baseline_failed = true;
@@ -2476,10 +2481,17 @@ int tmt_run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_stat
                             cfg->build_timeout_sec, cfg->kill_grace_sec, false, &bres);
   stats->baseline_build_sec = bres.elapsed_sec;
   /* Only this build reads the target list: a kept --work-dir does not collect one per run */
+  bool targets_changed = false;
   if (env_targets[0]) {
     const char *tpath = env_targets + strlen("TMT_TARGETS_FILE=");
     struct stat now;
     if (lstat(tpath, &now) == 0) {
+      /* tmt-cc reads it for every compile: a list the build changed may have left files it
+         compiled afterwards out of the instrumentation (the build removing it fails those) */
+      size_t now_len = 0;
+      char *now_text = S_ISREG(now.st_mode) ? tmt_read_file(tpath, &now_len) : NULL;
+      targets_changed = !now_text || now_len != targets_len || memcmp(now_text, targets_text, now_len) != 0;
+      free(now_text);
       if (now.st_dev != targets_id.st_dev || now.st_ino != targets_id.st_ino) {
         /* the build put something else at its name: not ours to remove */
         if (!cfg->quiet) fprintf(stderr, "[tmtc] warning: the target list %s was replaced during the build; left in place\n", tpath);
@@ -2487,6 +2499,16 @@ int tmt_run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_stat
         fprintf(stderr, "[tmtc] warning: could not remove the target list %s: %s\n", tpath, strerror(errno));
       }
     }
+  }
+  free(targets_text);
+  if (targets_changed && brc == 0 && !bres.spawn_failed && bres.exit_code == 0 && !bres.timed_out) {
+    stats->baseline_failed = true;
+    snprintf(stats->baseline_error, sizeof(stats->baseline_error),
+             "the build changed tmt-cc's target list (TMT_TARGETS_FILE); files compiled after that may not be "
+             "instrumented");
+    tmt_mutant_list_free(&undo_mutants);
+    if (temp_workdir) rm_rf_dir(workdir);
+    return 1;
   }
   if (brc != 0 || bres.spawn_failed || bres.exit_code != 0 || bres.timed_out) {
     stats->baseline_failed = true;
@@ -3115,6 +3137,22 @@ int tmt_run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_stat
     sb_free(&fp_in);
 
     if (tmt_checkpoint_load(cfg->checkpoint_path, ckpt_fp, mutants, cfg->checkpoint_reset_on_mismatch) != 0) {
+      uint32_t sig_code = 0;
+      if (tmt_runner_interrupted(&sig_code)) {
+        /* Stopped by a signal while waiting to reset it: an interrupted run, not a mismatch */
+        stats->interrupted = true;
+        stats->interrupted_code = sig_code;
+        for (size_t j = 0; j < mutants->count; j++) {
+          if (mutants->items[j].verdict == 0) mutants->items[j].verdict = TMT_V_UNEVALUATED;
+        }
+        compute_stats(mutants, stats);
+        trace_summary_free(&base_ts);
+        sb_free(&formatted_tf_cmd);
+        free(tf_cov);
+        tmt_site_list_free(&sites);
+        if (temp_workdir) rm_rf_dir(workdir);
+        return (int)TmtCTypes_compute_exit_code(sig_code, false, stats->incomplete, 0, false, false);
+      }
       stats->baseline_failed = true;
       snprintf(stats->baseline_error, sizeof(stats->baseline_error),
                "checkpoint '%s' fingerprint mismatch (use --checkpoint-reset-on-mismatch to reset)", cfg->checkpoint_path);

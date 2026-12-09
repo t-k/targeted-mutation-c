@@ -96,6 +96,15 @@ user_files = [f for f in os.listdir(kept_wd) if f.startswith("targets-") and f.e
 assert len(user_files) == 1 and open(os.path.join(kept_wd, user_files[0])).read() == "user-data\n", \
     f"replaced target list: {os.listdir(kept_wd)} {res.stderr[-400:]}"
 assert "was replaced during the build; left in place" in res.stderr, res.stderr[-400:]
+# ... and the run fails: a compile after the change may have left a target uninstrumented
+assert res.returncode != 0 and "changed tmt-cc's target list" in res.stdout + res.stderr, res.stdout[:400]
+# A list changed in place, between two compiles and under --quiet, fails the run too
+res = run([tmtc, "analyze", "--dir", proj, "--no-config", "--format", "json", "--quiet", "--timeout-as-killed",
+           "--build-cmd", '$CC -c main.c -o main.o && printf "I\\tmain.c\\n" > "$TMT_TARGETS_FILE" && '
+                          '$CC -c z.c -o z.o && $CC z.o main.o -o app',
+           "--test-cmd", "./app", "z.c"])
+assert res.returncode != 0 and "changed tmt-cc's target list" in res.stdout + res.stderr, \
+    f"list changed in place: {res.stdout[:400]} {res.stderr[-400:]}"
 for name in ("z.c", "w.c", "main.c"):
     os.remove(os.path.join(proj, name))
 print("[cli] S25 --lines takes up to 1024 ranges and --exclude 64 patterns; more is an error.")
@@ -240,3 +249,39 @@ assert pr.returncode == 1 and "cannot write the report to standard output" in er
 res = run([tmtc, "list", "--dir", big, "--no-config", "--format", "json", "--out", os.path.join(big, "missing", "r.json"), "w.c"])
 assert res.returncode == 1 and "cannot write the report to" in res.stderr, res.stderr[-400:]
 print("[cli] S25 --since takes every changed hunk up to the limit, and refuses a larger diff.")
+
+# Ctrl-C while another process holds the checkpoint lock (a reset waiting for it): an interrupted
+# run (130), and the other process's checkpoint is untouched
+import fcntl
+import signal
+import time
+held = os.path.join(scratch, "held")
+os.makedirs(held)
+with open(os.path.join(held, "lib.c"), "w") as f:
+    f.write("int lib_ge(int x) {\n  return x >= 5;\n}\n")
+with open(os.path.join(held, "main.c"), "w") as f:
+    f.write("int lib_ge(int x);\nint main(void) { return lib_ge(4) == 0 && lib_ge(5) == 1 ? 0 : 1; }\n")
+ckpt = os.path.join(scratch, "held.ckpt")
+with open(ckpt, "w") as f:
+    f.write("FP2\tanother-campaign\n")
+holder = open(ckpt, "r+")
+fcntl.lockf(holder, fcntl.LOCK_EX)
+pr = subprocess.Popen([tmtc, "analyze", "--dir", held, "--no-config", "--format", "json", "--quiet", "--timeout-as-killed",
+                       "--checkpoint", ckpt, "--checkpoint-reset-on-mismatch", "--build-cmd",
+                       "$CC -std=c11 main.c lib.c -o app", "--test-cmd", "./app", "lib.c"],
+                      stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+waited = 0.0
+while waited < 300 and pr.poll() is None:
+    time.sleep(0.5)
+    waited += 0.5
+    # the reset is waiting once the build is done; let it start waiting first
+    if waited >= 8:
+        break
+assert pr.poll() is None, f"finished while the lock was held: {pr.communicate()}"
+pr.send_signal(signal.SIGINT)
+out_txt, err_txt = pr.communicate(timeout=60)
+holder.close()
+assert pr.returncode == 130 and json.loads(out_txt)["evaluation"] == "interrupted", \
+    f"interrupted reset: rc={pr.returncode} {out_txt[:300]} {err_txt[-300:]}"
+assert open(ckpt).read() == "FP2\tanother-campaign\n"
+print("[cli] S25 Ctrl-C during a checkpoint reset waiting for another run's lock ends the run as interrupted.")
