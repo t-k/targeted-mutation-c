@@ -343,7 +343,9 @@ static void test_cc_flags(void) {
   expect_flag("-nostdinc", TMT_CCF_PARSE, 0, false);
   expect_flag("-nostdlibinc", TMT_CCF_PARSE, 0, false);
   expect_flag("-ffreestanding", TMT_CCF_PARSE, 0, false);
-  expect_flag("-O2", TMT_CCF_PARSE, 0, false);
+  expect_flag("-O2", TMT_CCF_PARSE, 0, true);   /* kept by the narrow rescan: __OPTIMIZE__ */
+  expect_flag("-O0", TMT_CCF_PARSE, 0, true);
+  expect_flag("-Os", TMT_CCF_PARSE, 0, true);
   expect_flag("-mavx2", TMT_CCF_PARSE, 0, false);
   expect_flag("-march=native", TMT_CCF_PARSE, 0, false);
   expect_flag("-fsanitize=address", TMT_CCF_PARSE, 0, false);

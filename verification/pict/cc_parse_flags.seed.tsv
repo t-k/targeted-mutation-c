@@ -9,3 +9,6 @@ confusing_and_needed_worse	link	before	none
 confusing_and_needed_equal	compile	after	given
 xarch_macro	compile	before	none
 resource_dir	link	after	none
+many_unknown_with_optimize	link	before	none
+unknown_as_value	compile	after	none
+error_text_in_source	link	after	given

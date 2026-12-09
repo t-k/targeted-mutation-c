@@ -108,7 +108,9 @@ int tmt_cc_flag_class(const char *flag, int *value_args) {
 }
 
 bool tmt_cc_flag_conservative(const char *flag) {
+  /* -O too: it selects code through __OPTIMIZE__, and libclang accepts every level */
   return strncmp(flag, "-I", 2) == 0 || strncmp(flag, "-D", 2) == 0 || strncmp(flag, "-U", 2) == 0 ||
+         strncmp(flag, "-O", 2) == 0 ||
          strncmp(flag, "-std=", 5) == 0 || strcmp(flag, "-isysroot") == 0 ||
          strcmp(flag, "-isystem") == 0 || strcmp(flag, "-iquote") == 0 ||
          strcmp(flag, "-include") == 0 || strcmp(flag, "-imacros") == 0 ||

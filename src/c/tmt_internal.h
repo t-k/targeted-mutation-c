@@ -424,7 +424,11 @@ void tmt_source_replay_outputs_built(void);
 /* Build and test the unmutated project in a build copy (clone_exclude applied). Source mutants are
    judged in such copies, so a copy that fails on its own would count every one as killed. */
 int tmt_source_replay_check_copy(const tmt_config *cfg, const char *abs_proj, const char *workdir,
-                                 double timeout_sec, char *err, size_t err_cap);
+                                 double timeout_sec, const char *const *touch_files, size_t touch_count,
+                                 char *err, size_t err_cap);
+/* The work directory's own exclusion (project-relative) when it lies inside the project */
+bool tmt_source_replay_workdir_exclusion(const tmt_config *cfg, const char *abs_proj, const char *workdir,
+                                         char *out, size_t cap);
 /* rel_file lies in a path left out of the build copies (such a mutant is reported as an error) */
 bool tmt_source_replay_excluded(const tmt_config *cfg, const char *abs_proj, const char *workdir,
                                 const char *rel_file);

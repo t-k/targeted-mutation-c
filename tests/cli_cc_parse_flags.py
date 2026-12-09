@@ -23,6 +23,14 @@ Columns:
                                  that flag plus -funsigned-char, which the source needs: the
                                  allowlist rescan has more (two #error) or as many (one) errors,
                                  so the full scan, with its one error, is kept
+            many_unknown_with_optimize
+                                 five flags libclang rejects plus -O2: more than the four
+                                 diagnostics a scan keeps, so they are dropped in rounds
+            unknown_as_value     -I followed by a directory spelled like the unknown flag, the
+                                 flag itself, and -O2: only the flag is dropped, not the value
+            error_text_in_source -ffast-math and -DKEEP; under both the source has
+                                 #error unknown argument: '-DKEEP', which is not a driver
+                                 diagnostic, so -DKEEP stays
             xarch_macro          -arch <host> -Xarch_<host> -DTMT_VAL=3 (macOS clang only)
             resource_dir         -resource-dir <dir>, a flag whose value is a separate argument
                                  (clang only)
@@ -52,11 +60,18 @@ REAL_CC = os.environ.get("TMT_REAL_CC") or ("/usr/bin/clang" if sys.platform == 
 IS_CLANG = "clang" in subprocess.run([REAL_CC, "--version"], capture_output=True, text=True).stdout
 ARCH = platform.machine()
 
-# The "real compiler" drops the flags only it is meant to see; libclang still sees them via tmt-cc
+# The "real compiler" drops the flags only it is meant to see (not the value of -I); libclang
+# still sees them via tmt-cc
 WRAPPER = f"""#!/bin/sh
+prev=
 for a in "$@"; do
   shift
-  [ "$a" = "{UNKNOWN}" ] || [ "$a" = "{CONFUSING}" ] || set -- "$@" "$a"
+  case "$prev:$a" in
+    -I:*) set -- "$@" "$a" ;;
+    *:{UNKNOWN}*|*:{CONFUSING}) ;;
+    *) set -- "$@" "$a" ;;
+  esac
+  prev=$a
 done
 exec {REAL_CC} "$@"
 """
@@ -77,6 +92,9 @@ GUARDS = {
                                   "#ifndef __CHAR_UNSIGNED__\n#error \"needs -funsigned-char\"\n#error \"still needs it\"\n#endif\n",
     "confusing_and_needed_equal": "#ifdef __FAST_MATH__\n#error \"parse-only\"\n#endif\n"
                                   "#ifndef __CHAR_UNSIGNED__\n#error \"needs -funsigned-char\"\n#endif\n",
+    "many_unknown_with_optimize": "#ifndef __OPTIMIZE__\n#error \"needs -O2\"\n#endif\n",
+    "unknown_as_value": "#ifndef __OPTIMIZE__\n#error \"needs -O2\"\n#endif\n",
+    "error_text_in_source": "#if defined(__FAST_MATH__) && defined(KEEP)\n#error unknown argument: '-DKEEP'\n#endif\n",
     "xarch_macro": "#if !defined(TMT_VAL) || TMT_VAL != 3\n#error \"needs -D TMT_VAL=3\"\n#endif\n",
 }
 # The full scan is kept, so libclang's one complaint is the one -ffast-math causes
@@ -91,6 +109,9 @@ FLAGS = {
     "confusing_and_needed_equal": [CONFUSING, "-funsigned-char"],
     "xarch_macro": ["-arch", ARCH, f"-Xarch_{ARCH}", "-DTMT_VAL=3"],
     "resource_dir": ["-resource-dir", RESOURCE_DIR],
+    "many_unknown_with_optimize": [f"{UNKNOWN}{i}" for i in range(1, 6)] + ["-O2"],
+    "unknown_as_value": ["-I", UNKNOWN, UNKNOWN, "-O2"],
+    "error_text_in_source": [CONFUSING, "-DKEEP"],
     "warning_and_linker": ["-Werror", "-Wall", "-lm"],
     "macro_value": ["-D", "TMT_VAL=3"],
     "dependency": ["-MD", "-MF", "prog.d", "-MQ", "fake.o"],
@@ -103,6 +124,9 @@ EXPECT_PARSER = {
     "confusing_and_needed_worse": [CONFUSING, "-funsigned-char"],
     "confusing_and_needed_equal": [CONFUSING, "-funsigned-char"],
     "xarch_macro": [f"-arch {ARCH} -Xarch_{ARCH} -DTMT_VAL=3"],
+    "many_unknown_with_optimize": ["-O2"],
+    "unknown_as_value": [f"-I {UNKNOWN} -O2"],
+    "error_text_in_source": ["-DKEEP"],
     "resource_dir": [f"-resource-dir {RESOURCE_DIR}"],
     "macro_value": ["-D TMT_VAL=3"],
 }
@@ -111,6 +135,8 @@ NEVER_PARSER = {
     "unknown_and_needed": [UNKNOWN],
     "unknown_with_optimize": [UNKNOWN],
     "confusing": [CONFUSING],
+    "many_unknown_with_optimize": [UNKNOWN],
+    "error_text_in_source": [CONFUSING],
     "warning_and_linker": ["-Werror", "-Wall", "-lm"],
     "dependency": ["-MD", "-MF", "prog.d", "-MQ", "fake.o"],
     "compile_only": ["-g", "-fdiagnostics-color"],

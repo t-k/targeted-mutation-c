@@ -2799,12 +2799,18 @@ int tmt_run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_stat
       /* Length-prefixed: an exclusion may itself contain "|CX:" */
       sb_appendf(&fp_in, "|CX%zu:%s", strlen(cfg->clone_excludes[ci]), cfg->clone_excludes[ci]);
     }
+    char work_excl[TMT_CLONE_EXCLUDE_LEN];
+    if (tmt_source_replay_workdir_exclusion(cfg, abs_proj, workdir, work_excl, sizeof(work_excl))) {
+      sb_appendf(&fp_in, "|WX%zu:%s", strlen(work_excl), work_excl);
+    }
     for (size_t ti = 0; ti < tf_count; ti++) {
       sb_appendf(&fp_in, "|TF:%s:%d", tf_cov[ti].rel_path, tf_cov[ti].has_missing_fork_done ? 1 : 0);
     }
     for (size_t i = 0; i < mutants->count; i++) {
-      sb_appendf(&fp_in, "|%s:%u:%c", mutants->items[i].id, mutants->items[i].line,
-                 mutants->items[i].probe_eligible ? 'p' : 's');
+      /* Whether tmt:ignore covers it: a verdict saved before the directive changed must not return */
+      sb_appendf(&fp_in, "|%s:%u:%c%s", mutants->items[i].id, mutants->items[i].line,
+                 mutants->items[i].probe_eligible ? 'p' : 's',
+                 mutants->items[i].verdict == TMT_V_IGNORED ? "i" : "");
     }
     tmt_sha256_hex((const uint8_t *)fp_in.data, fp_in.len, ckpt_fp);
     sb_free(&fp_in);
@@ -2838,16 +2844,42 @@ int tmt_run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_stat
       any_source = m->verdict == 0 && (!m->probe_eligible || is_source_only || m->rule == TMT_RULE_PR_REVERT) &&
                    !tmt_source_replay_excluded(cfg, abs_proj, workdir, m->file);
     }
-    if (any_source &&
-        tmt_source_replay_check_copy(cfg, abs_proj, workdir, mutant_timeout, stats->baseline_error,
-                                     sizeof(stats->baseline_error)) != 0) {
-      stats->baseline_failed = true;
+    /* The sources mutants will rewrite, so an incremental build recompiles them in the check too */
+    const char **touch = any_source ? (const char **)calloc(mutants->count + 1, sizeof(char *)) : NULL;
+    size_t ntouch = 0;
+    for (size_t j = 0; touch && j < mutants->count; j++) {
+      const tmt_mutant *m = &mutants->items[j];
+      if (m->verdict != 0) continue;
+      bool seen = false;
+      for (size_t k = 0; k < ntouch && !seen; k++) seen = strcmp(touch[k], m->file) == 0;
+      if (!seen) touch[ntouch++] = m->file;
+    }
+    int copy_rc = any_source ? tmt_source_replay_check_copy(cfg, abs_proj, workdir, mutant_timeout, touch, ntouch,
+                                                            stats->baseline_error, sizeof(stats->baseline_error))
+                             : 0;
+    free(touch);
+    if (copy_rc != 0) {
+      uint32_t sig_code = 0;
+      int exit_code = 1;
+      if (tmt_runner_interrupted(&sig_code)) {
+        /* Stopped by a signal while checking the copy: an interrupted run, not a failed one */
+        stats->baseline_error[0] = '\0';
+        stats->interrupted = true;
+        stats->interrupted_code = sig_code;
+        for (size_t j = 0; j < mutants->count; j++) {
+          if (mutants->items[j].verdict == 0) mutants->items[j].verdict = TMT_V_UNEVALUATED;
+        }
+        compute_stats(mutants, stats);
+        exit_code = (int)TmtCTypes_compute_exit_code(sig_code, false, stats->incomplete, 0, false, false);
+      } else {
+        stats->baseline_failed = true;
+      }
       trace_summary_free(&base_ts);
       sb_free(&formatted_tf_cmd);
       free(tf_cov);
       tmt_site_list_free(&sites);
       if (temp_workdir) rm_rf_dir(workdir);
-      return 1;
+      return exit_code;
     }
   }
 

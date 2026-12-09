@@ -214,12 +214,11 @@ static bool join_path(char *out, size_t cap, const char *dir, const char *name) 
 /* Clone src_dir (project path rel_dir, "" for the root) into the existing dst_dir. Entries without
    an exclusion at or below them are cloned whole; directories that contain one are copied entry by
    entry so the excluded paths are left out. */
-static int clone_dir_filtered(const char *src_dir, const char *dst_dir, const char *rel_dir,
+static int clone_dir_filtered(int fd, const char *src_dir, const char *dst_dir, const char *rel_dir,
                               const clone_exclude_set *set) {
-  /* Read the directory that was checked: a build replacing it with a symbolic link in the
-     meantime must not make the copy follow the link out of the project */
-  int fd = open(src_dir, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
-  if (fd < 0) return -1;
+  /* Entries are examined and opened relative to the directory descriptor, opened without
+     following links: a build replacing a directory with a symbolic link meanwhile must not make
+     the copy follow it out of the project. fd is consumed. */
   DIR *d = fdopendir(fd);
   if (!d) { close(fd); return -1; }
   struct dirent *de;
@@ -237,13 +236,22 @@ static int clone_dir_filtered(const char *src_dir, const char *dst_dir, const ch
     int relation = exclude_relation(set, rel);
     if (relation == TMT_CLONE_SKIP) continue;
     struct stat st;
-    if (relation == TMT_CLONE_DESCEND && lstat(src, &st) == 0 && S_ISDIR(st.st_mode)) {
-      if (mkdir(dst, 0700) != 0) { rc = -1; break; }
-      int sub_rc = clone_dir_filtered(src, dst, rel, set);
+    if (relation == TMT_CLONE_DESCEND && fstatat(dirfd(d), name, &st, AT_SYMLINK_NOFOLLOW) == 0 &&
+        S_ISDIR(st.st_mode)) {
+      int sub_fd = openat(dirfd(d), name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+      if (sub_fd < 0 || mkdir(dst, 0700) != 0) {
+        if (sub_fd >= 0) close(sub_fd);
+        rc = -1;
+        break;
+      }
+      int sub_rc = clone_dir_filtered(sub_fd, src, dst, rel, set);
       copy_dir_attributes(dst, &st);
       if (sub_rc != 0) { rc = -1; break; }
       continue;
     }
+#ifdef __APPLE__
+    if (clonefileat(dirfd(d), name, AT_FDCWD, dst, CLONE_NOFOLLOW) == 0) continue;
+#endif
     if (run_cp(src, dst) != 0) { rc = -1; break; }
   }
   closedir(d);
@@ -387,6 +395,22 @@ static void wait_past_outputs_built_second(void) {
   while (time(NULL) <= g_outputs_built_sec) nanosleep(&pause, NULL);
 }
 
+/* The copy check rewrites the sources mutants will rewrite (only their times): an incremental build
+   then recompiles them as it will for each mutant, instead of passing on outputs cloned from the
+   project. Set only around the single-threaded copy check. */
+static const char *const *g_touch_files;
+static size_t g_touch_count;
+
+static void touch_sources_in_copy(const char *iso_dir) {
+  if (g_touch_count == 0) return;
+  wait_past_outputs_built_second();
+  for (size_t i = 0; i < g_touch_count; i++) {
+    char path[PATH_MAX];
+    if (!join_path(path, sizeof(path), iso_dir, g_touch_files[i])) continue;
+    (void)utimensat(AT_FDCWD, path, NULL, AT_SYMLINK_NOFOLLOW);
+  }
+}
+
 /* Write the mutated source into the copy. On failure sets the verdict (NON_VIABLE when the patch
    cannot be applied, ERROR when the target is unsafe) and returns -1. */
 static int apply_mutant_in_copy(const tmt_config *cfg, const char *abs_proj, const char *iso_dir,
@@ -449,6 +473,15 @@ static int apply_mutant_in_copy(const tmt_config *cfg, const char *abs_proj, con
   return 0;
 }
 
+bool tmt_source_replay_workdir_exclusion(const tmt_config *cfg, const char *abs_proj, const char *workdir,
+                                         char *out, size_t cap) {
+  clone_exclude_set excludes;
+  if (build_clone_excludes(cfg, abs_proj, workdir, &excludes) != 0) return false;
+  if (excludes.count == DEFAULT_CLONE_EXCLUDE_COUNT + cfg->clone_exclude_count) return false;
+  snprintf(out, cap, "%s", excludes.items[DEFAULT_CLONE_EXCLUDE_COUNT]);
+  return true;
+}
+
 bool tmt_source_replay_excluded(const tmt_config *cfg, const char *abs_proj, const char *workdir,
                                 const char *rel_file) {
   clone_exclude_set excludes;
@@ -457,10 +490,15 @@ bool tmt_source_replay_excluded(const tmt_config *cfg, const char *abs_proj, con
 }
 
 int tmt_source_replay_check_copy(const tmt_config *cfg, const char *abs_proj, const char *workdir,
-                                 double timeout_sec, char *err, size_t err_cap) {
+                                 double timeout_sec, const char *const *touch_files, size_t touch_count,
+                                 char *err, size_t err_cap) {
   uint32_t verdict = 0;
   char evidence[32] = "", detail[256] = "";
+  g_touch_files = touch_files;
+  g_touch_count = touch_count;
   int rc = tmt_source_replay_mutant(cfg, abs_proj, workdir, 0, timeout_sec, NULL, &verdict, evidence, detail);
+  g_touch_files = NULL;
+  g_touch_count = 0;
   if (rc == 0 && verdict == TMT_V_SOURCE_SURVIVOR) return 0;
   const char *what = detail[0] ? detail
                      : verdict == TMT_V_NON_VIABLE ? "the build failed"
@@ -504,7 +542,8 @@ int tmt_source_replay_mutant(const tmt_config *cfg, const char *abs_proj, const 
     return -1;
   }
 
-  if (clone_dir_filtered(abs_proj, iso_dir, "", &excludes) != 0) {
+  int proj_fd = open(abs_proj, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+  if (proj_fd < 0 || clone_dir_filtered(proj_fd, abs_proj, iso_dir, "", &excludes) != 0) {
     iso_rm_rf(iso_dir);
     *out_verdict = TMT_V_ERROR;
     snprintf(out_evidence, 32, "source-replay");
@@ -512,6 +551,7 @@ int tmt_source_replay_mutant(const tmt_config *cfg, const char *abs_proj, const 
     return -1;
   }
 
+  if (!m) touch_sources_in_copy(iso_dir);
   if (m && apply_mutant_in_copy(cfg, abs_proj, iso_dir, m, out_verdict, out_evidence, out_detail) != 0) {
     iso_rm_rf(iso_dir);
     return *out_verdict == TMT_V_NON_VIABLE ? 0 : -1;

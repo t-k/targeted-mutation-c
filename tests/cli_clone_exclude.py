@@ -263,3 +263,58 @@ if os.path.exists(os.path.join(ci, "BUILD", "FUZZ", "flib.c")):
     print("[cli] S19 exclusions match without case on a case-insensitive volume.")
 else:
     print("[cli] S19 skipped the case-insensitive check: the scratch volume is case-sensitive.")
+
+# An incremental build: the copy holds the outputs the baseline built, so the check must rebuild
+# the sources mutants will touch, or a header the build needs is missed (make would do nothing)
+inc = os.path.join(scratch, "need-incremental")
+make_project(inc, "absent")
+write(os.path.join(inc, "inc/cfg.h"), "#define CFG 1\n")
+write(os.path.join(inc, "Makefile"), "app: main.c lib.c\n\t$(CC) -std=c11 -include inc/cfg.h main.c lib.c -o app\n")
+res = run([tmtc, "analyze", "--dir", inc, "--no-config", "--source-only", "--format", "json", "--quiet",
+           "--build-cmd", "make -s", "--test-cmd", "./app", "--clone-exclude", "inc", "lib.c"])
+ctx = f"incremental: rc={res.returncode} {res.stderr[-800:]} {res.stdout[:1200]}"
+rep = json.loads(res.stdout)
+assert res.returncode == 1 and rep["evaluation"] == "baseline-failed" and "build failed" in rep["error"], ctx
+print("[cli] S19 the copy check rebuilds the sources mutants touch, so an incremental build is checked too.")
+
+# A signal while the copy is checked is an interrupted run (128+N), not a failed baseline
+import signal
+import time
+intr = os.path.join(scratch, "interrupt")
+make_project(intr, "absent")
+marker = os.path.join(scratch, "interrupt-in-copy")
+test_cmd = f"if [ \"$(pwd -P)\" != \"{os.path.realpath(intr)}\" ]; then touch {marker}; sleep 30; fi; ./app"
+proc = subprocess.Popen([tmtc, "analyze", "--dir", intr, "--no-config", "--source-only", "--format", "json", "--quiet",
+                         "--build-cmd", "$CC -std=c11 main.c lib.c -o app", "--test-cmd", test_cmd,
+                         "--clone-exclude", "bigout", "lib.c"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+deadline = time.time() + 60
+while not os.path.exists(marker) and time.time() < deadline and proc.poll() is None:
+    time.sleep(0.1)
+assert os.path.exists(marker), "the copy check never ran the tests"
+proc.send_signal(signal.SIGINT)
+out, err = proc.communicate(timeout=60)
+rep = json.loads(out)
+ctx = f"interrupt: rc={proc.returncode} {err[-800:]} {out[:1200]}"
+assert proc.returncode == 130 and rep["evaluation"] != "baseline-failed" and rep["summary"]["interrupted"], ctx
+assert rep["summary"]["killed"] == 0, ctx
+print("[cli] S19 a signal during the copy check ends the run as interrupted.")
+
+# A saved verdict must not come back once tmt:ignore covers the mutant, nor once the work directory
+# (an implicit exclusion) moves into the project
+for label, change in (("tmt:ignore", "ignore"), ("work directory", "workdir")):
+    cp = os.path.join(scratch, f"ck-{change}")
+    make_project(cp, "absent")
+    ck3 = os.path.join(scratch, f"ck-{change}.jsonl")
+    base_args = [tmtc, "analyze", "--dir", cp, "--no-config", "--source-only", "--format", "json", "--quiet",
+                 "--build-cmd", "$CC -std=c11 main.c lib.c -o app", "--test-cmd", "./app", "--checkpoint", ck3, "lib.c"]
+    res = run(base_args)
+    assert res.returncode == 0, res.stderr
+    extra = []
+    if change == "ignore":
+        write(os.path.join(cp, "lib.c"), LIB.replace("x >= 5;", "x >= 5; // tmt:ignore[comparison-negation] why"))
+    else:
+        extra = ["--work-dir", os.path.join(cp, "fixtures")]
+    res = run(base_args + extra)
+    assert res.returncode == 1 and "fingerprint mismatch" in res.stdout + res.stderr, \
+        f"{label}: rc={res.returncode} {res.stderr} {res.stdout[:800]}"
+print("[cli] S19 the fingerprint covers tmt:ignore and the work directory's exclusion.")

@@ -487,13 +487,15 @@ static void build_parse_args(arg_vec *out, const char *orig_dir, const arg_vec *
 
 /* The flag a driver diagnostic names as unknown or unsupported ("error: unknown argument: '-x'",
    "error: unknown argument '-x'; did you mean ...", "error: unsupported option '-x' for target ..."),
-   copied into out; false for any other diagnostic */
+   copied into out; false for any other diagnostic. Driver diagnostics carry no source location, so
+   an #error in the source with the same words ("f.c:3:2: error: unknown argument ...") is not one. */
 static bool rejected_flag_in_diag(const char *diag, char *out, size_t cap) {
-  static const char *const k_markers[] = { "unknown argument: '", "unknown argument '", "unsupported option '" };
+  static const char *const k_markers[] = { "error: unknown argument: '", "error: unknown argument '",
+                                           "error: unsupported option '" };
   for (size_t i = 0; i < sizeof(k_markers) / sizeof(k_markers[0]); i++) {
-    const char *p = strstr(diag, k_markers[i]);
-    if (!p) continue;
-    p += strlen(k_markers[i]);
+    size_t ml = strlen(k_markers[i]);
+    if (strncmp(diag, k_markers[i], ml) != 0) continue;
+    const char *p = diag + ml;
     const char *q = strchr(p, '\'');
     if (!q || q == p || (size_t)(q - p) >= cap) return false;
     memcpy(out, p, (size_t)(q - p));
@@ -503,19 +505,26 @@ static bool rejected_flag_in_diag(const char *diag, char *out, size_t cap) {
   return false;
 }
 
-/* full without the flags libclang rejected in this scan; false when it rejected none of them */
-static bool drop_rejected_flags(const arg_vec *full, const tmt_site_list *sites, arg_vec *out) {
+/* flags without those libclang rejected in this scan (never the value of a flag, such as a -I
+   directory spelled like one); false when none of them was dropped */
+static bool drop_rejected_flags(const arg_vec *flags, const tmt_site_list *sites, arg_vec *out) {
   char rejected[TMT_SCAN_DIAG_MAX][TMT_SCAN_DIAG_LEN];
   size_t nrej = 0;
   for (uint32_t i = 0; i < sites->parse_diag_count && i < TMT_SCAN_DIAG_MAX; i++) {
     if (rejected_flag_in_diag(sites->parse_diags[i], rejected[nrej], sizeof(rejected[nrej]))) nrej++;
   }
   bool dropped = false;
-  for (int i = 0; i < full->count; i++) {
+  for (int i = 0; i < flags->count; i++) {
+    int nval = 0;
+    (void)tmt_cc_flag_class(flags->items[i], &nval);
     bool drop = false;
-    for (size_t r = 0; r < nrej && !drop; r++) drop = strcmp(full->items[i], rejected[r]) == 0;
-    if (drop) dropped = true;
-    else av_push(out, full->items[i]);
+    for (size_t r = 0; r < nrej && !drop; r++) drop = strcmp(flags->items[i], rejected[r]) == 0;
+    if (drop) {
+      dropped = true;
+      continue;
+    }
+    av_push(out, flags->items[i]);
+    for (int v = 0; v < nval && i + 1 < flags->count; v++) av_push(out, flags->items[++i]);
   }
   return dropped;
 }
@@ -553,13 +562,23 @@ static int scan_source(const char *workdir, uint64_t build_id, const char *abs_s
   arg_vec used = {0};
   build_parse_args(&used, orig_dir, full);
   int rc = tmt_ast_scan_file(abs_src, rel_src, (const char *const *)used.items, used.count, sopts, sites);
-  if (rc == 0 && sites->parse_errors > 0) {
+  /* Only the first TMT_SCAN_DIAG_MAX diagnostics are kept, so drop rejected flags in rounds */
+  arg_vec kept = {0};
+  for (int i = 0; i < full->count; i++) av_push(&kept, full->items[i]);
+  for (int round = 0; round < 8 && rc == 0 && sites->parse_errors > 0; round++) {
     arg_vec pruned = {0};
-    if (drop_rejected_flags(full, sites, &pruned)) {
-      rescan_if_better(abs_src, rel_src, orig_dir, &pruned, sopts, &rc, sites, &used);
+    if (!drop_rejected_flags(&kept, sites, &pruned)) {
+      av_free(&pruned);
+      break;
     }
-    av_free(&pruned);
+    uint32_t before = sites->parse_errors;
+    rescan_if_better(abs_src, rel_src, orig_dir, &pruned, sopts, &rc, sites, &used);
+    bool improved = sites->parse_errors < before;
+    av_free(&kept);
+    kept = pruned;
+    if (!improved) break;
   }
+  av_free(&kept);
   if ((rc != 0 || sites->parse_errors > 0) && narrow->count < full->count) {
     rescan_if_better(abs_src, rel_src, orig_dir, narrow, sopts, &rc, sites, &used);
   }
