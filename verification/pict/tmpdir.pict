@@ -1,0 +1,6 @@
+# A TMPDIR of its own per command (tests/cli_tmpdir.py)
+Mode: private, shared_cli, shared_toml
+Base: unset, absolute, relative, inside_project
+Leaves: nothing, link_and_locked, fixed_path
+Profile: targeted, source_only
+Jobs: 1, 4

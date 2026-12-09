@@ -1962,7 +1962,7 @@ python3 tests/cli_sanitizer_replay.py "$TMTC" "$TMPDIR_TEST/s22_sanitizer_replay
 
 # S24: a TMPDIR of its own per command; leftovers at fixed paths are named; early stops say why
 mkdir -p "$TMPDIR_TEST/s24_tmpdir"
-python3 tests/cli_tmpdir.py "$TMTC" "$TMPDIR_TEST/s24_tmpdir"
+python3 tests/cli_tmpdir.py "$TMTC" "$TMPDIR_TEST/s24_tmpdir" "$(pwd)/verification/pict/tmpdir.tsv"
 
 # S25: repeatable target options up to their limits, an error beyond; --since takes every hunk
 mkdir -p "$TMPDIR_TEST/s25_limits"

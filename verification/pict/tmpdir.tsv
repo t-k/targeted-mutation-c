@@ -1,0 +1,14 @@
+Mode	Base	Leaves	Profile	Jobs
+private	unset	nothing	targeted	1
+private	absolute	fixed_path	targeted	4
+private	inside_project	link_and_locked	source_only	4
+private	relative	nothing	source_only	1
+shared_cli	absolute	nothing	targeted	1
+shared_toml	unset	fixed_path	targeted	1
+shared_toml	relative	link_and_locked	targeted	4
+shared_cli	unset	link_and_locked	source_only	4
+shared_cli	relative	fixed_path	source_only	4
+shared_toml	absolute	link_and_locked	source_only	1
+shared_toml	inside_project	nothing	targeted	1
+shared_cli	inside_project	nothing	source_only	4
+shared_cli	inside_project	fixed_path	source_only	4

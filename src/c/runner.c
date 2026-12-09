@@ -31,6 +31,7 @@ static volatile sig_atomic_t g_interrupted_sig = 0;
 
 static bool g_private_tmpdir = true;
 static char g_tmp_base[1024];
+static bool g_tmp_relative; /* the inherited TMPDIR is a relative path */
 static pthread_once_t g_tmp_once = PTHREAD_ONCE_INIT;
 
 static void tmp_base_init(void) {
@@ -38,6 +39,7 @@ static void tmp_base_init(void) {
      commands with the inherited TMPDIR (g_tmp_base stays empty). */
   const char *base = getenv("TMPDIR");
   if (!base || !base[0]) base = "/tmp";
+  g_tmp_relative = base[0] != '/';
   char real[PATH_MAX];
   if (realpath(base, real) && strlen(real) < sizeof(g_tmp_base)) snprintf(g_tmp_base, sizeof(g_tmp_base), "%s", real);
 }
@@ -361,6 +363,14 @@ int tmt_runner_exec(const char *cmd, const char *cwd, const char *const *extra_e
     } else {
       tmpdir[0] = '\0'; /* run with the inherited one */
     }
+  } else if (!g_private_tmpdir && !caller_tmp && tmt_runner_tmp_base()[0] && g_tmp_relative &&
+             nextra + 2 <= sizeof(with_tmp) / sizeof(with_tmp[0])) {
+    /* The inherited TMPDIR, made absolute: commands run in other directories than tmtc */
+    snprintf(tmpdir_env, sizeof(tmpdir_env), "TMPDIR=%s", tmt_runner_tmp_base());
+    for (size_t k = 0; k < nextra; k++) with_tmp[k] = extra_env[k];
+    with_tmp[nextra] = tmpdir_env;
+    with_tmp[nextra + 1] = NULL;
+    env = with_tmp;
   }
   int rc = runner_exec(cmd, cwd, env, timeout_sec, kill_grace_sec, network_none, out, t0);
   if (tmpdir[0]) remove_private_tmpdir(tmpdir);

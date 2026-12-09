@@ -2,14 +2,25 @@
 """Each build and test command runs with a TMPDIR of its own, removed when it ends; what a failing
 test leaves at a fixed path is named after the run; a run that stops early says why on stderr.
 
-Usage: cli_tmpdir.py <tmtc> <scratch dir>
+The PICT table (verification/pict/tmpdir.tsv) combines:
+  Mode     private (default), shared_cli (--shared-tmpdir), shared_toml (isolate_tmpdir = false)
+  Base     the inherited TMPDIR: unset, absolute, relative (to the launch directory), inside_project
+  Leaves   what the test leaves: nothing, link_and_locked (a link to an outside directory and a
+           directory it cannot list), fixed_path (an entry beside TMPDIR when a mutant fails it)
+  Profile  targeted (probes) or source_only (rebuilt copies)
+  Jobs     1 or 4
+
+Usage: cli_tmpdir.py <tmtc> <scratch dir> [<pict tsv>]
 """
+import csv
+import shutil
 import json
 import os
 import subprocess
 import sys
 
 tmtc, scratch = os.path.abspath(sys.argv[1]), os.path.realpath(sys.argv[2])
+pict_tsv = sys.argv[3] if len(sys.argv) > 3 else None
 
 LIB = "int lib_ge(int x) {\n  return x >= 5;\n}\n"
 MAIN = "int lib_ge(int x);\nint main(void) { return (lib_ge(4) == 0 && lib_ge(5) == 1 && lib_ge(6) == 1) ? 0 : 1; }\n"
@@ -37,6 +48,97 @@ def run(args, base, extra_env=None):
 def owned(base):
     return sorted(e for e in os.listdir(base) if os.lstat(os.path.join(base, e)).st_uid == os.getuid())
 
+
+def pict_row(idx, row):
+    mode, base_kind, leaves, profile, jobs = row["Mode"], row["Base"], row["Leaves"], row["Profile"], row["Jobs"]
+    ctx = f"row {idx} {row}"
+    root = project(f"pict{idx}")
+    launch = os.path.join(scratch, f"pict{idx}-launch")
+    os.makedirs(launch)
+    env = dict(os.environ)
+    env.pop("TMPDIR", None)
+    if base_kind == "unset":
+        real_base = os.path.realpath("/tmp")
+    elif base_kind == "absolute":
+        real_base = os.path.join(scratch, f"pict{idx}-tmp")
+        os.makedirs(real_base)
+        env["TMPDIR"] = real_base
+    elif base_kind == "relative":
+        real_base = os.path.join(launch, "rel")
+        os.makedirs(real_base)
+        env["TMPDIR"] = "rel"
+    else:
+        real_base = os.path.join(root, "tmp")
+        os.makedirs(real_base)
+        env["TMPDIR"] = real_base
+    log = os.path.join(scratch, f"pict{idx}.log")
+    copied = os.path.join(scratch, f"pict{idx}-copied")
+    outside = os.path.join(scratch, f"pict{idx}-outside")
+    os.makedirs(outside)
+    write(os.path.join(outside, "sentinel"), "keep\n")
+    os.chmod(outside, 0o750)
+    tag = f"tmt-s24-p{idx}-{os.getpid()}-"
+    t = '"${TMPDIR:-/tmp}"'
+    parts = [f'printf "%s\\n" "${{TMPDIR:-}}" >> {log}']
+    if leaves == "link_and_locked":
+        parts.append(f'ln -s {outside} {t}/{tag}link-$$ && mkdir {t}/{tag}locked-$$ && touch {t}/{tag}locked-$$/f && '
+                     f'chmod 000 {t}/{tag}locked-$$')
+    parts.append(f'if [ "$(pwd -P)" != "{root}" ] && [ -e tmp ]; then touch {copied}; fi')
+    on_fail = f"mkdir -p {real_base}/{tag}left-$$; " if leaves == "fixed_path" else ""
+    parts.append(f"./app || {{ {on_fail}exit 1; }}")
+    test_cmd = "; ".join(parts)
+    build_cmd = "$CC -std=c11 main.c lib.c -o app"
+    args = [tmtc, "analyze", "--dir", root, "--format", "json", "-j", jobs]
+    if mode == "shared_toml":
+        write(os.path.join(root, "tmt.toml"), "isolate_tmpdir = false\n")
+    else:
+        args.append("--no-config")
+    if mode == "shared_cli":
+        args.append("--shared-tmpdir")
+    if profile == "source_only":
+        args.append("--source-only")
+    args += ["--build-cmd", build_cmd, "--test-cmd", test_cmd, "lib.c"]
+    res = subprocess.run(args, capture_output=True, text=True, timeout=600, cwd=launch, env=env)
+    ctx += f" rc={res.returncode} {res.stderr[-1200:]} {res.stdout[:600]}"
+    try:
+        rep = json.loads(res.stdout)
+        assert res.returncode == 0 and rep["summary"]["killed"] > 0 and rep["summary"]["incomplete"] == 0, ctx
+        with open(log) as f:
+            seen = [ln.rstrip("\n") for ln in f]
+        assert seen, ctx
+        if mode == "private":
+            # each command had its own, under the inherited one made absolute, and none is left
+            assert all(os.path.dirname(p) == real_base and os.path.basename(p).startswith("tmt.") for p in seen), (seen, ctx)
+            assert len(set(seen)) == len(seen) and not any(os.path.exists(p) for p in seen), ctx
+            if base_kind == "inside_project":
+                assert not os.path.exists(copied), f"{ctx}: a build copy holds the TMPDIR"
+        else:
+            # the inherited one, made absolute when it was relative
+            assert set(seen) == {"" if base_kind == "unset" else real_base}, (seen, ctx)
+        assert os.path.exists(os.path.join(outside, "sentinel")) and (os.stat(outside).st_mode & 0o777) == 0o750, ctx
+        if leaves == "fixed_path":
+            assert f"appeared in {real_base} during the run" in res.stderr and f"{tag}left-" in res.stderr, ctx
+        if mode == "private" and leaves != "fixed_path" and base_kind != "unset":
+            assert f"appeared in {real_base} " not in res.stderr, ctx
+        assert "could not be removed whole" not in res.stderr, ctx
+    finally:
+        for e in os.listdir(real_base):
+            if e.startswith(tag):
+                p = os.path.join(real_base, e)
+                if os.path.isdir(p) and not os.path.islink(p):
+                    os.chmod(p, 0o700)
+                    shutil.rmtree(p)
+                else:
+                    os.remove(p)
+
+
+if pict_tsv:
+    with open(pict_tsv, newline="") as f:
+        rows = list(csv.DictReader(f, delimiter="\t"))
+    assert rows, "empty PICT table"
+    for idx, row in enumerate(rows):
+        pict_row(idx, row)
+    print(f"[cli] S24 TMPDIR PICT matrix: {len(rows)}/{len(rows)} rows verified.")
 
 # A test that records its TMPDIR, fills it (with a directory it cannot write to), and on failure
 # leaves an entry at a fixed path in the shared temporary directory
