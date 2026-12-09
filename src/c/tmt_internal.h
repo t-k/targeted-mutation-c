@@ -236,6 +236,7 @@ typedef struct tmt_config_s {
   bool checkpoint_reset_on_mismatch;
   bool report_only;
   bool network_none;
+  bool shared_tmpdir; /* run commands with the inherited TMPDIR, not one of their own */
   bool markdown_summary;
   bool show_unreached;
   bool show_killed;
@@ -445,6 +446,21 @@ typedef struct tmt_proc_result_s {
 } tmt_proc_result;
 
 void tmt_runner_install_signal_handlers(void);
+/* Each command gets a TMPDIR of its own under the inherited one, removed once it ends (the default),
+   or the inherited TMPDIR itself */
+void tmt_runner_set_private_tmpdir(bool on);
+/* The directory private TMPDIRs are made in: the inherited TMPDIR, or /tmp */
+const char *tmt_runner_tmp_base(void);
+/* The entries the user owns in the temporary directories (the inherited TMPDIR and /tmp), taken
+   before a run; after it, the entries that appeared and are still there are named on fp */
+typedef struct tmt_tmp_snapshot_s {
+  char dir[1024];
+  char **names; /* sorted */
+  size_t count;
+  bool taken;
+} tmt_tmp_snapshot;
+void tmt_tmp_snapshot_take(tmt_tmp_snapshot snaps[2]);
+size_t tmt_tmp_snapshot_report(tmt_tmp_snapshot snaps[2], FILE *fp);
 bool tmt_runner_interrupted(uint32_t *out_code);
 int tmt_runner_exec(const char *cmd, const char *cwd, const char *const *extra_env,
                     double timeout_sec, double kill_grace_sec, bool network_none,

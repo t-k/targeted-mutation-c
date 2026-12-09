@@ -1,14 +1,24 @@
 #define _POSIX_C_SOURCE 200809L
+#define _XOPEN_SOURCE 700
+#ifdef __APPLE__
+#define _DARWIN_C_SOURCE
+#else
+#define _DEFAULT_SOURCE
+#endif
 
 #include "tmt_internal.h"
 
 #include <errno.h>
 #include <fcntl.h>
+#include <dirent.h>
+#include <limits.h>
+#include <fts.h>
 #include <poll.h>
 #include <pthread.h>
 #include <signal.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
 #ifdef __APPLE__
@@ -16,6 +26,154 @@
 #endif
 
 static volatile sig_atomic_t g_interrupted_sig = 0;
+
+/* ---- a TMPDIR of its own for each command ---- */
+
+static bool g_private_tmpdir = true;
+static char g_tmp_base[1024];
+static pthread_once_t g_tmp_once = PTHREAD_ONCE_INIT;
+
+static void tmp_base_init(void) {
+  const char *base = getenv("TMPDIR");
+  if (!base || !base[0]) base = "/tmp";
+  size_t n = strlen(base);
+  while (n > 1 && base[n - 1] == '/') n--;
+  if (n >= sizeof(g_tmp_base)) n = 0; /* too long to add to: fall back to /tmp */
+  snprintf(g_tmp_base, sizeof(g_tmp_base), "%.*s", (int)(n ? n : 4), n ? base : "/tmp");
+}
+
+const char *tmt_runner_tmp_base(void) {
+  pthread_once(&g_tmp_once, tmp_base_init);
+  return g_tmp_base;
+}
+
+void tmt_runner_set_private_tmpdir(bool on) {
+  g_private_tmpdir = on;
+}
+
+static int cmp_name(const void *a, const void *b) {
+  return strcmp(*(char *const *)a, *(char *const *)b);
+}
+
+/* The sorted names of the entries the user owns in dir (at most 200000), or -1 */
+static int owned_names(const char *dir, char ***out, size_t *count) {
+  *out = NULL;
+  *count = 0;
+  DIR *d = opendir(dir);
+  if (!d) return -1;
+  int dfd = dirfd(d);
+  uid_t me = getuid();
+  size_t cap = 0, n = 0;
+  char **names = NULL;
+  struct dirent *de;
+  while ((de = readdir(d)) != NULL && n < 200000) {
+    if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0) continue;
+    struct stat st;
+    if (fstatat(dfd, de->d_name, &st, AT_SYMLINK_NOFOLLOW) != 0 || st.st_uid != me) continue;
+    if (n == cap) {
+      size_t ncap = cap ? cap * 2 : 64;
+      char **grown = (char **)realloc(names, ncap * sizeof(char *));
+      if (!grown) break;
+      names = grown;
+      cap = ncap;
+    }
+    names[n] = strdup(de->d_name);
+    if (!names[n]) break;
+    n++;
+  }
+  closedir(d);
+  if (n > 1) qsort(names, n, sizeof(char *), cmp_name);
+  *out = names;
+  *count = n;
+  return 0;
+}
+
+static void free_names(char **names, size_t n) {
+  for (size_t i = 0; i < n; i++) free(names[i]);
+  free(names);
+}
+
+void tmt_tmp_snapshot_take(tmt_tmp_snapshot snaps[2]) {
+  memset(snaps, 0, 2 * sizeof(*snaps));
+  const char *dirs[2] = {tmt_runner_tmp_base(), "/tmp"};
+  for (int k = 0; k < 2; k++) {
+    char real[PATH_MAX];
+    if (!realpath(dirs[k], real) || strlen(real) >= sizeof(snaps[k].dir)) continue;
+    if (k == 1 && snaps[0].taken && strcmp(real, snaps[0].dir) == 0) continue;
+    snprintf(snaps[k].dir, sizeof(snaps[k].dir), "%s", real);
+    snaps[k].taken = owned_names(real, &snaps[k].names, &snaps[k].count) == 0;
+  }
+}
+
+size_t tmt_tmp_snapshot_report(tmt_tmp_snapshot snaps[2], FILE *fp) {
+  size_t total = 0;
+  for (int k = 0; k < 2; k++) {
+    if (!snaps[k].taken) continue;
+    char **now = NULL;
+    size_t nnow = 0;
+    if (owned_names(snaps[k].dir, &now, &nnow) == 0) {
+      size_t fresh = 0;
+      char shown[400] = "";
+      size_t used = 0;
+      for (size_t i = 0; i < nnow; i++) {
+        if (snaps[k].count &&
+            bsearch(&now[i], snaps[k].names, snaps[k].count, sizeof(char *), cmp_name)) {
+          continue;
+        }
+        if (fresh < 5 && used + 1 < sizeof(shown)) {
+          int w = snprintf(shown + used, sizeof(shown) - used, "%s%s", fresh ? ", " : "", now[i]);
+          if (w > 0) used = used + (size_t)w < sizeof(shown) ? used + (size_t)w : sizeof(shown) - 1;
+        }
+        fresh++;
+      }
+      if (fresh > 0 && fp) {
+        char clean[400];
+        tmt_sanitize_terminal(shown, clean, sizeof(clean));
+        fprintf(fp,
+                "targeted-mutation-c: warning: %zu entr%s appeared in %s during the run and %s still there (%s%s). "
+                "A test that creates them under a fixed path instead of $TMPDIR leaves them behind when a "
+                "mutant makes it fail or crash; builds and tests get a TMPDIR of their own that is removed.\n",
+                fresh, fresh == 1 ? "y" : "ies", snaps[k].dir, fresh == 1 ? "is" : "are", clean,
+                fresh > 5 ? ", ..." : "");
+      }
+      total += fresh;
+      free_names(now, nnow);
+    }
+    free_names(snaps[k].names, snaps[k].count);
+    snaps[k].names = NULL;
+    snaps[k].count = 0;
+    snaps[k].taken = false;
+  }
+  return total;
+}
+
+/* Remove a private TMPDIR and all it holds: links are removed, not followed, and other file
+   systems mounted inside are not entered */
+static void remove_private_tmpdir(const char *dir) {
+  char *paths[] = {(char *)dir, NULL};
+  FTS *fts = fts_open(paths, FTS_PHYSICAL | FTS_NOCHDIR | FTS_XDEV, NULL);
+  if (!fts) return;
+  FTSENT *e;
+  while ((e = fts_read(fts)) != NULL) {
+    switch (e->fts_info) {
+    case FTS_D:
+      chmod(e->fts_accpath, 0700); /* a test may leave a directory it cannot list or empty */
+      break;
+    case FTS_DP:
+    case FTS_DNR:
+      rmdir(e->fts_accpath);
+      break;
+    case FTS_DC:
+    case FTS_ERR:
+    case FTS_NS:
+      break;
+    default:
+      unlink(e->fts_accpath);
+      break;
+    }
+  }
+  fts_close(fts);
+}
 static pthread_mutex_t g_spawn_mu = PTHREAD_MUTEX_INITIALIZER;
 
 static void sig_handler(int sig) {
@@ -95,12 +253,43 @@ static void scan_stderr_rt_err(const char *buf, size_t n, size_t *pos, bool *saw
   *pos = p;
 }
 
+static int runner_exec(const char *cmd, const char *cwd, const char *const *extra_env, double timeout_sec,
+                       double kill_grace_sec, bool network_none, tmt_proc_result *out, double t0);
+
 int tmt_runner_exec(const char *cmd, const char *cwd, const char *const *extra_env,
                     double timeout_sec, double kill_grace_sec, bool network_none,
                     tmt_proc_result *out) {
   memset(out, 0, sizeof(*out));
   double t0 = tmt_now_sec();
 
+  /* A TMPDIR of its own, unless the caller sets one: what a failed or killed test leaves there
+     goes with it */
+  char tmpdir[1100] = "";
+  char tmpdir_env[1120] = "";
+  const char *with_tmp[64];
+  const char *const *env = extra_env;
+  bool caller_tmp = false;
+  size_t nextra = 0;
+  for (; extra_env && extra_env[nextra]; nextra++) caller_tmp |= strncmp(extra_env[nextra], "TMPDIR=", 7) == 0;
+  if (g_private_tmpdir && !caller_tmp && nextra + 2 <= sizeof(with_tmp) / sizeof(with_tmp[0])) {
+    snprintf(tmpdir, sizeof(tmpdir), "%s/tmt.XXXXXX", tmt_runner_tmp_base());
+    if (mkdtemp(tmpdir)) {
+      snprintf(tmpdir_env, sizeof(tmpdir_env), "TMPDIR=%s", tmpdir);
+      for (size_t k = 0; k < nextra; k++) with_tmp[k] = extra_env[k];
+      with_tmp[nextra] = tmpdir_env;
+      with_tmp[nextra + 1] = NULL;
+      env = with_tmp;
+    } else {
+      tmpdir[0] = '\0'; /* run with the inherited one */
+    }
+  }
+  int rc = runner_exec(cmd, cwd, env, timeout_sec, kill_grace_sec, network_none, out, t0);
+  if (tmpdir[0]) remove_private_tmpdir(tmpdir);
+  return rc;
+}
+
+static int runner_exec(const char *cmd, const char *cwd, const char *const *extra_env, double timeout_sec,
+                       double kill_grace_sec, bool network_none, tmt_proc_result *out, double t0) {
   char **child_envp = build_child_envp(extra_env);
   if (!child_envp) {
     out->spawn_failed = true;

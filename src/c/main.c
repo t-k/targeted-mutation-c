@@ -41,6 +41,8 @@ static void print_help(void) {
     "  --timeout <SEC>               Per-mutant timeout (default: adaptive 5s+5*baseline)\n"
     "  --timeout-as-killed           Count diverged/reached timeouts as killed\n"
     "  --network <inherit|none>      Loopback-only network isolation (macOS/Linux)\n"
+    "  --shared-tmpdir               Run builds and tests with the inherited TMPDIR instead of one\n"
+    "                                of their own per run, removed when it ends\n"
     "  --baseline <FILE>             Suppress known gaps from baseline\n"
     "  --write-baseline <FILE>       Write/merge baseline (refused on incomplete runs)\n"
     "  --checkpoint <FILE>           Crash-recoverable JSONL checkpoint\n"
@@ -127,8 +129,18 @@ int main(int argc, char **argv) {
     rc = tmt_run_list(&cfg, &mutants, &stats);
     if (tmt_report_write_all(&cfg, &mutants, &stats) != 0 && rc == 0) rc = 1;
   } else {
+    tmt_tmp_snapshot tmp_before[2];
+    tmt_tmp_snapshot_take(tmp_before);
     rc = tmt_run_analyze(&cfg, &mutants, &stats);
     if (tmt_report_write_all(&cfg, &mutants, &stats) != 0 && rc == 0) rc = 1;
+    tmt_tmp_snapshot_report(tmp_before, cfg.quiet ? NULL : stderr);
+    if (stats.baseline_failed) {
+      /* Say why on stderr too, even with --quiet: a JSON report or one written to a file is easily
+         read as a run whose mutants all came out unknown */
+      char clean[600];
+      tmt_sanitize_terminal(stats.baseline_error, clean, sizeof(clean));
+      fprintf(stderr, "targeted-mutation-c: error: the run stopped before judging mutants: %s\n", clean);
+    }
   }
 
   tmt_mutant_list_free(&mutants);

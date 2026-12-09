@@ -2273,6 +2273,7 @@ int tmt_run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_stat
   memset(stats, 0, sizeof(*stats));
   double t_start = tmt_now_sec();
   tmt_runner_install_signal_handlers();
+  tmt_runner_set_private_tmpdir(!cfg->shared_tmpdir);
 
   if (!cfg->build_cmd[0] || (!cfg->test_cmd[0] && !(cfg->test_file_cmd[0] && cfg->test_files_glob[0]))) {
     stats->baseline_failed = true;

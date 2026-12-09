@@ -489,6 +489,18 @@ bool tmt_source_replay_excluded(const tmt_config *cfg, const char *abs_proj, con
          exclude_relation(&excludes, rel_file) == TMT_CLONE_SKIP;
 }
 
+/* The end of the failing command's output in the copy check (which runs alone, with m == NULL) */
+static char g_check_tail[200];
+
+static void keep_check_tail(const tmt_mutant *m, const tmt_proc_result *r) {
+  if (m) return;
+  const char *t = r->stderr_tail;
+  size_t n = strlen(t);
+  while (n > 0 && (t[n - 1] == '\n' || t[n - 1] == ' ')) n--;
+  size_t from = n > sizeof(g_check_tail) - 1 ? n - (sizeof(g_check_tail) - 1) : 0;
+  snprintf(g_check_tail, sizeof(g_check_tail), "%.*s", (int)(n - from), t + from);
+}
+
 int tmt_source_replay_check_copy(const tmt_config *cfg, const char *abs_proj, const char *workdir,
                                  double timeout_sec, const char *const *touch_files, size_t touch_count,
                                  bool sanitizer, char *err, size_t err_cap) {
@@ -496,6 +508,7 @@ int tmt_source_replay_check_copy(const tmt_config *cfg, const char *abs_proj, co
   char evidence[32] = "", detail[256] = "";
   g_touch_files = touch_files;
   g_touch_count = touch_count;
+  g_check_tail[0] = '\0';
   int rc = tmt_source_replay_mutant(cfg, abs_proj, workdir, 0, timeout_sec, NULL, &verdict, evidence, detail);
   g_touch_files = NULL;
   g_touch_count = 0;
@@ -516,6 +529,8 @@ int tmt_source_replay_check_copy(const tmt_config *cfg, const char *abs_proj, co
              "the unmutated project does not build and pass its tests in the build copy (%s); a path "
              "left out with clone_exclude is likely needed by the build or the tests", what);
   }
+  size_t used = strlen(err);
+  if (g_check_tail[0] && used + 1 < err_cap) snprintf(err + used, err_cap - used, ". Last output: %s", g_check_tail);
   return -1;
 }
 
@@ -587,6 +602,7 @@ int tmt_source_replay_mutant(const tmt_config *cfg, const char *abs_proj, const 
     snprintf(out_detail, 256, "failed to spawn isolated build");
     return -1;
   }
+  if (bres.exit_code != 0 || bres.timed_out) keep_check_tail(m, &bres);
   if (bres.term_sig == 0 && (bres.exit_code == 126 || bres.exit_code == 127)) {
     iso_rm_rf(iso_dir);
     *out_verdict = TMT_V_ERROR;
@@ -612,6 +628,7 @@ int tmt_source_replay_mutant(const tmt_config *cfg, const char *abs_proj, const 
     return -1;
   }
   iso_rm_rf(iso_dir);
+  if (tres.exit_code != 0 || tres.term_sig != 0 || tres.timed_out) keep_check_tail(m, &tres);
 
   if (tres.timed_out) {
     if (cfg->timeout_as_killed) {

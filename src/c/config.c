@@ -39,7 +39,7 @@ static const char *known_flags[] = {
   "--audit", "--audit-ignores", "--sanitizer-build-cmd", "--sanitizer-test-cmd",
   "--jobs", "-j", "--timeout", "--baseline-timeout", "--build-timeout",
   "--kill-grace", "--timeout-as-killed", "--timeout-recheck",
-  "--after-abnormal-exit", "--after-failed-trial", "--network",
+  "--after-abnormal-exit", "--after-failed-trial", "--network", "--shared-tmpdir",
   "--shard", "--checkpoint", "--checkpoint-reset-on-mismatch", "--report-only",
   "--baseline", "--write-baseline", "--replace-baseline",
   "--skip-killed-from", "--sample-prior-killed",
@@ -309,6 +309,7 @@ int tmt_config_load_file(tmt_config *cfg, const char *path, char *err, size_t er
     else if (strcmp(k, "deterministic") == 0) cfg->deterministic = (strcmp(v, "true") == 0);
     else if (strcmp(k, "timeout_as_killed") == 0) cfg->timeout_as_killed = (strcmp(v, "true") == 0);
     else if (strcmp(k, "network") == 0) cfg->network_none = (strcmp(v, "none") == 0);
+    else if (strcmp(k, "isolate_tmpdir") == 0) cfg->shared_tmpdir = (strcmp(v, "false") == 0);
     else if (strcmp(k, "profile") == 0) {
       if (strcmp(v, "full") == 0) cfg->profile = TMT_PROFILE_FULL;
       else if (strcmp(v, "source-only") == 0) cfg->profile = TMT_PROFILE_SOURCE_ONLY;
@@ -551,6 +552,8 @@ int tmt_cli_parse(int argc, char **argv, tmt_config *cfg, char *err, size_t err_
       if (strcmp(v, "none") == 0) cfg->network_none = true;
       else if (strcmp(v, "inherit") == 0) cfg->network_none = false;
       else { snprintf(err, err_cap, "invalid --network '%s' (expected inherit|none)", v); return -1; }
+    } else if (strcmp(a, "--shared-tmpdir") == 0) {
+      cfg->shared_tmpdir = true;
     } else if (strcmp(a, "--shard") == 0 && i + 1 < argc) {
       if (sscanf(argv[++i], "%d/%d", &cfg->shard_index, &cfg->shard_count) != 2 ||
           cfg->shard_index < 1 || cfg->shard_count < 1 || cfg->shard_index > cfg->shard_count) {
