@@ -85,6 +85,21 @@ Consequences and limits:
 - Copies are matched by position and replacement text. The same source compiled with different operand types (different `-D` type selections) yields different replacement casts and is not merged.
 - The same expression in `#if` / `#else` arms gets one ID per arm, numbered among the arms the run can see; narrowing `--lines` to a later arm changes which arm holds the original ID.
 
+### Source Mutants Rebuilt in a Copy
+
+Mutants that cannot be probed (headers, `--source-only`, `--since --undo-changes`, sources running in several executables) are built and tested in a copy of the project, one per mutant. On APFS and reflink file systems the copy shares blocks with the original, but its cost still grows with the number of files, so large build outputs that the build does not need slow every such mutant (a 36,000-file fuzzing corpus took 3.5 s per copy, longer than the incremental build).
+
+Leave such paths out with `--clone-exclude` (repeatable, or `clone_exclude = "..."` in `tmt.toml`). Paths are literal and relative to `--dir`, and may name nested directories or files:
+
+```toml
+clone_exclude = "build/fuzz"
+clone_exclude = "tools/diff-oracle/target"
+```
+
+`.git`, `.worktree`, `.claude/worktrees` (other worktrees, each with its own build outputs) and a work directory inside the project are always left out. A mutated source inside an excluded path is reported as an error instead of being evaluated.
+
+Probes and the baseline run in the project itself, so do not rebuild or change the project's build outputs while a run is in progress: a binary replaced mid-run is detected as a trace integrity failure and those mutants are reported incomplete.
+
 ## Exit Codes
 
 | Code | Meaning |

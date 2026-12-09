@@ -31,7 +31,7 @@ void tmt_config_init_defaults(tmt_config *cfg) {
 static const char *known_flags[] = {
   "--dir", "--work-dir", "--config", "--no-config",
   "--build-cmd", "--test-cmd", "--test-file-cmd", "--test-files",
-  "--include", "--exclude", "--lines", "--since", "--undo-changes", "--parse-arg",
+  "--include", "--exclude", "--lines", "--since", "--undo-changes", "--parse-arg", "--clone-exclude",
   "--no-weakened-tests", "--include-headers",
   "--mutators", "--full", "--conventional", "--source-only",
   "--rule", "--exclude-rule", "--candidate",
@@ -136,6 +136,25 @@ static int add_parse_arg(tmt_config *cfg, const char *val, const char *where, ch
     return -1;
   }
   memcpy(cfg->parse_args[cfg->parse_arg_count++], val, len + 1);
+  return 0;
+}
+
+/* Append one clone exclusion in normalized form; duplicates are kept once */
+static int add_clone_exclude(tmt_config *cfg, const char *val, const char *where, char *err, size_t err_cap) {
+  char norm[TMT_CLONE_EXCLUDE_LEN];
+  char why[400];
+  if (tmt_clone_exclude_normalize(val, norm, sizeof(norm), why, sizeof(why)) != 0) {
+    snprintf(err, err_cap, "%s%s", where, why);
+    return -1;
+  }
+  for (int i = 0; i < cfg->clone_exclude_count; i++) {
+    if (strcmp(cfg->clone_excludes[i], norm) == 0) return 0;
+  }
+  if (cfg->clone_exclude_count >= TMT_CLONE_EXCLUDE_MAX) {
+    snprintf(err, err_cap, "%stoo many clone exclusions (maximum %d)", where, TMT_CLONE_EXCLUDE_MAX);
+    return -1;
+  }
+  memcpy(cfg->clone_excludes[cfg->clone_exclude_count++], norm, strlen(norm) + 1);
   return 0;
 }
 
@@ -258,6 +277,14 @@ int tmt_config_load_file(tmt_config *cfg, const char *path, char *err, size_t er
       char where[600];
       snprintf(where, sizeof(where), "%s:%d: ", path, lineno);
       if (add_parse_arg(cfg, v, where, err, err_cap) != 0) {
+        free(buf);
+        return -1;
+      }
+    }
+    else if (strcmp(k, "clone_exclude") == 0) {
+      char where[600];
+      snprintf(where, sizeof(where), "%s:%d: ", path, lineno);
+      if (add_clone_exclude(cfg, v, where, err, err_cap) != 0) {
         free(buf);
         return -1;
       }
@@ -408,6 +435,12 @@ int tmt_cli_parse(int argc, char **argv, tmt_config *cfg, char *err, size_t err_
         return -1;
       }
       if (add_parse_arg(cfg, argv[++i], "--parse-arg: ", err, err_cap) != 0) return -1;
+    } else if (strcmp(a, "--clone-exclude") == 0) {
+      if (i + 1 >= argc) {
+        snprintf(err, err_cap, "--clone-exclude requires a value");
+        return -1;
+      }
+      if (add_clone_exclude(cfg, argv[++i], "--clone-exclude: ", err, err_cap) != 0) return -1;
     } else if (strcmp(a, "--exclude") == 0 && i + 1 < argc) {
       if (cfg->exclude_count < 16) snprintf(cfg->exclude_globs[cfg->exclude_count++], 256, "%s", argv[++i]);
       else i++;

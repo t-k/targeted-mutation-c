@@ -136,6 +136,73 @@ static void test_parse_arg_resolution(void) {
 }
 
 /* `**` crosses directories; `*` and `?` stay inside one path component */
+static void expect_clone_norm(const char *in, const char *want) {
+  char out[TMT_CLONE_EXCLUDE_LEN], err[512] = {0};
+  int rc = tmt_clone_exclude_normalize(in, out, sizeof(out), err, sizeof(err));
+  if (want) {
+    if (rc != 0 || strcmp(out, want) != 0) {
+      fprintf(stderr, "clone exclusion '%s': rc=%d got '%s' want '%s' (%s)\n", in, rc, rc == 0 ? out : "", want, err);
+      assert(0);
+    }
+  } else {
+    if (rc == 0) {
+      fprintf(stderr, "clone exclusion '%s' accepted as '%s'\n", in, out);
+      assert(0);
+    }
+    assert(err[0]);
+  }
+}
+
+static void test_clone_excludes(void) {
+  expect_clone_norm("build/fuzz", "build/fuzz");
+  expect_clone_norm("./build//fuzz/", "build/fuzz");
+  expect_clone_norm("a/./b", "a/b");
+  expect_clone_norm(".claude/worktrees", ".claude/worktrees");
+  expect_clone_norm("x", "x");
+  expect_clone_norm("..x/y..", "..x/y..");          /* only a whole ".." component escapes */
+  expect_clone_norm("dir with space/*", "dir with space/*"); /* literal, not a glob */
+  expect_clone_norm("", NULL);
+  expect_clone_norm(".", NULL);
+  expect_clone_norm("./", NULL);
+  expect_clone_norm("//", NULL);
+  expect_clone_norm("/abs/path", NULL);
+  expect_clone_norm("..", NULL);
+  expect_clone_norm("a/../b", NULL);
+  expect_clone_norm("a/..", NULL);
+  expect_clone_norm("a\tb", NULL);
+  expect_clone_norm("a\x7f", NULL);
+  {
+    char longp[TMT_CLONE_EXCLUDE_LEN + 8];
+    memset(longp, 'a', sizeof(longp) - 1);
+    longp[sizeof(longp) - 1] = '\0';
+    expect_clone_norm(longp, NULL);
+    longp[TMT_CLONE_EXCLUDE_LEN - 1] = '\0'; /* 255 bytes: fits */
+    char out[TMT_CLONE_EXCLUDE_LEN], err[512];
+    assert(tmt_clone_exclude_normalize(longp, out, sizeof(out), err, sizeof(err)) == 0);
+    assert(strlen(out) == TMT_CLONE_EXCLUDE_LEN - 1);
+  }
+
+  const char ex[3][TMT_CLONE_EXCLUDE_LEN] = { "build/fuzz", ".git", "tools/oracle/target" };
+  assert(tmt_clone_exclude_relation("build", ex, 3) == TMT_CLONE_DESCEND);
+  assert(tmt_clone_exclude_relation("build/fuzz", ex, 3) == TMT_CLONE_SKIP);
+  assert(tmt_clone_exclude_relation("build/fuzz/corpus/1", ex, 3) == TMT_CLONE_SKIP);
+  assert(tmt_clone_exclude_relation("build/fuzzer", ex, 3) == TMT_CLONE_KEEP);   /* sibling sharing a prefix */
+  assert(tmt_clone_exclude_relation("build/obj", ex, 3) == TMT_CLONE_KEEP);
+  assert(tmt_clone_exclude_relation("buil", ex, 3) == TMT_CLONE_KEEP);
+  assert(tmt_clone_exclude_relation("builds", ex, 3) == TMT_CLONE_KEEP);
+  assert(tmt_clone_exclude_relation(".git", ex, 3) == TMT_CLONE_SKIP);
+  assert(tmt_clone_exclude_relation(".gitignore", ex, 3) == TMT_CLONE_KEEP);
+  assert(tmt_clone_exclude_relation("tools", ex, 3) == TMT_CLONE_DESCEND);
+  assert(tmt_clone_exclude_relation("tools/oracle", ex, 3) == TMT_CLONE_DESCEND);
+  assert(tmt_clone_exclude_relation("tools/oracle/src", ex, 3) == TMT_CLONE_KEEP);
+  assert(tmt_clone_exclude_relation("src/main.c", ex, 3) == TMT_CLONE_KEEP);
+  assert(tmt_clone_exclude_relation("src/main.c", ex, 0) == TMT_CLONE_KEEP);
+  /* an exclusion of the parent wins over a deeper one listed later */
+  const char nested[2][TMT_CLONE_EXCLUDE_LEN] = { "a/b/c", "a" };
+  assert(tmt_clone_exclude_relation("a", nested, 2) == TMT_CLONE_SKIP);
+  assert(tmt_clone_exclude_relation("a/b", nested, 2) == TMT_CLONE_SKIP);
+}
+
 static void test_glob(void) {
   static const struct { const char *pattern, *text; bool want; } cases[] = {
     { "", "", true }, { "", "a", false }, { "a", "", false },
@@ -679,6 +746,7 @@ int main(int argc, char **argv) {
   assert(argc == 2);
   test_parse_arg_resolution();
   test_glob();
+  test_clone_excludes();
   test_argument_joining();
   test_aggregation();
   test_utf8_truncation();

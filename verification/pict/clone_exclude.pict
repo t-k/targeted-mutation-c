@@ -1,0 +1,11 @@
+# Clone exclusions for source mutants rebuilt in a copy of the project (tests/cli_clone_exclude.py)
+Source: none, cli, toml, both
+Shape: na, nested_dir, top_dir, file, missing, dotted
+Worktrees: present, absent
+Target: top_level, descended_dir, excluded
+WorkDir: temp, inside
+
+IF [Source] = "none" THEN [Shape] = "na" AND [Target] <> "excluded";
+IF [Source] <> "none" THEN [Shape] <> "na";
+IF [Target] = "excluded" THEN [Shape] IN {"nested_dir", "top_dir", "dotted"};
+IF [Target] = "descended_dir" AND [Source] <> "none" THEN [Shape] IN {"nested_dir", "dotted", "file", "missing"};

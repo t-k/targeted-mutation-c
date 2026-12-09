@@ -143,8 +143,57 @@ static int run_cp(const char *src, const char *dst) {
   return wait_cp_child(pid);
 }
 
-static int clone_project_isolated(const char *abs_proj, const char *iso_dir) {
-  DIR *d = opendir(abs_proj);
+/* Always left out of the copy: version control, tmtc's work directory and directories that hold
+   other worktrees (each a full checkout with its own build outputs) */
+static const char *const k_default_clone_excludes[] = { ".git", ".tmt-c-work", ".worktree", ".claude/worktrees" };
+#define DEFAULT_CLONE_EXCLUDE_COUNT ((int)(sizeof(k_default_clone_excludes) / sizeof(k_default_clone_excludes[0])))
+#define CLONE_EXCLUDE_TOTAL (DEFAULT_CLONE_EXCLUDE_COUNT + 1 + TMT_CLONE_EXCLUDE_MAX)
+
+typedef struct {
+  char items[CLONE_EXCLUDE_TOTAL][TMT_CLONE_EXCLUDE_LEN];
+  int count;
+} clone_exclude_set;
+
+/* Defaults, the work directory when it lies inside the project, then --clone-exclude */
+static void build_clone_excludes(const tmt_config *cfg, const char *abs_proj, const char *workdir,
+                                 clone_exclude_set *set) {
+  set->count = 0;
+  for (int i = 0; i < DEFAULT_CLONE_EXCLUDE_COUNT; i++) {
+    snprintf(set->items[set->count++], TMT_CLONE_EXCLUDE_LEN, "%s", k_default_clone_excludes[i]);
+  }
+  char abs_work[PATH_MAX];
+  size_t pl = strlen(abs_proj);
+  if (workdir && realpath(workdir, abs_work) && strncmp(abs_work, abs_proj, pl) == 0 && abs_work[pl] == '/') {
+    char norm[TMT_CLONE_EXCLUDE_LEN], why[256];
+    if (tmt_clone_exclude_normalize(abs_work + pl + 1, norm, sizeof(norm), why, sizeof(why)) == 0) {
+      memcpy(set->items[set->count++], norm, strlen(norm) + 1);
+    }
+  }
+  for (int i = 0; i < cfg->clone_exclude_count && set->count < CLONE_EXCLUDE_TOTAL; i++) {
+    snprintf(set->items[set->count++], TMT_CLONE_EXCLUDE_LEN, "%s", cfg->clone_excludes[i]);
+  }
+}
+
+/* Give a directory created entry by entry the mode and times `cp -Rp` would have kept */
+static void copy_dir_attributes(const char *dst, const struct stat *st) {
+  (void)chmod(dst, st->st_mode & 07777);
+  struct timespec times[2];
+#ifdef __APPLE__
+  times[0] = st->st_atimespec;
+  times[1] = st->st_mtimespec;
+#else
+  times[0] = st->st_atim;
+  times[1] = st->st_mtim;
+#endif
+  (void)utimensat(AT_FDCWD, dst, times, AT_SYMLINK_NOFOLLOW);
+}
+
+/* Clone src_dir (project path rel_dir, "" for the root) into the existing dst_dir. Entries without
+   an exclusion at or below them are cloned whole; directories that contain one are copied entry by
+   entry so the excluded paths are left out. */
+static int clone_dir_filtered(const char *src_dir, const char *dst_dir, const char *rel_dir,
+                              const clone_exclude_set *set) {
+  DIR *d = opendir(src_dir);
   if (!d) return -1;
   struct dirent *de;
   int rc = 0;
@@ -152,11 +201,25 @@ static int clone_project_isolated(const char *abs_proj, const char *iso_dir) {
     if (tmt_runner_interrupted(NULL)) { rc = -1; break; }
     const char *name = de->d_name;
     if (strcmp(name, ".") == 0 || strcmp(name, "..") == 0) continue;
-    if (strcmp(name, ".tmt-c-work") == 0 || strcmp(name, ".worktree") == 0 || strcmp(name, ".git") == 0) continue;
-    char src[1280], dst[1280];
-    int sn = snprintf(src, sizeof(src), "%s/%s", abs_proj, name);
-    int dn = snprintf(dst, sizeof(dst), "%s/%s", iso_dir, name);
-    if (sn <= 0 || (size_t)sn >= sizeof(src) || dn <= 0 || (size_t)dn >= sizeof(dst)) continue;
+    char rel[PATH_MAX], src[PATH_MAX], dst[PATH_MAX];
+    int rn = rel_dir[0] ? snprintf(rel, sizeof(rel), "%s/%s", rel_dir, name) : snprintf(rel, sizeof(rel), "%s", name);
+    int sn = snprintf(src, sizeof(src), "%s/%s", src_dir, name);
+    int dn = snprintf(dst, sizeof(dst), "%s/%s", dst_dir, name);
+    if (rn <= 0 || (size_t)rn >= sizeof(rel) || sn <= 0 || (size_t)sn >= sizeof(src) ||
+        dn <= 0 || (size_t)dn >= sizeof(dst)) {
+      rc = -1;
+      break;
+    }
+    int relation = tmt_clone_exclude_relation(rel, (const char (*)[TMT_CLONE_EXCLUDE_LEN])set->items, set->count);
+    if (relation == TMT_CLONE_SKIP) continue;
+    struct stat st;
+    if (relation == TMT_CLONE_DESCEND && lstat(src, &st) == 0 && S_ISDIR(st.st_mode)) {
+      if (mkdir(dst, 0700) != 0) { rc = -1; break; }
+      rc = clone_dir_filtered(src, dst, rel, set);
+      copy_dir_attributes(dst, &st);
+      if (rc != 0) break;
+      continue;
+    }
     if (run_cp(src, dst) != 0) { rc = -1; break; }
   }
   closedir(d);
@@ -313,7 +376,17 @@ int tmt_source_replay_mutant(const tmt_config *cfg, const char *abs_proj, const 
     return -1;
   }
 
-  if (clone_project_isolated(abs_proj, iso_dir) != 0) {
+  clone_exclude_set excludes;
+  build_clone_excludes(cfg, abs_proj, workdir, &excludes);
+  if (tmt_clone_exclude_relation(m->file, (const char (*)[TMT_CLONE_EXCLUDE_LEN])excludes.items, excludes.count) == TMT_CLONE_SKIP) {
+    iso_rm_rf(iso_dir);
+    *out_verdict = TMT_V_ERROR;
+    snprintf(out_evidence, 32, "source-replay");
+    snprintf(out_detail, 256, "mutated source lies in a path left out of the build copy (clone_exclude)");
+    return -1;
+  }
+
+  if (clone_dir_filtered(abs_proj, iso_dir, "", &excludes) != 0) {
     iso_rm_rf(iso_dir);
     *out_verdict = TMT_V_ERROR;
     snprintf(out_evidence, 32, "source-replay");

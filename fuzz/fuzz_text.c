@@ -70,6 +70,24 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
   (void)tmt_edit_distance(all, text);
   (void)tmt_rule_from_name(all);
 
+  /* Clone exclusions: a normalized path is a fixed point, stays relative and inside the project,
+     and excludes itself */
+  char norm[TMT_CLONE_EXCLUDE_LEN], again[TMT_CLONE_EXCLUDE_LEN], why[512];
+  if (tmt_clone_exclude_normalize(all, norm, sizeof(norm), why, sizeof(why)) == 0) {
+    if (!norm[0] || norm[0] == '/' || strlen(norm) >= sizeof(norm)) abort();
+    if (tmt_clone_exclude_normalize(norm, again, sizeof(again), why, sizeof(why)) != 0 ||
+        strcmp(norm, again) != 0) abort();
+    for (const char *c = norm; *c; c = strchr(c, '/') ? strchr(c, '/') + 1 : c + strlen(c)) {
+      if ((c[0] == '.' && (c[1] == '/' || c[1] == '\0')) ||
+          (c[0] == '.' && c[1] == '.' && (c[2] == '/' || c[2] == '\0')) || c[0] == '/') abort();
+    }
+    char one[1][TMT_CLONE_EXCLUDE_LEN];
+    memcpy(one[0], norm, strlen(norm) + 1);
+    const char (*set)[TMT_CLONE_EXCLUDE_LEN] = (const char (*)[TMT_CLONE_EXCLUDE_LEN])one;
+    if (tmt_clone_exclude_relation(norm, set, 1) != TMT_CLONE_SKIP) abort();
+    (void)tmt_clone_exclude_relation(text, set, 1);
+  }
+
   char id[32];
   tmt_compute_mutant_id(all, text, all, (uint32_t)size, text, all, id);
   free(all);

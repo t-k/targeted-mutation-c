@@ -151,6 +151,10 @@ typedef struct tmt_line_range_s {
 #define TMT_PARSE_ARG_LEN 256
 #define TMT_PARSE_ARG_SEP '\x1f' /* separator inside TMT_PARSE_ARGS (control chars are rejected in values) */
 
+/* --clone-exclude / clone_exclude: project paths left out of the copy a source mutant is built in */
+#define TMT_CLONE_EXCLUDE_MAX 16
+#define TMT_CLONE_EXCLUDE_LEN 256
+
 /* Buffer capacity including trailing NUL (max command length: 8191 bytes) */
 #define TMT_CMD_MAX 8192
 
@@ -192,6 +196,8 @@ typedef struct tmt_config_s {
   int line_range_count;
   char parse_args[TMT_PARSE_ARG_MAX][TMT_PARSE_ARG_LEN]; /* extra libclang-only arguments */
   int parse_arg_count;
+  char clone_excludes[TMT_CLONE_EXCLUDE_MAX][TMT_CLONE_EXCLUDE_LEN]; /* normalized, relative */
+  int clone_exclude_count;
   int profile;               /* TMT_PROFILE_* */
   int format;                /* TMT_FMT_* */
   int jobs;
@@ -300,6 +306,12 @@ void tmt_sanitize_terminal(const char *in, char *out, size_t out_cap);
 void tmt_resolve_parse_arg(const char *abs_proj, const char *prev_arg, const char *arg,
                            char *out, size_t out_cap);
 int tmt_edit_distance(const char *a, const char *b);
+/* Clone exclusions: a normalized project-relative path ("a/b", no ".", "..", empty or leading "/") */
+int tmt_clone_exclude_normalize(const char *in, char *out, size_t out_cap, char *err, size_t err_cap);
+#define TMT_CLONE_KEEP    0 /* clone the entry as a whole */
+#define TMT_CLONE_DESCEND 1 /* an exclusion lies below this directory: copy it entry by entry */
+#define TMT_CLONE_SKIP    2 /* the entry is excluded or lies inside an exclusion */
+int tmt_clone_exclude_relation(const char *rel, const char (*excludes)[TMT_CLONE_EXCLUDE_LEN], int count);
 bool tmt_glob_match(const char *pattern, const char *text);
 bool tmt_path_matches_pattern(const char *abs_proj, const char *raw_pat, const char *rel_path);
 const char *tmt_rule_name(uint32_t rule);

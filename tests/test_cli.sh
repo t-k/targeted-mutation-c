@@ -1937,4 +1937,9 @@ python3 tests/cli_source_replay_make.py "$TMTC" "$TMPDIR_TEST/s17_source_replay_
 mkdir -p "$TMPDIR_TEST/s18_feature_macros"
 python3 tests/cli_instrumented_feature_macros.py "$TMTC" "$TMPDIR_TEST/s18_feature_macros"
 
+# S19: source mutants are rebuilt in a copy without the excluded paths, other worktrees or the work directory
+mkdir -p "$TMPDIR_TEST/s19_clone_exclude"
+python3 tests/cli_clone_exclude.py "$TMTC" "$TMPDIR_TEST/s19_clone_exclude" \
+  "$(pwd)/verification/pict/clone_exclude.tsv"
+
 echo "test_cli: ALL PASSED"

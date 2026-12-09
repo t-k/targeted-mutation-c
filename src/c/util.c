@@ -421,6 +421,63 @@ void tmt_resolve_parse_arg(const char *abs_proj, const char *prev_arg, const cha
   snprintf(out, out_cap, "%s", arg);
 }
 
+int tmt_clone_exclude_normalize(const char *in, char *out, size_t out_cap, char *err, size_t err_cap) {
+  if (!in || !in[0]) {
+    snprintf(err, err_cap, "clone exclusion must not be empty");
+    return -1;
+  }
+  for (const unsigned char *p = (const unsigned char *)in; *p; p++) {
+    if (*p < 0x20 || *p == 0x7f) {
+      snprintf(err, err_cap, "clone exclusion contains a control character");
+      return -1;
+    }
+  }
+  if (in[0] == '/') {
+    snprintf(err, err_cap, "clone exclusion '%s' must be relative to the project root", in);
+    return -1;
+  }
+  size_t used = 0;
+  const char *p = in;
+  while (*p) {
+    const char *slash = strchr(p, '/');
+    size_t n = slash ? (size_t)(slash - p) : strlen(p);
+    if (n == 2 && p[0] == '.' && p[1] == '.') {
+      snprintf(err, err_cap, "clone exclusion '%s' must stay inside the project ('..')", in);
+      return -1;
+    }
+    if (n > 0 && !(n == 1 && p[0] == '.')) {
+      size_t need = n + (used > 0 ? 1 : 0);
+      if (used + need >= out_cap) {
+        snprintf(err, err_cap, "clone exclusion exceeds maximum length (%zu bytes)", out_cap - 1);
+        return -1;
+      }
+      if (used > 0) out[used++] = '/';
+      memcpy(out + used, p, n);
+      used += n;
+    }
+    p += n;
+    if (*p == '/') p++;
+  }
+  if (used == 0) {
+    snprintf(err, err_cap, "clone exclusion '%s' would exclude the whole project", in);
+    return -1;
+  }
+  out[used] = '\0';
+  return 0;
+}
+
+int tmt_clone_exclude_relation(const char *rel, const char (*excludes)[TMT_CLONE_EXCLUDE_LEN], int count) {
+  int relation = TMT_CLONE_KEEP;
+  size_t rl = strlen(rel);
+  for (int i = 0; i < count; i++) {
+    const char *ex = excludes[i];
+    size_t el = strlen(ex);
+    if (el <= rl && strncmp(rel, ex, el) == 0 && (rel[el] == '\0' || rel[el] == '/')) return TMT_CLONE_SKIP;
+    if (el > rl && strncmp(ex, rel, rl) == 0 && ex[rl] == '/') relation = TMT_CLONE_DESCEND;
+  }
+  return relation;
+}
+
 int tmt_edit_distance(const char *a, const char *b) {
   size_t la = strlen(a), lb = strlen(b);
   if (la > 64 || lb > 64) return 999;

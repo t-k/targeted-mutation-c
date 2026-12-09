@@ -2775,6 +2775,10 @@ int tmt_run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_stat
                any_fork_incomplete ? 1 : 0,
                cfg->timeout_sec, cfg->baseline_timeout_sec, cfg->build_timeout_sec,
                cfg->kill_grace_sec, cfg->since_rev);
+    /* What a rebuilt source mutant's copy leaves out can decide whether it builds */
+    for (int ci = 0; ci < cfg->clone_exclude_count; ci++) {
+      sb_appendf(&fp_in, "|CX:%s", cfg->clone_excludes[ci]);
+    }
     for (size_t ti = 0; ti < tf_count; ti++) {
       sb_appendf(&fp_in, "|TF:%s:%d", tf_cov[ti].rel_path, tf_cov[ti].has_missing_fork_done ? 1 : 0);
     }

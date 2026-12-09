@@ -1,0 +1,6 @@
+Source	Shape	Worktrees	Target	WorkDir
+none	na	present	top_level	temp
+toml	nested_dir	present	top_level	temp
+cli	nested_dir	absent	excluded	temp
+both	dotted	present	descended_dir	inside
+none	na	absent	descended_dir	inside
