@@ -292,14 +292,22 @@ int main(int argc, char **argv) {
       free(ob);
     }
     /* ... nor a summary with a header-like line and a result row that is no record */
-    static const char summary[] =
-        "FP\tfp2\nRES\tPASS\n";
+    static const char *const summaries[] = { "FP\tfp2\nRES\tPASS\n", "FP\tfp9\nRES\tparser-smoke\t0\t18\t24\t0\n",
+                                             "FP\tfp9\nRES\tabc\t0\t18\t24\t0\n", "FP\tfp9\nRES\tabc\t17\t18\t24\t0\n" };
+    for (int k = 0; k < 4; k++) {
+      tf = fopen(link_path, "w");
+      assert(tf);
+      fputs(summaries[k], tf);
+      fclose(tf);
+      assert(tmt_checkpoint_load(link_path, "fp2", &ml, true) == -1);
+      assert(file_size(link_path) == (long)strlen(summaries[k]));
+    }
+    /* ... while a checkpoint of the earlier format with a record of that shape is reset */
     tf = fopen(link_path, "w");
     assert(tf);
-    fputs(summary, tf);
+    fputs("FP\tfp9\nRES\t0123456789abcdef\t1\tobserved\t-\t-\n", tf);
     fclose(tf);
-    assert(tmt_checkpoint_load(link_path, "fp2", &ml, true) == -1);
-    assert(file_size(link_path) == (long)strlen(summary));
+    assert(tmt_checkpoint_load(link_path, "fp2", &ml, true) == 0 && file_size(link_path) == 0);
     unlink(link_path);
     unlink(user_file);
   }

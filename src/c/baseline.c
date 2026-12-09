@@ -200,11 +200,16 @@ static bool record_shaped(const char *l, const char *end) {
   if (end - l < 4 || strncmp(l, "RES\t", 4) != 0) return false;
   const char *p = l + 4;
   const char *id_end = memchr(p, '\t', (size_t)(end - p));
-  if (!id_end || id_end == p) return false;
+  /* a mutant id: up to 16 lowercase hex digits */
+  if (!id_end || id_end == p || id_end - p > 16) return false;
+  for (const char *h = p; h < id_end; h++) {
+    if (!isdigit((unsigned char)*h) && !(*h >= 'a' && *h <= 'f')) return false;
+  }
   const char *v = id_end + 1;
   const char *c = v;
-  while (c < end && isdigit((unsigned char)*c)) c++;
-  if (c == v || c == end || *c != '\t') return false;
+  unsigned verdict = 0;
+  while (c < end && isdigit((unsigned char)*c) && verdict <= TMT_V_UNEVALUATED) verdict = verdict * 10u + (unsigned)(*c++ - '0');
+  if (c == v || c == end || *c != '\t' || verdict < TMT_V_KILLED || verdict > TMT_V_UNEVALUATED) return false;
   /* evidence, witness and timeout evidence follow */
   int tabs = 0;
   for (const char *t = c; t < end; t++) tabs += *t == '\t';
