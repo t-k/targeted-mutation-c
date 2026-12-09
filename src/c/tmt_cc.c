@@ -474,6 +474,51 @@ static void finalize_link_manifest(const char *workdir, uint64_t build_id,
   sb_free(&manifest);
 }
 
+static void append_extra_parse_args(arg_vec *parse_args);
+
+/* libclang arguments: -iquote <source dir> first, then the command's flags, then --parse-arg */
+static void build_parse_args(arg_vec *out, const char *orig_dir, const arg_vec *flags) {
+  av_push(out, "-iquote");
+  av_push(out, orig_dir);
+  for (int i = 0; i < flags->count; i++) av_push(out, flags->items[i]);
+  append_extra_parse_args(out);
+}
+
+/* Scan with every flag that can affect parsing. A flag libclang does not know (GCC-only options,
+   a precompiled header from another compiler) makes it report errors, so on errors the source is
+   scanned again with the narrower pre-0.4 set and the result with fewer errors is kept. The scan
+   record names the arguments of the kept result. */
+static int scan_source(const char *workdir, uint64_t build_id, const char *abs_src, const char *rel_src,
+                       const char *orig_dir, const arg_vec *full, const arg_vec *narrow,
+                       const tmt_scan_opts *sopts, tmt_site_list *sites) {
+  arg_vec used = {0};
+  build_parse_args(&used, orig_dir, full);
+  int rc = tmt_ast_scan_file(abs_src, rel_src, (const char *const *)used.items, used.count, sopts, sites);
+  if ((rc != 0 || sites->parse_errors > 0) && narrow->count < full->count) {
+    arg_vec retry = {0};
+    build_parse_args(&retry, orig_dir, narrow);
+    tmt_site_list alt;
+    int alt_rc = tmt_ast_scan_file(abs_src, rel_src, (const char *const *)retry.items, retry.count, sopts, &alt);
+    if (alt_rc == 0 && (rc != 0 || alt.parse_errors < sites->parse_errors)) {
+      tmt_site_list_free(sites);
+      *sites = alt;
+      rc = 0;
+      arg_vec swap = used;
+      used = retry;
+      retry = swap;
+    } else {
+      tmt_site_list_free(&alt);
+    }
+    av_free(&retry);
+  }
+  if (rc == 0) {
+    tmt_scan_record_write(workdir, build_id, abs_src, rel_src, sites,
+                          (const char *const *)used.items, used.count);
+  }
+  av_free(&used);
+  return rc;
+}
+
 /* Extra libclang-only arguments from --parse-arg (the real compiler never receives them) */
 static void append_extra_parse_args(arg_vec *parse_args) {
   const char *env = getenv("TMT_PARSE_ARGS");
@@ -542,7 +587,9 @@ int tmt_cc_main(int argc, char **argv, bool is_cxx) {
   arg_vec c_inputs = {0};
   arg_vec o_inputs = {0};
   arg_vec abi_flags = {0};
-  arg_vec clang_parse_flags = {0};
+  arg_vec clang_parse_flags = {0};   /* to libclang and the instrumented compile */
+  arg_vec narrow_parse_flags = {0};  /* the pre-0.4 subset, retried when libclang rejects the full set */
+  arg_vec compile_flags = {0};       /* to the instrumented compile only */
 
   for (int i = 0; i < args.count; i++) {
     const char *a = args.items[i];
@@ -564,30 +611,32 @@ int tmt_cc_main(int argc, char **argv, bool is_cxx) {
     } else if (strcmp(a, "-target") == 0 || strcmp(a, "-arch") == 0) {
       av_push(&abi_flags, a);
       av_push(&clang_parse_flags, a);
+      av_push(&narrow_parse_flags, a);
       if (i + 1 < args.count) {
         const char *nv = args.items[++i];
         av_push(&abi_flags, nv);
         av_push(&clang_parse_flags, nv);
+        av_push(&narrow_parse_flags, nv);
       }
     } else if (strncmp(a, "--target=", 9) == 0 || strcmp(a, "-m32") == 0 ||
                strcmp(a, "-m64") == 0 || strcmp(a, "-fPIC") == 0 || strcmp(a, "-fpic") == 0) {
       av_push(&abi_flags, a);
       av_push(&clang_parse_flags, a);
+      av_push(&narrow_parse_flags, a);
     } else if (a[0] == '-') {
-      /* Collect flags useful for libclang parsing */
-      if (strncmp(a, "-I", 2) == 0 || strncmp(a, "-D", 2) == 0 || strncmp(a, "-U", 2) == 0 ||
-          strncmp(a, "-std=", 5) == 0 || strcmp(a, "-isysroot") == 0 ||
-          strcmp(a, "-isystem") == 0 || strcmp(a, "-iquote") == 0 ||
-          strcmp(a, "-include") == 0 || strcmp(a, "-imacros") == 0 ||
-          strcmp(a, "-idirafter") == 0 || strcmp(a, "-pthread") == 0) {
-        av_push(&clang_parse_flags, a);
-        if ((strcmp(a, "-I") == 0 || strcmp(a, "-D") == 0 || strcmp(a, "-U") == 0 ||
-             strcmp(a, "-isysroot") == 0 || strcmp(a, "-isystem") == 0 ||
-             strcmp(a, "-iquote") == 0 || strcmp(a, "-include") == 0 ||
-             strcmp(a, "-imacros") == 0 || strcmp(a, "-idirafter") == 0) &&
-            i + 1 < args.count) {
-          av_push(&clang_parse_flags, args.items[++i]);
-        }
+      /* Everything that can change how the source parses goes to libclang (see cc_flags.c);
+         a flag's separate value is never taken for an input file */
+      int nval = 0;
+      int cls = tmt_cc_flag_class(a, &nval);
+      const char *val = (nval > 0 && i + 1 < args.count) ? args.items[++i] : NULL;
+      arg_vec *dest = cls == TMT_CCF_PARSE ? &clang_parse_flags : cls == TMT_CCF_COMPILE ? &compile_flags : NULL;
+      if (dest) {
+        av_push(dest, a);
+        if (val) av_push(dest, val);
+      }
+      if (cls == TMT_CCF_PARSE && tmt_cc_flag_conservative(a)) {
+        av_push(&narrow_parse_flags, a);
+        if (val) av_push(&narrow_parse_flags, val);
       }
     } else {
       if (has_ext(a, ".c")) av_push(&c_inputs, a);
@@ -601,7 +650,7 @@ int tmt_cc_main(int argc, char **argv, bool is_cxx) {
     for (int i = 0; i < args.count; i++) av_push(&pass, args.items[i]);
     int rc = run_argv_sync(pass.items);
     av_free(&pass); av_free(&args); av_free(&c_inputs); av_free(&o_inputs);
-    av_free(&abi_flags); av_free(&clang_parse_flags);
+    av_free(&abi_flags); av_free(&clang_parse_flags); av_free(&narrow_parse_flags); av_free(&compile_flags);
     return rc;
   }
 
@@ -634,24 +683,13 @@ int tmt_cc_main(int argc, char **argv, bool is_cxx) {
       snprintf(dir_copy, sizeof(dir_copy), "%s", abs_src);
       char *orig_dir = dirname(dir_copy);
 
-      /* Build libclang parse flags with -iquote <orig_dir> first */
-      arg_vec parse_args = {0};
-      av_push(&parse_args, "-iquote");
-      av_push(&parse_args, orig_dir);
-      for (int i = 0; i < clang_parse_flags.count; i++) av_push(&parse_args, clang_parse_flags.items[i]);
-      append_extra_parse_args(&parse_args);
-
       tmt_line_range lrs[32];
       int nlr = parse_line_ranges_env(lrs);
       tmt_scan_opts sopts = { .project_root = proj_root, .profile = profile, .include_headers = false,
                               .line_ranges = lrs, .line_range_count = nlr };
       tmt_site_list sites;
-      int scan_rc = tmt_ast_scan_file(abs_src, rel_src, (const char *const *)parse_args.items, parse_args.count, &sopts, &sites);
-      if (scan_rc == 0) {
-        tmt_scan_record_write(workdir, build_id, abs_src, rel_src, &sites,
-                              (const char *const *)parse_args.items, parse_args.count);
-      }
-      av_free(&parse_args);
+      int scan_rc = scan_source(workdir, build_id, abs_src, rel_src, orig_dir, &clang_parse_flags,
+                                &narrow_parse_flags, &sopts, &sites);
 
       if (scan_rc == 0 && sites.count > 0) {
         size_t slen = 0;
@@ -703,7 +741,7 @@ int tmt_cc_main(int argc, char **argv, bool is_cxx) {
             }
             free(inst_src); free(src); tmt_site_list_free(&sites);
             av_free(&final_cmd); av_free(&linked_objs); av_free(&args);
-            av_free(&c_inputs); av_free(&o_inputs); av_free(&abi_flags); av_free(&clang_parse_flags);
+            av_free(&c_inputs); av_free(&o_inputs); av_free(&abi_flags); av_free(&clang_parse_flags); av_free(&narrow_parse_flags); av_free(&compile_flags);
             return 0;
           }
           record_inst_failure(workdir, rel_src, "instrumented-compile-failed");
@@ -719,7 +757,7 @@ int tmt_cc_main(int argc, char **argv, bool is_cxx) {
     for (int i = 0; i < args.count; i++) av_push(&final_cmd, args.items[i]);
     int rc = run_argv_sync(final_cmd.items);
     av_free(&final_cmd); av_free(&linked_objs); av_free(&args);
-    av_free(&c_inputs); av_free(&o_inputs); av_free(&abi_flags); av_free(&clang_parse_flags);
+    av_free(&c_inputs); av_free(&o_inputs); av_free(&abi_flags); av_free(&clang_parse_flags); av_free(&narrow_parse_flags); av_free(&compile_flags);
     return rc;
   }
 
@@ -735,23 +773,13 @@ int tmt_cc_main(int argc, char **argv, bool is_cxx) {
         snprintf(dir_copy, sizeof(dir_copy), "%s", abs_src);
         char *orig_dir = dirname(dir_copy);
 
-        arg_vec parse_args = {0};
-        av_push(&parse_args, "-iquote");
-        av_push(&parse_args, orig_dir);
-        for (int j = 0; j < clang_parse_flags.count; j++) av_push(&parse_args, clang_parse_flags.items[j]);
-        append_extra_parse_args(&parse_args);
-
         tmt_line_range lrs[32];
-      int nlr = parse_line_ranges_env(lrs);
-      tmt_scan_opts sopts = { .project_root = proj_root, .profile = profile, .include_headers = false,
-                              .line_ranges = lrs, .line_range_count = nlr };
+        int nlr = parse_line_ranges_env(lrs);
+        tmt_scan_opts sopts = { .project_root = proj_root, .profile = profile, .include_headers = false,
+                                .line_ranges = lrs, .line_range_count = nlr };
         tmt_site_list sites;
-        int scan_rc = tmt_ast_scan_file(abs_src, rel_src, (const char *const *)parse_args.items, parse_args.count, &sopts, &sites);
-        if (scan_rc == 0) {
-          tmt_scan_record_write(workdir, build_id, abs_src, rel_src, &sites,
-                                (const char *const *)parse_args.items, parse_args.count);
-        }
-        av_free(&parse_args);
+        int scan_rc = scan_source(workdir, build_id, abs_src, rel_src, orig_dir, &clang_parse_flags,
+                                  &narrow_parse_flags, &sopts, &sites);
 
         if (scan_rc == 0 && sites.count > 0) {
           size_t slen = 0;
@@ -772,15 +800,10 @@ int tmt_cc_main(int argc, char **argv, bool is_cxx) {
             char rt_inc[1100];
             snprintf(rt_inc, sizeof(rt_inc), "-I%s", rt_dir);
             av_push(&cc_cmd, rt_inc);
+            /* The command's own flags minus output, dependency, linker and warning flags */
             for (int j = 0; j < clang_parse_flags.count; j++) av_push(&cc_cmd, clang_parse_flags.items[j]);
+            for (int j = 0; j < compile_flags.count; j++) av_push(&cc_cmd, compile_flags.items[j]);
             for (int j = 0; j < abi_flags.count; j++) av_push(&cc_cmd, abi_flags.items[j]);
-            /* Preserve -O* and -f* flags */
-            for (int j = 0; j < args.count; j++) {
-              const char *f = args.items[j];
-              if (strncmp(f, "-O", 2) == 0 || strncmp(f, "-f", 2) == 0 || strncmp(f, "-g", 2) == 0) {
-                av_push(&cc_cmd, f);
-              }
-            }
             char dep_path[1024] = {0};
             if (has_dep_gen) {
               av_push(&cc_cmd, "-MMD");
@@ -864,6 +887,6 @@ int tmt_cc_main(int argc, char **argv, bool is_cxx) {
   }
 
   av_free(&final_cmd); av_free(&linked_objs); av_free(&args);
-  av_free(&c_inputs); av_free(&o_inputs); av_free(&abi_flags); av_free(&clang_parse_flags);
+  av_free(&c_inputs); av_free(&o_inputs); av_free(&abi_flags); av_free(&clang_parse_flags); av_free(&narrow_parse_flags); av_free(&compile_flags);
   return rc;
 }

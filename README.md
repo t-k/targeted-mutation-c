@@ -63,6 +63,8 @@ A zero-mutant run says why. Every report (`text`, `markdown`, `html`, and the `s
 - **Target did not parse and no site was found**: exit `1` with the diagnostic text. This is a parse failure, not "no applicable rule".
 - **Parse errors but some sites found**: the run continues and the diagnostics are shown as a warning (results may be partial).
 
+During `analyze`, `tmt-cc` hands libclang the compiler command's own flags, except output, dependency-file, linker and warning flags (code generation, debug and diagnostics-format flags go to the instrumented compile only). When libclang reports errors with them, for example on a flag only GCC knows, the source is scanned again with just the include, macro, `-std=` and target flags, and the scan with fewer errors is kept; the reported parser arguments are those of the kept scan.
+
 `list` and header scans parse without your build flags (only the file's directory and the project root are searched). Pass what libclang needs with `--parse-arg` (repeatable, or `parse_arg = "..."` in `tmt.toml`); the real compiler never receives these. Relative include paths (`-I`, `-iquote`, `-isystem`, `-idirafter`, `-include`, `-imacros`) are resolved against `--dir`:
 
 ```sh

@@ -286,6 +286,15 @@ typedef struct tmt_stats_s {
   tmt_scan_summary scan;
 } tmt_stats;
 
+/* cc_flags.c: how tmt-cc hands a flag of the wrapped compiler command on */
+#define TMT_CCF_PARSE   1 /* to libclang and to the instrumented compile */
+#define TMT_CCF_COMPILE 2 /* to the instrumented compile only */
+#define TMT_CCF_DROP    3 /* to neither (output, dependency, linker and warning flags) */
+/* Class of flag (an argument starting with '-'); *value_args is 1 when the next argument is its value */
+int tmt_cc_flag_class(const char *flag, int *value_args);
+/* The narrower set libclang received before 0.4: retried when the full set makes libclang fail */
+bool tmt_cc_flag_conservative(const char *flag);
+
 /* util.c */
 void sb_init(tmt_strbuf *sb);
 void sb_free(tmt_strbuf *sb);

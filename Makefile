@@ -11,7 +11,7 @@ GEN_CFLAGS ?= -std=c11 -O2 -Wall -Wno-parentheses -Isrc/generated -Isrc/runtime 
 LDFLAGS ?= -lm -lpthread -ldl
 
 HOST_SRCS = src/c/main.c src/c/util.c src/c/config.c src/c/ast_clang.c src/c/instrument.c \
-            src/c/tmt_cc.c src/c/scan_diag.c src/c/runner.c src/c/baseline.c src/c/source_replay.c src/c/campaign.c src/c/report.c
+            src/c/tmt_cc.c src/c/cc_flags.c src/c/scan_diag.c src/c/runner.c src/c/baseline.c src/c/source_replay.c src/c/campaign.c src/c/report.c
 HOST_OBJS = $(patsubst src/c/%.c,$(BUILD)/%.o,$(HOST_SRCS))
 RT_OBJS = $(BUILD)/tmt_c_rt_core.o
 
@@ -49,9 +49,9 @@ $(BUILD)/test_core: tests/test_core.c src/c/tmt_trace_policy.h src/c/tmt_merge_p
 	@mkdir -p $(BUILD)
 	$(CC) $(CFLAGS) tests/test_core.c src/runtime/tmt_c_rt_core.c src/runtime/tmt_c_rt.c $(BUILD)/Custard.o -lm -lpthread -o $@
 
-$(BUILD)/test_scan_diag: tests/test_scan_diag.c src/c/scan_diag.c src/c/util.c src/c/tmt_internal.h
+$(BUILD)/test_scan_diag: tests/test_scan_diag.c src/c/scan_diag.c src/c/util.c src/c/cc_flags.c src/c/tmt_internal.h
 	@mkdir -p $(BUILD)
-	$(CC) $(CFLAGS) tests/test_scan_diag.c src/c/scan_diag.c src/c/util.c $(LDFLAGS) -o $@
+	$(CC) $(CFLAGS) tests/test_scan_diag.c src/c/scan_diag.c src/c/util.c src/c/cc_flags.c $(LDFLAGS) -o $@
 
 verify-fstar:
 	sh scripts/verify-fstar.sh

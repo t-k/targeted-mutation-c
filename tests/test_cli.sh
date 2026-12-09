@@ -1942,4 +1942,9 @@ mkdir -p "$TMPDIR_TEST/s19_clone_exclude"
 python3 tests/cli_clone_exclude.py "$TMTC" "$TMPDIR_TEST/s19_clone_exclude" \
   "$(pwd)/verification/pict/clone_exclude.tsv"
 
+# S20: tmt-cc hands libclang every flag that can change parsing, and falls back when libclang rejects one
+mkdir -p "$TMPDIR_TEST/s20_cc_parse_flags"
+python3 tests/cli_cc_parse_flags.py "$TMTC" "$TMPDIR_TEST/s20_cc_parse_flags" \
+  "$(pwd)/verification/pict/cc_parse_flags.tsv"
+
 echo "test_cli: ALL PASSED"

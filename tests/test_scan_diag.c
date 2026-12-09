@@ -203,6 +203,105 @@ static void test_clone_excludes(void) {
   assert(tmt_clone_exclude_relation("a/b", nested, 2) == TMT_CLONE_SKIP);
 }
 
+static void expect_flag(const char *flag, int cls, int nval, bool narrow) {
+  int got_n = -1;
+  int got = tmt_cc_flag_class(flag, &got_n);
+  if (got != cls || got_n != nval || tmt_cc_flag_conservative(flag) != narrow) {
+    fprintf(stderr, "flag '%s': class %d/%d values %d/%d narrow %d/%d\n", flag, got, cls, got_n, nval,
+            tmt_cc_flag_conservative(flag), narrow);
+    assert(0);
+  }
+}
+
+static void test_cc_flags(void) {
+  /* the pre-0.4 set: still parsed, and the narrow fallback */
+  expect_flag("-I", TMT_CCF_PARSE, 1, true);
+  expect_flag("-Iinclude", TMT_CCF_PARSE, 0, true);
+  expect_flag("-D", TMT_CCF_PARSE, 1, true);
+  expect_flag("-DX=1", TMT_CCF_PARSE, 0, true);
+  expect_flag("-U", TMT_CCF_PARSE, 1, true);
+  expect_flag("-UX", TMT_CCF_PARSE, 0, true);
+  expect_flag("-std=c11", TMT_CCF_PARSE, 0, true);
+  expect_flag("-isysroot", TMT_CCF_PARSE, 1, true);
+  expect_flag("-isystem", TMT_CCF_PARSE, 1, true);
+  expect_flag("-iquote", TMT_CCF_PARSE, 1, true);
+  expect_flag("-include", TMT_CCF_PARSE, 1, true);
+  expect_flag("-imacros", TMT_CCF_PARSE, 1, true);
+  expect_flag("-idirafter", TMT_CCF_PARSE, 1, true);
+  expect_flag("-pthread", TMT_CCF_PARSE, 0, true);
+  /* newly forwarded: language mode, extensions, types, target, preprocessor */
+  expect_flag("-fms-extensions", TMT_CCF_PARSE, 0, false);
+  expect_flag("-fshort-enums", TMT_CCF_PARSE, 0, false);
+  expect_flag("-funsigned-char", TMT_CCF_PARSE, 0, false);
+  expect_flag("-fblocks", TMT_CCF_PARSE, 0, false);
+  expect_flag("-x", TMT_CCF_PARSE, 1, false);
+  expect_flag("-nostdinc", TMT_CCF_PARSE, 0, false);
+  expect_flag("-nostdlibinc", TMT_CCF_PARSE, 0, false);
+  expect_flag("-ffreestanding", TMT_CCF_PARSE, 0, false);
+  expect_flag("-O2", TMT_CCF_PARSE, 0, false);
+  expect_flag("-mavx2", TMT_CCF_PARSE, 0, false);
+  expect_flag("-march=native", TMT_CCF_PARSE, 0, false);
+  expect_flag("-fsanitize=address", TMT_CCF_PARSE, 0, false);
+  expect_flag("-Wp,-D_FORTIFY_SOURCE=2", TMT_CCF_PARSE, 0, false);
+  expect_flag("-Xpreprocessor", TMT_CCF_PARSE, 1, false);
+  expect_flag("--sysroot", TMT_CCF_PARSE, 1, false);
+  expect_flag("--sysroot=/sdk", TMT_CCF_PARSE, 0, false);
+  expect_flag("-F", TMT_CCF_PARSE, 1, false);
+  expect_flag("-F/Library/Frameworks", TMT_CCF_PARSE, 0, false);
+  expect_flag("-iframework", TMT_CCF_PARSE, 1, false);
+  expect_flag("-gcc-toolchain", TMT_CCF_PARSE, 1, false); /* not debug info */
+  expect_flag("-undef", TMT_CCF_PARSE, 0, false);         /* not the linker's -u */
+  expect_flag("-ansi", TMT_CCF_PARSE, 0, false);          /* not -A */
+  expect_flag("-target", TMT_CCF_PARSE, 1, false);
+  /* instrumented compile only */
+  expect_flag("-g", TMT_CCF_COMPILE, 0, false);
+  expect_flag("-gdwarf-4", TMT_CCF_COMPILE, 0, false);
+  expect_flag("-Xclang", TMT_CCF_COMPILE, 1, false);
+  expect_flag("-mllvm", TMT_CCF_COMPILE, 1, false);
+  expect_flag("-include-pch", TMT_CCF_COMPILE, 1, false);
+  expect_flag("-flto=thin", TMT_CCF_COMPILE, 0, false);
+  expect_flag("-fprofile-instr-generate", TMT_CCF_COMPILE, 0, false);
+  expect_flag("-fcoverage-mapping", TMT_CCF_COMPILE, 0, false);
+  expect_flag("-fplugin=x.so", TMT_CCF_COMPILE, 0, false);
+  expect_flag("-fdiagnostics-color=always", TMT_CCF_COMPILE, 0, false);
+  expect_flag("-fcolor-diagnostics", TMT_CCF_COMPILE, 0, false);
+  expect_flag("-fmax-errors=5", TMT_CCF_COMPILE, 0, false);
+  expect_flag("-save-temps=obj", TMT_CCF_COMPILE, 0, false);
+  expect_flag("-pipe", TMT_CCF_COMPILE, 0, false);
+  expect_flag("--param", TMT_CCF_COMPILE, 1, false);
+  expect_flag("--param=max-inline-insns-single=1000", TMT_CCF_COMPILE, 0, false);
+  expect_flag("-B", TMT_CCF_COMPILE, 1, false);
+  expect_flag("-B/opt/bin", TMT_CCF_COMPILE, 0, false);
+  expect_flag("-Wa,--noexecstack", TMT_CCF_COMPILE, 0, false);
+  expect_flag("-Xarch_arm64", TMT_CCF_COMPILE, 1, false);
+  /* dropped: output, dependencies, linking, warnings */
+  expect_flag("-o", TMT_CCF_DROP, 1, false);
+  expect_flag("-c", TMT_CCF_DROP, 0, false);
+  expect_flag("-MF", TMT_CCF_DROP, 1, false);
+  expect_flag("-MT", TMT_CCF_DROP, 1, false);
+  expect_flag("-MQ", TMT_CCF_DROP, 1, false);
+  expect_flag("-MP", TMT_CCF_DROP, 0, false);
+  expect_flag("-Werror", TMT_CCF_DROP, 0, false);
+  expect_flag("-Wall", TMT_CCF_DROP, 0, false);
+  expect_flag("-Wno-unused", TMT_CCF_DROP, 0, false);
+  expect_flag("-w", TMT_CCF_DROP, 0, false);
+  expect_flag("-pedantic-errors", TMT_CCF_DROP, 0, false);
+  expect_flag("-Wl,-rpath,/x", TMT_CCF_DROP, 0, false);
+  expect_flag("-Xlinker", TMT_CCF_DROP, 1, false);
+  expect_flag("-lm", TMT_CCF_DROP, 0, false);
+  expect_flag("-l", TMT_CCF_DROP, 1, false);
+  expect_flag("-L/usr/lib", TMT_CCF_DROP, 0, false);
+  expect_flag("-L", TMT_CCF_DROP, 1, false);
+  expect_flag("-framework", TMT_CCF_DROP, 1, false);
+  expect_flag("-shared", TMT_CCF_DROP, 0, false);
+  expect_flag("-static-libgcc", TMT_CCF_DROP, 0, false);
+  expect_flag("-nostdlib", TMT_CCF_DROP, 0, false);
+  expect_flag("-fuse-ld=lld", TMT_CCF_DROP, 0, false);
+  expect_flag("-rdynamic", TMT_CCF_DROP, 0, false);
+  expect_flag("-v", TMT_CCF_DROP, 0, false);
+  expect_flag("-###", TMT_CCF_DROP, 0, false);
+}
+
 static void test_glob(void) {
   static const struct { const char *pattern, *text; bool want; } cases[] = {
     { "", "", true }, { "", "a", false }, { "a", "", false },
@@ -747,6 +846,7 @@ int main(int argc, char **argv) {
   test_parse_arg_resolution();
   test_glob();
   test_clone_excludes();
+  test_cc_flags();
   test_argument_joining();
   test_aggregation();
   test_utf8_truncation();
