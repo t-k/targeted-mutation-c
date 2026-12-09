@@ -301,8 +301,11 @@ static char *block_line_comments(const char *src, size_t s0, size_t s1, const ch
       if (nc == CAP) return NULL;
       size_t e = k;
       while (e < s1 && src[e] != '\n' && src[e] != '\r') e++;
-      /* A backslash at its end carries the comment onto the next line: not rewritten */
-      if (e > k && src[e - 1] == '\\') return NULL;
+      /* A backslash at its end (spaces after it too, as compilers take it) carries the comment
+         onto the next line: not rewritten */
+      size_t b = e;
+      while (b > k && (src[b - 1] == ' ' || src[b - 1] == '\t' || src[b - 1] == '\f' || src[b - 1] == '\v')) b--;
+      if (b > k && src[b - 1] == '\\') return NULL;
       starts[nc] = k;
       lens[nc++] = e - k;
       k = e;
@@ -310,7 +313,7 @@ static char *block_line_comments(const char *src, size_t s0, size_t s1, const ch
     }
     k++;
   }
-  /* Each comment grows by at most 2 bytes and 1 per "*" "/" in it */
+  /* Each comment grows by at most 2 bytes and 1 per "*" "/" or "/" "*" in it */
   size_t cap = plen * 2 + 4 * nc + extra + 1;
   char *out = (char *)malloc(cap);
   if (!out) return NULL;
@@ -330,6 +333,12 @@ static char *block_line_comments(const char *src, size_t s0, size_t s1, const ch
             return NULL;
           }
           found = src + lit_starts[c];
+          /* A literal spliced over lines (backslash, line break): its line breaks would be
+             counted twice */
+          if (memchr(found, '\n', j - k) || memchr(found, '\r', j - k)) {
+            free(out);
+            return NULL;
+          }
         }
         if (found) from = found;
       }
@@ -360,7 +369,8 @@ static char *block_line_comments(const char *src, size_t s0, size_t s1, const ch
     out[len++] = '*';
     for (size_t q = k + 2; q < k + best; q++) {
       out[len++] = part[q];
-      if (part[q] == '*' && q + 1 < k + best && part[q + 1] == '/') out[len++] = ' ';
+      /* "*" "/" would end the block early, "/" "*" draws -Wcomment: both split */
+      if ((part[q] == '*' || part[q] == '/') && q + 1 < k + best && part[q + 1] == (part[q] == '*' ? '/' : '*')) out[len++] = ' ';
     }
     out[len++] = '*';
     out[len++] = '/';

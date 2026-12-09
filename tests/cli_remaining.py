@@ -8,6 +8,7 @@ S26_ONLY=D1,D5 (a comma-separated list of section tags) runs only those sections
 """
 import csv
 import json
+import re
 import os
 import pty
 import signal
@@ -380,13 +381,24 @@ def section_d5():
         assert res.returncode in (0, 2), res.stderr[-600:]
         assert "removed 2 instrumented build outputs" in res.stderr, res.stderr[-400:]
         assert not os.path.exists(os.path.join(root, "lib.o")), res.stderr[-400:]
-    # The output named to the linker alone (-Wl,-o,app): the program still has its manifest
-    root = project("outs-wl-o", lib_files)
-    res = run([tmtc, "analyze", "--dir", root, "--no-config", "--format", "json", "--timeout-as-killed",
-               "--build-cmd", "$CC -std=c11 main.c lib.c -Wl,-o,app", "--test-cmd", "./app", "lib.c"])
-    assert res.returncode in (0, 2), res.stderr[-600:]
-    rep = json.loads(res.stdout)
-    assert rep["evaluation"] == "complete" and rep["summary"]["killed"] >= 3, (rep.get("error"), res.stderr[-600:])
+    # Outputs named to the linker alone (-Wl,-o,one; -Xlinker -o -Xlinker two): each program keeps
+    # its own manifest, and both are removed at the end (or kept)
+    two_files = {"one.c": "int one_ge(int x) {\n  return x >= 5;\n}\n",
+                 "two.c": "int two_lt(int x) {\n  return x < 3;\n}\n",
+                 "m1.c": "int one_ge(int x);\nint main(void) { return one_ge(4) == 0 && one_ge(5) == 1 ? 0 : 1; }\n",
+                 "m2.c": "int two_lt(int x);\nint main(void) { return two_lt(2) == 1 && two_lt(3) == 0 ? 0 : 1; }\n"}
+    for keep in (False, True):
+        root = project("outs-wl-o" + ("-keep" if keep else ""), two_files)
+        res = run([tmtc, "analyze", "--dir", root, "--no-config", "--format", "json", "--timeout-as-killed",
+                   "--build-cmd", "$CC -std=c11 m1.c one.c -Wl,-o,one && $CC -std=c11 m2.c two.c -Xlinker -o -Xlinker two",
+                   "--test-cmd", "./one && ./two", "one.c", "two.c"] + (["--keep-instrumented-outputs"] if keep else []))
+        assert res.returncode in (0, 2), res.stderr[-600:]
+        rep = json.loads(res.stdout)
+        assert rep["evaluation"] == "complete", (rep.get("error"), res.stderr[-600:])
+        files = {f["file"] for f in rep["findings"] if f["verdict"] == "killed"}
+        assert files == {"one.c", "two.c"}, (rep["findings"], res.stderr[-600:])
+        for prog in ("one", "two"):
+            assert os.path.exists(os.path.join(root, prog)) == keep, (prog, keep, res.stderr[-600:])
     # A build that moves the directory it wrote into: noted as well
     root = project("outs-mvdir", lib_files)
     res = run([tmtc, "analyze", "--dir", root, "--no-config", "--format", "json", "--timeout-as-killed",
@@ -638,22 +650,25 @@ def section_d14():
 
 # --- D15: a project header named like the runtime's; the first compile error is reported ----------
 def section_d15():
-    files = {"tmt_c_rt.h": "#define PROJECT_LIMIT 5\n",
+    files = {"tmt_c_rt.h": "#ifndef TMT_C_RT_H\n#define TMT_C_RT_H\n#define PROJECT_LIMIT 5\n#endif\n",
              "lib.c": "#include \"tmt_c_rt.h\"\nint lib_ge(int x) {\n  return x >= PROJECT_LIMIT;\n}\n",
              "main.c": lib_files["main.c"]}
-    root = project("rt-header-clash", files)
-    res = run([tmtc, "analyze", "--dir", root, "--no-config", "--format", "json", "--timeout-as-killed",
-               "--build-cmd", "$CC -std=c11 -I. main.c lib.c -o app", "--test-cmd", "./app", "lib.c"])
-    assert res.returncode == 0, res.stderr[-800:]
-    rep = json.loads(res.stdout)
-    assert rep["evaluation"] == "complete" and rep["summary"]["killed"] >= 3, (rep["summary"], res.stderr[-600:])
+    # (its guard is the one the runtime header had); a compile and link at once, and -c then a link
+    for build in ("$CC -std=c11 -I. main.c lib.c -o app", "$CC -std=c11 -I. -c lib.c && $CC -std=c11 main.c lib.o -o app"):
+        root = project("rt-header-clash-" + str(len(build)), files)
+        res = run([tmtc, "analyze", "--dir", root, "--no-config", "--format", "json", "--timeout-as-killed",
+                   "--build-cmd", build, "--test-cmd", "./app", "lib.c"])
+        assert res.returncode == 0, res.stderr[-800:]
+        rep = json.loads(res.stdout)
+        assert rep["evaluation"] == "complete" and rep["summary"]["killed"] >= 3, (rep["summary"], res.stderr[-600:])
     # A macro that only the instrumented code meets: the reason quotes the compiler
     root = project("rt-compile-error", lib_files)
     res = run([tmtc, "analyze", "--dir", root, "--no-config", "--format", "json", "--timeout-as-killed",
                "--build-cmd", "$CC -std=c11 -Dtmt_rt_register_build=+ main.c lib.c -o app", "--test-cmd", "./app",
                "lib.c"])
     assert res.returncode == 3, res.stderr[-800:]
-    assert "instrumented-compile-failed:" in res.stderr and "error" in res.stderr.split("instrumented-compile-failed:")[1][:300], \
+    # the compiler's own line, on the line of the reason (not a later line of tmtc's)
+    assert re.search(r"first: lib\.c\s+instrumented-compile-failed: [^\n]*\.[ch]:\d+:\d+: error:", res.stderr), \
         res.stderr[-800:]
     print("[cli] S26 a project header named tmt_c_rt.h is its own; a failed instrumented compile quotes the compiler.")
 

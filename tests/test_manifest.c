@@ -155,6 +155,16 @@ static void test_multiline_source_mutant(void) {
   /* A line comment carried onto the next line by a backslash: what follows is comment, refused */
   static const char src16[] = "int g(int a, int b, int c) {\n  return (a // note \\\n+ 1\n+ b) && c;\n}\n";
   apply_refused(src16, "(a // note \\\n+ 1\n+ b) && c", "(a // note \\ + 1 + b) && c", "!!((a // note \\ + 1 + b))");
+  /* The backslash followed by spaces still continues the comment (compilers allow it): refused */
+  static const char src17[] = "int g(int a, int b, int c) {\n  return (a // note \\  \n+ 1\n+ b) && c;\n}\n";
+  apply_refused(src17, "(a // note \\  \n+ 1\n+ b) && c", "(a // note \\   + 1 + b) && c", "!!((a // note \\   + 1 + b))");
+  /* A string spliced over two lines: its line break would be counted twice, refused */
+  static const char src18[] = "int g(const char *s, int c) {\n  return (s == \"a\\\nb\") && c;\n}\n";
+  apply_refused(src18, "(s == \"a\\\nb\") && c", "(s == \"a\\ b\") && c", "!!((s == \"a\\ b\"))");
+  /* A line comment that mentions the block opener: split, so -Wcomment has nothing to say */
+  static const char src19[] = "int g(int a, int b, int c) {\n  return (a // see /* here\n + b) && c;\n}\n";
+  apply_one(src19, "(a // see /* here\n + b) && c", "(a // see /* here  + b) && c", "!!((a // see /* here  + b))",
+            "int g(int a, int b, int c) {\n  return !!((a /* see / * here*/  + b))\n;\n}\n");
   /* An expression that ends the buffer */
   static const char src3[] = "a\n< 10";
   apply_one(src3, "a\n< 10", "a < 10", "a <= 10", "a\n<= 10");

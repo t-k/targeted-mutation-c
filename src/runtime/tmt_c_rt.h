@@ -1,5 +1,7 @@
-#ifndef TMT_C_RT_H
-#define TMT_C_RT_H
+/* A guard no project header would choose: one named tmt_c_rt.h with its own TMT_C_RT_H guard is
+   not skipped in an instrumented translation unit */
+#ifndef TMT_C_RT_RUNTIME_HEADER_INCLUDED_
+#define TMT_C_RT_RUNTIME_HEADER_INCLUDED_
 
 /* An instrumented translation unit includes this header before the first line of the user's
  * source. A system header included here would fix the libc feature-test macros (_POSIX_C_SOURCE,

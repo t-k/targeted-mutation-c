@@ -145,6 +145,10 @@ static int run_argv_first_error(char *const *argv, char *first_err, size_t cap) 
     }
   }
   close(fds[0]);
+  if (!first_err[0] && ll > 0) { /* a last line with no line break */
+    line[ll] = '\0';
+    if (strstr(line, "error:") || strstr(line, "error :")) snprintf(first_err, cap, "%s%s", line, overflow ? "..." : "");
+  }
   int status = 0;
   while (waitpid(pid, &status, 0) < 0) {
     if (errno == EINTR) continue;
@@ -922,6 +926,23 @@ int tmt_cc_main(int argc, char **argv, bool is_cxx) {
     } else {
       if (has_ext(a, ".c")) av_push(&c_inputs, a);
       else if (has_ext(a, ".o")) av_push(&o_inputs, a);
+    }
+  }
+
+  /* A link may name its output to the linker alone (-Wl,-o,app or -Xlinker -o -Xlinker app): the
+     manifest and the output record go by that name, not a.out */
+  if (!compile_only && !out_path) {
+    for (int i = 0; i < args.count; i++) {
+      const char *a = args.items[i];
+      if (strncmp(a, "-Wl,-o,", 7) == 0 && a[7] && !strchr(a + 7, ',')) {
+        out_path = a + 7;
+      } else if (strcmp(a, "-Wl,-o") == 0 && i + 1 < args.count && strncmp(args.items[i + 1], "-Wl,", 4) == 0 &&
+                 args.items[i + 1][4] && !strchr(args.items[i + 1] + 4, ',')) {
+        out_path = args.items[i + 1] + 4;
+      } else if (strcmp(a, "-Xlinker") == 0 && i + 3 < args.count && strcmp(args.items[i + 1], "-o") == 0 &&
+                 strcmp(args.items[i + 2], "-Xlinker") == 0) {
+        out_path = args.items[i + 3];
+      }
     }
   }
 
