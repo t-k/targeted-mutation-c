@@ -346,6 +346,61 @@ static void replace_op_in_expr(const tmt_site *s, const char *new_op, char *out,
   }
 }
 
+int tmt_margin_source_form(const tmt_mutant *m, char *out, size_t cap) {
+  if (m->rule != TMT_RULE_CMP_MARGIN || m->dom < TMT_DOM_I32 || m->dom > TMT_DOM_U64 ||
+      m->orig_op < TMT_OP_LT || m->orig_op > TMT_OP_GE || (m->mut_op_or_mode != 1u && m->mut_op_or_mode != 2u)) {
+    return -1;
+  }
+  const char *orig = m->original;
+  size_t olen = strlen(orig);
+  /* A truncated expression, or one a comment cuts: the form puts it on one line */
+  if (olen == 0 || olen + 1 >= sizeof(m->original) || strstr(orig, "//") || strstr(orig, "/*")) return -1;
+  const char *ty = m->dom == TMT_DOM_I32 ? "int" : m->dom == TMT_DOM_U32 ? "unsigned int" :
+                   m->dom == TMT_DOM_I64 ? "long long" : "unsigned long long";
+  const char *one = m->dom == TMT_DOM_I32 ? "1" : m->dom == TMT_DOM_U32 ? "1U" : m->dom == TMT_DOM_I64 ? "1LL" : "1ULL";
+  bool minus = m->mut_op_or_mode == 1u;
+  /* The probe keeps the original result where the margin would leave the type */
+  const char *limit = minus ? (m->dom == TMT_DOM_I32 ? "(-__INT_MAX__ - 1)" : m->dom == TMT_DOM_U32 ? "0U" :
+                               m->dom == TMT_DOM_I64 ? "(-__LONG_LONG_MAX__ - 1LL)" : "0ULL")
+                            : (m->dom == TMT_DOM_I32 ? "__INT_MAX__" : m->dom == TMT_DOM_U32 ? "~0U" :
+                               m->dom == TMT_DOM_I64 ? "__LONG_LONG_MAX__" : "~0ULL");
+  const char *op = m->orig_op == TMT_OP_LT ? "<" : m->orig_op == TMT_OP_LE ? "<=" : m->orig_op == TMT_OP_GT ? ">" : ">=";
+  /* The replacement is "<lhs> <op>" (a prefix of the original) + " ((T)(" + <rhs> (a suffix of it) + ") ± ONE)" */
+  char marker[64], suffix[32];
+  snprintf(marker, sizeof(marker), " ((%s)(", ty);
+  snprintf(suffix, sizeof(suffix), ") %c %s)", minus ? '-' : '+', one);
+  const char *repl = m->replacement;
+  size_t rlen = strlen(repl), mlen = strlen(marker), slen = strlen(suffix);
+  if (rlen <= mlen + slen || strcmp(repl + rlen - slen, suffix) != 0) return -1;
+  size_t body = rlen - slen;
+  size_t plen = 0, rhs_len = 0;
+  bool found = false;
+  for (size_t p = 1; p < olen && p + mlen < body && repl[p - 1] == orig[p - 1] && !found; p++) {
+    if (strncmp(repl + p, marker, mlen) != 0) continue;
+    size_t rl = body - p - mlen;
+    if (rl > 0 && rl <= olen - p && memcmp(repl + p + mlen, orig + olen - rl, rl) == 0) {
+      plen = p;
+      rhs_len = rl;
+      found = true;
+    }
+  }
+  if (!found) return -1;
+  /* The prefix ends with the operator: what comes before it is the left operand */
+  size_t end = plen, oplen = strlen(op);
+  while (end > 0 && orig[end - 1] == ' ') end--;
+  if (end < oplen + 1 || strncmp(orig + end - oplen, op, oplen) != 0) return -1;
+  char before = orig[end - oplen - 1];
+  if (before == '<' || before == '>' || before == '=' || before == '!') return -1;
+  size_t lhs_len = end - oplen;
+  while (lhs_len > 0 && orig[lhs_len - 1] == ' ') lhs_len--;
+  if (lhs_len == 0) return -1;
+  int n = snprintf(out, cap,
+                   "__extension__ ({ %s tmt_l_ = (%.*s), tmt_r_ = (%.*s); tmt_r_ == %s ? tmt_l_ %s tmt_r_ : "
+                   "tmt_l_ %s (%s)(tmt_r_ %c %s); })",
+                   ty, (int)lhs_len, orig, (int)rhs_len, repl + plen + mlen, limit, op, op, ty, minus ? '-' : '+', one);
+  return n > 0 && (size_t)n < cap ? 0 : -1;
+}
+
 void tmt_expand_site_mutants(const tmt_site *s, uint64_t build_id, int profile,
                              tmt_mutant_list *out) {
   bool probe = (s->probe_eligible != 0 && profile != TMT_PROFILE_SOURCE_ONLY);

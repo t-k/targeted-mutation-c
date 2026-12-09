@@ -10,6 +10,14 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+/* Why a survivor was not re-run in the sanitizer build */
+static const char *sanitizer_skip_reason(const tmt_mutant *m) {
+  return m->sanitizer_skip == TMT_SAN_SKIP_EXCLUDED
+             ? "its source is left out of the copy (--clone-exclude)"
+             : "a comparison-margin mutant whose expression holds a comment or is too long to rebuild without "
+               "the overflow its probe avoids";
+}
+
 static bool is_gap_verdict(uint32_t v) {
   return v == TMT_V_INPUT_GAP || v == TMT_V_ASSERTION_GAP ||
          v == TMT_V_SOURCE_SURVIVOR || v == TMT_V_PROBED_SURVIVOR ||
@@ -83,8 +91,12 @@ static void emit_text(const tmt_config *cfg, const tmt_mutant_list *mutants,
       fprintf(fp, "  note: out-of-bounds suspect: a bound on an index or length; %s\n",
               m->sanitizer_result == TMT_SAN_SURVIVED     ? "the sanitizer build did not catch it either"
               : m->sanitizer_result == TMT_SAN_INCONCLUSIVE ? "the sanitizer build could not judge it"
+              : m->sanitizer_result == TMT_SAN_SKIPPED      ? "not re-run in the sanitizer build (see below)"
               : cfg->sanitizer_build_cmd[0]                 ? "not re-run in the sanitizer build"
                                                             : "set sanitizer_build_cmd to re-run survivors under ASan/UBSan");
+    }
+    if (m->sanitizer_result == TMT_SAN_SKIPPED) {
+      fprintf(fp, "  note: not re-run in the sanitizer build: %s\n", sanitizer_skip_reason(m));
     }
     fprintf(fp, "\n");
   }
@@ -156,7 +168,13 @@ static void append_mutant_json(tmt_strbuf *sb, const tmt_mutant *m) {
   if (m->limit_suspect) sb_append_str(sb, ",\"limit_guard_suspect\":true");
   if (m->ignore_unmatched && is_gap_verdict(m->verdict)) sb_append_str(sb, ",\"ignore_unmatched\":true");
   if (m->sanitizer_result) {
-    sb_appendf(sb, ",\"sanitizer\":\"%s\"", m->sanitizer_result == TMT_SAN_SURVIVED ? "survived" : "inconclusive");
+    sb_appendf(sb, ",\"sanitizer\":\"%s\"",
+               m->sanitizer_result == TMT_SAN_SURVIVED ? "survived" :
+               m->sanitizer_result == TMT_SAN_SKIPPED ? "skipped" : "inconclusive");
+    if (m->sanitizer_result == TMT_SAN_SKIPPED) {
+      sb_append_str(sb, ",\"sanitizer_skip_reason\":");
+      sb_append_json_escaped(sb, sanitizer_skip_reason(m));
+    }
   }
   sb_appendf(sb, ",\"duration_sec\":%.4f}", m->duration_sec);
 }

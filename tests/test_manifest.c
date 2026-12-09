@@ -77,8 +77,59 @@ static void test_multiline_source_mutant(void) {
   apply_one(src, expr, "y < 10", "y <= 10", "int f(int x) {\n  return y <= 10;\n}\n");
 }
 
+/* The overflow-free source of a comparison-margin mutant, for the sanitizer build */
+static void margin_case(uint32_t dom, uint32_t op, uint32_t mode, const char *original, const char *replacement,
+                        const char *want) {
+  tmt_mutant m;
+  memset(&m, 0, sizeof(m));
+  m.rule = TMT_RULE_CMP_MARGIN;
+  m.dom = dom;
+  m.orig_op = op;
+  m.mut_op_or_mode = mode;
+  snprintf(m.original, sizeof(m.original), "%s", original);
+  snprintf(m.replacement, sizeof(m.replacement), "%s", replacement);
+  char out[256];
+  int rc = tmt_margin_source_form(&m, out, sizeof(out));
+  if (want == NULL) {
+    if (rc == 0) fprintf(stderr, "margin '%s': unexpected form %s\n", replacement, out);
+    assert(rc != 0);
+    return;
+  }
+  if (rc != 0 || strcmp(out, want) != 0) fprintf(stderr, "margin '%s':\n got %s\nwant %s\n", replacement, rc ? "-" : out, want);
+  assert(rc == 0 && strcmp(out, want) == 0);
+}
+
+static void test_margin_source_form(void) {
+  margin_case(TMT_DOM_U64, TMT_OP_LT, 2, "lo < hi", "lo < ((unsigned long long)(hi) + 1ULL)",
+              "__extension__ ({ unsigned long long tmt_l_ = (lo), tmt_r_ = (hi); tmt_r_ == ~0ULL ? tmt_l_ < tmt_r_ : "
+              "tmt_l_ < (unsigned long long)(tmt_r_ + 1ULL); })");
+  margin_case(TMT_DOM_I32, TMT_OP_GE, 1, "a->n >= b + c", "a->n >= ((int)(b + c) - 1)",
+              "__extension__ ({ int tmt_l_ = (a->n), tmt_r_ = (b + c); tmt_r_ == (-__INT_MAX__ - 1) ? tmt_l_ >= tmt_r_ : "
+              "tmt_l_ >= (int)(tmt_r_ - 1); })");
+  margin_case(TMT_DOM_U32, TMT_OP_LE, 1, "x<=y", "x<= ((unsigned int)(y) - 1U)",
+              "__extension__ ({ unsigned int tmt_l_ = (x), tmt_r_ = (y); tmt_r_ == 0U ? tmt_l_ <= tmt_r_ : "
+              "tmt_l_ <= (unsigned int)(tmt_r_ - 1U); })");
+  margin_case(TMT_DOM_I64, TMT_OP_GT, 2, "(a > b) > c", "(a > b) > ((long long)(c) + 1LL)",
+              "__extension__ ({ long long tmt_l_ = ((a > b)), tmt_r_ = (c); tmt_r_ == __LONG_LONG_MAX__ ? tmt_l_ > tmt_r_ : "
+              "tmt_l_ > (long long)(tmt_r_ + 1LL); })");
+  /* A comment in the expression, a replacement of another shape, another rule: no form */
+  margin_case(TMT_DOM_U64, TMT_OP_LT, 2, "i < // why n", "i < // why ((unsigned long long)(n) + 1ULL)", NULL);
+  margin_case(TMT_DOM_U64, TMT_OP_LT, 2, "i < n", "i <= n", NULL);
+  margin_case(TMT_DOM_U64, TMT_OP_LT, 2, "i < n", "i < ((unsigned int)(n) + 1ULL)", NULL);
+  margin_case(TMT_DOM_U64, TMT_OP_LT, 2, "i < n", "i < ((unsigned long long)(m) + 1ULL)", NULL);
+  margin_case(TMT_DOM_U64, TMT_OP_LT, 1, "i < n", "i < ((unsigned long long)(n) + 1ULL)", NULL);
+  /* Too long for the replacement buffer */
+  char lhs[120], orig[256], repl[256];
+  memset(lhs, 'v', sizeof(lhs) - 1);
+  lhs[sizeof(lhs) - 1] = '\0';
+  snprintf(orig, sizeof(orig), "%s < n", lhs);
+  snprintf(repl, sizeof(repl), "%s < ((unsigned long long)(n) + 1ULL)", lhs);
+  margin_case(TMT_DOM_U64, TMT_OP_LT, 2, orig, repl, NULL);
+}
+
 int main(int argc, char **argv) {
   test_multiline_source_mutant();
+  test_margin_source_form();
   assert(argc == 2);
   const char *dir = argv[1];
   /* SITE2: the site's tmt:ignore directives as a spec ("<entries>\x1e<reason>", joined by \x1f) */

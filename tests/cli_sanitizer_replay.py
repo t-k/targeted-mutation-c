@@ -7,9 +7,9 @@ unmutated project must pass in the sanitizer build, or the run fails (exit 1).
 
 get() bounds an index with `i < n`. The tests call get(a, 4, 4) and ignore the result, so the
 boundary mutant `i <= n` reads a[4] past a malloc'ed array: it survives the plain build and only
-ASan catches it. The comparison-margin mutant `i < n + 1` reads there too, but margin mutants are
-not re-run (their raw n + 1 rewrite could overflow where the probe guards that end): it stays a
-flagged survivor. over() has `x > 10` with no test at 10: its survivors do
+ASan catches it. The comparison-margin mutant `i < n + 1` reads there too: it is rebuilt in a form
+that keeps the original result where n + 1 would overflow (as its probe does), and ASan catches it
+the same way. over() has `x > 10` with no test at 10: its survivors do
 nothing out of bounds and survive the sanitizer build too. big() has `len > 8` with no test at 8
 or 9: its survivors (boundary and threshold) are harmless too, but flagged as out-of-bounds
 suspects for the name. Survivors on `i < n` are flagged; those on `x > 10` are not. (--source-only has no comparison-margin
@@ -153,12 +153,17 @@ for idx, row in enumerate(rows):
 
     get_line, over_line, big_line = 2, 6, 9
     bound_survivors = 0
+    margin_survivors = 0
     for fd in found:
         key = f"{fd['rule']}@{fd['line']}:{fd['col']} ({fd['replacement']}) {fd['verdict']}/{fd['evidence']}"
         repl = "".join(fd["replacement"].split())
         if fd["line"] == get_line and repl == "i<((int)(n)+1)":
-            assert fd["verdict"] in survivors and fd.get("out_of_bounds_suspect") is True, f"{ctx} {key}"
-            assert "sanitizer" not in fd and fd["evidence"] != "sanitizer", f"{ctx} {key}"
+            margin_survivors += 1
+            if sanitized:
+                assert fd["verdict"] == "killed" and fd["evidence"] == "sanitizer", f"{ctx} {key}"
+            else:
+                assert fd["verdict"] in survivors and fd.get("out_of_bounds_suspect") is True, f"{ctx} {key}"
+                assert "sanitizer" not in fd and fd["evidence"] != "sanitizer", f"{ctx} {key}"
             continue
         reads_past = fd["line"] == get_line and repl == "i<=n"
         if reads_past:
@@ -183,9 +188,10 @@ for idx, row in enumerate(rows):
     over_survivors = sum(1 for fd in found if fd["line"] in (over_line, big_line) and fd["verdict"] in survivors)
     assert sum(1 for fd in found if fd["line"] == big_line and fd["rule"] == "integer-threshold"
                and fd["verdict"] in survivors) >= 1, f"{ctx} a threshold survivor on len"
+    assert margin_survivors == (1 if profile == "targeted" else 0), f"{ctx} the margin mutant i < n + 1"
     if sanitized:
-        assert summary["sanitizer_kills"] == bound_survivors, ctx
-        assert summary["sanitizer_replays"] == bound_survivors + over_survivors, ctx
+        assert summary["sanitizer_kills"] == bound_survivors + margin_survivors, ctx
+        assert summary["sanitizer_replays"] == bound_survivors + margin_survivors + over_survivors, ctx
         assert summary["sanitizer_inconclusive"] == 0, ctx
     else:
         assert summary["sanitizer_replays"] == 0 and summary["sanitizer_kills"] == 0, ctx
@@ -224,7 +230,7 @@ def sanitizer_kills(stdout):
 
 
 res = subprocess.run(base + san + ["f.c"], capture_output=True, text=True, timeout=600)
-assert res.returncode == 2 and len(sanitizer_kills(res.stdout)) == 1, f"checkpoint run: {res.stdout[:1500]} {res.stderr[-800:]}"
+assert res.returncode == 2 and len(sanitizer_kills(res.stdout)) == 2, f"checkpoint run: {res.stdout[:1500]} {res.stderr[-800:]}"
 first = sanitizer_kills(res.stdout)
 assert os.path.exists(marker)
 os.unlink(marker)
@@ -278,6 +284,10 @@ res = subprocess.run([tmtc, "analyze", "--dir", excl, "--no-config", "--format",
 rep = json.loads(res.stdout)
 assert res.returncode == 2 and rep["evaluation"] == "complete" and rep["summary"]["sanitizer_replays"] == 0, \
     f"excluded source: rc={res.returncode} {res.stdout[:1500]} {res.stderr[-800:]}"
+# each survivor says why it was not re-run
+alive = [fd for fd in rep["findings"] if fd["verdict"] in ("input-gap", "assertion-gap", "probed-survivor")]
+assert alive and all(fd.get("sanitizer") == "skipped" and "left out of the copy" in fd["sanitizer_skip_reason"]
+                     for fd in alive), alive
 prr = os.path.join(scratch, "pr-revert-only")
 os.makedirs(prr)
 with open(os.path.join(prr, "f.c"), "w") as f:
@@ -307,10 +317,56 @@ for fmt, want in (("text", "out-of-bounds suspect: a bound on an index or length
     assert res.returncode == 2 and want in res.stdout, f"{fmt}: {res.stdout[-2000:]} {res.stderr[-800:]}"
     # get(): i <= n and i < n + 1; big(): its boundary and threshold survivors
     assert res.stdout.count("out-of-bounds suspect") >= 4, f"{fmt}: {res.stdout[-2000:]}"
-# A margin survivor is named as not re-run when a sanitizer build is set
+# With a sanitizer build every survivor is re-run there, the margin one included
 res = subprocess.run([tmtc, "analyze", "--dir", proj, "--no-config", "--format", "text", "--quiet",
                       "--build-cmd", PLAIN_BUILD, "--test-cmd", "./app",
                       "--sanitizer-build-cmd", f"$CC {SAN_FLAGS} f.c t.c -o app_san", "--sanitizer-test-cmd", "./app_san",
                       "f.c"], capture_output=True, text=True, timeout=600)
-assert "not re-run in the sanitizer build" in res.stdout and "did not catch it either" in res.stdout, res.stdout[-2500:]
+assert "not re-run in the sanitizer build" not in res.stdout and "did not catch it either" in res.stdout, res.stdout[-2500:]
 print(f"[cli] S22 sanitizer replay PICT matrix: {len(rows)}/{len(rows)} rows verified.")
+
+# A margin mutant whose expression holds a comment has no one-line form: it is not re-run, and the
+# report says why
+cm = os.path.join(scratch, "comment")
+os.makedirs(cm)
+with open(os.path.join(cm, "f.c"), "w") as f:
+    f.write(SRC.replace("if (i < n)", "if (i < // the length\n      n)"))
+with open(os.path.join(cm, "t.c"), "w") as f:
+    f.write(TEST)
+res = subprocess.run([tmtc, "analyze", "--dir", cm, "--no-config", "--format", "json", "--quiet",
+                      "--build-cmd", PLAIN_BUILD, "--test-cmd", "./app",
+                      "--sanitizer-build-cmd", f"$CC {SAN_FLAGS} f.c t.c -o app_san", "--sanitizer-test-cmd", "./app_san",
+                      "f.c"], capture_output=True, text=True, timeout=600)
+rep = json.loads(res.stdout)
+margin = [fd for fd in rep["findings"] if fd["rule"] == "comparison-margin" and fd["line"] == 2
+          and fd["replacement"].replace(" ", "").endswith("+1)")]
+assert len(margin) == 1 and margin[0]["verdict"] != "killed", f"comment: {res.stdout[:1500]} {res.stderr[-600:]}"
+assert margin[0].get("sanitizer") == "skipped" and "comment" in margin[0].get("sanitizer_skip_reason", ""), margin
+res = subprocess.run([tmtc, "analyze", "--dir", cm, "--no-config", "--format", "text",
+                      "--build-cmd", PLAIN_BUILD, "--test-cmd", "./app",
+                      "--sanitizer-build-cmd", f"$CC {SAN_FLAGS} f.c t.c -o app_san", "--sanitizer-test-cmd", "./app_san",
+                      "f.c"], capture_output=True, text=True, timeout=600)
+assert "note: not re-run in the sanitizer build: a comparison-margin mutant" in res.stdout, res.stdout[-1500:]
+print("[cli] S22 margin mutants are re-run in the sanitizer build; one that cannot be says why.")
+
+# At the type's limit the rebuilt margin mutant does what its probe does (keeps the original
+# result) instead of overflowing: UBSan finds nothing, and the survivor stays one
+lim = os.path.join(scratch, "limit")
+os.makedirs(lim)
+with open(os.path.join(lim, "f.c"), "w") as f:
+    f.write("int lt(int i, int n) {\n  return i < n;\n}\n")
+with open(os.path.join(lim, "t.c"), "w") as f:
+    # (the probe makes a mutant that reaches the limit non-viable, so only the sanitizer tests reach it)
+    f.write("#include <limits.h>\nint lt(int i, int n);\n"
+            "int main(int argc, char **argv) {\n  (void)argv;\n"
+            "  if (argc > 1 && lt(0, INT_MAX) != 1) return 1;\n"
+            "  return lt(0, 5) == 1 && lt(3, 2) == 0 ? 0 : 1;\n}\n")
+res = subprocess.run([tmtc, "analyze", "--dir", lim, "--no-config", "--format", "json", "--quiet",
+                      "--build-cmd", PLAIN_BUILD, "--test-cmd", "./app",
+                      "--sanitizer-build-cmd", f"$CC {SAN_FLAGS} f.c t.c -o app_san", "--sanitizer-test-cmd", "./app_san limit",
+                      "f.c"], capture_output=True, text=True, timeout=600)
+rep = json.loads(res.stdout)
+plus = [fd for fd in rep["findings"] if fd["rule"] == "comparison-margin" and fd["replacement"].replace(" ", "").endswith("+1)")]
+assert len(plus) == 1 and plus[0]["verdict"] != "killed" and plus[0].get("sanitizer") == "survived", \
+    f"limit: {plus} {res.stderr[-800:]}"
+print("[cli] S22 a rebuilt margin mutant keeps the original result at the type's limit, as its probe does.")

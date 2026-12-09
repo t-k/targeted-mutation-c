@@ -587,6 +587,7 @@ typedef struct sanitizer_pool_s {
   const char *workdir;
   const tmt_mutant_list *mutants;
   const size_t *todo;
+  char (*forms)[256]; /* the source to rebuild in place of the replacement, or "" */
   size_t todo_count;
   double timeout;
   pthread_mutex_t mu;
@@ -606,6 +607,12 @@ static void *sanitizer_worker(void *arg) {
     pthread_mutex_unlock(&p->mu);
     if (k == p->todo_count) return NULL;
     const tmt_mutant *m = &p->mutants->items[p->todo[k]];
+    tmt_mutant formed;
+    if (p->forms[k][0]) {
+      formed = *m;
+      memcpy(formed.replacement, p->forms[k], sizeof(formed.replacement));
+      m = &formed;
+    }
     char detail[256] = "";
     uint32_t v = TMT_V_ERROR;
     tmt_source_replay_mutant(p->cfg, p->abs_proj, p->workdir, 200000 + p->todo[k], p->timeout, m, &v,
@@ -621,15 +628,30 @@ static void run_sanitizer_replays(const tmt_config *scfg, const char *abs_proj, 
                                   tmt_mutant_list *mutants, double timeout, const char *ckpt_fp,
                                   tmt_stats *stats) {
   size_t *todo = (size_t *)calloc(mutants->count + 1, sizeof(size_t));
-  if (!todo) return;
+  char (*forms)[256] = (char (*)[256])calloc(mutants->count + 1, 256);
+  if (!todo || !forms) {
+    free(todo);
+    free(forms);
+    return;
+  }
   size_t n = 0;
   for (size_t i = 0; i < mutants->count; i++) {
-    const tmt_mutant *m = &mutants->items[i];
-    /* pr-revert mutants are untested-change, not survivors; a source left out of the copy cannot
-       be rebuilt there. A comparison-margin mutant is rebuilt as a raw n + 1 / n - 1 that can
-       overflow where the probe guards that end, so the sanitizer could kill it on the overflow. */
-    if (!is_code_survivor(m) || m->rule == TMT_RULE_CMP_MARGIN ||
-        tmt_source_replay_excluded(scfg, abs_proj, workdir, m->file)) {
+    tmt_mutant *m = &mutants->items[i];
+    /* pr-revert mutants are untested-change, not survivors */
+    if (!is_code_survivor(m)) continue;
+    if (tmt_source_replay_excluded(scfg, abs_proj, workdir, m->file)) {
+      /* a source left out of the copy cannot be rebuilt there */
+      m->sanitizer_result = TMT_SAN_SKIPPED;
+      m->sanitizer_skip = TMT_SAN_SKIP_EXCLUDED;
+      continue;
+    }
+    /* A comparison-margin mutant rebuilt as a raw n + 1 / n - 1 could overflow where the probe
+       keeps the original result, and the sanitizer would kill it on that overflow: it is rebuilt
+       in a form that does what the probe does */
+    if (m->rule == TMT_RULE_CMP_MARGIN && tmt_margin_source_form(m, forms[n], sizeof(forms[n])) != 0) {
+      forms[n][0] = '\0';
+      m->sanitizer_result = TMT_SAN_SKIPPED;
+      m->sanitizer_skip = TMT_SAN_SKIP_MARGIN;
       continue;
     }
     todo[n++] = i;
@@ -641,6 +663,7 @@ static void run_sanitizer_replays(const tmt_config *scfg, const char *abs_proj, 
   p.workdir = workdir;
   p.mutants = mutants;
   p.todo = todo;
+  p.forms = forms;
   p.todo_count = n;
   p.timeout = timeout;
   p.verdicts = (uint32_t *)calloc(n + 1, sizeof(uint32_t));
@@ -694,14 +717,17 @@ static void run_sanitizer_replays(const tmt_config *scfg, const char *abs_proj, 
   free(p.evidence);
   free(p.done);
   free(todo);
+  free(forms);
 }
 
 /* A mutant the sanitizer build may re-run (see run_sanitizer_replays): a survivor, or a pending
    mutant that may become one, of a source the copy holds */
 static bool sanitizer_may_rerun(const tmt_config *scfg, const char *abs_proj, const char *workdir,
                                 const tmt_mutant *m) {
-  if (m->rule == TMT_RULE_CMP_MARGIN || m->rule == TMT_RULE_PR_REVERT) return false;
+  if (m->rule == TMT_RULE_PR_REVERT) return false;
   if (m->verdict != 0 && !is_code_survivor(m)) return false;
+  char form[256];
+  if (m->rule == TMT_RULE_CMP_MARGIN && tmt_margin_source_form(m, form, sizeof(form)) != 0) return false;
   return !tmt_source_replay_excluded(scfg, abs_proj, workdir, m->file);
 }
 

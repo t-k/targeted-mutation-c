@@ -63,6 +63,9 @@ typedef struct tmt_strbuf_s {
 #define TMT_SAN_NOT_RUN 0
 #define TMT_SAN_SURVIVED 1     /* its tests passed in the sanitizer build too */
 #define TMT_SAN_INCONCLUSIVE 2 /* the sanitizer build failed, timed out or could not run */
+#define TMT_SAN_SKIPPED 3      /* not re-run there (sanitizer_skip says why) */
+#define TMT_SAN_SKIP_EXCLUDED 1 /* its source is left out of the copy */
+#define TMT_SAN_SKIP_MARGIN 2   /* a comparison-margin mutant with no overflow-free source form */
 
 typedef struct tmt_site_s {
   uint32_t site_id;          /* runtime slot index within build */
@@ -151,6 +154,7 @@ typedef struct tmt_mutant_s {
   uint8_t limit_suspect;     /* a surviving guard against a limit near a type's maximum */
   uint8_t ignore_unmatched;  /* a tmt:ignore covers its expression, but none of its entries names this mutant */
   uint8_t sanitizer_result;  /* TMT_SAN_*: how a survivor fared in the sanitizer build */
+  uint8_t sanitizer_skip;    /* TMT_SAN_SKIP_*: why it was not re-run there */
 } tmt_mutant;
 
 typedef struct tmt_mutant_list_s {
@@ -436,6 +440,11 @@ void tmt_scan_summary_json(const tmt_scan_summary *sum, tmt_strbuf *out);
 int tmt_instrument_source(const char *src, size_t src_len,
                           const tmt_site_list *sites, uint32_t base_site_id,
                           uint64_t build_id, char **out_src, size_t *out_len);
+/* The source of a comparison-margin mutant that computes what its probe does without overflow: the
+   original result where the margin would leave the type (a GNU statement expression, under
+   __extension__). -1 when the mutant is not one, its expression holds a comment or was cut, or the
+   form does not fit in cap. */
+int tmt_margin_source_form(const tmt_mutant *m, char *out, size_t cap);
 int tmt_apply_single_source_mutant(const char *src, size_t src_len,
                                    const tmt_mutant *m, char **out_src, size_t *out_len);
 void tmt_expand_site_mutants(const tmt_site *s, uint64_t build_id, int profile,
