@@ -1,4 +1,10 @@
 #define _POSIX_C_SOURCE 200809L
+#define _XOPEN_SOURCE 700
+#ifdef __APPLE__
+#define _DARWIN_C_SOURCE
+#else
+#define _DEFAULT_SOURCE
+#endif
 
 #include "tmt_internal.h"
 
@@ -7,6 +13,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <time.h>
 #include <unistd.h>
 
 /* Baseline format (line-oriented TSV, schema 1):
@@ -137,35 +144,64 @@ static bool headers_match(const char *buf, const char *expected_fp) {
   return true;
 }
 
-/* Lock a checkpoint for writing, across processes (released when fd is closed). A signal tmtc is
-   told to stop on ends the wait. */
+/* Lock a checkpoint for writing, across processes. The lock belongs to the process and goes when
+   ANY descriptor of the file is closed: while it is held, the file is read and written through fd
+   only. Polled rather than waited for, so a signal tmtc is told to stop on (which may reach
+   another thread) ends the wait. */
 static bool lock_checkpoint(int fd) {
   struct flock fl;
   memset(&fl, 0, sizeof(fl));
   fl.l_type = F_WRLCK;
   fl.l_whence = SEEK_SET; /* the whole file */
-  while (fcntl(fd, F_SETLKW, &fl) != 0) {
-    if (errno != EINTR || tmt_runner_interrupted(NULL)) return false;
+  for (;;) {
+    if (tmt_runner_interrupted(NULL)) return false;
+    if (fcntl(fd, F_SETLK, &fl) == 0) return true;
+    if (errno != EACCES && errno != EAGAIN && errno != EINTR) return false;
+    struct timespec ts = {0, 20 * 1000 * 1000};
+    nanosleep(&ts, NULL);
   }
-  return true;
+}
+
+/* The whole file through fd (NUL-terminated), or NULL */
+static char *read_fd_all(int fd, size_t *out_len) {
+  struct stat st;
+  if (fstat(fd, &st) != 0 || st.st_size < 0) return NULL;
+  size_t cap = (size_t)st.st_size;
+  char *buf = (char *)malloc(cap + 1);
+  if (!buf) return NULL;
+  size_t len = 0;
+  while (len < cap) {
+    ssize_t n = pread(fd, buf + len, cap - len, (off_t)len);
+    if (n < 0 && errno == EINTR) continue;
+    if (n <= 0) break;
+    len += (size_t)n;
+  }
+  buf[len] = '\0';
+  *out_len = len;
+  return buf;
 }
 
 /* Empty a checkpoint whose header is not this run's, in place and under the lock: another run
    that has written a matching checkpoint since is left alone, and an appender holding the file
-   sees it empty and writes the header */
-static void reset_checkpoint(const char *path, const char *expected_fp) {
-  int fd = open(path, O_RDWR | O_CLOEXEC);
-  if (fd < 0) return;
-  if (lock_checkpoint(fd)) {
-    /* Checked again under the lock: the file read before may have been replaced or rewritten */
+   sees it empty and writes the header. Only a regular file with no other name is emptied (a
+   checkpoint path that is a link may lead to a file of the user's): false otherwise. */
+static bool reset_checkpoint(const char *path, const char *expected_fp) {
+  int fd = open(path, O_RDWR | O_NOFOLLOW | O_CLOEXEC);
+  if (fd < 0) return errno == ENOENT;
+  struct stat st;
+  bool ok = fstat(fd, &st) == 0 && S_ISREG(st.st_mode) && st.st_nlink == 1 && lock_checkpoint(fd);
+  if (ok) {
+    /* Checked again under the lock, through fd: the file read before may have been rewritten */
     size_t len = 0;
-    char *buf = tmt_read_file(path, &len);
-    struct stat a, b;
-    bool same = fstat(fd, &a) == 0 && stat(path, &b) == 0 && a.st_dev == b.st_dev && a.st_ino == b.st_ino;
-    if (same && buf && !(len == 0 || cut_header(buf, len)) && !headers_match(buf, expected_fp)) (void)ftruncate(fd, 0);
+    char *buf = read_fd_all(fd, &len);
+    struct stat now;
+    bool same = lstat(path, &now) == 0 && now.st_dev == st.st_dev && now.st_ino == st.st_ino;
+    if (!buf || !same) ok = false;
+    else if (!(len == 0 || cut_header(buf, len)) && !headers_match(buf, expected_fp)) ok = ftruncate(fd, 0) == 0;
     free(buf);
   }
   close(fd);
+  return ok;
 }
 
 int tmt_checkpoint_load(const char *path, const char *expected_fp,
@@ -181,7 +217,7 @@ int tmt_checkpoint_load(const char *path, const char *expected_fp,
      version ("FP\t", records without the end mark) has another fingerprint too. */
   if (!headers_match(buf, expected_fp)) {
     free(buf);
-    if (reset_on_mismatch) { reset_checkpoint(path, expected_fp); return 0; }
+    if (reset_on_mismatch && reset_checkpoint(path, expected_fp)) return 0;
     return -1;
   }
   char *line = strchr(buf, '\n') + 1;

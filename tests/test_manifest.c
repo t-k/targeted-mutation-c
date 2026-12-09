@@ -208,6 +208,29 @@ int main(int argc, char **argv) {
   assert(after && alen == blen && memcmp(before, after, blen) == 0);
   free(before);
   free(after);
+  /* Reset empties only a checkpoint of its own: a checkpoint path that is a symlink or another name
+     of a file of the user's leaves that file as it is (and the mismatch stands) */
+  {
+    char user_file[1200], link_path[1200], abs_dir[PATH_MAX];
+    assert(realpath(argv[1], abs_dir)); /* the link must lead to the file from any directory */
+    snprintf(user_file, sizeof(user_file), "%s/user-notes.txt", abs_dir);
+    snprintf(link_path, sizeof(link_path), "%s/ckpt-link", abs_dir);
+    for (int kind = 0; kind < 2; kind++) {
+      FILE *uf = fopen(user_file, "w");
+      assert(uf);
+      fputs("FP2\tsomeone-else\nkeep these bytes\n", uf);
+      fclose(uf);
+      unlink(link_path);
+      assert((kind == 0 ? symlink(user_file, link_path) : link(user_file, link_path)) == 0);
+      assert(tmt_checkpoint_load(link_path, "fp2", &ml, true) == -1);
+      size_t ulen = 0;
+      char *ub = tmt_read_file(user_file, &ulen);
+      assert(ub && strcmp(ub, "FP2\tsomeone-else\nkeep these bytes\n") == 0);
+      free(ub);
+    }
+    unlink(link_path);
+    unlink(user_file);
+  }
   /* The same header again (rewritten after a cut) is no mismatch */
   cf = fopen(fresh, "w");
   assert(cf);

@@ -2393,6 +2393,8 @@ int tmt_run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_stat
 
   char env_cc[1200], env_cxx[1200], env_wd[1200], env_pr[1200], env_rt[1200], env_bid[64], env_prof[32];
   char env_targets[1100];
+  struct stat targets_id; /* the target list as written, removed after the build only if still it */
+  memset(&targets_id, 0, sizeof(targets_id));
   const char *real_cc = getenv("TMT_REAL_CC");
   const char *real_cxx = getenv("TMT_REAL_CXX");
 #ifdef __APPLE__
@@ -2435,7 +2437,8 @@ int tmt_run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_stat
     char targets_path[1100];
     snprintf(targets_path, sizeof(targets_path), "%s/targets-%016" PRIx64 ".tsv", workdir, build_id);
     snprintf(env_targets, sizeof(env_targets), "TMT_TARGETS_FILE=%s", targets_path);
-    written = written && tmt_write_file_atomic(targets_path, tb.data ? tb.data : "", tb.len) == 0;
+    written = written && tmt_write_file_atomic(targets_path, tb.data ? tb.data : "", tb.len) == 0 &&
+              lstat(targets_path, &targets_id) == 0;
     sb_free(&tb);
     if (!written) {
       stats->baseline_failed = true;
@@ -2473,9 +2476,17 @@ int tmt_run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_stat
                             cfg->build_timeout_sec, cfg->kill_grace_sec, false, &bres);
   stats->baseline_build_sec = bres.elapsed_sec;
   /* Only this build reads the target list: a kept --work-dir does not collect one per run */
-  if (env_targets[0] && unlink(env_targets + strlen("TMT_TARGETS_FILE=")) != 0 && errno != ENOENT && !cfg->quiet) {
-    fprintf(stderr, "[tmtc] warning: could not remove the target list %s: %s\n", env_targets + strlen("TMT_TARGETS_FILE="),
-            strerror(errno));
+  if (env_targets[0]) {
+    const char *tpath = env_targets + strlen("TMT_TARGETS_FILE=");
+    struct stat now;
+    if (lstat(tpath, &now) == 0) {
+      if (now.st_dev != targets_id.st_dev || now.st_ino != targets_id.st_ino) {
+        /* the build put something else at its name: not ours to remove */
+        if (!cfg->quiet) fprintf(stderr, "[tmtc] warning: the target list %s was replaced during the build; left in place\n", tpath);
+      } else if (unlink(tpath) != 0 && errno != ENOENT && !cfg->quiet) {
+        fprintf(stderr, "[tmtc] warning: could not remove the target list %s: %s\n", tpath, strerror(errno));
+      }
+    }
   }
   if (brc != 0 || bres.spawn_failed || bres.exit_code != 0 || bres.timed_out) {
     stats->baseline_failed = true;

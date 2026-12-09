@@ -352,11 +352,14 @@ static bool make_listable(int parent, const char *name, const struct stat *st, l
 #endif
 }
 
-static bool remove_entry(int parent, const char *name, dev_t dev, long mnt, int depth) {
+/* Remove `name` under `parent` with all it holds. `want` (the top directory only): the directory it
+   must be, checked on the opened descriptor before anything in it is removed. */
+static bool remove_entry(int parent, const char *name, dev_t dev, long mnt, int depth, const struct stat *want) {
   struct stat st;
   if (fstatat(parent, name, &st, AT_SYMLINK_NOFOLLOW) != 0) return errno == ENOENT;
-  if (!S_ISDIR(st.st_mode)) return unlinkat(parent, name, 0) == 0 || errno == ENOENT;
+  if (!S_ISDIR(st.st_mode)) return !want && (unlinkat(parent, name, 0) == 0 || errno == ENOENT);
   if (st.st_dev != dev || depth > 512) return false;
+  if (want && (st.st_dev != want->st_dev || st.st_ino != want->st_ino)) return false;
   if (unlinkat(parent, name, AT_REMOVEDIR) == 0) return true;
   int fd = openat(parent, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
   if (fd < 0 && errno == EACCES) {
@@ -366,8 +369,9 @@ static bool remove_entry(int parent, const char *name, dev_t dev, long mnt, int 
   }
   if (fd < 0) return false;
   struct stat fst;
-  if (fstat(fd, &fst) != 0 || fst.st_dev != dev || fst.st_ino != st.st_ino) {
-    close(fd); /* replaced since it was checked */
+  if (fstat(fd, &fst) != 0 || fst.st_dev != dev || fst.st_ino != st.st_ino ||
+      (want && (fst.st_dev != want->st_dev || fst.st_ino != want->st_ino))) {
+    close(fd); /* replaced since it was checked: what is opened is emptied, and it is not ours */
     return false;
   }
 #ifdef __linux__
@@ -406,7 +410,7 @@ static bool remove_entry(int parent, const char *name, dev_t dev, long mnt, int 
       if ((names[n] = strdup(de->d_name)) != NULL) n++;
     }
     for (size_t k = 0; k < n; k++) {
-      if (!remove_entry(dirfd(d), names[k], dev, mnt, depth + 1)) all = false;
+      if (!remove_entry(dirfd(d), names[k], dev, mnt, depth + 1, NULL)) all = false;
       free(names[k]);
     }
     free(names);
@@ -443,7 +447,7 @@ static void remove_private_tmpdir(const char *dir, const struct stat *id) {
     if (fstatat(pfd, slash + 1, &st, AT_SYMLINK_NOFOLLOW) == 0) {
       /* Another directory in its place (the command moved its own away): not ours to remove */
       gone = S_ISDIR(st.st_mode) && st.st_dev == id->st_dev && st.st_ino == id->st_ino &&
-             remove_entry(pfd, slash + 1, st.st_dev, mnt, 0);
+             remove_entry(pfd, slash + 1, st.st_dev, mnt, 0, id);
     } else if (errno != ENOENT) {
       gone = false;
     }

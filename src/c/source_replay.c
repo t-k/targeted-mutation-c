@@ -391,7 +391,7 @@ int tmt_git_apply_since(tmt_config *cfg, const char *abs_proj,
   char *line = diff_out;
   bool in_header = false; /* between "diff --git" and the first "@@": "+++ " names the file there,
                              and is an added line starting with "++" in a hunk */
-  char new_file[512];
+  char new_file[4096]; /* whole, so the target filter applies before the name limit */
   while (line && *line && !overflow) {
     char *eol = strchr(line, '\n');
     if (eol) *eol = '\0';

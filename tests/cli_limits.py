@@ -86,6 +86,16 @@ rep_lead = json.loads(res.stdout) if res.stdout.startswith("{") else None
 assert rep_lead is not None and {fd["line"] for fd in rep_lead["findings"]} == {2}, \
     f"leading blank: rc={res.returncode} {res.stdout[:600]} {res.stderr[-600:]}"
 os.remove(os.path.join(proj, " lead.c"))
+# A build that puts something else at the target list's name keeps it (with a kept --work-dir)
+kept_wd = os.path.join(scratch, "kept-wd")
+res = run([tmtc, "analyze", "--dir", proj, "--no-config", "--format", "json", "--timeout-as-killed", "--work-dir", kept_wd,
+           "--build-cmd", '$CC -c z.c -o z.o && $CC -c main.c -o main.o && $CC z.o main.o -o app && '
+                          'mv "$TMT_TARGETS_FILE" "$TMT_TARGETS_FILE.moved" && echo user-data > "$TMT_TARGETS_FILE"',
+           "--test-cmd", "./app", "z.c"])
+user_files = [f for f in os.listdir(kept_wd) if f.startswith("targets-") and f.endswith(".tsv")]
+assert len(user_files) == 1 and open(os.path.join(kept_wd, user_files[0])).read() == "user-data\n", \
+    f"replaced target list: {os.listdir(kept_wd)} {res.stderr[-400:]}"
+assert "was replaced during the build; left in place" in res.stderr, res.stderr[-400:]
 for name in ("z.c", "w.c", "main.c"):
     os.remove(os.path.join(proj, name))
 print("[cli] S25 --lines takes up to 1024 ranges and --exclude 64 patterns; more is an error.")
@@ -162,6 +172,25 @@ assert res.returncode == 1 and "cannot take the untracked file" in res.stderr, f
 res = run([tmtc, "list", "--dir", proj, "--no-config", "--format", "json", "--since", "HEAD", "x.c"])
 assert res.returncode == 0 and json.loads(res.stdout)["findings"] == [], f"newline outside the targets: {res.stderr[-400:]}"
 os.remove(os.path.join(proj, "new\nline.c"))
+# A changed tracked file with a path of more than 511 bytes, outside the target paths: no error
+deep = os.path.join(*(["d" * 200] * 3))
+os.makedirs(os.path.join(proj, deep))
+with open(os.path.join(proj, deep, "deep.c"), "w") as f:
+    f.write("int deep(int a) {\n  return a < 5;\n}\n")
+subprocess.run(git + ["add", "--", os.path.join(deep, "deep.c")], cwd=proj, check=True)
+subprocess.run(git + ["commit", "-qm", "deep"], cwd=proj, check=True, capture_output=True)
+with open(os.path.join(proj, deep, "deep.c"), "w") as f:
+    f.write("int deep(int a) {\n  return a <= 5;\n}\n")
+with open(os.path.join(proj, "x.c")) as f:
+    x_now = f.read()
+with open(os.path.join(proj, "x.c"), "w") as f:
+    f.write(x_now.replace("return a < 2;", "return a <= 2;", 1))
+res = run([tmtc, "list", "--dir", proj, "--no-config", "--format", "json", "--since", "HEAD", "x.c"])
+assert res.returncode == 0 and {fd["line"] for fd in json.loads(res.stdout)["findings"]} == {2}, \
+    f"deep path outside the targets: {res.stdout[:400]} {res.stderr[-400:]}"
+res = run([tmtc, "list", "--dir", proj, "--no-config", "--format", "json", "--since", "HEAD", "d" * 200])
+assert res.returncode == 1 and "cannot take" in res.stderr, f"deep path in the targets: {res.stderr[-400:]}"
+subprocess.run(git + ["commit", "-qam", "deep changed"], cwd=proj, check=True, capture_output=True)
 # analyze with a target path on a clean tree, when the build has nothing to recompile: no mutant, no error
 with open(os.path.join(proj, "main.c"), "w") as f:
     f.write("int main(void) { return 0; }\n")
