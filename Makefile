@@ -158,6 +158,8 @@ fuzz-smoke: fuzz-build
 
 install: build
 	mkdir -p $(PREFIX)/bin $(PREFIX)/share/targeted-mutation-c/runtime
+	# A new file, not the old one overwritten: macOS kills a signed executable rewritten in place
+	rm -f $(PREFIX)/bin/targeted-mutation-c
 	cp $(BUILD)/targeted-mutation-c $(PREFIX)/bin/targeted-mutation-c
 	ln -sf targeted-mutation-c $(PREFIX)/bin/tmtc
 	ln -sf targeted-mutation-c $(PREFIX)/bin/tmt-cc
