@@ -542,11 +542,11 @@ def section_d13():
 def section_d14():
     files = dict(lib_files)
     # child: uses the library, says it is ready, then waits to be stopped
-    files["child.c"] = ("#include <stdio.h>\n#include <unistd.h>\nint lib_lt(int x);\n"
+    files["child.c"] = ("#define _POSIX_C_SOURCE 200809L\n#include <stdio.h>\n#include <unistd.h>\nint lib_lt(int x);\n"
                         "int main(void) { int ok = lib_lt(3) == 1; printf(\"%d\\n\", ok); fflush(stdout);"
                         " for (;;) pause(); }\n")
     # parent: starts the child (fork + exec), reads its answer, stops it with SIGTERM, checks it
-    files["parent.c"] = ("#include <signal.h>\n#include <stdio.h>\n#include <sys/wait.h>\n#include <unistd.h>\n"
+    files["parent.c"] = ("#define _POSIX_C_SOURCE 200809L\n#include <signal.h>\n#include <stdio.h>\n#include <sys/wait.h>\n#include <unistd.h>\n"
                          "int lib_lt(int x);\n"
                          "int main(void) { int fd[2]; if (pipe(fd) != 0) return 2; pid_t p = fork();"
                          " if (p == 0) { dup2(fd[1], 1); close(fd[0]); execl(\"./child\", \"child\", (char *)0); _exit(127); }"
