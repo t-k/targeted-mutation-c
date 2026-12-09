@@ -482,6 +482,64 @@ int tmt_clone_exclude_relation(const char *rel, const char (*excludes)[TMT_CLONE
   return relation;
 }
 
+/* The reason after a directive, without the end of a block comment or trailing spaces */
+static void ignore_reason_copy(const char *text, char out[128]) {
+  snprintf(out, 128, "%s", text);
+  size_t n = strlen(out);
+  while (n > 0 && (out[n - 1] == ' ' || out[n - 1] == '\t' || out[n - 1] == '\r')) n--;
+  if (n >= 2 && out[n - 2] == '*' && out[n - 1] == '/') n -= 2;
+  while (n > 0 && (out[n - 1] == ' ' || out[n - 1] == '\t')) n--;
+  out[n] = '\0';
+}
+
+bool tmt_ignore_directive_applies(const char *after_tag, uint32_t col, bool *all, uint32_t *rule_mask,
+                                  char reason_out[128]) {
+  *all = false;
+  *rule_mask = 0;
+  reason_out[0] = '\0';
+  if (after_tag[0] != '[') {
+    *all = true;
+    ignore_reason_copy(after_tag, reason_out);
+    return true;
+  }
+  const char *close = strchr(after_tag + 1, ']');
+  if (!close) return false;
+  const char *p = after_tag + 1;
+  while (p < close) {
+    const char *end = memchr(p, ',', (size_t)(close - p));
+    if (!end) end = close;
+    while (p < end && *p == ' ') p++;
+    const char *e = end;
+    while (e > p && e[-1] == ' ') e--;
+    char entry[64];
+    size_t len = (size_t)(e - p);
+    if (len > 0 && len < sizeof(entry)) {
+      memcpy(entry, p, len);
+      entry[len] = '\0';
+      char *at = strchr(entry, '@');
+      bool col_ok = true;
+      if (at) {
+        *at = '\0';
+        char *num_end = NULL;
+        unsigned long want = strtoul(at + 1, &num_end, 10);
+        col_ok = at[1] >= '0' && at[1] <= '9' && *num_end == '\0' && want == col;
+      }
+      if (col_ok) {
+        if (strcmp(entry, "*") == 0) {
+          *all = true;
+        } else {
+          uint32_t r = tmt_rule_from_name(entry);
+          if (r != 0 && r < 32) *rule_mask |= 1u << r;
+        }
+      }
+    }
+    p = end + 1;
+  }
+  if (!*all && *rule_mask == 0) return false;
+  ignore_reason_copy(close + 1, reason_out);
+  return true;
+}
+
 int tmt_edit_distance(const char *a, const char *b) {
   size_t la = strlen(a), lb = strlen(b);
   if (la > 64 || lb > 64) return 999;

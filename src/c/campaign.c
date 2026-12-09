@@ -424,11 +424,12 @@ static int load_manifests(const char *workdir, uint64_t expected_build_id,
         memset(&s, 0, sizeof(s));
         unsigned sid, rule, dom, op, so, eo, oso, oeo, lso, leo, rso, reo, ln, cl, occ, pe, rc, isu;
         unsigned long long rconst = 0;
+        unsigned ign_mask = 0;
         char file[512] = {0}, fn[128] = {0}, expr[256] = {0}, ign[128] = {0};
         int n = sscanf(line + 5,
-          "%u\t%u\t%u\t%u\t%u\t%u\t%u\t%u\t%u\t%u\t%u\t%u\t%u\t%u\t%u\t%u\t%u\t%u\t%llx\t%511[^\t]\t%127[^\t]\t%255[^\t]\t%127[^\n]",
+          "%u\t%u\t%u\t%u\t%u\t%u\t%u\t%u\t%u\t%u\t%u\t%u\t%u\t%u\t%u\t%u\t%u\t%u\t%llx\t%511[^\t]\t%127[^\t]\t%255[^\t]\t%x\t%127[^\n]",
           &sid, &rule, &dom, &op, &so, &eo, &oso, &oeo, &lso, &leo, &rso, &reo, &ln, &cl, &occ,
-          &pe, &rc, &isu, &rconst, file, fn, expr, ign);
+          &pe, &rc, &isu, &rconst, file, fn, expr, &ign_mask, ign);
         if (n >= 22) {
           s.site_id = sid;
           s.rule = rule;
@@ -446,8 +447,12 @@ static int load_manifests(const char *workdir, uint64_t expected_build_id,
           snprintf(s.file, sizeof(s.file), "%s", file);
           snprintf(s.enclosing_fn, sizeof(s.enclosing_fn), "%s", fn);
           snprintf(s.expr_text, sizeof(s.expr_text), "%s", expr);
-          if (n >= 23 && strcmp(ign, "-") != 0) {
-            s.ignored = 1;
+          if (n >= 23) {
+            /* all bits: every mutant of the site; otherwise the rules tmt:ignore listed */
+            if (ign_mask == 0xffffffffu) s.ignored = 1;
+            else s.ignore_rule_mask = ign_mask;
+          }
+          if (n >= 24 && strcmp(ign, "-") != 0) {
             snprintf(s.ignore_reason, sizeof(s.ignore_reason), "%s", ign);
           }
           tmt_site_list_push(&file_sites, &s);

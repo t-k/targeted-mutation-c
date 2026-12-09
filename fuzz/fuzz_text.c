@@ -88,6 +88,17 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
     (void)tmt_clone_exclude_relation(text, set, 1, true);
   }
 
+  /* tmt:ignore directives: a covered site has some rule or all of them, and the reason fits */
+  bool ign_all = false;
+  uint32_t ign_mask = 0;
+  char reason[128];
+  if (tmt_ignore_directive_applies(all, (uint32_t)size % 64, &ign_all, &ign_mask, reason)) {
+    if (!ign_all && ign_mask == 0) abort();
+    if (strlen(reason) >= sizeof(reason)) abort();
+  } else if (ign_all || ign_mask != 0) {
+    abort();
+  }
+
   char id[32];
   tmt_compute_mutant_id(all, text, all, (uint32_t)size, text, all, id);
   free(all);

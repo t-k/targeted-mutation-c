@@ -1,0 +1,5 @@
+# tmt:ignore directives (tests/cli_tmt_ignore.py)
+Form: bare, rule, rule_col, rule_col_miss, star_col, multi, superstring
+Placement: same_line, previous_line
+Comment: line, block
+Path: list, analyze

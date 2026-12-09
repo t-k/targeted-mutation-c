@@ -1947,4 +1947,9 @@ mkdir -p "$TMPDIR_TEST/s20_cc_parse_flags"
 python3 tests/cli_cc_parse_flags.py "$TMTC" "$TMPDIR_TEST/s20_cc_parse_flags" \
   "$(pwd)/verification/pict/cc_parse_flags.tsv"
 
+# S21: tmt:ignore[rule@col] hides only the named rules at that column, and rule names match whole
+mkdir -p "$TMPDIR_TEST/s21_tmt_ignore"
+python3 tests/cli_tmt_ignore.py "$TMTC" "$TMPDIR_TEST/s21_tmt_ignore" \
+  "$(pwd)/verification/pict/tmt_ignore.tsv"
+
 echo "test_cli: ALL PASSED"

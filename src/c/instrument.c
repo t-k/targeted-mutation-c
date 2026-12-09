@@ -293,7 +293,7 @@ static void push_mutant(tmt_mutant_list *out, const tmt_site *s, uint64_t build_
   snprintf(m.original, sizeof(m.original), "%s", s->expr_text);
   snprintf(m.replacement, sizeof(m.replacement), "%s", repl);
   snprintf(m.description, sizeof(m.description), "%s", desc);
-  if (s->ignored) {
+  if (s->ignored || (rule < 32 && (s->ignore_rule_mask & (1u << rule)) != 0)) {
     m.verdict = TMT_V_IGNORED;
     m.suppressed = 1;
     snprintf(m.evidence, sizeof(m.evidence), "static");

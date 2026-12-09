@@ -153,6 +153,61 @@ static void expect_clone_norm(const char *in, const char *want) {
   }
 }
 
+/* tmt:ignore directives: text after the "tmt:ignore" tag, applied to a site at column col */
+static void expect_ignore(const char *after_tag, uint32_t col, bool applies, bool all, uint32_t mask,
+                          const char *reason) {
+  bool got_all = true;
+  uint32_t got_mask = 0xdead;
+  char got_reason[128];
+  bool got = tmt_ignore_directive_applies(after_tag, col, &got_all, &got_mask, got_reason);
+  if (got != applies || got_all != all || got_mask != mask || (applies && strcmp(got_reason, reason) != 0)) {
+    fprintf(stderr, "ignore '%s' col %u: applies %d/%d all %d/%d mask %x/%x reason '%s'/'%s'\n", after_tag,
+            col, got, applies, got_all, all, got_mask, mask, got_reason, reason);
+    assert(0);
+  }
+}
+
+#define RB(r) (1u << (r))
+
+static void test_ignore_directives(void) {
+  expect_ignore(" equivalent", 3, true, true, 0, " equivalent");
+  expect_ignore("", 3, true, true, 0, "");
+  expect_ignore("[*] why", 3, true, true, 0, " why");
+  expect_ignore("[comparison-boundary] why", 3, true, false, RB(TMT_RULE_CMP_BOUNDARY), " why");
+  /* Names match whole: logical-operand does not cover logical-op (it used to, as a substring) */
+  expect_ignore("[logical-operand]", 3, true, false, RB(TMT_RULE_LOGICAL_OPERAND), "");
+  expect_ignore("[logical-o]", 3, false, false, 0, "");
+  expect_ignore("[comparison-boundary-x]", 3, false, false, 0, "");
+  /* @col: only the site at that 1-based column */
+  expect_ignore("[comparison-boundary@19] r", 19, true, false, RB(TMT_RULE_CMP_BOUNDARY), " r");
+  expect_ignore("[comparison-boundary@19] r", 18, false, false, 0, "");
+  expect_ignore("[comparison-boundary@19] r", 191, false, false, 0, "");
+  expect_ignore("[comparison-boundary@1] r", 19, false, false, 0, "");
+  expect_ignore("[*@19]", 19, true, true, 0, "");
+  expect_ignore("[*@19]", 10, false, false, 0, "");
+  /* Malformed columns cover nothing */
+  expect_ignore("[comparison-boundary@]", 19, false, false, 0, "");
+  expect_ignore("[comparison-boundary@x19]", 19, false, false, 0, "");
+  expect_ignore("[comparison-boundary@19x]", 19, false, false, 0, "");
+  expect_ignore("[comparison-boundary@-19]", 19, false, false, 0, "");
+  /* Several entries, spaces around them, empty entries */
+  expect_ignore("[ integer-threshold@19 , logical-operand ] r", 19, true, false,
+                RB(TMT_RULE_INT_THRESHOLD) | RB(TMT_RULE_LOGICAL_OPERAND), " r");
+  expect_ignore("[integer-threshold@19,logical-operand]", 10, true, false, RB(TMT_RULE_LOGICAL_OPERAND), "");
+  expect_ignore("[,,comparison-negation,]", 4, true, false, RB(TMT_RULE_CMP_NEGATION), "");
+  expect_ignore("[unknown-rule]", 4, false, false, 0, "");
+  /* The end of a block comment and trailing spaces are not part of the reason */
+  expect_ignore("[loop-control] why */  ", 4, true, false, RB(TMT_RULE_LOOP_CONTROL), " why");
+  expect_ignore(" why*/", 4, true, true, 0, " why");
+  expect_ignore(" a*/b ", 4, true, true, 0, " a*/b");
+  expect_ignore(" */", 4, true, true, 0, "");
+  expect_ignore("[comparison-boundary", 4, false, false, 0, "");
+  expect_ignore("[]", 4, false, false, 0, "");
+  /* An entry too long to be a rule name is skipped, not cut short into one */
+  expect_ignore("[comparison-boundaryxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx,loop-control]", 4,
+                true, false, RB(TMT_RULE_LOOP_CONTROL), "");
+}
+
 static void test_clone_excludes(void) {
   expect_clone_norm("build/fuzz", "build/fuzz");
   expect_clone_norm("./build//fuzz/", "build/fuzz");
@@ -880,6 +935,7 @@ int main(int argc, char **argv) {
   test_parse_arg_resolution();
   test_glob();
   test_clone_excludes();
+  test_ignore_directives();
   test_cc_flags();
   test_argument_joining();
   test_aggregation();

@@ -1,0 +1,6 @@
+Form	Placement	Comment	Path
+rule_col	same_line	line	analyze
+rule	same_line	line	analyze
+bare	same_line	line	list
+superstring	previous_line	line	analyze
+multi	same_line	block	analyze

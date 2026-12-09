@@ -227,7 +227,7 @@ static void write_obj_sidecar(const char *workdir, const char *obj_path,
     const tmt_site *s = &sites->items[i];
     char expr_clean[256];
     tmt_sanitize_terminal(s->expr_text, expr_clean, sizeof(expr_clean));
-    sb_appendf(&sb, "SITE\t%u\t%u\t%u\t%u\t%u\t%u\t%u\t%u\t%u\t%u\t%u\t%u\t%u\t%u\t%u\t%u\t%u\t%u\t%016" PRIx64 "\t%s\t%s\t%s\t%s\n",
+    sb_appendf(&sb, "SITE\t%u\t%u\t%u\t%u\t%u\t%u\t%u\t%u\t%u\t%u\t%u\t%u\t%u\t%u\t%u\t%u\t%u\t%u\t%016" PRIx64 "\t%s\t%s\t%s\t%x\t%s\n",
                base_id + (uint32_t)i,
                s->rule, s->dom, s->op,
                s->start_off, s->end_off, s->op_start_off, s->op_end_off,
@@ -235,7 +235,8 @@ static void write_obj_sidecar(const char *workdir, const char *obj_path,
                s->line, s->col, s->occurrence,
                (unsigned)s->probe_eligible, (unsigned)s->rhs_is_const,
                (unsigned)s->is_unsigned, s->rhs_const_u64,
-               s->file, s->enclosing_fn, expr_clean, s->ignored ? s->ignore_reason : "-");
+               s->file, s->enclosing_fn, expr_clean, s->ignored ? 0xffffffffu : s->ignore_rule_mask,
+               (s->ignored || s->ignore_rule_mask) && s->ignore_reason[0] ? s->ignore_reason : "-");
   }
   tmt_write_file_atomic(sc_path, sb.data ? sb.data : "", sb.len);
   sb_free(&sb);

@@ -98,9 +98,25 @@ clone_exclude = "build/fuzz"
 clone_exclude = "tools/diff-oracle/target"
 ```
 
-`.git`, `.worktree`, `.claude/worktrees` (other worktrees, each with its own build outputs) and a work directory inside the project are always left out. A mutated source inside an excluded path is reported as an error instead of being evaluated.
+`.git`, `.worktree`, `.claude/worktrees` (other worktrees, each with its own build outputs) and a work directory inside the project are always left out. A mutated source inside an excluded path is reported as an error instead of being evaluated. On case-insensitive volumes (the macOS default) an exclusion matches whatever the case of its letters.
+
+The baseline runs in the project itself, so when paths are excluded the unmutated project is first built and tested in one copy. If that fails (a fixture or header the build needs was left out), the run stops with `baseline-failed` instead of counting every mutant as killed.
 
 Probes and the baseline run in the project itself, so do not rebuild or change the project's build outputs while a run is in progress: a binary replaced mid-run is detected as a trace integrity failure and those mutants are reported incomplete.
+
+### Suppressing Equivalent Mutants (`tmt:ignore`)
+
+Put `// tmt:ignore <reason>` or `/* tmt:ignore <reason> */` at the end of the line, or on the line directly above it. Without brackets every mutant on that line is ignored. When a line holds several mutants, narrow the directive by rule and by the 1-based column shown in the report:
+
+```c
+  return a < 5 && b <= 7; // tmt:ignore[integer-threshold@19] b <= 8 cannot happen here
+```
+
+- `[rule1,rule2]` ignores only mutants of those rules (`integer-threshold`, `logical-operand`, ... as shown in the report). Names match whole.
+- `rule@col` limits an entry to the expression at that column, and `*@col` ignores every rule there.
+- An entry with an unknown rule or a malformed column ignores nothing.
+
+Ignored mutants are reported as `ignored` with the reason and are left out of the score.
 
 ## Exit Codes
 
