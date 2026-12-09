@@ -602,23 +602,61 @@ static void append_extra_parse_args(arg_vec *parse_args) {
   free(copy);
 }
 
-static int parse_line_ranges_env(tmt_line_range out[32]) {
-  const char *env = getenv("TMT_LINE_RANGES");
-  if (!env || !env[0]) return 0;
-  char buf[2048];
-  snprintf(buf, sizeof(buf), "%s", env);
-  int count = 0;
-  for (char *tok = strtok(buf, ";"); tok && count < 32; tok = strtok(NULL, ";")) {
-    char *colon = strrchr(tok, ':');
-    if (!colon) continue;
-    *colon = '\0';
-    char *dash = strchr(colon + 1, '-');
-    snprintf(out[count].path, sizeof(out[count].path), "%s", tok);
-    out[count].first = (uint32_t)strtoul(colon + 1, NULL, 10);
-    out[count].last = dash ? (uint32_t)strtoul(dash + 1, NULL, 10) : out[count].first;
-    count++;
+/* The campaign's targets (TMT_TARGETS_FILE): include and exclude patterns, joined with ':' as
+   path_in_scope reads them, and line ranges */
+typedef struct {
+  char *inc;
+  char *exc;
+  tmt_line_range *lrs;
+  int nlr;
+} cc_targets;
+
+static void targets_free(cc_targets *t) {
+  free(t->inc);
+  free(t->exc);
+  free(t->lrs);
+  memset(t, 0, sizeof(*t));
+}
+
+static int load_targets(cc_targets *t) {
+  memset(t, 0, sizeof(*t));
+  const char *path = getenv("TMT_TARGETS_FILE");
+  if (!path || !path[0]) return 0;
+  size_t len = 0;
+  char *buf = tmt_read_file(path, &len);
+  if (!buf) return -1;
+  tmt_strbuf inc, exc;
+  sb_init(&inc);
+  sb_init(&exc);
+  int cap = 0, rc = 0;
+  for (char *line = buf, *nl; line && *line; line = nl ? nl + 1 : NULL) {
+    nl = strchr(line, '\n');
+    if (nl) *nl = '\0';
+    if ((line[0] == 'I' || line[0] == 'E') && line[1] == '\t') {
+      tmt_strbuf *sb = line[0] == 'I' ? &inc : &exc;
+      if ((sb->len && sb_appendf(sb, ":") != 0) || sb_appendf(sb, "%s", line + 2) != 0) rc = -1;
+    } else if (line[0] == 'L' && line[1] == '\t') {
+      unsigned first = 0, last = 0;
+      int off = 0;
+      if (sscanf(line + 2, "%u\t%u\t%n", &first, &last, &off) != 2 || off == 0) continue;
+      if (t->nlr == cap) {
+        int ncap = cap ? cap * 2 : 32;
+        tmt_line_range *grown = (tmt_line_range *)realloc(t->lrs, (size_t)ncap * sizeof(*grown));
+        if (!grown) { rc = -1; break; }
+        t->lrs = grown;
+        cap = ncap;
+      }
+      tmt_line_range *r = &t->lrs[t->nlr++];
+      snprintf(r->path, sizeof(r->path), "%s", line + 2 + off);
+      r->first = first;
+      r->last = last;
+    }
   }
-  return count;
+  free(buf);
+  t->inc = inc.data;
+  t->exc = exc.data;
+  if (rc != 0) targets_free(t);
+  return rc;
 }
 
 int tmt_cc_main(int argc, char **argv, bool is_cxx) {
@@ -725,8 +763,20 @@ int tmt_cc_main(int argc, char **argv, bool is_cxx) {
     return rc;
   }
 
-  const char *inc_env = getenv("TMT_INCLUDE_GLOBS");
-  const char *exc_env = getenv("TMT_EXCLUDE_GLOBS");
+  cc_targets targets;
+  if (load_targets(&targets) != 0) {
+    /* Scoping cannot be honoured: compile unmutated rather than mutate the wrong code */
+    fprintf(stderr, "tmt-cc: cannot read the target list (TMT_TARGETS_FILE)\n");
+    arg_vec pass = {0};
+    av_push(&pass, real_cc);
+    for (int i = 0; i < args.count; i++) av_push(&pass, args.items[i]);
+    int prc = run_argv_sync(pass.items);
+    av_free(&pass); av_free(&args); av_free(&c_inputs); av_free(&o_inputs);
+    av_free(&abi_flags); av_free(&clang_parse_flags); av_free(&narrow_parse_flags); av_free(&compile_flags);
+    return prc != 0 ? prc : 1;
+  }
+  const char *inc_env = targets.inc;
+  const char *exc_env = targets.exc;
   const char *prof_env = getenv("TMT_PROFILE");
   int profile = prof_env ? atoi(prof_env) : TMT_PROFILE_TARGETED;
   const char *bid_env = getenv("TMT_BUILD_ID");
@@ -754,10 +804,8 @@ int tmt_cc_main(int argc, char **argv, bool is_cxx) {
       snprintf(dir_copy, sizeof(dir_copy), "%s", abs_src);
       char *orig_dir = dirname(dir_copy);
 
-      tmt_line_range lrs[32];
-      int nlr = parse_line_ranges_env(lrs);
       tmt_scan_opts sopts = { .project_root = proj_root, .profile = profile, .include_headers = false,
-                              .line_ranges = lrs, .line_range_count = nlr };
+                              .line_ranges = targets.lrs, .line_range_count = targets.nlr };
       tmt_site_list sites;
       int scan_rc = scan_source(workdir, build_id, abs_src, rel_src, orig_dir, &clang_parse_flags,
                                 &narrow_parse_flags, &sopts, &sites);
@@ -811,7 +859,7 @@ int tmt_cc_main(int argc, char **argv, bool is_cxx) {
               fix_depfile(dep_path, tmp_c, c_inputs.items[0]);
             }
             free(inst_src); free(src); tmt_site_list_free(&sites);
-            av_free(&final_cmd); av_free(&linked_objs); av_free(&args);
+            targets_free(&targets); av_free(&final_cmd); av_free(&linked_objs); av_free(&args);
             av_free(&c_inputs); av_free(&o_inputs); av_free(&abi_flags); av_free(&clang_parse_flags); av_free(&narrow_parse_flags); av_free(&compile_flags);
             return 0;
           }
@@ -827,7 +875,7 @@ int tmt_cc_main(int argc, char **argv, bool is_cxx) {
     /* Out-of-scope or fallback pass-through for -c */
     for (int i = 0; i < args.count; i++) av_push(&final_cmd, args.items[i]);
     int rc = run_argv_sync(final_cmd.items);
-    av_free(&final_cmd); av_free(&linked_objs); av_free(&args);
+    targets_free(&targets); av_free(&final_cmd); av_free(&linked_objs); av_free(&args);
     av_free(&c_inputs); av_free(&o_inputs); av_free(&abi_flags); av_free(&clang_parse_flags); av_free(&narrow_parse_flags); av_free(&compile_flags);
     return rc;
   }
@@ -844,10 +892,8 @@ int tmt_cc_main(int argc, char **argv, bool is_cxx) {
         snprintf(dir_copy, sizeof(dir_copy), "%s", abs_src);
         char *orig_dir = dirname(dir_copy);
 
-        tmt_line_range lrs[32];
-        int nlr = parse_line_ranges_env(lrs);
         tmt_scan_opts sopts = { .project_root = proj_root, .profile = profile, .include_headers = false,
-                                .line_ranges = lrs, .line_range_count = nlr };
+                                .line_ranges = targets.lrs, .line_range_count = targets.nlr };
         tmt_site_list sites;
         int scan_rc = scan_source(workdir, build_id, abs_src, rel_src, orig_dir, &clang_parse_flags,
                                   &narrow_parse_flags, &sopts, &sites);
@@ -957,7 +1003,7 @@ int tmt_cc_main(int argc, char **argv, bool is_cxx) {
     finalize_link_manifest(workdir, build_id, &linked_objs, out_path);
   }
 
-  av_free(&final_cmd); av_free(&linked_objs); av_free(&args);
+  targets_free(&targets); av_free(&final_cmd); av_free(&linked_objs); av_free(&args);
   av_free(&c_inputs); av_free(&o_inputs); av_free(&abi_flags); av_free(&clang_parse_flags); av_free(&narrow_parse_flags); av_free(&compile_flags);
   return rc;
 }

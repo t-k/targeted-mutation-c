@@ -83,7 +83,9 @@ def pict_row(idx, row):
     if leaves == "link_and_locked":
         parts.append(f'ln -s {outside} {t}/{tag}link-$$ && mkdir {t}/{tag}locked-$$ && touch {t}/{tag}locked-$$/f && '
                      f'chmod 000 {t}/{tag}locked-$$')
-    parts.append(f'if [ "$(pwd -P)" != "{root}" ] && [ -e tmp ]; then touch {copied}; fi')
+    # a build copy holds another command's TMPDIR (under tmp/ or .tmt-c-work/)
+    parts.append(f'if [ "$(pwd -P)" != "{root}" ] && {{ [ -e .tmt-c-work ] || /bin/ls tmp 2>/dev/null | grep -q "^tmt[.]"; }}; '
+                 f'then touch {copied}; fi')
     on_fail = f"mkdir -p {real_base}/{tag}left-$$; " if leaves == "fixed_path" else ""
     parts.append(f"./app || {{ {on_fail}exit 1; }}")
     test_cmd = "; ".join(parts)
@@ -107,11 +109,13 @@ def pict_row(idx, row):
             seen = [ln.rstrip("\n") for ln in f]
         assert seen, ctx
         if mode == "private":
-            # each command had its own, under the inherited one made absolute, and none is left
-            assert all(os.path.dirname(p) == real_base and os.path.basename(p).startswith("tmt.") for p in seen), (seen, ctx)
+            # each command had its own, under the inherited one made absolute (under .tmt-c-work/tmp
+            # when that lies in the project), and none is left
+            parent = os.path.join(root, ".tmt-c-work", "tmp") if base_kind == "inside_project" else real_base
+            assert all(os.path.dirname(p) == parent and os.path.basename(p).startswith("tmt.") for p in seen), (seen, ctx)
             assert len(set(seen)) == len(seen) and not any(os.path.exists(p) for p in seen), ctx
-            if base_kind == "inside_project":
-                assert not os.path.exists(copied), f"{ctx}: a build copy holds the TMPDIR"
+            assert not os.path.exists(os.path.join(root, ".tmt-c-work")), f"{ctx}: .tmt-c-work was left"
+            assert not os.path.exists(copied), f"{ctx}: a build copy holds another command's TMPDIR"
         else:
             # the inherited one, made absolute when it was relative
             assert set(seen) == {"" if base_kind == "unset" else real_base}, (seen, ctx)
@@ -248,18 +252,32 @@ assert run(ck_args, base).returncode == 0
 res = run(ck_args + ["--shared-tmpdir"], base)
 assert res.returncode == 1 and "fingerprint mismatch" in res.stdout + res.stderr, res.stderr[-800:]
 
-# A TMPDIR inside the project is left out of the build copies (another command's live one is no
-# project content), with parallel source replays
+# With TMPDIR inside the project, the commands' own TMPDIRs go to .tmt-c-work/tmp, which no build copy
+# takes, and what the project keeps under TMPDIR is copied: a fixture there is no reason to kill a
+# mutant (every mutant was killed when the copies left TMPDIR out)
 root = project("inside")
+write(os.path.join(root, "main.c"), "int lib_ge(int x);\nint main(void) { return lib_ge(6) == 1 ? 0 : 1; }\n")
 inside = os.path.join(root, "tmp")
-os.makedirs(inside)
+write(os.path.join(inside, "fixture"), "data\n")
 marker = os.path.join(scratch, "inside-copied")
-test_cmd = (f'echo x > "$TMPDIR/f"; if [ "$(pwd -P)" != "{root}" ] && [ -e tmp ]; then touch {marker}; fi; ./app')
+test_cmd = (f'echo x > "$TMPDIR/f"; if [ "$(pwd -P)" != "{root}" ] && {{ [ -e .tmt-c-work ] || /bin/ls tmp | grep -q "^tmt[.]"; }}; '
+            f'then touch {marker}; fi; test -f tmp/fixture && ./app')
 res = run([tmtc, "analyze", "--dir", root, "--no-config", "--format", "json", "--quiet", "--source-only", "-j", "4",
            "--build-cmd", "$CC -std=c11 main.c lib.c -o app", "--test-cmd", test_cmd, "lib.c"], inside)
 rep = json.loads(res.stdout)
-assert res.returncode == 0 and rep["summary"]["incomplete"] == 0, f"inside: {res.stdout[:1200]} {res.stderr[-800:]}"
-assert rep["summary"]["source_replays"] > 0 and not os.path.exists(marker), "inside: the TMPDIR was copied"
+assert res.returncode in (0, 2) and rep["summary"]["incomplete"] == 0, f"inside: {res.stdout[:1200]} {res.stderr[-800:]}"
+assert rep["summary"]["source_replays"] > 0 and not os.path.exists(marker), "inside: another command's TMPDIR was copied"
+assert rep["summary"]["survived"] > 0, f"inside: the fixture under TMPDIR was missing from the copies: {rep['summary']}"
+assert sorted(os.listdir(inside)) == ["fixture"] and not os.path.exists(os.path.join(root, ".tmt-c-work")), os.listdir(root)
+# TMPDIR is the project itself
+root = project("isroot")
+res = run([tmtc, "analyze", "--dir", root, "--no-config", "--format", "json", "--quiet", "--source-only", "-j", "4",
+           "--build-cmd", "$CC -std=c11 main.c lib.c -o app",
+           "--test-cmd", f'if [ "$(pwd -P)" != "{root}" ] && [ -e .tmt-c-work ]; then touch {marker}-root; fi; ./app',
+           "lib.c"], root)
+rep = json.loads(res.stdout)
+assert res.returncode == 0 and rep["summary"]["incomplete"] == 0, f"isroot: {res.stdout[:1200]} {res.stderr[-800:]}"
+assert not os.path.exists(marker + "-root") and not any(e.startswith("tmt.") for e in os.listdir(root)), os.listdir(root)
 print("[cli] S24 each command gets a TMPDIR of its own, and what a failing test leaves elsewhere is named.")
 
 # A run that stops before judging mutants says why on stderr, with --quiet and a JSON report too

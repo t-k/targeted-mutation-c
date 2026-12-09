@@ -455,6 +455,10 @@ void tmt_runner_install_signal_handlers(void);
 /* Each command gets a TMPDIR of its own under the inherited one, removed once it ends (the default),
    or the inherited TMPDIR itself */
 void tmt_runner_set_private_tmpdir(bool on);
+/* With TMPDIR inside the project, give the commands' own TMPDIRs a home that build copies leave out
+   (<project>/.tmt-c-work/tmp); 0 when placed or not needed, -1 when it cannot be made */
+int tmt_runner_place_private_tmpdirs(const char *abs_proj);
+void tmt_runner_unplace_private_tmpdirs(void);
 /* The directory private TMPDIRs are made in: the inherited TMPDIR, or /tmp, made absolute ("" when
    it does not resolve: commands then keep the inherited TMPDIR) */
 const char *tmt_runner_tmp_base(void);

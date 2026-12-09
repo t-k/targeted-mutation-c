@@ -134,6 +134,7 @@ int main(int argc, char **argv) {
     memset(tmp_before, 0, sizeof(tmp_before));
     if (!cfg.quiet) tmt_tmp_snapshot_take(tmp_before);
     rc = tmt_run_analyze(&cfg, &mutants, &stats);
+    tmt_runner_unplace_private_tmpdirs();
     if (tmt_report_write_all(&cfg, &mutants, &stats) != 0 && rc == 0) rc = 1;
     tmt_tmp_snapshot_report(tmp_before, cfg.quiet ? NULL : stderr);
     char left[1100] = "";

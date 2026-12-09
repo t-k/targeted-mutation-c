@@ -53,6 +53,53 @@ void tmt_runner_set_private_tmpdir(bool on) {
   g_private_tmpdir = on;
 }
 
+/* Where the commands' own TMPDIRs go when not under the inherited TMPDIR (empty: under it) */
+static char g_private_parent[1100];
+static bool g_private_parent_made[2]; /* tmtc created <project>/.tmt-c-work, .../tmp */
+
+static const char *private_parent(void) {
+  return g_private_parent[0] ? g_private_parent : tmt_runner_tmp_base();
+}
+
+int tmt_runner_place_private_tmpdirs(const char *abs_proj) {
+  g_private_parent[0] = '\0';
+  g_private_parent_made[0] = g_private_parent_made[1] = false;
+  const char *base = tmt_runner_tmp_base();
+  size_t pl = strlen(abs_proj);
+  if (!g_private_tmpdir || !base[0] || strncmp(base, abs_proj, pl) != 0 || (base[pl] != '/' && base[pl] != '\0')) {
+    return 0;
+  }
+  /* Under a TMPDIR inside the project, another command's live TMPDIR would be copied into the build
+     copies, and leaving TMPDIR out of them would drop whatever the project keeps there. They go to
+     .tmt-c-work instead, which no copy takes. */
+  char work[1100], tmp[1100];
+  if (snprintf(work, sizeof(work), "%s/.tmt-c-work", abs_proj) >= (int)sizeof(work) ||
+      snprintf(tmp, sizeof(tmp), "%s/tmp", work) >= (int)sizeof(tmp)) {
+    return -1;
+  }
+  if (mkdir(work, 0700) == 0) g_private_parent_made[0] = true;
+  else if (errno != EEXIST) return -1;
+  if (mkdir(tmp, 0700) == 0) g_private_parent_made[1] = true;
+  else if (errno != EEXIST) return -1;
+  struct stat st;
+  if (lstat(tmp, &st) != 0 || !S_ISDIR(st.st_mode)) return -1;
+  snprintf(g_private_parent, sizeof(g_private_parent), "%s", tmp);
+  return 0;
+}
+
+void tmt_runner_unplace_private_tmpdirs(void) {
+  if (g_private_parent[0]) {
+    if (g_private_parent_made[1]) (void)rmdir(g_private_parent);
+    char *slash = strrchr(g_private_parent, '/');
+    if (slash && g_private_parent_made[0]) {
+      *slash = '\0';
+      (void)rmdir(g_private_parent);
+    }
+  }
+  g_private_parent[0] = '\0';
+  g_private_parent_made[0] = g_private_parent_made[1] = false;
+}
+
 bool tmt_runner_private_tmpdir(void) {
   return g_private_tmpdir;
 }
@@ -351,9 +398,9 @@ int tmt_runner_exec(const char *cmd, const char *cwd, const char *const *extra_e
   bool caller_tmp = false;
   size_t nextra = 0;
   for (; extra_env && extra_env[nextra]; nextra++) caller_tmp |= strncmp(extra_env[nextra], "TMPDIR=", 7) == 0;
-  if (g_private_tmpdir && !caller_tmp && tmt_runner_tmp_base()[0] &&
+  if (g_private_tmpdir && !caller_tmp && private_parent()[0] &&
       nextra + 2 <= sizeof(with_tmp) / sizeof(with_tmp[0])) {
-    snprintf(tmpdir, sizeof(tmpdir), "%s/tmt.XXXXXX", tmt_runner_tmp_base());
+    snprintf(tmpdir, sizeof(tmpdir), "%s/tmt.XXXXXX", private_parent());
     if (mkdtemp(tmpdir)) {
       snprintf(tmpdir_env, sizeof(tmpdir_env), "TMPDIR=%s", tmpdir);
       for (size_t k = 0; k < nextra; k++) with_tmp[k] = extra_env[k];

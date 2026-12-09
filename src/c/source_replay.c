@@ -61,11 +61,18 @@ static char *exec_capture_argv(char *const *argv, size_t *out_len, int *out_exit
   sb_init(&sb);
   char buf[4096];
   ssize_t n;
-  while ((n = read(pfd[0], buf, sizeof(buf))) > 0) sb_append(&sb, buf, (size_t)n);
+  bool short_read = false; /* out of memory or a read error: a partial output is no output */
+  for (;;) {
+    n = read(pfd[0], buf, sizeof(buf));
+    if (n < 0 && errno == EINTR) continue;
+    if (n <= 0) { short_read = n < 0; break; }
+    if (!short_read && sb_append(&sb, buf, (size_t)n) != 0) short_read = true;
+  }
   close(pfd[0]);
   int status = 0;
   while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
   int ec = WIFEXITED(status) ? WEXITSTATUS(status) : 128;
+  if (ec == 0 && short_read) ec = 125;
   if (out_exit) *out_exit = ec;
   if (ec != 0) { sb_free(&sb); return NULL; }
   if (out_len) *out_len = sb.len;
@@ -149,7 +156,7 @@ static const char *const k_default_clone_excludes[] = { ".git", ".tmt-c-work", "
 #define DEFAULT_CLONE_EXCLUDE_COUNT ((int)(sizeof(k_default_clone_excludes) / sizeof(k_default_clone_excludes[0])) - 1)
 /* Room for every default, the work directory, the commands' TMPDIRs and the maximum number of
    --clone-exclude */
-#define CLONE_EXCLUDE_TOTAL (DEFAULT_CLONE_EXCLUDE_COUNT + 2 + TMT_CLONE_EXCLUDE_MAX)
+#define CLONE_EXCLUDE_TOTAL (DEFAULT_CLONE_EXCLUDE_COUNT + 1 + TMT_CLONE_EXCLUDE_MAX)
 
 typedef struct {
   char items[CLONE_EXCLUDE_TOTAL][TMT_CLONE_EXCLUDE_LEN];
@@ -191,15 +198,6 @@ static int build_clone_excludes(const tmt_config *cfg, const char *abs_proj, con
   }
   for (int i = 0; i < cfg->clone_exclude_count; i++) {
     snprintf(set->items[set->count++], TMT_CLONE_EXCLUDE_LEN, "%s", cfg->clone_excludes[i]);
-  }
-  /* The commands' own TMPDIRs, when the inherited TMPDIR lies inside the project: another
-     command's live one is no project content */
-  const char *tmp = tmt_runner_private_tmpdir() ? tmt_runner_tmp_base() : "";
-  if (tmp[0] && strncmp(tmp, abs_proj, pl) == 0 && tmp[pl] == '/') {
-    char norm[TMT_CLONE_EXCLUDE_LEN], why[256];
-    if (tmt_clone_exclude_normalize(tmp + pl + 1, norm, sizeof(norm), why, sizeof(why)) == 0) {
-      memcpy(set->items[set->count++], norm, strlen(norm) + 1);
-    }
   }
   return 0;
 }
@@ -271,6 +269,15 @@ static int clone_dir_filtered(int fd, const char *src_dir, const char *dst_dir, 
   return rc;
 }
 
+/* With target paths given, only the changes under them count toward --since */
+static bool since_file_selected(const tmt_config *cfg, const char *abs_proj, const char *rel, bool explicit_includes) {
+  if (!explicit_includes) return true;
+  for (int i = 0; i < cfg->include_count; i++) {
+    if (tmt_path_matches_pattern(abs_proj, cfg->include_globs[i], rel)) return true;
+  }
+  return false;
+}
+
 int tmt_git_apply_since(tmt_config *cfg, const char *abs_proj,
                         tmt_mutant_list *undo_mutants, char *err, size_t err_cap) {
   if (!cfg->since_rev[0]) return 0;
@@ -291,7 +298,10 @@ int tmt_git_apply_since(tmt_config *cfg, const char *abs_proj,
   snprintf(cfg->since_rev, sizeof(cfg->since_rev), "%s", resolved);
   free(resolved);
 
-  char *diff_argv[] = { "git", "-C", (char *)abs_proj, "-c", "core.quotepath=false", "diff", "-U0", "--no-color", cfg->since_rev, "--", "*.c", "*.h", NULL };
+  /* Fixed prefixes and no external diff, whatever the user's Git configuration (diff.noprefix,
+     diff.mnemonicPrefix, diff.external) */
+  char *diff_argv[] = { "git", "-C", (char *)abs_proj, "-c", "core.quotepath=false", "diff", "-U0", "--no-color",
+                        "--no-ext-diff", "--src-prefix=a/", "--dst-prefix=b/", cfg->since_rev, "--", "*.c", "*.h", NULL };
   size_t dlen = 0;
   char *diff_out = exec_capture_argv(diff_argv, &dlen, &ec);
   if (!diff_out || ec != 0) {
@@ -317,7 +327,10 @@ int tmt_git_apply_since(tmt_config *cfg, const char *abs_proj,
   while (line && *line && !overflow) {
     char *eol = strchr(line, '\n');
     if (eol) *eol = '\0';
-    if (strncmp(line, "+++ b/", 6) == 0) {
+    if (strncmp(line, "+++ ", 4) == 0) cur_file[0] = '\0'; /* "+++ /dev/null": a deleted file */
+    if (strncmp(line, "+++ b/", 6) == 0 && !since_file_selected(cfg, abs_proj, line + 6, had_explicit_includes)) {
+      /* not among the paths given: neither its file nor its hunks count */
+    } else if (strncmp(line, "+++ b/", 6) == 0) {
       snprintf(cur_file, sizeof(cur_file), "%s", line + 6);
       bool dup = false;
       for (int i = 0; i < seen_count; i++) {
@@ -383,7 +396,7 @@ int tmt_git_apply_since(tmt_config *cfg, const char *abs_proj,
     while (ul && *ul) {
       char *eol = strchr(ul, '\n');
       if (eol) *eol = '\0';
-      if (ul[0]) {
+      if (ul[0] && since_file_selected(cfg, abs_proj, ul, had_explicit_includes)) {
         total_matched_files++;
         if ((!had_explicit_includes && cfg->include_count >= TMT_INCLUDE_MAX) ||
             cfg->line_range_count >= TMT_LINE_RANGE_MAX) {
@@ -410,6 +423,14 @@ int tmt_git_apply_since(tmt_config *cfg, const char *abs_proj,
   /* Empty diff must stay 0 candidates rather than falling back to whole project */
   if (total_matched_files == 0 && !had_explicit_includes) {
     snprintf(cfg->include_globs[cfg->include_count++], 256, "__tmt_empty_since_diff__");
+  }
+  /* No added line anywhere (a clean tree with target paths, or only deletions): no range would mean
+     every line, so one that holds no line */
+  if (cfg->line_range_count == 0) {
+    tmt_line_range *r = &cfg->line_ranges[cfg->line_range_count++];
+    snprintf(r->path, sizeof(r->path), "%s", "__tmt_empty_since_diff__");
+    r->first = 1;
+    r->last = 0;
   }
   return 0;
 }

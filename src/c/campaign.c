@@ -2344,6 +2344,14 @@ int tmt_run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_stat
     }
   }
   normalize_line_ranges(&eff_cfg, abs_proj);
+  if (tmt_runner_place_private_tmpdirs(abs_proj) != 0) {
+    stats->baseline_failed = true;
+    snprintf(stats->baseline_error, sizeof(stats->baseline_error),
+             "TMPDIR (%s) lies inside the project, and %s/.tmt-c-work/tmp, where the commands' own TMPDIRs "
+             "would go instead, cannot be made (or pass --shared-tmpdir)", tmt_runner_tmp_base(), abs_proj);
+    tmt_mutant_list_free(&undo_mutants);
+    return 1;
+  }
 
   char bin_dir[1024], rt_dir[1024];
   find_self_dirs(bin_dir, rt_dir);
@@ -2380,9 +2388,7 @@ int tmt_run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_stat
   if (build_id == 0) build_id = 1ULL;
 
   char env_cc[1200], env_cxx[1200], env_wd[1200], env_pr[1200], env_rt[1200], env_bid[64], env_prof[32];
-  char env_inc[4200] = "TMT_INCLUDE_GLOBS=";
-  char env_exc[4200] = "TMT_EXCLUDE_GLOBS=";
-  char env_lines[2048] = "TMT_LINE_RANGES=";
+  char env_targets[1100];
   const char *real_cc = getenv("TMT_REAL_CC");
   const char *real_cxx = getenv("TMT_REAL_CXX");
 #ifdef __APPLE__
@@ -2405,19 +2411,28 @@ int tmt_run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_stat
   snprintf(env_bid, sizeof(env_bid), "TMT_BUILD_ID=%016" PRIx64, build_id);
   snprintf(env_prof, sizeof(env_prof), "TMT_PROFILE=%d", cfg->profile);
 
-  for (int i = 0; i < cfg->include_count; i++) {
-    if (i > 0) strncat(env_inc, ":", sizeof(env_inc) - strlen(env_inc) - 1);
-    strncat(env_inc, cfg->include_globs[i], sizeof(env_inc) - strlen(env_inc) - 1);
-  }
-  for (int i = 0; i < cfg->exclude_count; i++) {
-    if (i > 0) strncat(env_exc, ":", sizeof(env_exc) - strlen(env_exc) - 1);
-    strncat(env_exc, cfg->exclude_globs[i], sizeof(env_exc) - strlen(env_exc) - 1);
-  }
-  for (int i = 0; i < cfg->line_range_count; i++) {
-    char seg[600];
-    snprintf(seg, sizeof(seg), "%s%s:%u-%u", i > 0 ? ";" : "",
-             cfg->line_ranges[i].path, cfg->line_ranges[i].first, cfg->line_ranges[i].last);
-    strncat(env_lines, seg, sizeof(env_lines) - strlen(env_lines) - 1);
+  /* Targets go to tmt-cc in a file: every pattern and range, whatever their number and length */
+  {
+    tmt_strbuf tb;
+    sb_init(&tb);
+    for (int i = 0; i < cfg->include_count; i++) sb_appendf(&tb, "I\t%s\n", cfg->include_globs[i]);
+    for (int i = 0; i < cfg->exclude_count; i++) sb_appendf(&tb, "E\t%s\n", cfg->exclude_globs[i]);
+    for (int i = 0; i < cfg->line_range_count; i++) {
+      sb_appendf(&tb, "L\t%u\t%u\t%s\n", cfg->line_ranges[i].first, cfg->line_ranges[i].last,
+                 cfg->line_ranges[i].path);
+    }
+    char targets_path[1100];
+    snprintf(targets_path, sizeof(targets_path), "%s/targets.tsv", workdir);
+    snprintf(env_targets, sizeof(env_targets), "TMT_TARGETS_FILE=%s", targets_path);
+    bool written = tmt_write_file_atomic(targets_path, tb.data ? tb.data : "", tb.len) == 0;
+    sb_free(&tb);
+    if (!written && !is_source_only) {
+      stats->baseline_failed = true;
+      snprintf(stats->baseline_error, sizeof(stats->baseline_error), "failed to write the target list for tmt-cc");
+      tmt_mutant_list_free(&undo_mutants);
+      if (temp_workdir) rm_rf_dir(workdir);
+      return 1;
+    }
   }
 
   static _Thread_local char env_parse[32 + TMT_PARSE_ARG_MAX * (TMT_PARSE_ARG_RESOLVED_LEN + 1)];
@@ -2432,7 +2447,7 @@ int tmt_run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_stat
   }
 
   const char *build_env_inst[] = {
-    env_cc, env_cxx, env_wd, env_pr, env_rt, env_bid, env_prof, env_inc, env_exc, env_lines, env_parse, NULL
+    env_cc, env_cxx, env_wd, env_pr, env_rt, env_bid, env_prof, env_targets, env_parse, NULL
   };
   const char *build_env_plain[] = {
     env_cc, env_cxx, NULL
