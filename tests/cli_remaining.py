@@ -515,7 +515,45 @@ def section_d13():
     print("[cli] S26 a second analyze in the same project stops with the first one's pid; a daemon a test left does not hold the lock.")
 
 
+# --- D14: a traced program started by another and stopped with a signal leaves no .done --------------
+def section_d14():
+    files = dict(lib_files)
+    # child: uses the library, says it is ready, then waits to be stopped
+    files["child.c"] = ("#include <stdio.h>\n#include <unistd.h>\nint lib_lt(int x);\n"
+                        "int main(void) { int ok = lib_lt(3) == 1; printf(\"%d\\n\", ok); fflush(stdout);"
+                        " for (;;) pause(); }\n")
+    # parent: starts the child (fork + exec), reads its answer, stops it with SIGTERM, checks it
+    files["parent.c"] = ("#include <signal.h>\n#include <stdio.h>\n#include <sys/wait.h>\n#include <unistd.h>\n"
+                         "int lib_lt(int x);\n"
+                         "int main(void) { int fd[2]; if (pipe(fd) != 0) return 2; pid_t p = fork();"
+                         " if (p == 0) { dup2(fd[1], 1); close(fd[0]); execl(\"./child\", \"child\", (char *)0); _exit(127); }"
+                         " close(fd[1]); char c = 0; if (read(fd[0], &c, 1) != 1) return 3;"
+                         " kill(p, SIGTERM); int st; waitpid(p, &st, 0);"
+                         " return c == '1' && lib_lt(10) == 0 ? 0 : 1; }\n")
+    files["lib.c"] = "int lib_lt(int x) {\n  return x < 10;\n}\n"
+    root = project("exec-child", files)
+    build = "$CC -std=c11 child.c lib.c -o child && $CC -std=c11 parent.c lib.c -o parent"
+    res = run([tmtc, "analyze", "--dir", root, "--no-config", "--format", "json", "--timeout-as-killed",
+               "--build-cmd", build, "--test-cmd", "./parent", "lib.c"])
+    assert res.returncode in (0, 2), res.stderr[-800:]
+    rep = json.loads(res.stdout)
+    assert rep["evaluation"] == "complete" and rep["summary"]["incomplete"] == 0, (rep["summary"], res.stderr[-800:])
+    assert "1 started by a traced process" in res.stderr, res.stderr[-800:]
+    assert any(f["verdict"] == "killed" for f in rep["findings"]), rep["findings"]
+    # Started by the test command itself and stopped there: the trace is incomplete, and the
+    # message names the program
+    res = run([tmtc, "analyze", "--dir", root, "--no-config", "--format", "json", "--timeout-as-killed",
+               "--build-cmd", build,
+               "--test-cmd", "./child > out.txt & while [ ! -s out.txt ]; do sleep 0.05; done; kill $!; wait; true",
+               "lib.c"])
+    assert res.returncode == 3, res.stderr[-800:]
+    detail = json.loads(res.stdout)["findings"][0].get("detail", "")
+    assert "no .done from child (pid " in detail, detail
+    print("[cli] S26 a traced program a traced program started and stopped with a signal does not spoil the trace;"
+          " one the test command started is named.")
+
+
 only = {t for t in os.environ.get("S26_ONLY", "").split(",") if t}
-for tag, fn in (("D1", section_d1), ("D2", section_d2), ("D3", section_d3), ("D8/D9", section_d8_d9), ("D4", section_d4), ("D5", section_d5), ("D6", section_d6), ("D13", section_d13)):
+for tag, fn in (("D1", section_d1), ("D2", section_d2), ("D3", section_d3), ("D8/D9", section_d8_d9), ("D4", section_d4), ("D5", section_d5), ("D6", section_d6), ("D13", section_d13), ("D14", section_d14)):
     if not only or any(t in only for t in tag.split("/")):
         fn()

@@ -21,6 +21,11 @@
  *                       -> pre-opened inherited status_fd records error marker -> incomplete
  * - Forked child reaching a probe and exiting normally (.done written) vs exec/_exit/SIGKILL
  *   (.done missing -> baseline shortcuts disabled).
+ * - A child a traced process started with exec (child_kind = "exec"): its runtime writes .start
+ *   (FORKED 0, PPID = the traced parent) as it starts, whether or not it reaches a probe, and holds
+ *   no inherited lock (O_CLOEXEC). Stopped by a signal it leaves no .done; collect_trace_dir finds
+ *   its parent among the traced pids and counts it with the fork children (shortcuts off) instead
+ *   of as a missing root .done.
  * - Synchronous event publication under mutex (ev-*.reached / ev-*.diverged / ev-*.overflow).
  * - Precedence on passing replay: integrity error > missing root .done > margin overflow -> non_viable.
  *)
@@ -31,6 +36,7 @@ VARIABLES
   base_root_done,      (* baseline root process wrote valid .done *)
   replay_root_done,    (* replay root process wrote valid .done *)
   fork_spawned,        (* a forked child was created *)
+  child_kind,          (* "fork" (un-exec'd fork child) or "exec" (started by a traced process) *)
   fork_lifecycle,      (* "none", "alive_unprobed", "exited_unprobed", "probed_ok", "probed_start_err" *)
   fork_done,           (* forked child wrote valid .done in baseline *)
   reached_root,        (* site reached in root *)
@@ -47,7 +53,7 @@ VARIABLES
   shortcuts_allowed,   (* baseline shortcuts allowed *)
   verdict              (* "pending", "incomplete", "non_viable", "unreached", "input_gap", "assertion_gap", "killed" *)
 
-vars == <<phase, base_root_done, replay_root_done, fork_spawned, fork_lifecycle, fork_done,
+vars == <<phase, base_root_done, replay_root_done, fork_spawned, child_kind, fork_lifecycle, fork_done,
           reached_root, reached_fork, diverged_root, diverged_fork, overflow_fork,
           pub_reached, pub_diverged, pub_overflow, ev_error,
           did_replay, test_failed, shortcuts_allowed, verdict>>
@@ -61,6 +67,7 @@ TypeOK ==
   /\ base_root_done \in BOOLEAN
   /\ replay_root_done \in BOOLEAN
   /\ fork_spawned \in BOOLEAN
+  /\ child_kind \in {"fork", "exec"}
   /\ fork_lifecycle \in {"none", "alive_unprobed", "exited_unprobed", "probed_ok", "probed_start_err"}
   /\ fork_done \in BOOLEAN
   /\ reached_root \in BOOLEAN
@@ -82,6 +89,7 @@ Init ==
   /\ base_root_done \in BOOLEAN
   /\ replay_root_done \in BOOLEAN
   /\ fork_spawned \in BOOLEAN
+  /\ child_kind \in {"fork", "exec"}
   /\ fork_lifecycle = IF fork_spawned THEN "alive_unprobed" ELSE "none"
   /\ fork_done = FALSE
   /\ reached_root \in BOOLEAN
@@ -105,6 +113,11 @@ ForkChildStep ==
        /\ fork_lifecycle' = "none"
        /\ fork_done' = FALSE
        /\ phase' = "fork_step"
+     ELSE IF child_kind = "exec" THEN
+       (* Started with exec: .start at once (reached or not), .done only if it exits normally *)
+       /\ fork_lifecycle' = "probed_ok"
+       /\ \E fd \in BOOLEAN : fork_done' = fd
+       /\ phase' = "fork_step"
      ELSE IF ~reached_fork THEN
        (* Child never reaches a probe: either still alive at collection or already exec/exited *)
        /\ \E lc \in {"alive_unprobed", "exited_unprobed"} :
@@ -121,7 +134,7 @@ ForkChildStep ==
                ELSE
                  fork_done' = FALSE
        /\ phase' = "fork_step"
-  /\ UNCHANGED <<base_root_done, replay_root_done, fork_spawned,
+  /\ UNCHANGED <<base_root_done, replay_root_done, fork_spawned, child_kind,
                  reached_root, reached_fork, diverged_root, diverged_fork, overflow_fork,
                  pub_reached, pub_diverged, pub_overflow, ev_error,
                  did_replay, test_failed, shortcuts_allowed, verdict>>
@@ -137,7 +150,7 @@ RunBaseline ==
        /\ shortcuts_allowed' = (~ForkLockHeld /\ (~ForkStartEmitted \/ fork_done))
        /\ phase' = "baseline_done"
        /\ verdict' = "pending"
-  /\ UNCHANGED <<base_root_done, replay_root_done, fork_spawned, fork_lifecycle, fork_done,
+  /\ UNCHANGED <<base_root_done, replay_root_done, fork_spawned, child_kind, fork_lifecycle, fork_done,
                  reached_root, reached_fork, diverged_root, diverged_fork, overflow_fork,
                  pub_reached, pub_diverged, pub_overflow, ev_error, did_replay, test_failed>>
 
@@ -149,7 +162,7 @@ ShortcutUnreached ==
   /\ ~(fork_done /\ reached_fork)
   /\ verdict' = "unreached"
   /\ phase' = "done"
-  /\ UNCHANGED <<base_root_done, replay_root_done, fork_spawned, fork_lifecycle, fork_done,
+  /\ UNCHANGED <<base_root_done, replay_root_done, fork_spawned, child_kind, fork_lifecycle, fork_done,
                  reached_root, reached_fork, diverged_root, diverged_fork, overflow_fork,
                  pub_reached, pub_diverged, pub_overflow, ev_error, did_replay, test_failed, shortcuts_allowed>>
 
@@ -163,7 +176,7 @@ ShortcutInputGap ==
   /\ ~(fork_done /\ overflow_fork)
   /\ verdict' = "input_gap"
   /\ phase' = "done"
-  /\ UNCHANGED <<base_root_done, replay_root_done, fork_spawned, fork_lifecycle, fork_done,
+  /\ UNCHANGED <<base_root_done, replay_root_done, fork_spawned, child_kind, fork_lifecycle, fork_done,
                  reached_root, reached_fork, diverged_root, diverged_fork, overflow_fork,
                  pub_reached, pub_diverged, pub_overflow, ev_error, did_replay, test_failed, shortcuts_allowed>>
 
@@ -187,7 +200,7 @@ ReplayPublishEvents ==
          /\ pub_overflow' = need_o
   /\ did_replay' = TRUE
   /\ phase' = "replay_pub"
-  /\ UNCHANGED <<base_root_done, replay_root_done, fork_spawned, fork_lifecycle, fork_done,
+  /\ UNCHANGED <<base_root_done, replay_root_done, fork_spawned, child_kind, fork_lifecycle, fork_done,
                  reached_root, reached_fork, diverged_root, diverged_fork, overflow_fork,
                  test_failed, shortcuts_allowed, verdict>>
 
@@ -212,7 +225,7 @@ FinalizeReplay ==
           ELSE
             verdict' = "unreached"
   /\ phase' = "done"
-  /\ UNCHANGED <<base_root_done, replay_root_done, fork_spawned, fork_lifecycle, fork_done,
+  /\ UNCHANGED <<base_root_done, replay_root_done, fork_spawned, child_kind, fork_lifecycle, fork_done,
                  reached_root, reached_fork, diverged_root, diverged_fork, overflow_fork,
                  pub_reached, pub_diverged, pub_overflow, ev_error, did_replay, shortcuts_allowed>>
 
@@ -244,6 +257,13 @@ NoFalseInputGap ==
 
 NoShortcutWhenActiveOrAliveFork ==
   (ForkLockHeld \/ (ForkStartEmitted /\ ~fork_done)) => ~shortcuts_allowed
+
+(* A child started with exec that left no .done never makes the baseline incomplete on its own,
+   and never lets a shortcut through *)
+ExecChildMissingDoneNotRoot ==
+  (phase \notin {"init", "fork_step"} /\ base_root_done /\ fork_spawned /\ child_kind = "exec" /\ ~fork_done)
+    => /\ ~shortcuts_allowed
+       /\ (verdict = "incomplete" => (ev_error \/ (did_replay /\ ~test_failed /\ ~replay_root_done)))
 
 ShortcutsPreservedWhenForkExitedUnprobed ==
   (phase \notin {"init", "fork_step"} /\ base_root_done /\ fork_lifecycle = "exited_unprobed") => shortcuts_allowed

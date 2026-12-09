@@ -35,7 +35,10 @@ typedef struct trace_summary_s {
   int done_count;
   bool any_missing_done;
   bool any_missing_fork_done;
-  int missing_fork_done_count;
+  int missing_fork_done_count;   /* fork children and processes started by a traced process */
+  int missing_exec_done_count;   /* of them, processes a traced process started (exec) */
+  long missing_done_pid;         /* the first process the test command started that left no .done */
+  char missing_done_prog[40];    /* its program name ("" when unknown) */
   bool any_alive_fork_child;
   int alive_fork_child_count;
   bool any_corrupt_done;
@@ -264,6 +267,13 @@ static void collect_trace_dir(const char *tdir, uint64_t expected_build_id,
   }
   DIR *d = opendir(tdir);
   if (!d) return;
+  /* The pids of the traced processes, and those of the processes (not fork children) that left
+     no .done: one a traced process started is judged once all are known */
+  typedef struct { long pid, ppid; char prog[40]; } missing_root;
+  long *pids = NULL;
+  size_t npids = 0, cap_pids = 0;
+  missing_root *missing = NULL;
+  size_t nmissing = 0, cap_missing = 0;
 
   struct dirent *de;
   /* Pass 1: inspect all rt-status-*.log files FIRST.
@@ -317,7 +327,30 @@ static void collect_trace_dir(const char *tdir, uint64_t expected_build_id,
       char *sbuf = tmt_read_file(spath, &slen);
       bool matches_build = false;
       bool is_fork_child = false;
+      long start_pid = 0, start_ppid = 0;
+      char start_prog[40] = "";
       if (sbuf) {
+        const char *at = strstr(sbuf, "PID ");
+        if (at && (at == sbuf || at[-1] == '\n')) start_pid = strtol(at + 4, NULL, 10);
+        at = strstr(sbuf, "\nPPID ");
+        if (at) start_ppid = strtol(at + 6, NULL, 10);
+        at = strstr(sbuf, "\nPROG ");
+        if (at) {
+          size_t k = 0;
+          for (at += 6; *at && *at != '\n' && k + 1 < sizeof(start_prog); at++) start_prog[k++] = *at;
+          start_prog[k] = '\0';
+        }
+        if (start_pid > 0) {
+          if (npids == cap_pids) {
+            size_t nc = cap_pids ? cap_pids * 2 : 16;
+            long *np = (long *)realloc(pids, nc * sizeof(long));
+            if (np) {
+              pids = np;
+              cap_pids = nc;
+            }
+          }
+          if (npids < cap_pids) pids[npids++] = start_pid;
+        }
         if (strstr(sbuf, "BUILD ") == NULL) {
           ts->any_corrupt_done = true;
         } else {
@@ -359,7 +392,22 @@ static void collect_trace_dir(const char *tdir, uint64_t expected_build_id,
           ts->any_missing_fork_done = true;
           ts->missing_fork_done_count++;
         } else {
-          ts->any_missing_done = true;
+          if (nmissing == cap_missing) {
+            size_t nc = cap_missing ? cap_missing * 2 : 8;
+            missing_root *nm = (missing_root *)realloc(missing, nc * sizeof(missing_root));
+            if (nm) {
+              missing = nm;
+              cap_missing = nc;
+            }
+          }
+          if (nmissing < cap_missing) {
+            missing[nmissing].pid = start_pid;
+            missing[nmissing].ppid = start_ppid;
+            snprintf(missing[nmissing].prog, sizeof(missing[nmissing].prog), "%s", start_prog);
+            nmissing++;
+          } else {
+            ts->any_missing_done = true; /* out of memory: as before */
+          }
         }
 
         char rpath[1280], dvpath[1280], ovpath[1280];
@@ -379,6 +427,29 @@ static void collect_trace_dir(const char *tdir, uint64_t expected_build_id,
     }
   }
   closedir(d);
+  /* A process another traced process started (a test program that execs the program it tests and
+     stops it with a signal) is no worse off than a fork child: its reached and diverged events are
+     written as they happen, and the baseline shortcuts are turned off. One the test command started
+     itself (its parent is no traced process) leaves the trace incomplete. */
+  for (size_t i = 0; i < nmissing; i++) {
+    bool child_of_traced = false;
+    for (size_t k = 0; k < npids && !child_of_traced; k++) {
+      child_of_traced = missing[i].ppid > 1 && pids[k] == missing[i].ppid && pids[k] != missing[i].pid;
+    }
+    if (child_of_traced) {
+      ts->any_missing_fork_done = true;
+      ts->missing_fork_done_count++;
+      ts->missing_exec_done_count++;
+    } else {
+      if (!ts->any_missing_done) {
+        ts->missing_done_pid = missing[i].pid;
+        snprintf(ts->missing_done_prog, sizeof(ts->missing_done_prog), "%s", missing[i].prog);
+      }
+      ts->any_missing_done = true;
+    }
+  }
+  free(pids);
+  free(missing);
 }
 
 /* Load finalized link-time manifests matching expected_build_id from <workdir>/manifests/ */
@@ -3236,10 +3307,17 @@ static int run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_s
         /* A test file that did not complete an instrumented build trace cannot prove unreached/input-gap */
         base_ts.any_missing_done = true;
       }
-      if (fts.any_missing_done) base_ts.any_missing_done = true;
+      if (fts.any_missing_done) {
+        if (!base_ts.any_missing_done) {
+          base_ts.missing_done_pid = fts.missing_done_pid;
+          snprintf(base_ts.missing_done_prog, sizeof(base_ts.missing_done_prog), "%s", fts.missing_done_prog);
+        }
+        base_ts.any_missing_done = true;
+      }
       if (fts.any_missing_fork_done) {
         base_ts.any_missing_fork_done = true;
         base_ts.missing_fork_done_count += fts.missing_fork_done_count;
+        base_ts.missing_exec_done_count += fts.missing_exec_done_count;
         tf_cov[ti].has_missing_fork_done = true;
       }
       if (fts.any_alive_fork_child) {
@@ -3320,12 +3398,17 @@ static int run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_s
       if (mutants->items[i].verdict == TMT_V_IGNORED) continue;
       mutants->items[i].verdict = TMT_V_ERROR;
       snprintf(mutants->items[i].evidence, sizeof(mutants->items[i].evidence), "static");
+      char who[96] = "";
+      if (base_ts.any_missing_done && base_ts.missing_done_pid > 0) {
+        snprintf(who, sizeof(who), "; no .done from %s (pid %ld), stopped before it exited?",
+                 base_ts.missing_done_prog[0] ? base_ts.missing_done_prog : "a program", base_ts.missing_done_pid);
+      }
       snprintf(mutants->items[i].detail, sizeof(mutants->items[i].detail),
-               "baseline trace incomplete (starts=%d expected_build=%d missing_done=%d corrupt=%d err=%d ovf=%d); "
+               "baseline trace incomplete (starts=%d expected_build=%d missing_done=%d corrupt=%d err=%d ovf=%d)%s; "
                "is another build or test running in this tree?",
                base_ts.start_count, base_ts.expected_build_starts,
                base_ts.any_missing_done ? 1 : 0, base_ts.any_corrupt_done ? 1 : 0,
-               base_ts.any_error_marker ? 1 : 0, base_ts.any_overflow_or_reentrant ? 1 : 0);
+               base_ts.any_error_marker ? 1 : 0, base_ts.any_overflow_or_reentrant ? 1 : 0, who);
     }
     (void)collapse_build_copies(mutants, NULL, false, false, is_source_only, stats);
     compute_stats(mutants, stats);
@@ -3347,9 +3430,9 @@ static int run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_s
               base_ts.missing_fork_done_count, base_ts.alive_fork_child_count);
     } else if (base_ts.any_missing_fork_done) {
       fprintf(stderr,
-              "[tmtc] note: %d forked child trace(s) exited without .done (e.g. exec/_exit/SIGKILL); "
-              "disabling baseline shortcuts and replaying probe mutants\n",
-              base_ts.missing_fork_done_count);
+              "[tmtc] note: %d forked or started child trace(s) exited without .done (e.g. exec/_exit/a signal; "
+              "%d started by a traced process); disabling baseline shortcuts and replaying probe mutants\n",
+              base_ts.missing_fork_done_count, base_ts.missing_exec_done_count);
     } else {
       fprintf(stderr,
               "[tmtc] note: %d alive un-exec'd forked child group(s) still running at baseline exit; "

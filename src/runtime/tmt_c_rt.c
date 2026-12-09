@@ -296,13 +296,44 @@ static void open_status_fd_locked(void) {
   g_rt.status_ino = st.st_ino;
 }
 
+/* The program's short name, for the messages of tmtc ("femu_cli"): letters, digits and ._+- only */
+static void program_name(char *out, size_t cap) {
+  out[0] = '\0';
+  char raw[64] = "";
+#if defined(__APPLE__) || defined(__FreeBSD__) || defined(__NetBSD__) || defined(__OpenBSD__)
+  const char *n = getprogname();
+  if (n) snprintf(raw, sizeof(raw), "%s", n);
+#elif defined(__linux__)
+  int fd = open("/proc/self/comm", O_RDONLY | O_CLOEXEC);
+  if (fd >= 0) {
+    ssize_t r = read(fd, raw, sizeof(raw) - 1);
+    raw[r > 0 ? r : 0] = '\0';
+    close(fd);
+  }
+#endif
+  size_t k = 0;
+  for (size_t i = 0; raw[i] && raw[i] != '\n' && k + 1 < cap && k < 32; i++) {
+    char c = raw[i];
+    bool ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '.' ||
+              c == '_' || c == '+' || c == '-';
+    out[k++] = ok ? c : '?';
+  }
+  out[k] = '\0';
+}
+
+/* PPID lets tmtc tell a process started by another traced one (whose missing .done is no worse
+   than a fork child's) from one the test command started itself */
 static int format_start_body(char *body, size_t cap) {
-  return snprintf(body, cap, "ABI %u\nBUILD %016llx\nSITES %u\nPID %ld\nFORKED %u\n",
+  char prog[40];
+  program_name(prog, sizeof(prog));
+  return snprintf(body, cap, "ABI %u\nBUILD %016llx\nSITES %u\nPID %ld\nFORKED %u\nPPID %ld\nPROG %s\n",
                   TMT_RT_ABI_VERSION,
                   (unsigned long long)g_rt.build_id,
                   g_rt.expected_sites,
                   (long)g_rt.owner_pid,
-                  (unsigned)g_rt.is_fork_child);
+                  (unsigned)g_rt.is_fork_child,
+                  (long)getppid(),
+                  prog[0] ? prog : "?");
 }
 
 static void emit_start_file_locked(void) {
