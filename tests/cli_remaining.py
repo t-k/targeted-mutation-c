@@ -170,17 +170,25 @@ def section_d8_d9():
         "g.c": "#include <stddef.h>\n#include <stdint.h>\n"
                "int fits(size_t cap) {\n  return cap > SIZE_MAX - 32 ? 0 : 1;\n}\n"
                "int small(int x) {\n  return x < 10;\n}\n"
-               "int below(int x, int y) {\n  return x < y;\n}\n",
+               "int below(int x, int y) {\n  return x < y;\n}\n"
+               "int big(unsigned long long x) {\n  return x < // allocation ceiling\n         2147483648ULL;\n}\n"
+               "int noted(int x) {\n  return x < /* not SIZE_MAX */ 10;\n}\n",
         "main.c": "#include <stddef.h>\nint fits(size_t cap);\nint small(int x);\nint below(int x, int y);\n"
-                  "int main(void) { return fits(1) == 1 && small(3) == 1 && below(1, 2) == 1 ? 0 : 1; }\n"})
+                  "int big(unsigned long long x);\nint noted(int x);\n"
+                  "int main(void) { return fits(1) == 1 && small(3) == 1 && below(1, 2) == 1 && big(1) == 1"
+                  " && noted(3) == 1 ? 0 : 1; }\n"})
     res = run([tmtc, "analyze", "--dir", root, "--no-config", "--format", "json", "--quiet", "--timeout-as-killed",
                "--build-cmd", "$CC -std=c11 main.c g.c -o app", "--test-cmd", "./app", "g.c"])
     rep = json.loads(res.stdout)
     alive = [f for f in rep["findings"] if f["verdict"] in ("input-gap", "assertion-gap", "probed-survivor", "source-survivor")]
     guards = [f for f in alive if f.get("limit_guard_suspect")]
-    assert guards and all("SIZE_MAX" in f["original"] for f in guards), [(f["original"], f["rule"]) for f in alive]
+    # The limit on the line after a line comment counts; a name in a comment does not
+    assert guards and all("SIZE_MAX - 32" in f["original"] or "ceiling" in f["original"] for f in guards), \
+        [(f["original"], f["rule"], f.get("limit_guard_suspect")) for f in alive]
+    assert any("ceiling" in f["original"] for f in guards), [(f["original"], f["rule"]) for f in alive]
+    assert any("not SIZE_MAX" in f["original"] for f in alive), [(f["original"], f["rule"]) for f in alive]
     assert any("x < 10" in f["original"] for f in alive) and not any(
-        f.get("limit_guard_suspect") for f in alive if "SIZE_MAX" not in f["original"]), alive
+        f.get("limit_guard_suspect") for f in alive if "SIZE_MAX - 32" not in f["original"] and "ceiling" not in f["original"]), alive
     res = run([tmtc, "analyze", "--dir", root, "--no-config", "--format", "text", "--timeout-as-killed",
                "--build-cmd", "$CC -std=c11 main.c g.c -o app", "--test-cmd", "./app", "g.c"])
     assert "limit guard suspect" in res.stdout, res.stdout[-800:]
@@ -210,12 +218,13 @@ def section_d8_d9():
 
 # --- D4: up to 256 --parse-arg, all of them reach libclang in list and in tmt-cc ----------------
 def section_d4():
-    gate = " && ".join(f"defined(TMT_P{i})" for i in range(1, 21))
+    # All 256, the last one needed for a site to appear
+    gate = "defined(TMT_P1) && defined(TMT_P128) && defined(TMT_P256)"
     root = project("parse-args", {
         "p.c": f"#if {gate}\nint seen(int a) {{\n  return a < 3;\n}}\n#endif\nint always(int a) {{\n  return a > 7;\n}}\n",
         "main.c": "int always(int a);\nint main(void) { return always(8) == 1 ? 0 : 1; }\n"})
     pargs = []
-    for i in range(1, 21):
+    for i in range(1, 257):
         pargs += ["--parse-arg", f"-DTMT_P{i}"]
     res = run([tmtc, "list", "--dir", root, "--no-config", "--format", "json"] + pargs + ["p.c"])
     assert res.returncode == 0, res.stderr[-400:]
@@ -339,12 +348,22 @@ def section_d5():
                "--test-cmd", "./app", "lib.c"])
     assert res.returncode == 0, res.stderr[-600:]
     assert open(os.path.join(root, "lib.o")).read() == "an object of another build\n", res.stderr[-400:]
+    # A plain object, then a dry run, then a link of it: the dry run gives it no sites, and the
+    # plain program is left (it holds no instrumented code)
+    root = project("outs-dry-link", lib_files)
+    res = run([tmtc, "analyze", "--dir", root, "--no-config", "--format", "json", "--timeout-as-killed",
+               "--build-cmd", "/usr/bin/cc -std=c11 -c lib.c -o lib.o && $CC -### -std=c11 -c lib.c -o lib.o 2>/dev/null"
+                              " && $CC -std=c11 main.c lib.o -o plain && $CC -std=c11 main.c lib.c -o app",
+               "--test-cmd", "./plain && ./app", "lib.c"])
+    assert res.returncode in (0, 2), res.stderr[-600:]
+    assert os.path.isfile(os.path.join(root, "plain")) and os.path.isfile(os.path.join(root, "lib.o")), res.stderr[-400:]
+    assert not os.path.exists(os.path.join(root, "app")), res.stderr[-400:]
     # A program of sources outside the targets (a generator) is plain: it is left
     files = dict(lib_files)
     files["gen.c"] = "int main(void) { return 0; }\n"
     root = project("outs-gen", files)
     res = run([tmtc, "analyze", "--dir", root, "--no-config", "--format", "json", "--timeout-as-killed",
-               "--build-cmd", "$CC -std=c11 gen.c -o gen && ./gen && $CC -std=c11 main.c lib.c -o app",
+               "--build-cmd", "$CC -std=c11 gen.c -lm -o gen && ./gen && $CC -std=c11 main.c lib.c -o app",
                "--test-cmd", "./app", "lib.c"])
     assert res.returncode == 0, res.stderr[-600:]
     assert os.path.isfile(os.path.join(root, "gen")), res.stderr[-400:]
@@ -487,6 +506,10 @@ def section_d13():
         assert res.returncode == 1, res.stderr[-600:]
         assert f"another tmtc analyze (pid {first.pid}) is running in" in res.stderr, res.stderr[-600:]
         assert "worktree of its own" in res.stderr, res.stderr[-600:]
+        # --report-only builds and tests too: it is stopped as well
+        res = run([tmtc, "analyze", "--dir", root, "--no-config", "--format", "json", "--quiet", "--report-only",
+                   "--build-cmd", "$CC -std=c11 main.c lib.c -o app", "--test-cmd", "./app", "lib.c"])
+        assert res.returncode == 1 and "another tmtc analyze" in res.stderr, res.stderr[-600:]
         # The report of the refused run is a clean baseline failure (its counts all zero)
         rep = json.loads(res.stdout)
         assert rep["evaluation"] == "baseline-failed" and rep["summary"]["mutants_total"] == 0 and \

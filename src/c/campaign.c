@@ -820,6 +820,8 @@ static bool sanitizer_may_rerun(const tmt_config *scfg, const char *abs_proj, co
   if (m->verdict != 0 && !is_code_survivor(m)) return false;
   char form[256];
   if (m->rule == TMT_RULE_CMP_MARGIN && tmt_margin_source_form(m, form, sizeof(form)) != 0) return false;
+  /* as run_sanitizer_replays skips it */
+  if (m->rule == TMT_RULE_CMP_MARGIN && source_span_has_break(abs_proj, m)) return false;
   return !tmt_source_replay_excluded(scfg, abs_proj, workdir, m->file);
 }
 
@@ -876,14 +878,37 @@ static bool keep_sanitizer(const void *ctx, const tmt_mutant *m) {
 }
 
 /* A surviving bound on an index or a length: worth a sanitizer run when there was none */
-static void mark_out_of_bounds_suspects(tmt_mutant_list *mutants) {
+/* The mutant's expression as its source has it (line breaks kept: a line comment in it ends where
+   its line does), or the record when the source cannot be read */
+static void expression_text(const char *abs_proj, const tmt_mutant *m, char *out, size_t cap) {
+  snprintf(out, cap, "%s", m->original);
+  if (!abs_proj) return;
+  char path[PATH_MAX + 600];
+  snprintf(path, sizeof(path), "%s/%s", abs_proj, m->file);
+  size_t len = 0;
+  char *src = tmt_read_file(path, &len);
+  if (!src) return;
+  if (m->start_off <= m->end_off && m->end_off <= len && (size_t)(m->end_off - m->start_off) < cap) {
+    memcpy(out, src + m->start_off, m->end_off - m->start_off);
+    out[m->end_off - m->start_off] = '\0';
+  }
+  free(src);
+}
+
+static void mark_out_of_bounds_suspects(const char *abs_proj, tmt_mutant_list *mutants) {
   for (size_t i = 0; i < mutants->count; i++) {
     tmt_mutant *m = &mutants->items[i];
     bool bound_rule = m->rule == TMT_RULE_CMP_BOUNDARY || m->rule == TMT_RULE_CMP_MARGIN ||
                       m->rule == TMT_RULE_INT_THRESHOLD;
     m->oob_suspect = is_code_survivor(m) && bound_rule && tmt_expr_mentions_bound(m->original);
     /* A guard against a huge limit (SIZE_MAX - k, 1 TiB): only an input at the limit tells it apart */
-    m->limit_suspect = is_code_survivor(m) && bound_rule && tmt_expr_mentions_limit(m->original);
+    if (is_code_survivor(m) && bound_rule) {
+      char text[1024];
+      expression_text(abs_proj, m, text, sizeof(text));
+      m->limit_suspect = tmt_expr_mentions_limit(text);
+    } else {
+      m->limit_suspect = false;
+    }
   }
 }
 
@@ -2575,7 +2600,8 @@ static int take_tree_lock(const char *project_dir, long *holder) {
 
 int tmt_run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_stats *stats) {
   int lock_fd = -2;
-  if (!cfg_in->report_only && !cfg_in->allow_concurrent_runs) {
+  /* --report-only too: it builds and tests in the tree as well */
+  if (!cfg_in->allow_concurrent_runs) {
     long holder = 0;
     lock_fd = take_tree_lock(cfg_in->project_dir, &holder);
     if (lock_fd == -1) {
@@ -2596,6 +2622,10 @@ int tmt_run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_stat
                  "(--allow-concurrent-runs when their builds write different outputs)", clean);
       }
       return 1;
+    }
+    if (lock_fd == -2 && !cfg_in->quiet) {
+      fprintf(stderr, "targeted-mutation-c: warning: could not take the lock of this project in /tmp; another "
+                      "analyze started in it now would not be stopped\n");
     }
   }
   int rc = run_analyze_locked(cfg_in, mutants, stats);
@@ -3884,7 +3914,7 @@ static int run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_s
     run_sanitizer_replays(sanitizer_cfg, abs_proj, workdir, mutants, sanitizer_timeout(mutant_timeout), ckpt_fp, stats);
   }
   free(sanitizer_cfg);
-  mark_out_of_bounds_suspects(mutants);
+  mark_out_of_bounds_suspects(abs_proj, mutants);
 
   /* 6. Apply baseline suppression if configured */
   bool io_error = false;

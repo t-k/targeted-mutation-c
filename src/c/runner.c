@@ -699,6 +699,16 @@ static int runner_exec(const char *cmd, const char *cwd, const char *const *extr
 
   /* Serialize pipe()+FD_CLOEXEC+fork() so concurrent worker threads never leak pipe FDs */
   pthread_mutex_lock(&g_spawn_mu);
+  /* Again, now that no other launch is under way: a signal that came while waiting here */
+  pending = (int)g_interrupted_sig;
+  if (pending != 0) {
+    pthread_mutex_unlock(&g_spawn_mu);
+    free(child_envp);
+    out->term_sig = pending;
+    out->exit_code = 128 + pending;
+    out->elapsed_sec = tmt_now_sec() - t0;
+    return 0;
+  }
   int err_pipe[2];
   if (pipe(err_pipe) != 0) {
     pthread_mutex_unlock(&g_spawn_mu);

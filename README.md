@@ -161,7 +161,7 @@ Every build and test command tmtc runs gets `TMPDIR=<TMPDIR>/tmt.XXXXXX` (an abs
 
 ### One Run per Project at a Time
 
-Two `analyze` runs in one tree rebuild the same outputs and run the same programs, so each spoils the other's traces and nearly every mutant ends incomplete. A run therefore takes a lock on the project (a file `/tmp/tmt-c-lock-<uid>-<hash>` named by the project's real path; it stays there), and a second run in the same project stops at once with exit 1, naming the first one's pid. Run them one after the other, or each in a worktree of its own. `--allow-concurrent-runs` takes no lock, for runs whose builds write different outputs and whose tests do not share files; `--report-only` takes none either. Builds or tests started outside tmtc are not covered: a baseline whose trace is incomplete says to check for them.
+Two `analyze` runs in one tree rebuild the same outputs and run the same programs, so each spoils the other's traces and nearly every mutant ends incomplete. A run therefore takes a lock on the project (a file `/tmp/tmt-c-lock-<uid>-<hash>` named by the project's real path; it stays there), and a second run in the same project stops at once with exit 1, naming the first one's pid. Run them one after the other, or each in a worktree of its own. `--allow-concurrent-runs` takes no lock, for runs whose builds write different outputs and whose tests do not share files (`--report-only` builds and tests too, so it takes the lock like any run). Builds or tests started outside tmtc are not covered: a baseline whose trace is incomplete says to check for them.
 
 ### Report, Profile and Timeout Options
 

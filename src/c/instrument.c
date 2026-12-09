@@ -232,9 +232,14 @@ int tmt_instrument_source(const char *src, size_t src_len,
   free(patched);
 
   sb_appendf(&final_src,
-    "\n__attribute__((constructor)) static void tmt_rt_tu_reg_%016" PRIx64 "(void) { "
+    /* The marker tmt-cc looks for in a link's output (holds_instrumented_code in tmt_cc.c),
+       kept by the constructor's read of it; written as two literals so that tmtc's own binary,
+       which holds this text, does not carry it */
+    "\nstatic const char tmt_rt_tu_mark_%016" PRIx64 "[] = \"tmt-c-\" \"instrumented-tu\";\n"
+    "__attribute__((constructor)) static void tmt_rt_tu_reg_%016" PRIx64 "(void) { "
+    "(void)*(volatile const char *)tmt_rt_tu_mark_%016" PRIx64 "; "
     "tmt_rt_register_build((tmt_rt_u64)0x%016" PRIx64 "ULL, %uu); }\n",
-    build_id, build_id, (uint32_t)sites->count);
+    build_id, build_id, build_id, build_id, (uint32_t)sites->count);
 
   *out_src = final_src.data;
   *out_len = final_src.len;
@@ -264,18 +269,29 @@ static size_t skip_literal(const char *text, size_t k, size_t n) {
   return k;
 }
 
-/* The part a source mutant writes comes from the expression read on one line, so a line comment
-   the expression had would run on over the code after it ("!!((a // why + b))"). Each "//" of part
-   outside literals and block comments that starts the text of a line comment of the source span
-   src[s0, s1) is written as a block comment ("* /" for a "*" "/" in it). Returns a malloc'd copy of
-   part with room for extra bytes after it, or NULL when out of memory. */
+/* The part a source mutant writes comes from the expression read on one line, with its tabs and
+   line breaks as spaces. So a line comment the expression had would run on over the code after it
+   ("!!((a // why + b))"), and a tab in a literal would become a space ('\t' typed as a tab byte).
+   Each "//" of part outside literals and block comments that starts the text of a line comment of
+   the source span src[s0, s1) is written as a block comment ("* /" for a "*" "/" in it), and each
+   literal of part that is one of the span's literals holding a tab or carriage return gets that
+   literal's bytes back. Returns a malloc'd copy of part with room for extra bytes after it, or
+   NULL when out of memory. */
 static char *block_line_comments(const char *src, size_t s0, size_t s1, const char *part, size_t plen,
                                  size_t extra, size_t *out_len) {
-  /* The line comments of the span: offsets in src and lengths up to their line break */
+  /* The line comments of the span: offsets in src and lengths up to their line break; and its
+     literals that hold a tab or carriage return */
   size_t starts[64], lens[64], nc = 0;
+  size_t lit_starts[64], lit_lens[64], nl = 0;
   for (size_t k = s0; k + 1 < s1 && nc < 64;) {
     size_t j = skip_literal(src, k, s1);
     if (j != k) {
+      bool ws = false;
+      for (size_t q = k; q < j; q++) ws |= src[q] == '\t' || src[q] == '\r';
+      if (ws && (src[k] == '"' || src[k] == '\'') && nl < 64) {
+        lit_starts[nl] = k;
+        lit_lens[nl++] = j - k;
+      }
       k = j;
       continue;
     }
@@ -297,7 +313,13 @@ static char *block_line_comments(const char *src, size_t s0, size_t s1, const ch
   for (size_t k = 0; k < plen;) {
     size_t j = skip_literal(part, k, plen);
     if (j != k) {
-      memcpy(out + len, part + k, j - k);
+      const char *from = part + k;
+      for (size_t c = 0; c < nl && from == part + k && (part[k] == '"' || part[k] == '\''); c++) {
+        bool same = lit_lens[c] == j - k;
+        for (size_t q = 0; same && q < j - k; q++) same = flat_char(part[k + q]) == flat_char(src[lit_starts[c] + q]);
+        if (same) from = src + lit_starts[c];
+      }
+      memcpy(out + len, from, j - k);
       len += j - k;
       k = j;
       continue;
@@ -305,7 +327,10 @@ static char *block_line_comments(const char *src, size_t s0, size_t s1, const ch
     size_t best = 0;
     if (part[k] == '/' && k + 1 < plen && part[k + 1] == '/') {
       for (size_t c = 0; c < nc; c++) {
-        if (lens[c] > best && k + lens[c] <= plen && memcmp(part + k, src + starts[c], lens[c]) == 0) best = lens[c];
+        /* The recorded text has its tabs as spaces */
+        bool same = lens[c] > best && k + lens[c] <= plen;
+        for (size_t q = 0; same && q < lens[c]; q++) same = flat_char(part[k + q]) == flat_char(src[starts[c] + q]);
+        if (same) best = lens[c];
       }
     }
     if (best == 0) {
@@ -359,9 +384,13 @@ int tmt_apply_single_source_mutant(const char *src, size_t src_len,
   char *with_breaks = NULL;
   if (starts[0] <= ends[0] && ends[0] <= src_len) {
     size_t lost = 0;
-    for (uint32_t k = starts[0]; k < ends[0]; k++) lost += src[k] == '\n';
+    bool flattened = false; /* the span has bytes the record holds as spaces */
+    for (uint32_t k = starts[0]; k < ends[0]; k++) {
+      lost += src[k] == '\n';
+      flattened |= src[k] == '\n' || src[k] == '\r' || src[k] == '\t';
+    }
     for (uint32_t k = 0; k < rlens[0]; k++) lost -= lost > 0 && repl[k] == '\n';
-    if (lost > 0) {
+    if (flattened) {
       size_t wlen = 0;
       with_breaks = block_line_comments(src, starts[0], ends[0], repl, rlens[0], lost, &wlen);
       if (!with_breaks) return -1;

@@ -112,6 +112,17 @@ static void test_multiline_source_mutant(void) {
   apply_one(src8, "(s[0] == \"//\"[0] /* a // b */\n + b) && 1", "(s[0] == \"//\"[0] /* a // b */  + b) && 1",
             "!!((s[0] == \"//\"[0] /* a // b */  + b))",
             "int g(const char *s, int b) {\n  return !!((s[0] == \"//\"[0] /* a // b */  + b))\n;\n}\n");
+  /* A tab in a character literal of the written part: the literal's bytes come back */
+  static const char src11[] = "int g(int x, int n) {\n  return x < n + '\t';\n}\n";
+  apply_one(src11, "x < n + '\t'", "x < n + ' '", "x < ((int)(n + ' ') + 1)",
+            "int g(int x, int n) {\n  return x < ((int)(n + '\t') + 1);\n}\n");
+  /* A literal of the same length but another text is not given those bytes */
+  apply_one(src11, "x < n + '\t'", "x < n + ' '", "x < ((int)(n + 'a') + 1)",
+            "int g(int x, int n) {\n  return x < ((int)(n + 'a') + 1);\n}\n");
+  /* A tab in a line comment: found all the same */
+  static const char src12[] = "int g(int a, int b, int c) {\n  return (a // why\tbecause\n + b) && c;\n}\n";
+  apply_one(src12, "(a // why\tbecause\n + b) && c", "(a // why because  + b) && c", "!!((a // why because  + b))",
+            "int g(int a, int b, int c) {\n  return !!((a /* why because*/  + b))\n;\n}\n");
   /* An expression that ends the buffer */
   static const char src3[] = "a\n< 10";
   apply_one(src3, "a\n< 10", "a < 10", "a <= 10", "a\n<= 10");

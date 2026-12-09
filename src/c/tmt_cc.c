@@ -207,6 +207,35 @@ static bool output_written(const out_state *before, const char *path) {
          TMT_STAT_MTIME(after.st).tv_nsec != TMT_STAT_MTIME(before->st).tv_nsec;
 }
 
+/* Whether a file holds instrumented code: every instrumented translation unit carries the
+   marker instrument.c writes (a program of plain sources does not, whatever it links) */
+static bool holds_instrumented_code(const char *path) {
+  /* Put together at run time: tmtc's own binary must not hold the marker */
+  static const char part1[] = "tmt-c-", part2[] = "instrumented-tu";
+  char mark[32];
+  volatile size_t l1 = sizeof(part1) - 1, l2 = sizeof(part2) - 1;
+  memcpy(mark, part1, l1);
+  memcpy(mark + l1, part2, l2);
+  size_t ml = l1 + l2;
+  int fd = open(path, O_RDONLY | O_CLOEXEC);
+  if (fd < 0) return false;
+  char buf[65536 + 32];
+  size_t keep = 0;
+  bool found = false;
+  for (;;) {
+    ssize_t r = read(fd, buf + keep, sizeof(buf) - 32 - keep + (keep ? 0 : 0));
+    if (r < 0 && errno == EINTR) continue;
+    if (r <= 0) break;
+    size_t have = keep + (size_t)r;
+    for (size_t i = 0; i + ml <= have && !found; i++) found = buf[i] == 't' && memcmp(buf + i, mark, ml) == 0;
+    if (found) break;
+    keep = have < ml - 1 ? have : ml - 1; /* a marker split between two reads */
+    memmove(buf, buf + have - keep, keep);
+  }
+  close(fd);
+  return found;
+}
+
 static void record_output(const char *path) {
   const char *log = getenv("TMT_OUTPUTS_LOG");
   if (!log || !log[0] || !path) return;
@@ -901,10 +930,13 @@ int tmt_cc_main(int argc, char **argv, bool is_cxx) {
           int rc = run_argv_sync(cc_cmd.items);
           av_free(&cc_cmd);
 
+          /* Only an object this compile wrote (-### writes none): an untouched one is no
+             instrumented object, and gets no sidecar either */
           if (rc == 0) {
-            write_obj_sidecar(workdir, obj_path, &sites, base_id);
-            /* Only an object this compile wrote (-### writes none) */
-            if (output_written(&obj_before, obj_path)) record_output(obj_path);
+            if (output_written(&obj_before, obj_path)) {
+              write_obj_sidecar(workdir, obj_path, &sites, base_id);
+              record_output(obj_path);
+            }
             if (has_dep_gen) {
               char dep_path[1024];
               if (explicit_mf) snprintf(dep_path, sizeof(dep_path), "%s", explicit_mf);
@@ -1060,16 +1092,10 @@ int tmt_cc_main(int argc, char **argv, bool is_cxx) {
   out_state link_before = output_state(link_out);
   int rc = run_argv_sync(final_cmd.items);
   if (rc == 0) {
-    int instrumented = finalize_link_manifest(workdir, build_id, &linked_objs, out_path);
-    /* A program that may hold instrumented code: an instrumented object, or an archive whose
-       members may be ones (a program of plain sources only, such as a generator, is left) */
-    bool archives = false;
-    for (int i = 0; i < args.count && !archives; i++) {
-      const char *a = args.items[i];
-      archives = (a[0] == '-' && a[1] == 'l') || (a[0] != '-' && (has_ext(a, ".a") || has_ext(a, ".so") ||
-                                                                 has_ext(a, ".dylib")));
-    }
-    if (!compile_only && (instrumented > 0 || archives) && output_written(&link_before, link_out)) {
+    finalize_link_manifest(workdir, build_id, &linked_objs, out_path);
+    /* Only a program that holds instrumented code (from an object, or an archive member the link
+       pulled in): one of plain sources, such as a generator, is left whatever it links */
+    if (!compile_only && output_written(&link_before, link_out) && holds_instrumented_code(link_out)) {
       record_output(link_out);
     }
   }
