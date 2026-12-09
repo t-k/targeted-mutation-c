@@ -2498,6 +2498,10 @@ int tmt_run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_stat
       } else if (unlink(tpath) != 0 && errno != ENOENT && !cfg->quiet) {
         fprintf(stderr, "[tmtc] warning: could not remove the target list %s: %s\n", tpath, strerror(errno));
       }
+    } else {
+      /* Removed by the build: a compile after that left its file out (and a build that hides
+         the failing compile succeeds) */
+      targets_changed = true;
     }
   }
   free(targets_text);

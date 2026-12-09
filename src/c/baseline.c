@@ -8,6 +8,8 @@
 
 #include "tmt_internal.h"
 
+#include <ctype.h>
+
 #include <errno.h>
 #include <fcntl.h>
 #include <stdlib.h>
@@ -185,6 +187,27 @@ static char *read_fd_all(int fd, size_t *out_len) {
   return buf;
 }
 
+/* Whether text reads as a checkpoint of some version: a header line "FP2\t<fp>" or "FP\t<fp>"
+   (letters, digits, '-' and '_'), and every other whole line a header or a record */
+static bool looks_like_checkpoint(const char *buf) {
+  for (const char *l = buf; *l;) {
+    const char *nl = strchr(l, '\n');
+    if (!nl) break; /* a last line cut short */
+    bool head = strncmp(l, "FP2\t", 4) == 0 || strncmp(l, "FP\t", 3) == 0;
+    if (head) {
+      const char *f = l + (l[2] == '2' ? 4 : 3);
+      if (f == nl || nl - f > 128) return false;
+      for (const char *c = f; c < nl; c++) {
+        if (!isalnum((unsigned char)*c) && *c != '-' && *c != '_') return false;
+      }
+    } else if (l == buf || strncmp(l, "RES\t", 4) != 0) {
+      return false;
+    }
+    l = nl + 1;
+  }
+  return strncmp(buf, "FP", 2) == 0;
+}
+
 /* A file tmtc may write as a checkpoint: a regular file with no other name (a checkpoint path that
    is a link may lead to a file of the user's) */
 static bool own_checkpoint_file(int fd) {
@@ -207,11 +230,13 @@ static bool reset_checkpoint(const char *path, const char *expected_fp) {
     size_t len = 0;
     char *buf = read_fd_all(fd, &len);
     struct stat now;
-    bool same = lstat(path, &now) == 0 && now.st_dev == st.st_dev && now.st_ino == st.st_ino;
+    /* ... and no name added meanwhile (a snapshot by hard link would lose its bytes) */
+    bool same = lstat(path, &now) == 0 && now.st_dev == st.st_dev && now.st_ino == st.st_ino && now.st_nlink == 1 &&
+                own_checkpoint_file(fd);
     if (!buf || !same) ok = false;
     else if (!(len == 0 || cut_header(buf, len)) && !headers_match(buf, expected_fp)) {
       /* Only what reads as a checkpoint (of any version): another file put at its name stays */
-      ok = strncmp(buf, "FP", 2) == 0 && ftruncate(fd, 0) == 0;
+      ok = looks_like_checkpoint(buf) && ftruncate(fd, 0) == 0;
     }
     free(buf);
   }

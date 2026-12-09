@@ -252,6 +252,14 @@ int main(int argc, char **argv) {
     assert(tmt_checkpoint_load(link_path, "fp2", &ml, true) == -1);
     assert(file_size(link_path) == (long)strlen("notes of the user\n"));
     unlink(link_path);
+    /* ... nor a report that only starts with "FP" */
+    tf = fopen(link_path, "w");
+    assert(tf);
+    fputs("FPS\tframe_time_ms\n60\t16.6\n", tf);
+    fclose(tf);
+    assert(tmt_checkpoint_load(link_path, "fp2", &ml, true) == -1);
+    assert(file_size(link_path) == (long)strlen("FPS\tframe_time_ms\n60\t16.6\n"));
+    unlink(link_path);
     unlink(user_file);
   }
   /* The same header again (rewritten after a cut) is no mismatch */

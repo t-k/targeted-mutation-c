@@ -107,6 +107,19 @@ assert res.returncode != 0 and "changed tmt-cc's target list" in res.stdout + re
     f"list changed in place: {res.stdout[:400]} {res.stderr[-400:]}"
 for name in ("z.c", "w.c", "main.c"):
     os.remove(os.path.join(proj, name))
+# A build that removes the list between two compiles and hides the failing one fails the run too
+for name, body in (("z.c", "int zf(int a) {\n  return a < 3;\n}\n"), ("w.c", "int wf(int a) {\n  return a > 3;\n}\n"),
+                   ("main.c", "int zf(int a);\nint main(void) { return zf(2) == 1 && zf(3) == 0 ? 0 : 1; }\n")):
+    with open(os.path.join(proj, name), "w") as f:
+        f.write(body)
+res = run([tmtc, "analyze", "--dir", proj, "--no-config", "--format", "json", "--quiet", "--timeout-as-killed",
+           "--build-cmd", '$CC -c z.c -o z.o && $CC -c main.c -o main.o && $CC z.o main.o -o app && '
+                          'rm -f "$TMT_TARGETS_FILE"; $CC -c w.c -o w.o; test -x app',
+           "--test-cmd", "./app", "z.c", "w.c"])
+assert res.returncode != 0 and "changed tmt-cc's target list" in res.stdout + res.stderr, \
+    f"list removed: {res.stdout[:400]} {res.stderr[-400:]}"
+for name in ("z.c", "w.c", "main.c"):
+    os.remove(os.path.join(proj, name))
 print("[cli] S25 --lines takes up to 1024 ranges and --exclude 64 patterns; more is an error.")
 
 # --since: every changed hunk counts, and a diff beyond the limits is an error
