@@ -303,6 +303,50 @@ def section_d6():
     assert "3 entries appeared in" in w and "femu-exec-* (2)" in w and "plain.txt" in w, w
     assert "tmt." not in w.split("(", 1)[1].split(")")[0] and "tmt-c-" not in w, w
     assert "other processes" in w, w
+
+    def leftover(tag, names, extra_tmp=None):
+        """The warning lines for a run whose test leaves names in a TMPDIR of its own (and extra_tmp)."""
+        r = project(f"leftover-{tag}", lib_files)
+        b = os.path.join(scratch, f"leftover-{tag}-tmp")
+        os.makedirs(b)
+        paths = [os.path.join(b, n) for n in names] + ([extra_tmp] if extra_tmp else [])
+        mk = " ".join(f'"{p}"' for p in paths)
+        res = run([tmtc, "analyze", "--dir", r, "--no-config", "--format", "json", "--timeout-as-killed",
+                   "--build-cmd", "$CC -std=c11 main.c lib.c -o app",
+                   "--test-cmd", f'[ -e "{paths[0]}" ] || touch {mk}; ./app', "lib.c"],
+                  env=dict(os.environ, TMPDIR=b))
+        assert res.returncode == 0, res.stderr[-600:]
+        mine = [l for l in res.stderr.splitlines() if f"appeared in {b} " in l]
+        assert len(mine) == 1, res.stderr[-800:]
+        return mine[0], res.stderr
+
+    def shown(line):
+        return line.split("still there (", 1)[1].split("). ", 1)[0]
+
+    # A random part of 6 and of 12 characters (one marked only by '_'), and a name that is nothing else
+    w, _ = leftover("bounds", ["a-Ab12Cd", "a-Zz34Yy", "b-abcdefghij1k", "b-1bcdefghijk", "e-abc_def", "e-xyz_uvw",
+                               "ab12cd"])
+    assert "7 entries appeared" in w and shown(w) == "a-* (2), ab12cd, b-* (2), e-* (2)", w
+    # 13 and 5 characters are not random parts: five names, all shown
+    w, _ = leftover("long-short", ["c-abcdefghijk1m", "c-abcdefghijk2m", "d-ab12c", "d-ab34c", "x.txt"])
+    assert shown(w) == "c-abcdefghijk1m, c-abcdefghijk2m, d-ab12c, d-ab34c, x.txt", w
+    # Without a digit, '_' or capital, or with another character at the end, it is a word, not a random part
+    w, _ = leftover("words", ["g-abcdef", "g-uvwxyz", "h-ab12c~", "h-ab34c~"])
+    assert shown(w) == "g-abcdef, g-uvwxyz, h-ab12c~, h-ab34c~", w
+    # Six groups: five are shown
+    w, _ = leftover("six", ["n1.txt", "n2.txt", "n3.txt", "n4.txt", "n5.txt", "n6.txt"])
+    assert shown(w) == "n1.txt, n2.txt, n3.txt, n4.txt, n5.txt, ...", w
+    # One entry; and one left in /tmp is named there too
+    # (named to sort first: other processes on the machine may leave many entries there)
+    probe = os.path.realpath("/tmp") + f"/000-tmt-s26-probe-{os.getpid()}.txt"
+    try:
+        w, err = leftover("one", ["solo.txt"], probe)
+        assert "1 entry appeared in" in w and "is still there (solo.txt)" in w, w
+        tmp_warn = [l for l in err.splitlines() if f"appeared in {os.path.realpath('/tmp')} " in l]
+        assert len(tmp_warn) == 1 and os.path.basename(probe) in tmp_warn[0], err[-800:]
+    finally:
+        if os.path.exists(probe):
+            os.remove(probe)
     print("[cli] S26 the leftover warning leaves out tmtc's own names, groups random suffixes, and names other processes.")
 
 
