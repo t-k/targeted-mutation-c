@@ -46,16 +46,16 @@ static void render_probe_node(const char *src, const span_node *nodes, size_t n_
   if (s->rule == TMT_RULE_CMP_BOUNDARY || s->rule == TMT_RULE_CMP_NEGATION) {
     switch (s->dom) {
       case TMT_DOM_I32:
-        sb_appendf(out, "tmt_rt_gate_i32(%uu, (int32_t)(%s), (int32_t)(%s), %uu)", sid, lhs.data ? lhs.data : "", rhs.data ? rhs.data : "", s->op);
+        sb_appendf(out, "tmt_rt_gate_i32(%uu, (tmt_rt_i32)(%s), (tmt_rt_i32)(%s), %uu)", sid, lhs.data ? lhs.data : "", rhs.data ? rhs.data : "", s->op);
         break;
       case TMT_DOM_U32:
-        sb_appendf(out, "tmt_rt_gate_u32(%uu, (uint32_t)(%s), (uint32_t)(%s), %uu)", sid, lhs.data ? lhs.data : "", rhs.data ? rhs.data : "", s->op);
+        sb_appendf(out, "tmt_rt_gate_u32(%uu, (tmt_rt_u32)(%s), (tmt_rt_u32)(%s), %uu)", sid, lhs.data ? lhs.data : "", rhs.data ? rhs.data : "", s->op);
         break;
       case TMT_DOM_I64:
-        sb_appendf(out, "tmt_rt_gate_i64(%uu, (int64_t)(%s), (int64_t)(%s), %uu)", sid, lhs.data ? lhs.data : "", rhs.data ? rhs.data : "", s->op);
+        sb_appendf(out, "tmt_rt_gate_i64(%uu, (tmt_rt_i64)(%s), (tmt_rt_i64)(%s), %uu)", sid, lhs.data ? lhs.data : "", rhs.data ? rhs.data : "", s->op);
         break;
       case TMT_DOM_U64:
-        sb_appendf(out, "tmt_rt_gate_u64(%uu, (uint64_t)(%s), (uint64_t)(%s), %uu)", sid, lhs.data ? lhs.data : "", rhs.data ? rhs.data : "", s->op);
+        sb_appendf(out, "tmt_rt_gate_u64(%uu, (tmt_rt_u64)(%s), (tmt_rt_u64)(%s), %uu)", sid, lhs.data ? lhs.data : "", rhs.data ? rhs.data : "", s->op);
         break;
       case TMT_DOM_F64:
         sb_appendf(out, "tmt_rt_gate_f64(%uu, (double)(%s), (double)(%s), %uu)", sid, lhs.data ? lhs.data : "", rhs.data ? rhs.data : "", s->op);
@@ -76,7 +76,7 @@ static void render_probe_node(const char *src, const span_node *nodes, size_t n_
     const char *flip_op = (s->op == 1u) ? "||" : "&&";
     /* Preserve exact short-circuit evaluation, evaluation count, 0/1 value, and avoid identifier shadowing */
     sb_appendf(out,
-      "(__extension__ ({ uint32_t tmt_rt_m_%u_ = tmt_rt_gate_logic_mode(%uu); "
+      "(__extension__ ({ tmt_rt_u32 tmt_rt_m_%u_ = tmt_rt_gate_logic_mode(%uu); "
       "tmt_rt_m_%u_ == 0u ? ((%s) %s (%s)) : "
       "tmt_rt_m_%u_ == 1u ? ((%s) %s (%s)) : "
       "tmt_rt_m_%u_ == 2u ? (!!(%s)) : "
@@ -221,7 +221,8 @@ int tmt_instrument_source(const char *src, size_t src_len,
 
   tmt_strbuf final_src;
   sb_init(&final_src);
-  sb_append_str(&final_src, "#include \"tmt_c_rt.h\"\n");
+  /* The runtime header then includes no system header (see tmt_c_rt.h) */
+  sb_append_str(&final_src, "#define TMT_RT_INSTRUMENTED_TU 1\n#include \"tmt_c_rt.h\"\n");
   if (sites->count > 0 && sites->items[0].file[0]) {
     sb_appendf(&final_src, "#line 1 \"%s\"\n", sites->items[0].file);
   } else {
@@ -232,7 +233,7 @@ int tmt_instrument_source(const char *src, size_t src_len,
 
   sb_appendf(&final_src,
     "\n__attribute__((constructor)) static void tmt_rt_tu_reg_%016" PRIx64 "(void) { "
-    "tmt_rt_register_build(UINT64_C(0x%016" PRIx64 "), %uu); }\n",
+    "tmt_rt_register_build((tmt_rt_u64)0x%016" PRIx64 "ULL, %uu); }\n",
     build_id, build_id, (uint32_t)sites->count);
 
   *out_src = final_src.data;

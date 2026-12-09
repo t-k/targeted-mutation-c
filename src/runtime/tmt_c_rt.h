@@ -1,8 +1,26 @@
 #ifndef TMT_C_RT_H
 #define TMT_C_RT_H
 
+/* An instrumented translation unit includes this header before the first line of the user's
+ * source. A system header included here would fix the libc feature-test macros (_POSIX_C_SOURCE,
+ * _GNU_SOURCE, ...) before the source defines them, hiding declarations the source relies on.
+ * That part therefore includes nothing and names its integer types through the compiler's
+ * predefined macros, which match <stdint.h> on GCC and clang. */
+#if defined(TMT_RT_INSTRUMENTED_TU) && defined(__INT32_TYPE__) && defined(__UINT32_TYPE__) && \
+    defined(__INT64_TYPE__) && defined(__UINT64_TYPE__)
+#define TMT_RT_NO_SYSTEM_HEADERS 1
+typedef __INT32_TYPE__ tmt_rt_i32;
+typedef __UINT32_TYPE__ tmt_rt_u32;
+typedef __INT64_TYPE__ tmt_rt_i64;
+typedef __UINT64_TYPE__ tmt_rt_u64;
+#else
 #include <stdbool.h>
 #include <stdint.h>
+typedef int32_t tmt_rt_i32;
+typedef uint32_t tmt_rt_u32;
+typedef int64_t tmt_rt_i64;
+typedef uint64_t tmt_rt_u64;
+#endif
 
 #ifdef __cplusplus
 extern "C" {
@@ -51,6 +69,7 @@ extern "C" {
 #define TMT_RULE_INC_DEC         16u
 #define TMT_RULE_PR_REVERT       17u
 
+#ifndef TMT_RT_NO_SYSTEM_HEADERS
 /* Order-class bitmask */
 #define TMT_MASK_BELOW     1u
 #define TMT_MASK_EQ        2u
@@ -99,19 +118,23 @@ int tmt_rt_eval_cmp_i64_op(uint32_t op, int64_t lhs, int64_t rhs);
 int tmt_rt_eval_cmp_u64_op(uint32_t op, uint64_t lhs, uint64_t rhs);
 #endif
 
-/* Runtime probe entry points called from instrumented C code */
-void tmt_rt_register_build(uint64_t build_id, uint32_t site_count);
-int tmt_rt_cmp_i32(uint32_t site_id, int32_t lhs, int32_t rhs, uint32_t op);
-int tmt_rt_cmp_u32(uint32_t site_id, uint32_t lhs, uint32_t rhs, uint32_t op);
-int tmt_rt_cmp_i64(uint32_t site_id, int64_t lhs, int64_t rhs, uint32_t op);
-int tmt_rt_cmp_u64(uint32_t site_id, uint64_t lhs, uint64_t rhs, uint32_t op);
-int tmt_rt_cmp_f64(uint32_t site_id, double lhs, double rhs, uint32_t op);
-int tmt_rt_cmp_ptr(uint32_t site_id, const void *lhs, const void *rhs, uint32_t op);
-uint32_t tmt_rt_logic_mode(uint32_t site_id);
-void tmt_rt_mark_reached(uint32_t site_id);
+#endif /* !TMT_RT_NO_SYSTEM_HEADERS */
 
+/* Runtime probe entry points called from instrumented C code */
+void tmt_rt_register_build(tmt_rt_u64 build_id, tmt_rt_u32 site_count);
+int tmt_rt_cmp_i32(tmt_rt_u32 site_id, tmt_rt_i32 lhs, tmt_rt_i32 rhs, tmt_rt_u32 op);
+int tmt_rt_cmp_u32(tmt_rt_u32 site_id, tmt_rt_u32 lhs, tmt_rt_u32 rhs, tmt_rt_u32 op);
+int tmt_rt_cmp_i64(tmt_rt_u32 site_id, tmt_rt_i64 lhs, tmt_rt_i64 rhs, tmt_rt_u32 op);
+int tmt_rt_cmp_u64(tmt_rt_u32 site_id, tmt_rt_u64 lhs, tmt_rt_u64 rhs, tmt_rt_u32 op);
+int tmt_rt_cmp_f64(tmt_rt_u32 site_id, double lhs, double rhs, tmt_rt_u32 op);
+int tmt_rt_cmp_ptr(tmt_rt_u32 site_id, const void *lhs, const void *rhs, tmt_rt_u32 op);
+tmt_rt_u32 tmt_rt_logic_mode(tmt_rt_u32 site_id);
+void tmt_rt_mark_reached(tmt_rt_u32 site_id);
+
+#ifndef TMT_RT_NO_SYSTEM_HEADERS
 /* Mutant spec parser (also exposed for unit tests) */
 int tmt_rt_parse_mutant_spec(const char *env, tmt_rt_mutant_spec *out);
+#endif
 
 #ifndef C2PULSE
 /*
@@ -121,14 +144,14 @@ int tmt_rt_parse_mutant_spec(const char *env, tmt_rt_mutant_spec *out);
  * and restore loop optimizations). Selected sites, baseline mode, invalid specs,
  * and out-of-range site IDs fall through to the full runtime entry points.
  */
-extern uint32_t tmt_rt_fast_active_site;
+extern tmt_rt_u32 tmt_rt_fast_active_site;
 
-static inline uint32_t tmt_rt_load_fast_site(void) {
+static inline tmt_rt_u32 tmt_rt_load_fast_site(void) {
   return __atomic_load_n(&tmt_rt_fast_active_site, __ATOMIC_ACQUIRE);
 }
 
-static inline int tmt_rt_gate_i32(uint32_t site_id, int32_t lhs, int32_t rhs, uint32_t op) {
-  uint32_t act = tmt_rt_load_fast_site();
+static inline int tmt_rt_gate_i32(tmt_rt_u32 site_id, tmt_rt_i32 lhs, tmt_rt_i32 rhs, tmt_rt_u32 op) {
+  tmt_rt_u32 act = tmt_rt_load_fast_site();
   if (__builtin_expect(act != TMT_RT_FAST_SLOWPATH && act != site_id && site_id < TMT_RT_MAX_SITES, 1)) {
     switch (op) {
       case TMT_OP_LT: return lhs < rhs ? 1 : 0;
@@ -143,8 +166,8 @@ static inline int tmt_rt_gate_i32(uint32_t site_id, int32_t lhs, int32_t rhs, ui
   return tmt_rt_cmp_i32(site_id, lhs, rhs, op);
 }
 
-static inline int tmt_rt_gate_u32(uint32_t site_id, uint32_t lhs, uint32_t rhs, uint32_t op) {
-  uint32_t act = tmt_rt_load_fast_site();
+static inline int tmt_rt_gate_u32(tmt_rt_u32 site_id, tmt_rt_u32 lhs, tmt_rt_u32 rhs, tmt_rt_u32 op) {
+  tmt_rt_u32 act = tmt_rt_load_fast_site();
   if (__builtin_expect(act != TMT_RT_FAST_SLOWPATH && act != site_id && site_id < TMT_RT_MAX_SITES, 1)) {
     switch (op) {
       case TMT_OP_LT: return lhs < rhs ? 1 : 0;
@@ -159,8 +182,8 @@ static inline int tmt_rt_gate_u32(uint32_t site_id, uint32_t lhs, uint32_t rhs, 
   return tmt_rt_cmp_u32(site_id, lhs, rhs, op);
 }
 
-static inline int tmt_rt_gate_i64(uint32_t site_id, int64_t lhs, int64_t rhs, uint32_t op) {
-  uint32_t act = tmt_rt_load_fast_site();
+static inline int tmt_rt_gate_i64(tmt_rt_u32 site_id, tmt_rt_i64 lhs, tmt_rt_i64 rhs, tmt_rt_u32 op) {
+  tmt_rt_u32 act = tmt_rt_load_fast_site();
   if (__builtin_expect(act != TMT_RT_FAST_SLOWPATH && act != site_id && site_id < TMT_RT_MAX_SITES, 1)) {
     switch (op) {
       case TMT_OP_LT: return lhs < rhs ? 1 : 0;
@@ -175,8 +198,8 @@ static inline int tmt_rt_gate_i64(uint32_t site_id, int64_t lhs, int64_t rhs, ui
   return tmt_rt_cmp_i64(site_id, lhs, rhs, op);
 }
 
-static inline int tmt_rt_gate_u64(uint32_t site_id, uint64_t lhs, uint64_t rhs, uint32_t op) {
-  uint32_t act = tmt_rt_load_fast_site();
+static inline int tmt_rt_gate_u64(tmt_rt_u32 site_id, tmt_rt_u64 lhs, tmt_rt_u64 rhs, tmt_rt_u32 op) {
+  tmt_rt_u32 act = tmt_rt_load_fast_site();
   if (__builtin_expect(act != TMT_RT_FAST_SLOWPATH && act != site_id && site_id < TMT_RT_MAX_SITES, 1)) {
     switch (op) {
       case TMT_OP_LT: return lhs < rhs ? 1 : 0;
@@ -191,8 +214,8 @@ static inline int tmt_rt_gate_u64(uint32_t site_id, uint64_t lhs, uint64_t rhs, 
   return tmt_rt_cmp_u64(site_id, lhs, rhs, op);
 }
 
-static inline int tmt_rt_gate_f64(uint32_t site_id, double lhs, double rhs, uint32_t op) {
-  uint32_t act = tmt_rt_load_fast_site();
+static inline int tmt_rt_gate_f64(tmt_rt_u32 site_id, double lhs, double rhs, tmt_rt_u32 op) {
+  tmt_rt_u32 act = tmt_rt_load_fast_site();
   if (__builtin_expect(act != TMT_RT_FAST_SLOWPATH && act != site_id && site_id < TMT_RT_MAX_SITES, 1)) {
     switch (op) {
       case TMT_OP_LT: return lhs < rhs ? 1 : 0;
@@ -207,16 +230,16 @@ static inline int tmt_rt_gate_f64(uint32_t site_id, double lhs, double rhs, uint
   return tmt_rt_cmp_f64(site_id, lhs, rhs, op);
 }
 
-static inline int tmt_rt_gate_ptr(uint32_t site_id, const void *lhs, const void *rhs, uint32_t op) {
-  uint32_t act = tmt_rt_load_fast_site();
+static inline int tmt_rt_gate_ptr(tmt_rt_u32 site_id, const void *lhs, const void *rhs, tmt_rt_u32 op) {
+  tmt_rt_u32 act = tmt_rt_load_fast_site();
   if (__builtin_expect(act != TMT_RT_FAST_SLOWPATH && act != site_id && site_id < TMT_RT_MAX_SITES, 1)) {
     return (op == TMT_OP_EQ) ? (lhs == rhs ? 1 : 0) : (op == TMT_OP_NE ? (lhs != rhs ? 1 : 0) : 0);
   }
   return tmt_rt_cmp_ptr(site_id, lhs, rhs, op);
 }
 
-static inline uint32_t tmt_rt_gate_logic_mode(uint32_t site_id) {
-  uint32_t act = tmt_rt_load_fast_site();
+static inline tmt_rt_u32 tmt_rt_gate_logic_mode(tmt_rt_u32 site_id) {
+  tmt_rt_u32 act = tmt_rt_load_fast_site();
   if (__builtin_expect(act != TMT_RT_FAST_SLOWPATH && act != site_id && site_id < TMT_RT_MAX_SITES, 1)) {
     return 0u;
   }

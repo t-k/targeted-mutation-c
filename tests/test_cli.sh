@@ -1933,4 +1933,8 @@ python3 tests/cli_build_copy_merge.py "$TMTC" "$TMPDIR_TEST/s16_build_copies" \
 mkdir -p "$TMPDIR_TEST/s17_source_replay_make"
 python3 tests/cli_source_replay_make.py "$TMTC" "$TMPDIR_TEST/s17_source_replay_make"
 
+# S18: the instrumented source keeps its own feature-test macros (no system header before line 1)
+mkdir -p "$TMPDIR_TEST/s18_feature_macros"
+python3 tests/cli_instrumented_feature_macros.py "$TMTC" "$TMPDIR_TEST/s18_feature_macros"
+
 echo "test_cli: ALL PASSED"
