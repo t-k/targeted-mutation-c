@@ -1362,6 +1362,17 @@ int tmt_run_list(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_stats *
     tmt_site_list_free(&sites);
   }
   tfl_free(&files);
+  /* --rule / --exclude-rule as analyze takes them */
+  size_t kept = 0;
+  for (size_t i = 0; i < mutants->count; i++) {
+    if (rule_filtered(cfg, mutants->items[i].rule)) {
+      stats->scan.filtered_by_rule++;
+      continue;
+    }
+    if (kept != i) mutants->items[kept] = mutants->items[i];
+    kept++;
+  }
+  mutants->count = kept;
   stats->total_mutants = (uint32_t)mutants->count;
   /* Zero mutants because the source did not parse is a failure, not an empty result */
   if (mutants->count == 0 && stats->scan.parse_error_files > 0) {

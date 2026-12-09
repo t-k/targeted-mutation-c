@@ -490,6 +490,8 @@ static void test_expr_mentions_limit(void) {
     { "x > 03000000000", false }, { "x >= 020000000000", true }, { "x >= 017777777777", false },
     { "x > 0b10000000000000000000000000000000", true }, { "x > 0b1111111111111111111111111111111", false },
     { "x < 0", false }, { "x < 09999999999", false },
+    /* C23 digit separators */
+    { "n >= 0xffff'ffffu", true }, { "n > 2'147'483'648", true }, { "n > 2'147'483'647", false }, { "c == '1' && n < 3", false },
     /* The digits after a point are a fraction */
     { "x < .2147483648", false }, { "x < .5e10", false }, { "x < 1.2147483648", false },
     /* A name of three letters or fewer, and MAX at the very end */

@@ -36,6 +36,8 @@ static void print_help(void) {
     "                                again; a failure kills it (evidence: sanitizer). tmt.toml: sanitizer_build_cmd\n"
     "  --sanitizer-test-cmd <CMD>    Test command for that build (default: --test-cmd; tmt.toml: sanitizer_test_cmd)\n"
     "  --mutators <PROFILE>          targeted | logic | full | conventional | source-only\n"
+    "  --rule <RULE>                 Only mutants of this rule (repeatable, max 16; --list-rules)\n"
+    "  --exclude-rule <RULE>         Leave out mutants of this rule (repeatable, max 16)\n"
     "  --full / --source-only        Profile shorthands\n"
     "  --deterministic               Skip provable survivors via F* interval algebra\n"
     "  --verify-survivors            Force probe replay of all survivors\n"

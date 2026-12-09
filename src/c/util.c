@@ -759,7 +759,9 @@ bool tmt_expr_mentions_limit(const char *expr) {
         base = 8;
       }
       const char *digits = p;
-      while (base == 16 ? isxdigit((unsigned char)*p) : isdigit((unsigned char)*p)) p++;
+      /* (a ' between digits is a C23 separator: 0xffff'ffffu) */
+      while ((base == 16 ? isxdigit((unsigned char)*p) : isdigit((unsigned char)*p)) ||
+             (*p == '\'' && p > digits && (base == 16 ? isxdigit((unsigned char)p[1]) : isdigit((unsigned char)p[1])))) p++;
       const char *end_digits = p;
       bool floating = *p == '.' || (base != 16 && (*p == 'e' || *p == 'E')) || (base == 16 && (*p == 'p' || *p == 'P'));
       while (isalnum((unsigned char)*p) || *p == '.') p++; /* suffixes (u, ULL), the rest of a float */
@@ -767,6 +769,7 @@ bool tmt_expr_mentions_limit(const char *expr) {
       /* Read until the value reaches 2^31: it cannot overflow before that */
       unsigned long long v = 0;
       for (const char *q = digits; q < end_digits; q++) {
+        if (*q == '\'') continue;
         unsigned d = isdigit((unsigned char)*q) ? (unsigned)(*q - '0') : (unsigned)(tolower((unsigned char)*q) - 'a' + 10);
         if (d >= base) break; /* not a literal of this base (09, 0b2): judged no further */
         v = v * base + d;

@@ -258,9 +258,23 @@ static size_t skip_literal(const char *text, size_t k, size_t n) {
   if (c == '"' || c == '\'') {
     size_t j = k + 1;
     while (j < n && text[j] != c && text[j] != '\n') {
-      /* a backslash splices the next line on, after LF or CR LF */
-      if (text[j] == '\\' && j + 2 < n && text[j + 1] == '\r' && text[j + 2] == '\n') j += 3;
-      else j += text[j] == '\\' && j + 1 < n ? 2 : 1;
+      /* A backslash before a line break (LF or CR LF) splices the next line on before anything
+         else is read, also after the backslash of an escape ("a\\<CR LF>n" is "a\n") */
+      size_t q = j;
+      while (q + 1 < n && text[q] == '\\' && (text[q + 1] == '\n' || (text[q + 1] == '\r' && q + 2 < n && text[q + 2] == '\n')))
+        q += text[q + 1] == '\n' ? 2 : 3;
+      if (q != j) {
+        j = q;
+        continue;
+      }
+      if (text[j] != '\\') {
+        j++;
+        continue;
+      }
+      j++; /* an escape: the next character after any splices */
+      while (j + 1 < n && text[j] == '\\' && (text[j + 1] == '\n' || (text[j + 1] == '\r' && j + 2 < n && text[j + 2] == '\n')))
+        j += text[j + 1] == '\n' ? 2 : 3;
+      if (j < n) j++;
     }
     return j < n ? j + 1 : n;
   }

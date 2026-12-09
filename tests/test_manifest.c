@@ -164,6 +164,12 @@ static void test_multiline_source_mutant(void) {
   /* The same spliced after CR LF: the literal is read to its end, and refused */
   static const char src20[] = "int g(const char *s, int c) {\r\n  return (s == \"a\\\r\nb\") && c;\r\n}\r\n";
   apply_refused(src20, "(s == \"a\\\r\nb\") && c", "(s == \"a\\  b\") && c", "!!((s == \"a\\  b\"))");
+  /* Two backslashes, then a line break: the second splices, the first escapes what follows ("a\\n"
+     is a newline): the literal is read to its end and refused, after LF and after CR LF */
+  static const char src21[] = "int g(const char *s, int c) {\n  return (s[1] == \"a\\\\\nn\"[1]) && c;\n}\n";
+  apply_refused(src21, "(s[1] == \"a\\\\\nn\"[1]) && c", "(s[1] == \"a\\\\ n\"[1]) && c", "!!((s[1] == \"a\\\\ n\"[1]))");
+  static const char src22[] = "int g(const char *s, int c) {\r\n  return (s[1] == \"a\\\\\r\nn\"[1]) && c;\r\n}\r\n";
+  apply_refused(src22, "(s[1] == \"a\\\\\r\nn\"[1]) && c", "(s[1] == \"a\\\\  n\"[1]) && c", "!!((s[1] == \"a\\\\  n\"[1]))");
   /* A line comment that mentions the block opener: split, so -Wcomment has nothing to say */
   static const char src19[] = "int g(int a, int b, int c) {\n  return (a // see /* here\n + b) && c;\n}\n";
   apply_one(src19, "(a // see /* here\n + b) && c", "(a // see /* here  + b) && c", "!!((a // see /* here  + b))",

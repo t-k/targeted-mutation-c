@@ -100,6 +100,17 @@ def section_d1():
     assert res.returncode == 2, res.stderr[-600:]
     rows_or = [l for l in res.stdout.splitlines() if l.startswith("| `") and "a \\|\\| b" in l]
     assert rows_or, res.stdout[-1500:]
+    # || in the replacement (a && b -> a || b), and an original over two lines (--source-only)
+    and_proj = project("md-and", {"o.c": "int both(int a, int b) {\n  return a &&\n         b;\n}\n",
+                                  "t.c": "int both(int a, int b);\nint main(void) { return both(1, 1) == 1 ? 0 : 1; }\n"})
+    res = run([tmtc, "analyze", "--dir", and_proj, "--no-config", "--format", "markdown", "--source-only",
+               "--build-cmd", "$CC -std=c11 o.c t.c -o app", "--test-cmd", "./app", "o.c"])
+    assert res.returncode == 2, res.stderr[-600:]
+    table = [l for l in res.stdout.splitlines() if l.startswith("| `") and "o.c:" in l]
+    assert any("\\|\\|" in l for l in table), res.stdout[-1500:]
+    gap_rows = [l for l in res.stdout.splitlines() if "o.c:" in l]
+    assert gap_rows == table, res.stdout[-1500:]
+    rows_or += table
     for line in rows_or:
         cells = re.split(r"(?<!\\)\|", line)[1:-1]
         assert len(cells) == 5, (line, cells)
@@ -256,6 +267,16 @@ def section_d4():
         too_many += ["--parse-arg", f"-DX{i}"]
     res = run([tmtc, "list", "--dir", root, "--no-config", "--format", "json"] + too_many + ["p.c"])
     assert res.returncode == 1 and "too many parse arguments (maximum 256)" in res.stderr, res.stderr[-300:]
+    # --rule and --exclude-rule: an unknown name and a 17th value are errors, not dropped
+    res = run([tmtc, "list", "--dir", root, "--no-config", "--rule", "comparision-margin", "p.c"])
+    assert res.returncode == 1 and "unknown rule 'comparision-margin' for --rule" in res.stderr, res.stderr[-300:]
+    many = []
+    for _ in range(17):
+        many += ["--exclude-rule", "comparison-margin"]
+    res = run([tmtc, "list", "--dir", root, "--no-config"] + many + ["p.c"])
+    assert res.returncode == 1 and "too many --exclude-rule values (maximum 16)" in res.stderr, res.stderr[-300:]
+    res = run([tmtc, "list", "--dir", root, "--no-config", "--format", "json", "--rule", "comparison-negation", "p.c"])
+    assert res.returncode == 0 and {f["rule"] for f in json.loads(res.stdout)["findings"]} == {"comparison-negation"}, res.stdout[:400]
     # A file with a header libclang cannot find: the run ends with a warning saying how to fix it
     with open(os.path.join(root, "h.c"), "w") as f:
         f.write('#include "missing/thing.h"\nint h(int a) {\n  return a < 3;\n}\n')
@@ -409,14 +430,16 @@ def section_d5():
         res = run([tmtc, "analyze", "--dir", root, "--no-config", "--format", "json", "--timeout-as-killed",
                    "--build-cmd", "$CC -std=c11 m1.c one.c -Wl,-rpath,/usr/lib,-o,one && "
                                   "$CC -std=c11 m2.c two.c -Xlinker -o -Xlinker two && "
-                                  "$CC -std=c11 m2.c two.c -Wl,-o -Wl,three",
+                                  "$CC -std=c11 m2.c two.c -Wl,-o -Wl,three && "
+                                  "$CC -std=c11 m2.c two.c -Wl,-o -Xlinker four" +
+                                  ("" if sys.platform == "darwin" else " && $CC -std=c11 m2.c two.c -Wl,--output=five"),
                    "--test-cmd", "./one && ./two", "one.c", "two.c"] + (["--keep-instrumented-outputs"] if keep else []))
         assert res.returncode in (0, 2), res.stderr[-600:]
         rep = json.loads(res.stdout)
         assert rep["evaluation"] == "complete", (rep.get("error"), res.stderr[-600:])
         files = {f["file"] for f in rep["findings"] if f["verdict"] == "killed"}
         assert files == {"one.c", "two.c"}, (rep["findings"], res.stderr[-600:])
-        for prog in ("one", "two", "three"):
+        for prog in ("one", "two", "three", "four") + (() if sys.platform == "darwin" else ("five",)):
             assert os.path.exists(os.path.join(root, prog)) == keep, (prog, keep, res.stderr[-600:])
     # A build that moves the directory it wrote into: noted as well
     root = project("outs-mvdir", lib_files)

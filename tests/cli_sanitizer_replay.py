@@ -409,3 +409,23 @@ assert widen["at<=len"]["verdict"] == "killed" and widen["at<=len"].get("evidenc
 plus1 = widen["at<((unsignedlonglong)(len)+1ULL)"]
 assert plus1["verdict"] == "killed" and plus1.get("evidence") == "sanitizer", f"u64: {plus1} {res.stderr[-800:]}"
 print("[cli] S22 an unsigned 64-bit at < len + 1 is caught in the sanitizer build as at <= len is.")
+
+# Only margin mutants (--rule) on a comparison over several lines: none can be re-run, so the
+# sanitizer build is not even tried (a build command that fails would otherwise stop the run)
+ml = os.path.join(scratch, "preflight-multiline")
+os.makedirs(ml)
+with open(os.path.join(ml, "f.c"), "w") as f:
+    f.write("int lt(int x, int n) {\n  return x <\n         n;\n}\n")
+with open(os.path.join(ml, "t.c"), "w") as f:
+    f.write("int lt(int x, int n);\nint main(void) { return lt(5, 5) == 0 && lt(3, 5) == 1 ? 0 : 1; }\n")
+res = subprocess.run([tmtc, "analyze", "--dir", ml, "--no-config", "--format", "json", "--quiet",
+                      "--rule", "comparison-margin", "--build-cmd", PLAIN_BUILD, "--test-cmd", "./app",
+                      "--sanitizer-build-cmd", "false", "--sanitizer-test-cmd", "./app", "f.c"],
+                     capture_output=True, text=True, timeout=600)
+rep = json.loads(res.stdout)
+alive = [fd for fd in rep["findings"] if fd["verdict"] != "killed"]
+assert res.returncode == 2 and rep["evaluation"] == "complete", f"preflight: rc={res.returncode} {res.stdout[:1200]} {res.stderr[-600:]}"
+assert rep["summary"]["sanitizer_replays"] == 0, rep["summary"]
+assert alive and all(fd["rule"] == "comparison-margin" and fd.get("sanitizer") == "skipped"
+                     and "several lines" in fd.get("sanitizer_skip_reason", "") for fd in alive), alive
+print("[cli] S22 no sanitizer build is tried when every survivor is one it would skip.")

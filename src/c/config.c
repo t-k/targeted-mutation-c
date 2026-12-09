@@ -519,12 +519,21 @@ int tmt_cli_parse(int argc, char **argv, tmt_config *cfg, char *err, size_t err_
       cfg->profile = TMT_PROFILE_CONVENTIONAL;
     } else if (strcmp(a, "--source-only") == 0) {
       cfg->profile = TMT_PROFILE_SOURCE_ONLY;
-    } else if (strcmp(a, "--rule") == 0 && i + 1 < argc) {
-      if (cfg->only_rule_count < 16) snprintf(cfg->only_rules[cfg->only_rule_count++], 64, "%s", argv[++i]);
-      else i++;
-    } else if (strcmp(a, "--exclude-rule") == 0 && i + 1 < argc) {
-      if (cfg->exclude_rule_count < 16) snprintf(cfg->exclude_rules[cfg->exclude_rule_count++], 64, "%s", argv[++i]);
-      else i++;
+    } else if ((strcmp(a, "--rule") == 0 || strcmp(a, "--exclude-rule") == 0) && i + 1 < argc) {
+      /* A rule name --list-rules prints; one misspelt would leave out every mutant, or none */
+      bool only = strcmp(a, "--rule") == 0;
+      const char *v = argv[++i];
+      if (tmt_rule_from_name(v) == 0) {
+        snprintf(err, err_cap, "unknown rule '%.64s' for %s (--list-rules prints them)", v, a);
+        return -1;
+      }
+      int *count = only ? &cfg->only_rule_count : &cfg->exclude_rule_count;
+      if (*count >= 16) {
+        snprintf(err, err_cap, "too many %s values (maximum 16)", a);
+        return -1;
+      }
+      snprintf(only ? cfg->only_rules[*count] : cfg->exclude_rules[*count], 64, "%s", v);
+      (*count)++;
     } else if (strcmp(a, "--candidate") == 0 && i + 1 < argc) {
       snprintf(cfg->candidate_filter, sizeof(cfg->candidate_filter), "%s", argv[++i]);
     } else if (strcmp(a, "--deterministic") == 0) {

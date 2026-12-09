@@ -11,12 +11,14 @@
 #include <unistd.h>
 
 /* Why a survivor was not re-run in the sanitizer build */
-/* A Markdown table cell: "|" (as in a || b) would end the cell, even in a code span */
+/* A Markdown table cell: "|" (as in a || b) would end the cell, even in a code span; a line break
+   (a source-only original over two lines) the row */
 static const char *md_cell(const char *s, char *buf, size_t cap) {
   size_t o = 0;
   for (const char *p = s; *p && o + 3 < cap; p++) {
     if (*p == '|') buf[o++] = '\\';
-    buf[o++] = *p;
+    /* a line break would start another row */
+    buf[o++] = *p == '\n' || *p == '\r' || *p == '\t' ? ' ' : *p;
   }
   buf[o] = '\0';
   return buf;
