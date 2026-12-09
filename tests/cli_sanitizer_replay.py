@@ -1,0 +1,185 @@
+#!/usr/bin/env python3
+"""PICT matrix for sanitizer_build_cmd (verification/pict/sanitizer_replay.tsv).
+
+Survivors are rebuilt with sanitizer_build_cmd and tested with sanitizer_test_cmd (default:
+test_cmd) once more; a failure there kills them with evidence "sanitizer". Before that, the
+unmutated project must pass in the sanitizer build, or the run fails (exit 1).
+
+get() bounds an index with `i < n`. The tests call get(a, 4, 4) and ignore the result, so the
+boundary mutants `i <= n` and `i < n + 1` read a[4] past a malloc'ed array: they survive the
+plain build and only ASan catches them. over() has `x > 10` with no test at 10: its survivors do
+nothing out of bounds and survive the sanitizer build too. Survivors on `i < n` are flagged as
+out-of-bounds suspects; those on `x > 10` are not. (--source-only has no comparison-margin
+mutants, so only `i <= n` reads past the array there.)
+
+Columns:
+  Config    none, build (sanitizer_build_cmd only: the test command is test_cmd), build_and_test,
+            test_only (sanitizer_test_cmd alone: an error)
+  Unmutated passes (the unmutated project is clean in the sanitizer build) or fails (it is not:
+            the sanitizer build does not compile, or its tests fail)
+  Profile   targeted (probed survivors) or source_only (source-rebuilt survivors)
+  Jobs      1 or 4
+  Where     cli or toml
+
+Usage: cli_sanitizer_replay.py <tmtc> <scratch dir> <pict tsv>
+"""
+import csv
+import json
+import os
+import shlex
+import subprocess
+import sys
+
+tmtc, scratch, pict_tsv = sys.argv[1], os.path.realpath(sys.argv[2]), sys.argv[3]
+
+SRC = r'''int get(const int *a, int n, int i) {
+  if (i < n) return a[i];
+  return -1;
+}
+int over(int x) {
+  return x > 10;
+}
+'''
+
+TEST = r'''#include <stdlib.h>
+#include <string.h>
+int get(const int *a, int n, int i);
+int over(int x);
+int main(int argc, char **argv) {
+  int *a = malloc(4 * sizeof(int));
+  if (!a) return 2;
+  for (int k = 0; k < 4; k++) a[k] = k + 1;
+  int bad = 0;
+  if (get(a, 4, 0) != 1 || get(a, 4, 3) != 4 || get(a, 4, 9) != -1) bad = 1;
+  volatile int ignored = get(a, 4, 4); /* checked by nothing */
+  (void)ignored;
+  if (over(0) != 0 || over(20) != 1) bad = 1;
+  /* "bad" makes the unmutated program read out of bounds itself */
+  if (argc > 1 && strcmp(argv[1], "bad") == 0) ignored = a[argc + 3];
+  free(a);
+  return bad;
+}
+'''
+
+PLAIN_BUILD = "$CC -std=c11 f.c t.c -o app"
+SAN_FLAGS = "-std=c11 -g -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer"
+
+# A compiler that cannot link ASan here skips the matrix rather than failing it
+probe_dir = os.path.join(scratch, "probe")
+os.makedirs(probe_dir)
+with open(os.path.join(probe_dir, "p.c"), "w") as f:
+    f.write("int main(void) { return 0; }\n")
+cc = "/usr/bin/clang" if sys.platform == "darwin" else os.environ.get("TMT_REAL_CC", "cc")
+if subprocess.run(f"{cc} {SAN_FLAGS} p.c -o p && ./p", shell=True, cwd=probe_dir,
+                  capture_output=True).returncode != 0:
+    print("[cli] S22 sanitizer replay: SKIPPED (the compiler cannot build with ASan here)")
+    sys.exit(0)
+
+with open(pict_tsv, newline="") as f:
+    rows = list(csv.DictReader(f, delimiter="\t"))
+assert rows, "empty PICT table"
+
+
+def run(proj, extra, toml_lines):
+    with open(os.path.join(proj, "tmt.toml"), "w") as f:
+        f.write("\n".join(toml_lines) + "\n")
+    args = [tmtc, "analyze", "--dir", proj, "--format", "json", "--quiet",
+            "--build-cmd", PLAIN_BUILD, "--test-cmd", "./app"] + extra + ["f.c"]
+    return subprocess.run(args, capture_output=True, text=True, timeout=600)
+
+
+for idx, row in enumerate(rows):
+    config, unmutated, profile, jobs, where = (row["Config"], row["Unmutated"], row["Profile"], row["Jobs"],
+                                               row["Where"])
+    proj = os.path.join(scratch, f"row{idx}")
+    os.makedirs(proj)
+    with open(os.path.join(proj, "f.c"), "w") as f:
+        f.write(SRC + ("#ifdef TMT_BROKEN\n#error broken sanitizer build\n#endif\n"))
+    with open(os.path.join(proj, "t.c"), "w") as f:
+        f.write(TEST)
+
+    san_build = f"$CC {SAN_FLAGS} f.c t.c -o app_san"
+    san_test = "./app_san"
+    if unmutated == "fails":
+        if config == "build":
+            san_build += " -DTMT_BROKEN"  # the test command is ./app: break the build instead
+        else:
+            san_test = "./app_san bad"
+    if config == "build":
+        # build only: the tests run with test_cmd, so the sanitizer build has to produce ./app
+        san_build = san_build.replace("-o app_san", "-o app")
+    settings = {}
+    if config in ("build", "build_and_test"):
+        settings["sanitizer_build_cmd"] = san_build
+    if config in ("build_and_test", "test_only"):
+        settings["sanitizer_test_cmd"] = san_test
+
+    extra = ["-j", jobs]
+    if profile == "source_only":
+        extra.append("--source-only")
+    toml_lines = []
+    for key, val in settings.items():
+        if where == "cli":
+            extra += ["--" + key.replace("_", "-"), val]
+        else:
+            toml_lines.append(f"{key} = {json.dumps(val)}")
+    res = run(proj, extra, toml_lines)
+    ctx = f"row {idx} {row}: rc={res.returncode} stderr={res.stderr[-1500:]} stdout={res.stdout[:2500]}"
+
+    if config == "test_only":
+        assert res.returncode == 1, ctx
+        assert "sanitizer_test_cmd requires sanitizer_build_cmd" in res.stdout + res.stderr, ctx
+        continue
+    if config != "none" and unmutated == "fails":
+        assert res.returncode == 1, ctx
+        assert "sanitizer_build_cmd" in res.stdout + res.stderr, ctx
+        assert "build failed" in res.stdout + res.stderr if config == "build" else "tests failed" in res.stdout + res.stderr, ctx
+        continue
+
+    assert res.returncode == 2, ctx  # over() keeps reported survivors
+    rep = json.loads(res.stdout)
+    found = rep["findings"]
+    summary = rep["summary"]
+    sanitized = config != "none"
+    survivors = {"input-gap", "assertion-gap", "probed-survivor", "source-survivor"}
+
+    get_line, over_line = 2, 6
+    bound_survivors = 0
+    for fd in found:
+        key = f"{fd['rule']}@{fd['line']}:{fd['col']} ({fd['replacement']}) {fd['verdict']}/{fd['evidence']}"
+        repl = "".join(fd["replacement"].split())
+        reads_past = fd["line"] == get_line and repl in ("i<=n", "i<((int)(n)+1)")
+        if reads_past:
+            bound_survivors += 1
+            if sanitized:
+                assert fd["verdict"] == "killed" and fd["evidence"] == "sanitizer", f"{ctx} {key}"
+                assert "sanitizer build" in fd.get("detail", ""), f"{ctx} {key}"
+                assert not fd.get("out_of_bounds_suspect"), f"{ctx} {key}"
+            else:
+                assert fd["verdict"] in survivors, f"{ctx} {key}"
+                assert fd.get("out_of_bounds_suspect") is True, f"{ctx} {key}"
+        else:
+            assert fd["evidence"] != "sanitizer", f"{ctx} {key}"
+            if fd["line"] == over_line:
+                assert not fd.get("out_of_bounds_suspect"), f"{ctx} {key}"
+            if fd["verdict"] in survivors:
+                assert fd["line"] == over_line, f"{ctx} unexpected survivor {key}"
+    # --source-only has no comparison-margin mutants: only i <= n then
+    assert bound_survivors == (1 if profile == "source_only" else 2), f"{ctx} mutants that read past the array"
+    over_survivors = sum(1 for fd in found if fd["line"] == over_line and fd["verdict"] in survivors)
+    assert over_survivors >= 1, ctx
+    if sanitized:
+        assert summary["sanitizer_kills"] == bound_survivors, ctx
+        assert summary["sanitizer_replays"] == bound_survivors + over_survivors, ctx
+    else:
+        assert summary["sanitizer_replays"] == 0 and summary["sanitizer_kills"] == 0, ctx
+# The text and markdown reports name the suspects and suggest the sanitizer run
+proj = os.path.join(scratch, "row0")
+for fmt, want in (("text", "out-of-bounds suspect: a bound on an index or length; set sanitizer_build_cmd"),
+                  ("markdown", "(out-of-bounds suspect)")):
+    res = subprocess.run([tmtc, "analyze", "--dir", proj, "--no-config", "--format", fmt, "--quiet",
+                          "--build-cmd", PLAIN_BUILD, "--test-cmd", "./app", "f.c"],
+                         capture_output=True, text=True, timeout=600)
+    assert res.returncode == 2 and want in res.stdout, f"{fmt}: {res.stdout[-2000:]} {res.stderr[-800:]}"
+    assert res.stdout.count("out-of-bounds suspect") == 2, f"{fmt}: {res.stdout[-2000:]}"
+print(f"[cli] S22 sanitizer replay PICT matrix: {len(rows)}/{len(rows)} rows verified.")

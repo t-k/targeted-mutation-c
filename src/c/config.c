@@ -36,7 +36,7 @@ static const char *known_flags[] = {
   "--mutators", "--full", "--conventional", "--source-only",
   "--rule", "--exclude-rule", "--candidate",
   "--deterministic", "--verify-survivors", "--verify-unreached",
-  "--audit", "--audit-ignores",
+  "--audit", "--audit-ignores", "--sanitizer-build-cmd", "--sanitizer-test-cmd",
   "--jobs", "-j", "--timeout", "--baseline-timeout", "--build-timeout",
   "--kill-grace", "--timeout-as-killed", "--timeout-recheck",
   "--after-abnormal-exit", "--after-failed-trial", "--network",
@@ -257,6 +257,18 @@ int tmt_config_load_file(tmt_config *cfg, const char *path, char *err, size_t er
         free(buf);
         return -1;
       }
+    } else if (strcmp(k, "sanitizer_build_cmd") == 0) {
+      if (copy_cmd_value(cfg->sanitizer_build_cmd, sizeof(cfg->sanitizer_build_cmd), v, path, lineno,
+                         "sanitizer_build_cmd", err, err_cap) != 0) {
+        free(buf);
+        return -1;
+      }
+    } else if (strcmp(k, "sanitizer_test_cmd") == 0) {
+      if (copy_cmd_value(cfg->sanitizer_test_cmd, sizeof(cfg->sanitizer_test_cmd), v, path, lineno,
+                         "sanitizer_test_cmd", err, err_cap) != 0) {
+        free(buf);
+        return -1;
+      }
     }
     else if (strcmp(k, "test_files") == 0) snprintf(cfg->test_files_glob, sizeof(cfg->test_files_glob), "%s", v);
     else if (strcmp(k, "include") == 0) {
@@ -391,6 +403,14 @@ int tmt_cli_parse(int argc, char **argv, tmt_config *cfg, char *err, size_t err_
       if (copy_cmd_value(cfg->build_cmd, sizeof(cfg->build_cmd), argv[++i], NULL, 0, "--build-cmd", err, err_cap) != 0) {
         return -1;
       }
+    } else if (strcmp(a, "--sanitizer-build-cmd") == 0 || strcmp(a, "--sanitizer-test-cmd") == 0) {
+      bool is_build = strcmp(a, "--sanitizer-build-cmd") == 0;
+      if (i + 1 >= argc || is_known_flag(argv[i + 1])) {
+        snprintf(err, err_cap, "%s requires a command string", a);
+        return -1;
+      }
+      char *dst = is_build ? cfg->sanitizer_build_cmd : cfg->sanitizer_test_cmd;
+      if (copy_cmd_value(dst, TMT_CMD_MAX, argv[++i], NULL, 0, a, err, err_cap) != 0) return -1;
     } else if (strcmp(a, "--test-cmd") == 0) {
       if (i + 1 >= argc || is_known_flag(argv[i + 1])) {
         snprintf(err, err_cap, "--test-cmd requires a command string");

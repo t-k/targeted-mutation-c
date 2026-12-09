@@ -617,6 +617,42 @@ bool tmt_ignore_spec_covers_all(const char *spec, uint32_t col, char reason_out[
   return ignore_spec_find(spec, 0, col, NULL, true, reason_out);
 }
 
+/* An identifier named like an index or a length, compared case-insensitively */
+static bool name_is_bound(const char *id, size_t n) {
+  static const char *const exact[] = { "i", "j", "k", "n", "sizeof", NULL };
+  static const char *const tails[] = { "idx", "index", "pos", "off", "offset", "len", "length", "size",
+                                       "count", "cnt", "cap", "capacity", "limit", "end", "nbytes", NULL };
+  char low[64];
+  if (n == 0 || n >= sizeof(low)) return false;
+  for (size_t i = 0; i < n; i++) low[i] = (char)tolower((unsigned char)id[i]);
+  low[n] = '\0';
+  for (int e = 0; exact[e]; e++) {
+    if (strcmp(low, exact[e]) == 0) return true;
+  }
+  /* n_items, num_items */
+  if ((n > 2 && strncmp(low, "n_", 2) == 0) || (n > 4 && strncmp(low, "num_", 4) == 0)) return true;
+  for (int t = 0; tails[t]; t++) {
+    size_t tl = strlen(tails[t]);
+    if (n >= tl && strcmp(low + n - tl, tails[t]) == 0) return true;
+  }
+  return false;
+}
+
+bool tmt_expr_mentions_bound(const char *expr) {
+  for (const char *p = expr; *p;) {
+    if (isalpha((unsigned char)*p) || *p == '_') {
+      const char *start = p;
+      while (isalnum((unsigned char)*p) || *p == '_') p++;
+      /* digits after a letter belong to the name; a name right after a digit is a literal suffix */
+      if (start > expr && isdigit((unsigned char)start[-1])) continue;
+      if (name_is_bound(start, (size_t)(p - start))) return true;
+    } else {
+      p++;
+    }
+  }
+  return false;
+}
+
 int tmt_edit_distance(const char *a, const char *b) {
   size_t la = strlen(a), lb = strlen(b);
   if (la > 64 || lb > 64) return 999;

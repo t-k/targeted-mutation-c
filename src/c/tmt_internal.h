@@ -135,6 +135,7 @@ typedef struct tmt_mutant_s {
   char detail[256];
   double duration_sec;
   uint32_t build_copies;     /* number of compiled copies of this source mutant (0/1 = single) */
+  uint8_t oob_suspect;       /* a surviving bound on an index or length: may read or write out of bounds */
 } tmt_mutant;
 
 typedef struct tmt_mutant_list_s {
@@ -169,6 +170,10 @@ typedef struct tmt_config_s {
   char build_cmd[TMT_CMD_MAX];
   char test_cmd[TMT_CMD_MAX];
   char test_file_cmd[TMT_CMD_MAX];
+  /* Survivors are rebuilt and tested once more with these (a sanitizer build): a failure there
+     kills them. The test command defaults to test_cmd. */
+  char sanitizer_build_cmd[TMT_CMD_MAX];
+  char sanitizer_test_cmd[TMT_CMD_MAX];
   char test_files_glob[512];
   char since_rev[128];
   char baseline_path[512];
@@ -277,6 +282,8 @@ typedef struct tmt_stats_s {
   uint32_t probe_replays;
   uint32_t source_replays;
   uint32_t avoided_replays;
+  uint32_t sanitizer_replays; /* survivors rebuilt with sanitizer_build_cmd */
+  uint32_t sanitizer_kills;   /* of those, the ones the sanitizer build killed */
   uint32_t skipped_prior_killed;
   bool interrupted;
   uint32_t interrupted_code;
@@ -429,10 +436,15 @@ int tmt_git_apply_since(tmt_config *cfg, const char *abs_proj,
 /* Call once the project's build outputs exist (after the baseline), before any source replay */
 void tmt_source_replay_outputs_built(void);
 /* Build and test the unmutated project in a build copy (clone_exclude applied). Source mutants are
-   judged in such copies, so a copy that fails on its own would count every one as killed. */
+   judged in such copies, so a copy that fails on its own would count every one as killed. touch_files
+   (project-relative) get a new modification time in the copy so an incremental build recompiles
+   them, as it will for a mutant. sanitizer only selects the error message. */
 int tmt_source_replay_check_copy(const tmt_config *cfg, const char *abs_proj, const char *workdir,
                                  double timeout_sec, const char *const *touch_files, size_t touch_count,
-                                 char *err, size_t err_cap);
+                                 bool sanitizer, char *err, size_t err_cap);
+/* An expression comparing something named like an index or a length (i, idx, len, n_items, buf->size,
+   sizeof ...): a survivor there may read or write out of bounds without any test noticing */
+bool tmt_expr_mentions_bound(const char *expr);
 /* The work directory's own exclusion (project-relative) when it lies inside the project */
 bool tmt_source_replay_workdir_exclusion(const tmt_config *cfg, const char *abs_proj, const char *workdir,
                                          char *out, size_t cap);

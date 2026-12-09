@@ -63,6 +63,11 @@ static void emit_text(const tmt_config *cfg, const tmt_mutant_list *mutants,
     if (m->build_copies > 1) {
       fprintf(fp, "  note: source compiled into %u objects; reported once\n", m->build_copies);
     }
+    if (m->oob_suspect) {
+      fprintf(fp, "  note: out-of-bounds suspect: a bound on an index or length%s\n",
+              cfg->sanitizer_build_cmd[0] ? "; the sanitizer build did not catch it either"
+                                          : "; set sanitizer_build_cmd to re-run survivors under ASan/UBSan");
+    }
     fprintf(fp, "\n");
   }
 
@@ -82,6 +87,10 @@ static void emit_text(const tmt_config *cfg, const tmt_mutant_list *mutants,
       stats->total_sites, stats->total_mutants,
       stats->killed, stats->survived, stats->unreached, stats->non_viable, stats->ignored, stats->incomplete,
       stats->total_sec);
+  }
+  if (cfg->sanitizer_build_cmd[0]) {
+    fprintf(fp, "sanitizer build: %u survivors re-run, %u killed there\n", stats->sanitizer_replays,
+            stats->sanitizer_kills);
   }
   emit_scan_text(stats, fp);
 }
@@ -125,6 +134,7 @@ static void append_mutant_json(tmt_strbuf *sb, const tmt_mutant *m) {
     sb_append_json_escaped(sb, m->detail);
   }
   if (m->build_copies > 1) sb_appendf(sb, ",\"build_copies\":%u", m->build_copies);
+  if (m->oob_suspect) sb_append_str(sb, ",\"out_of_bounds_suspect\":true");
   sb_appendf(sb, ",\"duration_sec\":%.4f}", m->duration_sec);
 }
 
@@ -148,12 +158,14 @@ static void emit_json(const tmt_mutant_list *mutants, const tmt_stats *stats, FI
     "\"unreached\":%u,\"non_viable\":%u,\"ignored\":%u,\"incomplete\":%u,"
     "\"timed_out\":%u,\"kill_grace_exited\":%u,\"forced_kills\":%u,\"unevaluated\":%u,"
     "\"probe_replays\":%u,\"source_replays\":%u,\"avoided_replays\":%u,"
+    "\"sanitizer_replays\":%u,\"sanitizer_kills\":%u,"
     "\"merged_build_copies\":%u,\"interrupted\":%s,\"score\":",
     stats->total_sites, stats->total_mutants, stats->killed + stats->survived,
     stats->killed, stats->survived, stats->reported_gaps, stats->suppressed_gaps,
     stats->unreached, stats->non_viable, stats->ignored, stats->incomplete,
     stats->timed_out, stats->grace_exited, stats->forced_kills, stats->unevaluated,
     stats->probe_replays, stats->source_replays, stats->avoided_replays,
+    stats->sanitizer_replays, stats->sanitizer_kills,
     stats->merged_build_copies, stats->interrupted ? "true" : "false");
   if (denom > 0) sb_appendf(&sb, "%.2f", 100.0 * (double)stats->killed / (double)denom);
   else sb_append_str(&sb, "null");
@@ -246,9 +258,9 @@ static void emit_markdown(const tmt_config *cfg, const tmt_mutant_list *mutants,
   for (size_t i = 0; i < mutants->count; i++) {
     const tmt_mutant *m = &mutants->items[i];
     if (!is_gap_verdict(m->verdict) || m->suppressed) continue;
-    fprintf(fp, "| `%s` | `%s:%u` | `%s` | `%s` -> `%s` | %s |\n",
-            tmt_verdict_name(m->verdict), m->file, m->line, tmt_rule_name(m->rule),
-            m->original, m->replacement, m->witness[0] ? m->witness : "-");
+    fprintf(fp, "| `%s`%s | `%s:%u` | `%s` | `%s` -> `%s` | %s |\n",
+            tmt_verdict_name(m->verdict), m->oob_suspect ? " (out-of-bounds suspect)" : "", m->file, m->line,
+            tmt_rule_name(m->rule), m->original, m->replacement, m->witness[0] ? m->witness : "-");
   }
   if (cfg->markdown_summary) fprintf(fp, "\n</details>\n");
   emit_scan_markdown(stats, fp);

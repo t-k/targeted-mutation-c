@@ -557,6 +557,128 @@ static void find_self_dirs(char bin_dir[1024], char rt_dir[1024]) {
   }
 }
 
+/* Sanitizer builds run the tests several times slower */
+static double sanitizer_timeout(double mutant_timeout) {
+  return mutant_timeout * 3.0;
+}
+
+/* A mutant the tests did not catch (test-file mutants excluded: they change the tests, not the code) */
+static bool is_code_survivor(const tmt_mutant *m) {
+  return m->verdict == TMT_V_INPUT_GAP || m->verdict == TMT_V_ASSERTION_GAP ||
+         m->verdict == TMT_V_PROBED_SURVIVOR || m->verdict == TMT_V_SOURCE_SURVIVOR;
+}
+
+typedef struct sanitizer_pool_s {
+  const tmt_config *cfg;
+  const char *abs_proj;
+  const char *workdir;
+  const tmt_mutant_list *mutants;
+  const size_t *todo;
+  size_t todo_count;
+  double timeout;
+  pthread_mutex_t mu;
+  size_t next;
+  uint32_t *verdicts;
+  char (*evidence)[32];
+  bool *done;
+} sanitizer_pool;
+
+static void *sanitizer_worker(void *arg) {
+  sanitizer_pool *p = (sanitizer_pool *)arg;
+  for (;;) {
+    uint32_t sig = 0;
+    if (tmt_runner_interrupted(&sig)) return NULL;
+    pthread_mutex_lock(&p->mu);
+    size_t k = p->next < p->todo_count ? p->next++ : p->todo_count;
+    pthread_mutex_unlock(&p->mu);
+    if (k == p->todo_count) return NULL;
+    const tmt_mutant *m = &p->mutants->items[p->todo[k]];
+    char detail[256] = "";
+    uint32_t v = TMT_V_ERROR;
+    tmt_source_replay_mutant(p->cfg, p->abs_proj, p->workdir, 200000 + p->todo[k], p->timeout, m, &v,
+                             p->evidence[k], detail);
+    if (tmt_runner_interrupted(&sig)) return NULL; /* a test killed by the signal proves nothing */
+    p->verdicts[k] = v;
+    p->done[k] = true;
+  }
+}
+
+/* Rebuild each survivor with the sanitizer build and run its tests: a failure there kills it */
+static void run_sanitizer_replays(const tmt_config *scfg, const char *abs_proj, const char *workdir,
+                                  tmt_mutant_list *mutants, double timeout, tmt_stats *stats) {
+  size_t *todo = (size_t *)calloc(mutants->count + 1, sizeof(size_t));
+  if (!todo) return;
+  size_t n = 0;
+  for (size_t i = 0; i < mutants->count; i++) {
+    const tmt_mutant *m = &mutants->items[i];
+    if (!is_code_survivor(m) || m->rule == TMT_RULE_PR_REVERT) continue;
+    if (tmt_source_replay_excluded(scfg, abs_proj, workdir, m->file)) continue;
+    todo[n++] = i;
+  }
+  sanitizer_pool p;
+  memset(&p, 0, sizeof(p));
+  p.cfg = scfg;
+  p.abs_proj = abs_proj;
+  p.workdir = workdir;
+  p.mutants = mutants;
+  p.todo = todo;
+  p.todo_count = n;
+  p.timeout = timeout;
+  p.verdicts = (uint32_t *)calloc(n + 1, sizeof(uint32_t));
+  p.evidence = (char (*)[32])calloc(n + 1, 32);
+  p.done = (bool *)calloc(n + 1, sizeof(bool));
+  if (n > 0 && p.verdicts && p.evidence && p.done) {
+    pthread_mutex_init(&p.mu, NULL);
+    int jobs = scfg->jobs > 0 ? scfg->jobs : 1;
+    if ((size_t)jobs > n) jobs = (int)n;
+    pthread_t tids[64];
+    if (jobs > 64) jobs = 64;
+    int started = 0;
+    for (int t = 1; t < jobs; t++) {
+      if (pthread_create(&tids[started], NULL, sanitizer_worker, &p) == 0) started++;
+    }
+    sanitizer_worker(&p);
+    for (int t = 0; t < started; t++) pthread_join(tids[t], NULL);
+    pthread_mutex_destroy(&p.mu);
+
+    for (size_t k = 0; k < n; k++) {
+      if (!p.done[k]) continue;
+      tmt_mutant *m = &mutants->items[todo[k]];
+      stats->sanitizer_replays++;
+      if (p.verdicts[k] != TMT_V_KILLED) continue;
+      stats->sanitizer_kills++;
+      snprintf(m->detail, sizeof(m->detail), "%s in the sanitizer build, which the tests survived without it (%s)",
+               strcmp(p.evidence[k], "replayed-crash") == 0 ? "crashed" : "failed", tmt_verdict_name(m->verdict));
+      m->verdict = TMT_V_KILLED;
+      m->suppressed = 0;
+      snprintf(m->evidence, sizeof(m->evidence), "sanitizer");
+      snprintf(m->killed_by, sizeof(m->killed_by), "%s", scfg->test_cmd);
+      m->witness[0] = '\0';
+      m->interval_str[0] = '\0';
+      m->timeout_evidence[0] = '\0';
+    }
+  }
+  uint32_t sig = 0;
+  if (tmt_runner_interrupted(&sig)) {
+    stats->interrupted = true;
+    stats->interrupted_code = sig;
+  }
+  free(p.verdicts);
+  free(p.evidence);
+  free(p.done);
+  free(todo);
+}
+
+/* A surviving bound on an index or a length: worth a sanitizer run when there was none */
+static void mark_out_of_bounds_suspects(tmt_mutant_list *mutants) {
+  for (size_t i = 0; i < mutants->count; i++) {
+    tmt_mutant *m = &mutants->items[i];
+    bool bound_rule = m->rule == TMT_RULE_CMP_BOUNDARY || m->rule == TMT_RULE_CMP_MARGIN ||
+                      m->rule == TMT_RULE_INT_THRESHOLD;
+    m->oob_suspect = is_code_survivor(m) && bound_rule && tmt_expr_mentions_bound(m->original);
+  }
+}
+
 static void compute_stats(const tmt_mutant_list *mutants, tmt_stats *stats) {
   stats->total_mutants = (uint32_t)mutants->count;
   stats->killed = 0;
@@ -2085,6 +2207,18 @@ int tmt_run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_stat
              "--source-only, --audit, and --undo-changes require --test-cmd alongside --test-file-cmd");
     return 1;
   }
+  if (cfg->sanitizer_build_cmd[0] && !cfg->sanitizer_test_cmd[0] && !cfg->test_cmd[0]) {
+    stats->baseline_failed = true;
+    snprintf(stats->baseline_error, sizeof(stats->baseline_error),
+             "sanitizer_build_cmd requires sanitizer_test_cmd or --test-cmd (--test-file-cmd alone is not enough)");
+    return 1;
+  }
+  if (cfg->sanitizer_test_cmd[0] && !cfg->sanitizer_build_cmd[0]) {
+    stats->baseline_failed = true;
+    snprintf(stats->baseline_error, sizeof(stats->baseline_error),
+             "sanitizer_test_cmd requires sanitizer_build_cmd");
+    return 1;
+  }
 
   char abs_proj[PATH_MAX];
   if (!realpath(cfg->project_dir, abs_proj)) {
@@ -2838,18 +2972,50 @@ int tmt_run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_stat
   /* The baseline build and test have written every output the replays will clone */
   tmt_source_replay_outputs_built();
 
+  /* Survivors are re-run with the sanitizer build and test commands, in build copies like source
+     mutants */
+  tmt_config *sanitizer_cfg = NULL;
+  if (cfg->sanitizer_build_cmd[0] && !cfg->report_only) {
+    sanitizer_cfg = (tmt_config *)malloc(sizeof(*sanitizer_cfg));
+    if (!sanitizer_cfg) {
+      stats->baseline_failed = true;
+      snprintf(stats->baseline_error, sizeof(stats->baseline_error), "out of memory");
+      trace_summary_free(&base_ts);
+      sb_free(&formatted_tf_cmd);
+      free(tf_cov);
+      tmt_site_list_free(&sites);
+      if (temp_workdir) rm_rf_dir(workdir);
+      return 1;
+    }
+    *sanitizer_cfg = *cfg;
+    memcpy(sanitizer_cfg->build_cmd, cfg->sanitizer_build_cmd, sizeof(sanitizer_cfg->build_cmd));
+    if (cfg->sanitizer_test_cmd[0]) {
+      memcpy(sanitizer_cfg->test_cmd, cfg->sanitizer_test_cmd, sizeof(sanitizer_cfg->test_cmd));
+    }
+    /* A sanitizer report is a failure; a slow sanitizer test is not */
+    sanitizer_cfg->timeout_as_killed = false;
+  }
+
   /* The baseline ran in the project itself. With paths left out of the build copies, check that
-     the unmutated project still builds and passes there before blaming any mutant. */
+     the unmutated project still builds and passes there before blaming any mutant. With a
+     sanitizer build, check that the unmutated project passes in it before survivors are re-run
+     there, so a failure in it can only come from the mutant. */
+  bool any_pending = false;
+  for (size_t j = 0; j < mutants->count && !any_pending; j++) any_pending = mutants->items[j].verdict == 0;
+  bool check_copy = false;
   if (!cfg->report_only && cfg->clone_exclude_count > 0) {
     /* --audit rebuilds probed mutants in such copies too */
-    bool any_source = cfg->audit_count > 0 && cfg->test_cmd[0];
-    for (size_t j = 0; j < mutants->count && !any_source; j++) {
+    check_copy = cfg->audit_count > 0 && cfg->test_cmd[0];
+    for (size_t j = 0; j < mutants->count && !check_copy; j++) {
       const tmt_mutant *m = &mutants->items[j];
-      any_source = m->verdict == 0 && (!m->probe_eligible || is_source_only || m->rule == TMT_RULE_PR_REVERT) &&
+      check_copy = m->verdict == 0 && (!m->probe_eligible || is_source_only || m->rule == TMT_RULE_PR_REVERT) &&
                    !tmt_source_replay_excluded(cfg, abs_proj, workdir, m->file);
     }
+  }
+  bool check_sanitizer = !cfg->report_only && sanitizer_cfg && any_pending;
+  if (check_copy || check_sanitizer) {
     /* The sources mutants will rewrite, so an incremental build recompiles them in the check too */
-    const char **touch = any_source ? (const char **)calloc(mutants->count + 1, sizeof(char *)) : NULL;
+    const char **touch = (const char **)calloc(mutants->count + 1, sizeof(char *));
     size_t ntouch = 0;
     for (size_t j = 0; touch && j < mutants->count; j++) {
       const tmt_mutant *m = &mutants->items[j];
@@ -2858,9 +3024,14 @@ int tmt_run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_stat
       for (size_t k = 0; k < ntouch && !seen; k++) seen = strcmp(touch[k], m->file) == 0;
       if (!seen) touch[ntouch++] = m->file;
     }
-    int copy_rc = any_source ? tmt_source_replay_check_copy(cfg, abs_proj, workdir, mutant_timeout, touch, ntouch,
-                                                            stats->baseline_error, sizeof(stats->baseline_error))
+    int copy_rc = check_copy ? tmt_source_replay_check_copy(cfg, abs_proj, workdir, mutant_timeout, touch, ntouch,
+                                                            false, stats->baseline_error, sizeof(stats->baseline_error))
                              : 0;
+    if (copy_rc == 0 && check_sanitizer) {
+      copy_rc = tmt_source_replay_check_copy(sanitizer_cfg, abs_proj, workdir, sanitizer_timeout(mutant_timeout),
+                                             touch, ntouch, true, stats->baseline_error,
+                                             sizeof(stats->baseline_error));
+    }
     free(touch);
     if (copy_rc != 0) {
       uint32_t sig_code = 0;
@@ -2878,6 +3049,7 @@ int tmt_run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_stat
       } else {
         stats->baseline_failed = true;
       }
+      free(sanitizer_cfg);
       trace_summary_free(&base_ts);
       sb_free(&formatted_tf_cmd);
       free(tf_cov);
@@ -3137,6 +3309,14 @@ int tmt_run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_stat
       }
     }
   }
+
+  /* 5c. Re-run survivors with the sanitizer build: an out-of-bounds access or undefined behaviour
+     the tests do not check still fails there */
+  if (sanitizer_cfg && !stats->interrupted) {
+    run_sanitizer_replays(sanitizer_cfg, abs_proj, workdir, mutants, sanitizer_timeout(mutant_timeout), stats);
+  }
+  free(sanitizer_cfg);
+  mark_out_of_bounds_suspects(mutants);
 
   /* 6. Apply baseline suppression if configured */
   bool io_error = false;

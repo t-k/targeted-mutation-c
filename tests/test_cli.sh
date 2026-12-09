@@ -1952,4 +1952,9 @@ mkdir -p "$TMPDIR_TEST/s21_tmt_ignore"
 python3 tests/cli_tmt_ignore.py "$TMTC" "$TMPDIR_TEST/s21_tmt_ignore" \
   "$(pwd)/verification/pict/tmt_ignore.tsv"
 
+# S22: sanitizer_build_cmd re-runs survivors in a sanitizer build; bounds on indexes are flagged
+mkdir -p "$TMPDIR_TEST/s22_sanitizer_replay"
+python3 tests/cli_sanitizer_replay.py "$TMTC" "$TMPDIR_TEST/s22_sanitizer_replay" \
+  "$(pwd)/verification/pict/sanitizer_replay.tsv"
+
 echo "test_cli: ALL PASSED"

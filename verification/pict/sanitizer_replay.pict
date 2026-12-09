@@ -1,0 +1,8 @@
+# sanitizer_build_cmd / sanitizer_test_cmd (tests/cli_sanitizer_replay.py)
+Config: none, build, build_and_test, test_only
+Unmutated: passes, fails
+Profile: targeted, source_only
+Jobs: 1, 4
+Where: cli, toml
+
+IF [Config] = "none" THEN [Where] = "cli";

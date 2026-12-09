@@ -278,6 +278,28 @@ static void test_ignore_directives(void) {
   assert(!tmt_ignore_spec_append(exact, sizeof(exact), ""));
 }
 
+static void test_expr_mentions_bound(void) {
+  static const struct { const char *expr; bool want; } cases[] = {
+    { "i < n", true }, { "j <= 3", true }, { "k > 0", true },
+    { "idx < count", true }, { "pos >= buf->len", true }, { "off + 4 <= total_size", true },
+    { "x < s.capacity", true }, { "n_items > 0", true }, { "num_rows == 0", true },
+    { "a < sizeof(buf)", true }, { "LEN < 3", true }, { "BufLen > 0", true },
+    { "x > 10", false }, { "a < b", false }, { "flag != 0", false }, { "temperature > 30", false },
+    { "ii < 3", false }, { "in < 3", false }, { "index2 < 3", false }, { "nx < 3", false },
+    { "1u < x", false }, { "x < 10n", false }, { "", false },
+    { "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaalen < 3", false },
+    { "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaalen < 3", true },
+    { "n", true }, { "_len", true }, { "endx", false }, { "end", true }, { "len_", false },
+  };
+  for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+    bool got = tmt_expr_mentions_bound(cases[i].expr);
+    if (got != cases[i].want) {
+      fprintf(stderr, "bound '%s': %d/%d\n", cases[i].expr, got, cases[i].want);
+      assert(0);
+    }
+  }
+}
+
 static void test_clone_excludes(void) {
   expect_clone_norm("build/fuzz", "build/fuzz");
   expect_clone_norm("./build//fuzz/", "build/fuzz");
@@ -1008,6 +1030,7 @@ int main(int argc, char **argv) {
   test_glob();
   test_clone_excludes();
   test_ignore_directives();
+  test_expr_mentions_bound();
   test_cc_flags();
   test_argument_joining();
   test_aggregation();

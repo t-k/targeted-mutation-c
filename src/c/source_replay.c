@@ -491,7 +491,7 @@ bool tmt_source_replay_excluded(const tmt_config *cfg, const char *abs_proj, con
 
 int tmt_source_replay_check_copy(const tmt_config *cfg, const char *abs_proj, const char *workdir,
                                  double timeout_sec, const char *const *touch_files, size_t touch_count,
-                                 char *err, size_t err_cap) {
+                                 bool sanitizer, char *err, size_t err_cap) {
   uint32_t verdict = 0;
   char evidence[32] = "", detail[256] = "";
   g_touch_files = touch_files;
@@ -507,9 +507,15 @@ int tmt_source_replay_check_copy(const tmt_config *cfg, const char *abs_proj, co
   if (verdict == TMT_V_NON_VIABLE && strncmp(detail, "source mutant did not compile", 29) == 0) {
     what = "the build failed";
   }
-  snprintf(err, err_cap,
-           "the unmutated project does not build and pass its tests in the build copy (%s); a path "
-           "left out with clone_exclude is likely needed by the build or the tests", what);
+  if (sanitizer) {
+    snprintf(err, err_cap,
+             "the unmutated project does not build and pass its tests with sanitizer_build_cmd (%s); fix "
+             "what the sanitizer reports, or the sanitizer build, before survivors can be re-run in it", what);
+  } else {
+    snprintf(err, err_cap,
+             "the unmutated project does not build and pass its tests in the build copy (%s); a path "
+             "left out with clone_exclude is likely needed by the build or the tests", what);
+  }
   return -1;
 }
 

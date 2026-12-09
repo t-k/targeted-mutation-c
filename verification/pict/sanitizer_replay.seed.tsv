@@ -1,0 +1,7 @@
+Config	Unmutated	Profile	Jobs	Where
+build_and_test	passes	targeted	4	toml
+build	passes	source_only	1	cli
+none	passes	targeted	1	cli
+build_and_test	fails	targeted	1	cli
+build	fails	targeted	4	toml
+test_only	passes	targeted	1	toml

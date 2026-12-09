@@ -104,6 +104,23 @@ The baseline runs in the project itself, so when paths are excluded the unmutate
 
 Probes and the baseline run in the project itself, so do not rebuild or change the project's build outputs while a run is in progress: a binary replaced mid-run is detected as a trace integrity failure and those mutants are reported incomplete.
 
+### Survivors That Read Out of Bounds (`sanitizer_build_cmd`)
+
+A mutant that moves a bound on an index (`i < n` to `i <= n`) often survives because the extra element it reads goes unnoticed. Set a sanitizer build to re-run every survivor in it:
+
+```toml
+sanitizer_build_cmd = "make -B CFLAGS='-g -fsanitize=address,undefined -fno-sanitize-recover=all' test_bin"
+sanitizer_test_cmd = "./test_bin"   # default: test_cmd
+```
+
+(or `--sanitizer-build-cmd` / `--sanitizer-test-cmd`). After the normal evaluation, each survivor is rebuilt with that command in a copy of the project and tested again. A failure there kills it, reported with evidence `sanitizer`. The summary counts `sanitizer_replays` and `sanitizer_kills`.
+
+- Before any mutant, the unmutated project is built and tested the same way. If that fails, the run stops with exit 1, since a failure would not be the mutant's.
+- The copy starts from the project's own build outputs, so the command has to rebuild what the sanitizer must instrument (`make -B`, or a separate build directory).
+- The sanitizer tests get three times the per-mutant timeout. A timeout keeps the mutant a survivor.
+
+Survivors that move a bound on something named like an index or a length (`i`, `idx`, `len`, `n_items`, `buf->size`, `sizeof ...`) are flagged as out-of-bounds suspects (`out_of_bounds_suspect` in JSON, a note in the text and Markdown reports). Without a sanitizer run, the note suggests one.
+
 ### Suppressing Equivalent Mutants (`tmt:ignore`)
 
 Put `// tmt:ignore <reason>` or `/* tmt:ignore <reason> */` at the end of a line, or on a line of its own directly above the code. A directive at the end of a line covers every expression on that line, including one that continues over several lines; a directive on its own line covers the expressions on the next line. Without brackets it ignores every mutant there. When a line holds several mutants, narrow the directive by rule, by the 1-based column shown in the report, or by the replacement text:
