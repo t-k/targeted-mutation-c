@@ -1696,11 +1696,36 @@ static bool digest_archive(const char *abs_path, const char *label, tmt_strbuf *
   return true;
 }
 
+static uint32_t be32_loose(const unsigned char *p) {
+  return (uint32_t)p[0] << 24 | (uint32_t)p[1] << 16 | (uint32_t)p[2] << 8 | (uint32_t)p[3];
+}
+
 static void note_loose_object(const char *abs_path) {
+  size_t len = 0;
+  char *buf = tmt_read_file(abs_path, &len);
+  if (!buf) return;
   char sha[65];
-  if (tmt_sha256_file_hex(abs_path, sha) != 0) return;
+  tmt_sha256_hex((const uint8_t *)buf, len, sha);
   sb_append(&g_digest_loose_shas, sha, 64);
   sb_append(&g_digest_loose_shas, "\n", 1);
+  /* a universal object: an archiver (libtool -static) keeps each slice as its own member */
+  const unsigned char *u = (const unsigned char *)buf;
+  uint32_t magic = len >= 8 ? be32_loose(u) : 0;
+  bool is64 = magic == 0xcafebabfu;
+  if (magic == 0xcafebabeu || is64) {
+    uint32_t n = be32_loose(u + 4);
+    size_t entry = is64 ? 32 : 20;
+    for (uint32_t i = 0; n <= 16 && 8 + (size_t)n * entry <= len && i < n; i++) {
+      const unsigned char *e = u + 8 + (size_t)i * entry;
+      uint64_t off = is64 ? ((uint64_t)be32_loose(e + 8) << 32 | be32_loose(e + 12)) : be32_loose(e + 8);
+      uint64_t sz = is64 ? ((uint64_t)be32_loose(e + 16) << 32 | be32_loose(e + 20)) : be32_loose(e + 12);
+      if (off > len || sz > len - off) break;
+      tmt_sha256_hex(u + off, (size_t)sz, sha);
+      sb_append(&g_digest_loose_shas, sha, 64);
+      sb_append(&g_digest_loose_shas, "\n", 1);
+    }
+  }
+  free(buf);
 }
 
 static bool is_build_artifact_file(const tmt_config *cfg, const char *abs_path) {

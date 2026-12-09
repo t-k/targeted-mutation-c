@@ -1686,7 +1686,71 @@ def section_d31():
     print("[cli] S26 mixed -c batches, empty LIBRARY_PATH entries, GNU ?:, incremental archives, static-pie, backticks.")
 
 
+
+# --- D32: Codex review round 21 -------------------------------------------------------------------
+def section_d32():
+    lib = {"foo.c": "int lt(int a, int b) { return a < b; }\n",
+           "bar.c": "int gt(int a, int b) { return a > b; }\n",
+           "main.c": "int lt(int, int);\nint gt(int, int);\nint main(void) { return lt(1, 2) && !lt(2, 2) && gt(2, 1) ? 0 : 1; }\n"}
+
+    def analyze(root, build, test, *extra, paths=("foo.c",), fmt="json"):
+        res = run([tmtc, "analyze", "--dir", root, "--no-config", "--format", fmt, *extra,
+                   "--build-cmd", build, "--test-cmd", test, *paths])
+        if fmt != "json":
+            return res, res.stdout
+        return res, json.loads(res.stdout) if res.stdout.strip() else None
+
+    # A -c batch with -MMD -MP: the target's object is removed, the other keeps its dependency file,
+    # and the next plain make links and follows a header of the other
+    root = project("batch-deps", dict(lib, **{
+        "h.h": "#define GT_SIGN 1\n",
+        "bar.c": "#include \"h.h\"\nint gt(int a, int b) { return GT_SIGN ? a > b : a < b; }\n",
+        "Makefile": "app: main.c foo.o bar.o\n\t$(CC) main.c foo.o bar.o -o app\n"
+                    "foo.o bar.o: foo.c bar.c\n\t$(CC) -c -MMD -MP foo.c bar.c\n-include foo.d bar.d\n"}))
+    res, rp = analyze(root, 'make CC="$CC"', "./app")
+    assert rp["evaluation"] == "complete" and rp["summary"]["killed"] >= 1, (rp["summary"], res.stderr[-400:])
+    names = os.listdir(root)
+    assert "foo.o" not in names and "bar.o" in names and "bar.d" in names, names
+    with open(os.path.join(root, "bar.d")) as f:
+        assert "h.h" in f.read()
+    plain = subprocess.run("make && ./app", shell=True, cwd=root, capture_output=True, text=True)
+    assert plain.returncode == 0, plain.stdout + plain.stderr
+    time.sleep(1.1)
+    with open(os.path.join(root, "h.h"), "w") as f:
+        f.write("#define GT_SIGN 0\n")
+    again = subprocess.run("make", shell=True, cwd=root, capture_output=True, text=True)
+    assert "bar.c" in again.stdout, again.stdout
+    # A -c batch after the link of a.out: the link's mutants stay
+    root = project("aout-then-batch", lib)
+    res, rp = analyze(root, "$CC main.c foo.c bar.c && $CC -c bar.c main.c", "./a.out")
+    assert rp["evaluation"] == "complete" and rp["summary"]["killed"] >= 1, (rp["summary"], res.stderr[-400:])
+    # -x for each input: the target is compiled as C
+    root = project("per-input-x", dict(lib, **{"z.S": "  .text\n"}))
+    res, rp = analyze(root, "$CC -c -x c foo.c -x assembler-with-cpp z.S && $CC main.c foo.o bar.c z.o -o app", "./app")
+    assert rp and rp["evaluation"] == "complete" and rp["summary"]["killed"] >= 1, (rp and rp["summary"], res.stderr[-400:])
+    # A universal archive whose plain object an incremental build reuses: the checkpoint resumes (macOS)
+    if sys.platform == "darwin":
+        root = project("universal-incremental", dict(lib, **{
+            "Makefile": "U = -arch arm64 -arch x86_64\n"
+                        "app: main.c libfoo.a\n\t$(CC) main.c -L. -lfoo -o app\n"
+                        "libfoo.a: foo.o bar.o\n\trm -f libfoo.a && libtool -static -o libfoo.a foo.o bar.o\n"
+                        "foo.o: foo.c\n\t$(CC) $(U) -c foo.c -o foo.o\nbar.o: bar.c\n\t$(CC) $(U) -c bar.c -o bar.o\n"}))
+        ckpt = os.path.join(scratch, "universal-incremental.ckpt")
+        runs = []
+        for _ in range(2):
+            res, rp = analyze(root, 'make CC="$CC"', "./app", "--checkpoint", ckpt)
+            assert res.returncode in (0, 2), (res.returncode, res.stderr[-400:])
+            runs.append(rp["summary"])
+        assert runs[0]["killed"] >= 1 and runs[1]["killed"] == runs[0]["killed"] and runs[1]["probe_replays"] == 0, runs
+    # Nine backticks in a row: the code span's fence is longer
+    root = project("md-backticks", {"c.c": "int tick(const char *s) { return s[0] == \"`````````\"[0]; }\n",
+                                    "t.c": "int tick(const char *);\nint main(void) { (void)tick(\"a\"); return 0; }\n"})
+    res, md = analyze(root, "$CC c.c t.c -o app", "./app", "--full", paths=("c.c",), fmt="markdown")
+    assert "`" * 10 + 's[0] == "' + "`" * 9 + '"[0]' + "`" * 10 in md, md[-1200:]
+    print("[cli] S26 -c batches with dependency files, a.out manifests, -x per input, universal incremental, long fences.")
+
+
 only = {t for t in os.environ.get("S26_ONLY", "").split(",") if t}
-for tag, fn in (("D1", section_d1), ("D2", section_d2), ("D3", section_d3), ("D8/D9", section_d8_d9), ("D4", section_d4), ("D5", section_d5), ("D6", section_d6), ("D13", section_d13), ("D14", section_d14), ("D15", section_d15), ("D17", section_d17), ("D19", section_d19), ("D20", section_d20), ("D21", section_d21), ("D22", section_d22), ("D23", section_d23), ("D24", section_d24), ("D25", section_d25), ("D26", section_d26), ("D27", section_d27), ("D28", section_d28), ("D29", section_d29), ("D30", section_d30), ("D31", section_d31)):
+for tag, fn in (("D1", section_d1), ("D2", section_d2), ("D3", section_d3), ("D8/D9", section_d8_d9), ("D4", section_d4), ("D5", section_d5), ("D6", section_d6), ("D13", section_d13), ("D14", section_d14), ("D15", section_d15), ("D17", section_d17), ("D19", section_d19), ("D20", section_d20), ("D21", section_d21), ("D22", section_d22), ("D23", section_d23), ("D24", section_d24), ("D25", section_d25), ("D26", section_d26), ("D27", section_d27), ("D28", section_d28), ("D29", section_d29), ("D30", section_d30), ("D31", section_d31), ("D32", section_d32)):
     if not only or any(t in only for t in tag.split("/")):
         fn()

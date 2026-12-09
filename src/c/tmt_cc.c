@@ -548,6 +548,27 @@ static void plain_object_path(const char *out_path, const char *src, char *obj, 
    own objects (and is removed at the end, to be made again) */
 static void record_plain_object(const char *workdir, const char *obj);
 
+/* The flags for one input of the command: without -x, then the -x in effect for args[idx] (the
+   driver applies each -x to the inputs after it) */
+static void flags_for_input(const arg_vec *flags, const arg_vec *args, int idx, arg_vec *out) {
+  for (int i = 0; i < flags->count; i++) {
+    const char *f = flags->items[i];
+    if (strcmp(f, "-x") == 0 && i + 1 < flags->count) { i++; continue; }
+    if (f[0] == '-' && f[1] == 'x' && f[2]) continue; /* the joined form, -xc */
+    av_push(out, f);
+  }
+  const char *lang = NULL;
+  for (int i = 0; i < idx && i < args->count; i++) {
+    const char *a = args->items[i];
+    if (strcmp(a, "-x") == 0 && i + 1 < args->count) lang = args->items[++i];
+    else if (strncmp(a, "-x", 2) == 0 && a[2]) lang = a + 2;
+  }
+  if (lang && strcmp(lang, "none") != 0) {
+    av_push(out, "-x");
+    av_push(out, lang);
+  }
+}
+
 /* The flags with only the first -arch pair (libclang parses for one target) */
 static void one_arch_flags(const arg_vec *in, arg_vec *out) {
   bool seen = false;
@@ -1723,8 +1744,12 @@ int tmt_cc_main(int argc, char **argv, bool is_cxx) {
         tmt_scan_opts sopts = { .project_root = proj_root, .profile = profile, .include_headers = false,
                                 .line_ranges = targets.lrs, .line_range_count = targets.nlr };
         tmt_site_list sites;
-        int scan_rc = scan_source(workdir, build_id, abs_src, rel_src, orig_dir, &clang_parse_flags,
-                                  &narrow_parse_flags, &sopts, &sites);
+        arg_vec in_parse = {0}, in_narrow = {0};
+        flags_for_input(&clang_parse_flags, &args, i, &in_parse);
+        flags_for_input(&narrow_parse_flags, &args, i, &in_narrow);
+        int scan_rc = scan_source(workdir, build_id, abs_src, rel_src, orig_dir, &in_parse,
+                                  &in_narrow, &sopts, &sites);
+        av_free(&in_narrow);
 
         if (scan_rc == 0 && sites.count > 0) {
           size_t slen = 0;
@@ -1747,12 +1772,18 @@ int tmt_cc_main(int argc, char **argv, bool is_cxx) {
             av_push(&cc_cmd, "-iquote");
             av_push(&cc_cmd, orig_dir);
             /* The command's own flags minus output, dependency, linker and warning flags */
-            for (int j = 0; j < clang_parse_flags.count; j++) av_push(&cc_cmd, clang_parse_flags.items[j]);
+            for (int j = 0; j < in_parse.count; j++) av_push(&cc_cmd, in_parse.items[j]);
             for (int j = 0; j < compile_flags.count; j++) av_push(&cc_cmd, compile_flags.items[j]);
             for (int j = 0; j < abi_flags.count; j++) av_push(&cc_cmd, abi_flags.items[j]);
             char dep_path[1024] = {0};
             if (has_dep_gen) {
               av_push(&cc_cmd, "-MMD");
+              for (int j = 0; j < args.count; j++) {
+                if (strcmp(args.items[j], "-MP") == 0) {
+                  av_push(&cc_cmd, "-MP"); /* phony targets for the headers, as asked */
+                  break;
+                }
+              }
               if (explicit_mf) snprintf(dep_path, sizeof(dep_path), "%s", explicit_mf);
               else if (out_path) snprintf(dep_path, sizeof(dep_path), "%s.d", out_path);
               else {
@@ -1794,11 +1825,13 @@ int tmt_cc_main(int argc, char **argv, bool is_cxx) {
               if (has_dep_gen && dep_path[0]) fix_depfile(dep_path, tmp_c, a);
               if (compile_only) {
                 n_compiled_here++; /* written already; the rest of the command compiles the others */
+                record_output(tmp_o, NULL); /* instrumented: removed at the end */
               } else {
                 av_push(&final_cmd, tmp_o);
                 av_push(&linked_objs, tmp_o);
               }
               tmt_site_list_free(&sites);
+              av_free(&in_parse);
               continue;
             }
             /* Never fall back to the plain source silently: its sites would vanish from the report */
@@ -1812,11 +1845,13 @@ int tmt_cc_main(int argc, char **argv, bool is_cxx) {
           record_inst_failure(workdir, rel_src, "libclang-parse-failed");
         }
         tmt_site_list_free(&sites);
+        av_free(&in_parse);
       }
     }
-    /* Skip -MD/-MMD/-MF/-MT on final link when already handled per-TU */
-    if (has_dep_gen && (strcmp(a, "-MD") == 0 || strcmp(a, "-MMD") == 0)) continue;
-    if (has_dep_gen && (strcmp(a, "-MF") == 0 || strcmp(a, "-MT") == 0)) { i++; continue; }
+    /* Skip -MD/-MMD/-MF/-MT on final link when already handled per-TU; a -c of several sources
+       keeps them for the sources it still compiles */
+    if (!compile_only && has_dep_gen && (strcmp(a, "-MD") == 0 || strcmp(a, "-MMD") == 0)) continue;
+    if (!compile_only && has_dep_gen && (strcmp(a, "-MF") == 0 || strcmp(a, "-MT") == 0)) { i++; continue; }
     av_push(&final_cmd, a);
   }
 
@@ -1855,7 +1890,8 @@ int tmt_cc_main(int argc, char **argv, bool is_cxx) {
        linker alone (-Wl,-o,app): the manifest is written all the same, and only an output seen
        written is recorded for removal */
     bool wrote = !compile_only && output_written(&link_before, link_out);
-    finalize_link_manifest(workdir, build_id, &linked_objs, &archives, out_path);
+    /* a -c links nothing: the manifest of an earlier link (a.out) is kept */
+    if (!compile_only) finalize_link_manifest(workdir, build_id, &linked_objs, &archives, out_path);
     /* Only a program that holds instrumented code (from an object, or an archive member the link
        pulled in): one of plain sources, such as a generator, is left whatever it links */
     struct stat checked;

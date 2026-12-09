@@ -21,8 +21,8 @@ static const char *md_code(const char *text, char *out, size_t cap) {
     run = *p == '`' ? run + 1 : 0;
     if (run > longest) longest = run;
   }
-  if (longest > 8) longest = 8;
-  char fence[10];
+  char fence[520]; /* a cell holds at most 2 * 256 bytes */
+  if (longest > sizeof(fence) - 2) longest = sizeof(fence) - 2;
   memset(fence, '`', longest + 1);
   fence[longest + 1] = '\0';
   size_t tl = strlen(text);
@@ -372,7 +372,7 @@ static void emit_markdown(const tmt_config *cfg, const tmt_mutant_list *mutants,
     const tmt_mutant *m = &mutants->items[i];
     if (!is_gap_verdict(m->verdict) || m->suppressed) continue;
     char orig_cell[2 * sizeof(m->original)], repl_cell[2 * sizeof(m->replacement)], wit_cell[2 * sizeof(m->witness)];
-    char orig_code[sizeof(orig_cell) + 24], repl_code[sizeof(repl_cell) + 24];
+    char orig_code[3 * sizeof(orig_cell) + 8], repl_code[3 * sizeof(repl_cell) + 8];
     fprintf(fp, "| `%s`%s%s%s | `%s:%u` | `%s` | %s -> %s | %s |\n",
             tmt_verdict_name(m->verdict), m->oob_suspect ? " (out-of-bounds suspect)" : "",
             m->limit_suspect ? " (limit guard suspect)" : "",
