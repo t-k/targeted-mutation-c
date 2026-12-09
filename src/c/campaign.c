@@ -1749,7 +1749,7 @@ static bool is_build_artifact_file(const tmt_config *cfg, const char *abs_path) 
                ((uint32_t)hdr[2] << 8) | (uint32_t)hdr[3];
   bool elf = hdr[0] == 0x7f && hdr[1] == 'E' && hdr[2] == 'L' && hdr[3] == 'F';
   bool macho = m == 0xfeedfaceu || m == 0xcefaedfeu || m == 0xfeedfacfu || m == 0xcffaedfeu ||
-               m == 0xcafebabeu || m == 0xbebafecau;
+               m == 0xcafebabeu || m == 0xbebafecau || m == 0xcafebabfu || m == 0xbfbafecau; /* FAT64 too */
   if (!bitcode && !elf && !macho) return false;
   note_loose_object(abs_path);
   return true;
@@ -1950,6 +1950,16 @@ static void compute_project_content_digest(const tmt_config *cfg, const char *ab
   /* This run's log of outputs, reached through a link to where TMPDIR is (its name is new each run) */
   struct stat log_st;
   bool have_log = cfg->outputs_log[0] && stat(cfg->outputs_log, &log_st) == 0;
+  /* The objects reached through links are noted before any archive is read (the order of names
+     must not decide whether an archive member is one of them) */
+  for (size_t i = 0; i < files.count; i++) {
+    struct stat lst, tst;
+    char real_target[PATH_MAX];
+    if (lstat(files.items[i].abs_path, &lst) == 0 && S_ISLNK(lst.st_mode) && stat(files.items[i].abs_path, &tst) == 0 &&
+        S_ISREG(tst.st_mode) && realpath(files.items[i].abs_path, real_target)) {
+      (void)is_build_artifact_file(cfg, real_target);
+    }
+  }
   tmt_strbuf sb;
   sb_init(&sb);
   for (size_t i = 0; i < files.count; i++) {

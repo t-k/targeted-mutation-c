@@ -1750,7 +1750,81 @@ def section_d32():
     print("[cli] S26 -c batches with dependency files, a.out manifests, -x per input, universal incremental, long fences.")
 
 
+
+# --- D33: Codex review round 22 -------------------------------------------------------------------
+def section_d33():
+    lib = {"foo.c": "int lt(int a, int b) { return a < b; }\n",
+           "bar.c": "int gt(int a, int b) { return a > b; }\n",
+           "main.c": "int lt(int, int);\nint gt(int, int);\nint main(void) { return lt(1, 2) && !lt(2, 2) && gt(2, 1) ? 0 : 1; }\n"}
+
+    def analyze(root, build, test, *extra, paths=("foo.c",)):
+        res = run([tmtc, "analyze", "--dir", root, "--no-config", "--format", "json", *extra,
+                   "--build-cmd", build, "--test-cmd", test, *paths])
+        return res, json.loads(res.stdout) if res.stdout.strip() else None
+
+    def ok(name, rp, res):
+        assert rp and rp["evaluation"] == "complete" and rp["summary"]["killed"] >= 1, \
+            (name, rp and rp.get("error"), rp and rp["summary"], res.stderr[-400:])
+
+    # -x c with an option that takes a value, and -x none before the next source
+    root = project("x-with-values", dict(lib, **{"vendor/include/v.h": "\n"}))
+    res, rp = analyze(root, "mkdir -p build && $CC -x c -isystem vendor/include -c foo.c -o build/foo.o && "
+                            "$CC main.c bar.c build/foo.o -o app", "./app")
+    ok("x-isystem", rp, res)
+    root = project("x-none-link", lib)
+    res, rp = analyze(root, "$CC -x c foo.c -x none main.c bar.c -o app", "./app")
+    ok("x-none", rp, res)
+    # Dependency files of a split -c: Make-escaped paths, -MP for the split source, -MD keeps system
+    # headers, no runtime header, and a work directory with a space
+    root = project("deps-escaped", dict(lib, **{"src dir/foo.c": "#include \"fh.h\"\n#include <s.h>\nint lt(int a, int b) { return a < b; }\n",
+                                                 "src dir/fh.h": "\n", "sys/s.h": "\n"}))
+    os.remove(os.path.join(root, "foo.c"))
+    res, rp = analyze(root, "$CC -c -MD -MP -isystem sys 'src dir/foo.c' bar.c && $CC main.c foo.o bar.o -o app", "./app",
+                      "--work-dir", os.path.join(scratch, "work dir"), paths=("src dir/foo.c",))
+    ok("deps", rp, res)
+    with open(os.path.join(root, "foo.d")) as f:
+        dep = f.read()
+    assert "src\\ dir/foo.c" in dep and "fh.h:" in dep and "s.h" in dep and "tmt_c_rt.h" not in dep and "tu_" not in dep, dep
+    # A launcher that links and then fails: the instrumented program is removed all the same
+    root = project("launcher-fails", dict(lib, **{"launch.sh": "#!/bin/sh\n" + real_cc() + " \"$@\" || exit $?\n"
+                                                               "case \" $* \" in *\" -o app \"*) exit 1 ;; esac\n"}))
+    os.chmod(os.path.join(root, "launch.sh"), 0o755)
+    res, rp = analyze(root, "TMT_REAL_CC=$PWD/launch.sh $CC main.c foo.c bar.c -o app || true", "./app")
+    assert res.returncode == 1 and not os.path.exists(os.path.join(root, "app")), (res.returncode, os.listdir(root))
+    # A loose object reached through a link from outside the project, after its archive by name
+    out = os.path.join(scratch, "linked-out")
+    os.makedirs(out)
+    root = project("symlinked-object", lib)
+    os.symlink(os.path.join(out, "z.o"), os.path.join(root, "z.o"))
+    ckpt = os.path.join(scratch, "symlinked-object.ckpt")
+    runs = []
+    for _ in range(2):
+        res, rp = analyze(root, f"$CC -c foo.c -o foo.o && ( test -f {out}/z.o || $CC -c bar.c -o {out}/z.o ) && "
+                                "rm -f libfoo.a && ar rcs libfoo.a foo.o z.o && $CC main.c -L. -lfoo -o app",
+                          "./app", "--checkpoint", ckpt)
+        assert res.returncode in (0, 2), (res.returncode, res.stderr[-400:])
+        runs.append(rp["summary"])
+    assert runs[0]["killed"] >= 1 and runs[1]["killed"] == runs[0]["killed"] and runs[1]["probe_replays"] == 0, runs
+    # An archive named in a linker response file, and objects in one
+    root = project("linker-rsp", lib)
+    res, rp = analyze(root, "$CC -c foo.c -o foo.o && ar rcs libfoo.a foo.o && echo libfoo.a > libs.rsp && "
+                            "$CC main.c bar.c -Wl,@libs.rsp -o app", "./app")
+    ok("rsp-archive", rp, res)
+    assert not os.path.exists(os.path.join(root, "libfoo.a")), os.listdir(root)
+    root = project("linker-rsp-objects", lib)
+    res, rp = analyze(root, "$CC -c foo.c main.c bar.c && echo main.o foo.o bar.o > all.rsp && $CC -Wl,@all.rsp -o app",
+                      "./app")
+    ok("rsp-objects", rp, res)
+    # -c -emit-llvm of a target and another source: each writes its .bc
+    if not cc_is_gcc():
+        root = project("emit-llvm", lib)
+        res, rp = analyze(root, "$CC -c -emit-llvm foo.c bar.c && test -f foo.bc && test -f bar.bc && "
+                                "$CC main.c foo.c bar.c -o app", "./app")
+        ok("emit-llvm", rp, res)
+    print("[cli] S26 -x with values and none, escaped dependency files, failing launchers, linked objects, response files, -emit-llvm.")
+
+
 only = {t for t in os.environ.get("S26_ONLY", "").split(",") if t}
-for tag, fn in (("D1", section_d1), ("D2", section_d2), ("D3", section_d3), ("D8/D9", section_d8_d9), ("D4", section_d4), ("D5", section_d5), ("D6", section_d6), ("D13", section_d13), ("D14", section_d14), ("D15", section_d15), ("D17", section_d17), ("D19", section_d19), ("D20", section_d20), ("D21", section_d21), ("D22", section_d22), ("D23", section_d23), ("D24", section_d24), ("D25", section_d25), ("D26", section_d26), ("D27", section_d27), ("D28", section_d28), ("D29", section_d29), ("D30", section_d30), ("D31", section_d31), ("D32", section_d32)):
+for tag, fn in (("D1", section_d1), ("D2", section_d2), ("D3", section_d3), ("D8/D9", section_d8_d9), ("D4", section_d4), ("D5", section_d5), ("D6", section_d6), ("D13", section_d13), ("D14", section_d14), ("D15", section_d15), ("D17", section_d17), ("D19", section_d19), ("D20", section_d20), ("D21", section_d21), ("D22", section_d22), ("D23", section_d23), ("D24", section_d24), ("D25", section_d25), ("D26", section_d26), ("D27", section_d27), ("D28", section_d28), ("D29", section_d29), ("D30", section_d30), ("D31", section_d31), ("D32", section_d32), ("D33", section_d33)):
     if not only or any(t in only for t in tag.split("/")):
         fn()

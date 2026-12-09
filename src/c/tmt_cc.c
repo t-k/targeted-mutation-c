@@ -364,12 +364,34 @@ static void resolve_link_lib(const char *const *dirs, int nd, const char *name, 
 
 /* The link's arguments in order with the linker's own spread out: -Wl,a,b gives a and b,
    -Xlinker a gives a. linker[i] says whether seq[i] came from there */
+/* One argument the linker gets; a response file (@file, which GNU ld and ld64 read) gives its
+   arguments in its place */
+static void push_linker_token(arg_vec *seq, bool *linker, int cap, const char *tok) {
+  if (tok[0] == '@' && tok[1]) {
+    arg_vec sub = {0};
+    char *argv1[1] = { (char *)tok };
+    expand_args(1, argv1, &sub, 0);
+    if (!(sub.count == 1 && strcmp(sub.items[0], tok) == 0)) { /* read */
+      for (int k = 0; k < sub.count && seq->count < cap; k++) {
+        linker[seq->count] = true;
+        av_push(seq, sub.items[k]);
+      }
+      av_free(&sub);
+      return;
+    }
+    av_free(&sub);
+  }
+  if (seq->count < cap) {
+    linker[seq->count] = true;
+    av_push(seq, tok);
+  }
+}
+
 static void flatten_link_args(const arg_vec *args, arg_vec *seq, bool *linker, int cap) {
   for (int i = 0; i < args->count && seq->count < cap; i++) {
     const char *a = args->items[i];
     if (strcmp(a, "-Xlinker") == 0 && i + 1 < args->count) {
-      linker[seq->count] = true;
-      av_push(seq, args->items[++i]);
+      push_linker_token(seq, linker, cap, args->items[++i]);
     } else if (strncmp(a, "-Wl,", 4) == 0) {
       const char *p = a + 4;
       while (*p && seq->count < cap) {
@@ -379,8 +401,7 @@ static void flatten_link_args(const arg_vec *args, arg_vec *seq, bool *linker, i
         if (tl < sizeof(tok)) {
           memcpy(tok, p, tl);
           tok[tl] = '\0';
-          linker[seq->count] = true;
-          av_push(seq, tok);
+          push_linker_token(seq, linker, cap, tok);
         }
         p += tl;
         if (*p == ',') p++;
@@ -390,6 +411,25 @@ static void flatten_link_args(const arg_vec *args, arg_vec *seq, bool *linker, i
       av_push(seq, a);
     }
   }
+}
+
+/* The objects named to the linker alone (-Wl,obj.o, or in a response file it reads) */
+static void collect_linker_objects(const arg_vec *args, arg_vec *out) {
+  enum { CAP = 4096 };
+  arg_vec seq = {0};
+  bool *linker = (bool *)calloc(CAP, sizeof(bool));
+  if (!linker) return;
+  flatten_link_args(args, &seq, linker, CAP);
+  for (int i = 0; i < seq.count; i++) {
+    size_t l = strlen(seq.items[i]);
+    struct stat st;
+    if (linker[i] && l > 2 && strcmp(seq.items[i] + l - 2, ".o") == 0 && stat(seq.items[i], &st) == 0 &&
+        S_ISREG(st.st_mode)) {
+      av_push(out, seq.items[i]);
+    }
+  }
+  free(linker);
+  av_free(&seq);
 }
 
 /* The static archives a link takes: by path (lib.a), or as -lname / -l:file in a -L directory (or
@@ -530,6 +570,9 @@ static void record_output_kept(const char *path, const struct stat *checked, boo
 
 /* The object a -c compile of src writes: out_path, or the source's name with .o in the working
    directory */
+/* -emit-llvm: a -c writes LLVM bitcode, named foo.bc */
+static bool g_emit_llvm = false;
+
 static void plain_object_path(const char *out_path, const char *src, char *obj, size_t cap) {
   if (out_path) {
     snprintf(obj, cap, "%s", out_path);
@@ -540,7 +583,7 @@ static void plain_object_path(const char *out_path, const char *src, char *obj, 
   char *bn = basename(base_copy);
   size_t bl = strlen(bn);
   const char *dot = strrchr(bn, '.');
-  snprintf(obj, cap, "%.*s.o", (int)(dot ? (size_t)(dot - bn) : bl), bn);
+  snprintf(obj, cap, "%.*s%s", (int)(dot ? (size_t)(dot - bn) : bl), bn, g_emit_llvm ? ".bc" : ".o");
 }
 
 /* An object this build compiled without instrumenting it (a source outside the targets): its
@@ -550,6 +593,8 @@ static void record_plain_object(const char *workdir, const char *obj);
 
 /* The flags for one input of the command: without -x, then the -x in effect for args[idx] (the
    driver applies each -x to the inputs after it) */
+static const char *lang_at(const arg_vec *args, int idx);
+
 static void flags_for_input(const arg_vec *flags, const arg_vec *args, int idx, arg_vec *out) {
   for (int i = 0; i < flags->count; i++) {
     const char *f = flags->items[i];
@@ -557,13 +602,8 @@ static void flags_for_input(const arg_vec *flags, const arg_vec *args, int idx, 
     if (f[0] == '-' && f[1] == 'x' && f[2]) continue; /* the joined form, -xc */
     av_push(out, f);
   }
-  const char *lang = NULL;
-  for (int i = 0; i < idx && i < args->count; i++) {
-    const char *a = args->items[i];
-    if (strcmp(a, "-x") == 0 && i + 1 < args->count) lang = args->items[++i];
-    else if (strncmp(a, "-x", 2) == 0 && a[2]) lang = a + 2;
-  }
-  if (lang && strcmp(lang, "none") != 0) {
+  const char *lang = lang_at(args, idx);
+  if (lang) {
     av_push(out, "-x");
     av_push(out, lang);
   }
@@ -632,31 +672,40 @@ static bool compile_source_arg(const char *a) {
   return false;
 }
 
+/* The -x language in effect for args[idx] (NULL when none is) */
+static const char *lang_at(const arg_vec *args, int idx) {
+  const char *lang = NULL;
+  for (int i = 0; i < idx && i < args->count; i++) {
+    const char *a = args->items[i];
+    if (strcmp(a, "-x") == 0 && i + 1 < args->count) lang = args->items[++i];
+    else if (a[0] == '-' && a[1] == 'x' && a[2]) lang = a + 2;
+  }
+  return lang && strcmp(lang, "none") != 0 ? lang : NULL;
+}
+
+/* The sources a command compiles: by their name (C, assembly, C++, ...), or any input after an
+   -x <language>; the values of options (-isystem dir, -o out) are not inputs */
+static void collect_compile_sources(const arg_vec *args, arg_vec *srcs) {
+  for (int i = 0; i < args->count; i++) {
+    const char *a = args->items[i];
+    if (a[0] == '-') {
+      int value_args = 0;
+      (void)tmt_cc_flag_class(a, &value_args);
+      bool takes_value = value_args > 0 || strcmp(a, "-x") == 0 || strcmp(a, "-o") == 0;
+      if (takes_value) i++;
+      continue;
+    }
+    if (compile_source_arg(a) || lang_at(args, i)) av_push(srcs, a);
+  }
+}
+
 /* For a -c compile passed through as it is: the objects it wrote are recorded as the build's own.
    With -o that is the one output whatever the input; otherwise one object per source in the
    working directory (a source after -x <language> whatever its name) */
 static void record_plain_compile(const char *workdir, const arg_vec *args, const char *out_path, char *const *argv,
                                  int *rc) {
   arg_vec srcs = {0};
-  bool forced_lang = false;
-  for (int i = 0; i < args->count; i++) {
-    const char *a = args->items[i];
-    if (strcmp(a, "-x") == 0 && i + 1 < args->count) {
-      forced_lang = strcmp(args->items[i + 1], "none") != 0;
-      i++;
-      continue;
-    }
-    if (strncmp(a, "-x", 2) == 0 && a[2]) { /* the joined form, -xc */
-      forced_lang = strcmp(a + 2, "none") != 0;
-      continue;
-    }
-    if (strcmp(a, "-o") == 0 || strcmp(a, "-MF") == 0 || strcmp(a, "-MT") == 0 || strcmp(a, "-MQ") == 0 ||
-        strcmp(a, "-include") == 0 || strcmp(a, "-I") == 0 || strcmp(a, "-D") == 0) {
-      i++;
-      continue;
-    }
-    if (compile_source_arg(a) || (forced_lang && a[0] != '-')) av_push(&srcs, a);
-  }
+  collect_compile_sources(args, &srcs);
   bool one_output = out_path && out_path[0];
   int n = one_output ? 1 : srcs.count;
   out_state *before = (out_state *)calloc(n > 0 ? (size_t)n : 1, sizeof(out_state));
@@ -927,27 +976,80 @@ static int ensure_runtime_archive(const char *real_cc, const char *workdir,
 }
 
 /* Rewrite temp .c path in generated .d dependency file back to original source path */
-static void fix_depfile(const char *dep_path, const char *tmp_src, const char *orig_src) {
-  size_t len = 0;
-  char *buf = tmt_read_file(dep_path, &len);
-  if (!buf) return;
-  size_t tlen = strlen(tmp_src);
+/* A path as a Make dependency file spells it (what the compiler writes: \\ before a space or #, $$) */
+static void make_escape(const char *path, tmt_strbuf *out) {
+  for (const char *p = path; *p; p++) {
+    if (*p == ' ' || *p == '#') sb_append(out, "\\", 1);
+    if (*p == '$') sb_append(out, "$", 1);
+    sb_append(out, p, 1);
+  }
+}
+
+/* Replaces each "from" in buf with "to" (NULL: removed with the blank before it) */
+static void replace_all(tmt_strbuf *buf, const char *from, const char *to) {
+  size_t fl = strlen(from);
+  if (!buf->data || fl == 0) return;
   tmt_strbuf out;
   sb_init(&out);
-  const char *p = buf;
+  const char *p = buf->data;
   while (*p) {
-    const char *hit = strstr(p, tmp_src);
+    const char *hit = strstr(p, from);
+    /* a whole token: the next byte ends it */
+    while (hit && hit[fl] != '\0' && hit[fl] != ' ' && hit[fl] != '\n' && hit[fl] != ':' && hit[fl] != '\t' &&
+           !(hit[fl] == '\\' && (hit[fl + 1] == '\n' || hit[fl + 1] == '\r'))) {
+      hit = strstr(hit + 1, from);
+    }
     if (!hit) {
       sb_append_str(&out, p);
       break;
     }
-    sb_append(&out, p, (size_t)(hit - p));
-    sb_append_str(&out, orig_src);
-    p = hit + tlen;
+    size_t keep = (size_t)(hit - p);
+    if (!to) {
+      while (keep > 0 && (p[keep - 1] == ' ' || p[keep - 1] == '\t')) keep--;
+    }
+    sb_append(&out, p, keep);
+    if (to) sb_append_str(&out, to);
+    p = hit + fl;
   }
-  tmt_write_file_atomic(dep_path, out.data ? out.data : "", out.len);
-  sb_free(&out);
-  free(buf);
+  sb_free(buf);
+  *buf = out;
+}
+
+/* The dependency file of an instrumented compile, made what the plain compile writes: the source is
+   the original one, and the runtime header (and its -MP rule) is left out, so the next plain build
+   does not depend on where tmtc is installed */
+static void fix_depfile(const char *dep_path, const char *tmp_src, const char *orig_src, const char *rt_dir) {
+  size_t len = 0;
+  char *raw = tmt_read_file(dep_path, &len);
+  if (!raw) return;
+  tmt_strbuf buf;
+  sb_init(&buf);
+  sb_append(&buf, raw, len);
+  free(raw);
+  tmt_strbuf tmp_esc, orig_esc, rt_esc, rt_rule;
+  sb_init(&tmp_esc);
+  sb_init(&orig_esc);
+  sb_init(&rt_esc);
+  sb_init(&rt_rule);
+  make_escape(tmp_src, &tmp_esc);
+  make_escape(orig_src, &orig_esc);
+  replace_all(&buf, tmp_esc.data, orig_esc.data);
+  if (rt_dir && rt_dir[0]) {
+    char rt_header[PATH_MAX];
+    snprintf(rt_header, sizeof(rt_header), "%s/tmt_c_rt.h", rt_dir);
+    make_escape(rt_header, &rt_esc);
+    sb_append_str(&rt_rule, "\n");
+    sb_append_str(&rt_rule, rt_esc.data);
+    sb_append_str(&rt_rule, ":\n");
+    replace_all(&buf, rt_rule.data, "\n"); /* the phony rule -MP adds */
+    replace_all(&buf, rt_esc.data, NULL);
+  }
+  tmt_write_file_atomic(dep_path, buf.data ? buf.data : "", buf.len);
+  sb_free(&buf);
+  sb_free(&tmp_esc);
+  sb_free(&orig_esc);
+  sb_free(&rt_esc);
+  sb_free(&rt_rule);
 }
 
 /* Whether bytes hold the marker every instrumented translation unit carries */
@@ -1440,6 +1542,8 @@ int tmt_cc_main(int argc, char **argv, bool is_cxx) {
   bool passthrough = false;
   bool compile_only = false;
   bool has_dep_gen = false;
+  bool dep_with_system = false;
+  for (int i = 0; i < args.count; i++) g_emit_llvm |= strcmp(args.items[i], "-emit-llvm") == 0;
   const char *explicit_mf = NULL;
   const char *explicit_mt = NULL;
   const char *out_path = NULL;
@@ -1459,8 +1563,10 @@ int tmt_cc_main(int argc, char **argv, bool is_cxx) {
       passthrough = true;
     } else if (strcmp(a, "-c") == 0) {
       compile_only = true;
+
     } else if (strcmp(a, "-MD") == 0 || strcmp(a, "-MMD") == 0) {
       has_dep_gen = true;
+      if (strcmp(a, "-MD") == 0) dep_with_system = true; /* system headers too */
     } else if (strcmp(a, "-MF") == 0 && i + 1 < args.count) {
       explicit_mf = args.items[++i];
     } else if (strcmp(a, "-MT") == 0 && i + 1 < args.count) {
@@ -1564,6 +1670,8 @@ int tmt_cc_main(int argc, char **argv, bool is_cxx) {
   /* A link of archives alone (cc -o tests libmain.a libfoo.a) needs the runtime when one of them holds
      instrumented objects */
   bool archive_link = false;
+  /* Objects named to the linker alone (-Wl,@libs.rsp): linked like those of the command */
+  if (!passthrough && !compile_only) collect_linker_objects(&args, &o_inputs);
   if (!passthrough && !compile_only && c_inputs.count == 0 && o_inputs.count == 0) {
     arg_vec al = {0};
     collect_link_archives(&args, &al);
@@ -1619,15 +1727,10 @@ int tmt_cc_main(int argc, char **argv, bool is_cxx) {
   /* Sources of every kind the command compiles (C, assembly, C++, after -x) */
   int n_compile_sources = 0;
   {
-    bool forced = false;
-    for (int i = 0; i < args.count; i++) {
-      const char *a = args.items[i];
-      if (strcmp(a, "-x") == 0 && i + 1 < args.count) { forced = strcmp(args.items[++i], "none") != 0; continue; }
-      if (strncmp(a, "-x", 2) == 0 && a[2]) { forced = strcmp(a + 2, "none") != 0; continue; }
-      if (strcmp(a, "-o") == 0 || strcmp(a, "-MF") == 0 || strcmp(a, "-MT") == 0 || strcmp(a, "-MQ") == 0 ||
-          strcmp(a, "-include") == 0 || strcmp(a, "-I") == 0 || strcmp(a, "-D") == 0) { i++; continue; }
-      if (compile_source_arg(a) || (forced && a[0] != '-')) n_compile_sources++;
-    }
+    arg_vec srcs = {0};
+    collect_compile_sources(&args, &srcs);
+    n_compile_sources = srcs.count;
+    av_free(&srcs);
   }
 
   /* If compile_only with a single source, an in-scope .c, compile directly to target -o */
@@ -1700,7 +1803,7 @@ int tmt_cc_main(int argc, char **argv, bool is_cxx) {
                 size_t ol = strlen(obj_path);
                 snprintf(dep_path, sizeof(dep_path), "%.*s.d", (int)(ol > 2 ? ol - 2 : ol), obj_path);
               }
-              fix_depfile(dep_path, tmp_c, c_inputs.items[0]);
+              fix_depfile(dep_path, tmp_c, c_inputs.items[0], rt_dir);
             }
             free(inst_src); free(src); tmt_site_list_free(&sites);
             targets_free(&targets); av_free(&final_cmd); av_free(&linked_objs); av_free(&args);
@@ -1777,7 +1880,7 @@ int tmt_cc_main(int argc, char **argv, bool is_cxx) {
             for (int j = 0; j < abi_flags.count; j++) av_push(&cc_cmd, abi_flags.items[j]);
             char dep_path[1024] = {0};
             if (has_dep_gen) {
-              av_push(&cc_cmd, "-MMD");
+              av_push(&cc_cmd, dep_with_system ? "-MD" : "-MMD");
               for (int j = 0; j < args.count; j++) {
                 if (strcmp(args.items[j], "-MP") == 0) {
                   av_push(&cc_cmd, "-MP"); /* phony targets for the headers, as asked */
@@ -1822,12 +1925,16 @@ int tmt_cc_main(int argc, char **argv, bool is_cxx) {
 
             if (crc == 0) {
               write_obj_sidecar(workdir, tmp_o, &sites, base_id);
-              if (has_dep_gen && dep_path[0]) fix_depfile(dep_path, tmp_c, a);
+              if (has_dep_gen && dep_path[0]) fix_depfile(dep_path, tmp_c, a, rt_dir);
               if (compile_only) {
                 n_compiled_here++; /* written already; the rest of the command compiles the others */
                 record_output(tmp_o, NULL); /* instrumented: removed at the end */
               } else {
+                /* an object in place of the source: not read in the -x language still in effect */
+                const char *lang = lang_at(&args, i);
+                if (lang) av_push(&final_cmd, "-x"), av_push(&final_cmd, "none");
                 av_push(&final_cmd, tmp_o);
+                if (lang) av_push(&final_cmd, "-x"), av_push(&final_cmd, lang);
                 av_push(&linked_objs, tmp_o);
               }
               tmt_site_list_free(&sites);
@@ -1885,19 +1992,18 @@ int tmt_cc_main(int argc, char **argv, bool is_cxx) {
   } else {
     rc = run_argv_sync(final_cmd.items);
   }
-  if (rc == 0) {
-    /* (a dry run, -###, never gets here: it is passed through) The output may be named to the
-       linker alone (-Wl,-o,app): the manifest is written all the same, and only an output seen
-       written is recorded for removal */
-    bool wrote = !compile_only && output_written(&link_before, link_out);
-    /* a -c links nothing: the manifest of an earlier link (a.out) is kept */
-    if (!compile_only) finalize_link_manifest(workdir, build_id, &linked_objs, &archives, out_path);
-    /* Only a program that holds instrumented code (from an object, or an archive member the link
-       pulled in): one of plain sources, such as a generator, is left whatever it links */
-    struct stat checked;
-    if (!compile_only && wrote && holds_instrumented_code(link_out, &checked)) {
-      record_output(link_out, &checked);
-    }
+  /* (a dry run, -###, never gets here: it is passed through) The output may be named to the
+     linker alone (-Wl,-o,app): the manifest is written all the same, and only an output seen
+     written is recorded for removal */
+  bool wrote = !compile_only && output_written(&link_before, link_out);
+  /* a -c links nothing: the manifest of an earlier link (a.out) is kept */
+  if (rc == 0 && !compile_only) finalize_link_manifest(workdir, build_id, &linked_objs, &archives, out_path);
+  /* Only a program that holds instrumented code (from an object, or an archive member the link
+     pulled in): one of plain sources, such as a generator, is left whatever it links. Also after
+     a failed command: a launcher may link and then fail a later step (signing) */
+  struct stat checked;
+  if (!compile_only && wrote && holds_instrumented_code(link_out, &checked)) {
+    record_output(link_out, &checked);
   }
   /* Also after a failed link: the archive was made all the same, and its target depends on the
      sources alone, so the next plain build would take it */

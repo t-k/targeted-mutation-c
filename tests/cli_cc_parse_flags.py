@@ -59,6 +59,12 @@ CONFUSING = "-ffast-math"
 REAL_CC = os.environ.get("TMT_REAL_CC") or ("/usr/bin/clang" if sys.platform == "darwin" else "cc")
 IS_CLANG = "clang" in subprocess.run([REAL_CC, "--version"], capture_output=True, text=True).stdout
 ARCH = platform.machine()
+# The char flag the fixtures need must differ from the target's default: AArch64 Linux makes char
+# unsigned, so there the flag is -fsigned-char and the guard is the other way round
+_DEFAULT_UNSIGNED = "__CHAR_UNSIGNED__" in subprocess.run(REAL_CC + " -dM -E -x c /dev/null", shell=True,
+                                                           capture_output=True, text=True).stdout
+CHAR_FLAG = "-fsigned-char" if _DEFAULT_UNSIGNED else "-funsigned-char"
+CHAR_GUARD = "#ifdef __CHAR_UNSIGNED__" if _DEFAULT_UNSIGNED else "#ifndef __CHAR_UNSIGNED__"
 
 # The "real compiler" drops the flags only it is meant to see (not the value of -I); libclang
 # still sees them via tmt-cc
@@ -83,15 +89,15 @@ UNSUPPORTED = {
 }
 
 GUARDS = {
-    "unsigned_char": "#ifndef __CHAR_UNSIGNED__\n#error \"needs -funsigned-char\"\n#endif\n",
+    "unsigned_char": CHAR_GUARD + "\n#error \"needs -funsigned-char\"\n#endif\n",
     "macro_value": "#if !defined(TMT_VAL) || TMT_VAL != 3\n#error \"needs -D TMT_VAL=3\"\n#endif\n",
-    "unknown_and_needed": "#ifndef __CHAR_UNSIGNED__\n#error \"needs -funsigned-char\"\n#endif\n",
+    "unknown_and_needed": CHAR_GUARD + "\n#error \"needs -funsigned-char\"\n#endif\n",
     "unknown_with_optimize": "#ifndef __OPTIMIZE__\n#error \"needs -O2\"\n#endif\n",
     "confusing": "#ifdef __FAST_MATH__\n#error \"parse-only\"\n#endif\n",
-    "confusing_and_needed_worse": "#ifdef __FAST_MATH__\n#error \"parse-only\"\n#endif\n"
-                                  "#ifndef __CHAR_UNSIGNED__\n#error \"needs -funsigned-char\"\n#error \"still needs it\"\n#endif\n",
-    "confusing_and_needed_equal": "#ifdef __FAST_MATH__\n#error \"parse-only\"\n#endif\n"
-                                  "#ifndef __CHAR_UNSIGNED__\n#error \"needs -funsigned-char\"\n#endif\n",
+    "confusing_and_needed_worse": "#ifdef __FAST_MATH__\n#error \"parse-only\"\n#endif\n" +
+                                  CHAR_GUARD + "\n#error \"needs -funsigned-char\"\n#error \"still needs it\"\n#endif\n",
+    "confusing_and_needed_equal": "#ifdef __FAST_MATH__\n#error \"parse-only\"\n#endif\n" +
+                                  CHAR_GUARD + "\n#error \"needs -funsigned-char\"\n#endif\n",
     "many_unknown_with_optimize": "#ifndef __OPTIMIZE__\n#error \"needs -O2\"\n#endif\n",
     "unknown_as_value": "#ifndef __OPTIMIZE__\n#error \"needs -O2\"\n#endif\n",
     "error_text_in_source": "#if defined(__FAST_MATH__) && defined(KEEP)\n#error unknown argument: '-DKEEP'\n#endif\n",
@@ -100,13 +106,13 @@ GUARDS = {
 # The full scan is kept, so libclang's one complaint is the one -ffast-math causes
 KEEPS_FULL_ERROR = {"confusing_and_needed_worse", "confusing_and_needed_equal"}
 FLAGS = {
-    "unsigned_char": ["-funsigned-char"],
+    "unsigned_char": [CHAR_FLAG],
     "unknown_to_libclang": [UNKNOWN],
-    "unknown_and_needed": [UNKNOWN, "-funsigned-char"],
+    "unknown_and_needed": [UNKNOWN, CHAR_FLAG],
     "unknown_with_optimize": [UNKNOWN, "-O2"],
     "confusing": [CONFUSING],
-    "confusing_and_needed_worse": [CONFUSING, "-funsigned-char"],
-    "confusing_and_needed_equal": [CONFUSING, "-funsigned-char"],
+    "confusing_and_needed_worse": [CONFUSING, CHAR_FLAG],
+    "confusing_and_needed_equal": [CONFUSING, CHAR_FLAG],
     "xarch_macro": ["-arch", ARCH, f"-Xarch_{ARCH}", "-DTMT_VAL=3"],
     "resource_dir": ["-resource-dir", RESOURCE_DIR],
     "many_unknown_with_optimize": [f"{UNKNOWN}{i}" for i in range(1, 6)] + ["-O2"],
@@ -118,11 +124,11 @@ FLAGS = {
     "compile_only": ["-g", "-fdiagnostics-color=never"],
 }
 EXPECT_PARSER = {
-    "unsigned_char": ["-funsigned-char"],
-    "unknown_and_needed": ["-funsigned-char"],
+    "unsigned_char": [CHAR_FLAG],
+    "unknown_and_needed": [CHAR_FLAG],
     "unknown_with_optimize": ["-O2"],
-    "confusing_and_needed_worse": [CONFUSING, "-funsigned-char"],
-    "confusing_and_needed_equal": [CONFUSING, "-funsigned-char"],
+    "confusing_and_needed_worse": [CONFUSING, CHAR_FLAG],
+    "confusing_and_needed_equal": [CONFUSING, CHAR_FLAG],
     "xarch_macro": [f"-arch {ARCH} -Xarch_{ARCH} -DTMT_VAL=3"],
     "many_unknown_with_optimize": ["-O2"],
     "unknown_as_value": [f"-I {UNKNOWN} -O2"],
