@@ -1508,38 +1508,6 @@ static int walk_test_files(const char *abs_proj, const char *cur_dir, const char
   return rc;
 }
 
-/* Whether a file holds the marker of an instrumented translation unit, or is in this run's log of
-   outputs (an archive of LTO bitcode does not spell the marker out) */
-static bool built_instrumented(const tmt_config *cfg, const char *abs_path) {
-  static const char part1[] = "tmt-c-", part2[] = "instrumented-tu";
-  char mark[32];
-  volatile size_t l1 = sizeof(part1) - 1, l2 = sizeof(part2) - 1;
-  memcpy(mark, part1, l1);
-  memcpy(mark + l1, part2, l2);
-  size_t ml = l1 + l2;
-  size_t len = 0;
-  char *buf = tmt_read_file(abs_path, &len);
-  bool found = false;
-  for (size_t i = 0; buf && i + ml <= len && !found; i++) found = buf[i] == 't' && memcmp(buf + i, mark, ml) == 0;
-  free(buf);
-  if (found || !cfg->outputs_log[0]) return found;
-  char *log = tmt_read_file(cfg->outputs_log, &len);
-  if (!log) return false;
-  size_t pl = strlen(abs_path);
-  for (char *line = log; line && *line;) {
-    char *nl = strchr(line, '\n');
-    if (nl) *nl = '\0';
-    char *tab = strrchr(line, '\t');
-    if (tab && strlen(tab + 1) == pl && strcmp(tab + 1, abs_path) == 0) {
-      found = true;
-      break;
-    }
-    line = nl ? nl + 1 : NULL;
-  }
-  free(log);
-  return found;
-}
-
 /* The SHA-256 of the objects tmt-cc wrote in this run (the OBJ and SLICE lines of the sidecars,
    and plain-objs.log), set while the digest is computed */
 static char *g_digest_built_shas = NULL;
@@ -1595,13 +1563,18 @@ static char *load_built_object_shas(const char *workdir, uint64_t build_id) {
 
 /* Whether bytes are what this run builds into an archive: an object tmt-cc wrote in this run, or
    an instrumented one (the marker). Other bitcode (a vendored LTO member) is an input */
+/* The SHA-256 of the loose objects the walk met (a member of an archive with the same bytes is
+   one of the build's own) */
+static tmt_strbuf g_digest_loose_shas;
+
 static bool built_member(const char *data, size_t len) {
   /* an object tmt-cc wrote in the run, whatever its form (bitcode, GCC's slim LTO objects, whose
      marker is compressed) */
-  if (g_digest_built_shas) {
+  if (g_digest_built_shas || g_digest_loose_shas.len) {
     char sha[65];
     tmt_sha256_hex((const uint8_t *)data, len, sha);
-    if (strstr(g_digest_built_shas, sha) != NULL) return true;
+    if (g_digest_built_shas && strstr(g_digest_built_shas, sha) != NULL) return true;
+    if (g_digest_loose_shas.len && strstr(g_digest_loose_shas.data, sha) != NULL) return true;
   }
   /* an instrumented object of an earlier build (its sidecar is gone): it carries that build's id */
   static const char part1[] = "tmt-c-", part2[] = "instrumented-tu";
@@ -1723,6 +1696,13 @@ static bool digest_archive(const char *abs_path, const char *label, tmt_strbuf *
   return true;
 }
 
+static void note_loose_object(const char *abs_path) {
+  char sha[65];
+  if (tmt_sha256_file_hex(abs_path, sha) != 0) return;
+  sb_append(&g_digest_loose_shas, sha, 64);
+  sb_append(&g_digest_loose_shas, "\n", 1);
+}
+
 static bool is_build_artifact_file(const tmt_config *cfg, const char *abs_path) {
   int fd = open(abs_path, O_RDONLY);
   if (fd < 0) return false;
@@ -1730,23 +1710,24 @@ static bool is_build_artifact_file(const tmt_config *cfg, const char *abs_path) 
   ssize_t n = read(fd, hdr, sizeof(hdr));
   close(fd);
   if (n < 4) return false;
-  /* Static archives are read member by member (digest_archive): a member this run built is left
-     out, a prebuilt one is an input. LLVM bitcode (-flto objects) this run built carries the build
-     id; a prebuilt one is an input like a source */
+  /* Static archives are read member by member (digest_archive): a member this run built, or one
+     that is a loose object of the project, is left out; a prebuilt one is an input */
+  (void)cfg;
   if (is_archive_file(abs_path)) return false;
+  /* Objects and programs (ELF, Mach-O, LLVM bitcode of -flto) are what builds write, whichever run
+     wrote them: a build stamp in one (__TIME__) or reusing it in an incremental build does not
+     change the inputs. Their bytes are kept, so an archive member that is one of them is left out
+     too */
   bool bitcode = (hdr[0] == 'B' && hdr[1] == 'C' && hdr[2] == 0xC0 && hdr[3] == 0xDE) ||
                  (hdr[0] == 0xDE && hdr[1] == 0xC0 && hdr[2] == 0x17 && hdr[3] == 0x0B);
-  if (bitcode) return built_instrumented(cfg, abs_path);
-  /* ELF magic (instrumented binaries embed per-build random build_id) */
-  if (hdr[0] == 0x7f && hdr[1] == 'E' && hdr[2] == 'L' && hdr[3] == 'F') return true;
-  /* Mach-O / Fat Mach-O magic (non-deterministic UUID/codesign + build_id) */
   uint32_t m = ((uint32_t)hdr[0] << 24) | ((uint32_t)hdr[1] << 16) |
                ((uint32_t)hdr[2] << 8) | (uint32_t)hdr[3];
-  if (m == 0xfeedfaceu || m == 0xcefaedfeu || m == 0xfeedfacfu ||
-      m == 0xcffaedfeu || m == 0xcafebabeu || m == 0xbebafecau) {
-    return true;
-  }
-  return false;
+  bool elf = hdr[0] == 0x7f && hdr[1] == 'E' && hdr[2] == 'L' && hdr[3] == 'F';
+  bool macho = m == 0xfeedfaceu || m == 0xcefaedfeu || m == 0xfeedfacfu || m == 0xcffaedfeu ||
+               m == 0xcafebabeu || m == 0xbebafecau;
+  if (!bitcode && !elf && !macho) return false;
+  note_loose_object(abs_path);
+  return true;
 }
 
 static bool path_matches_resolved_target(const char *abs_file, const char *target) {
@@ -1934,6 +1915,8 @@ static void compute_project_content_digest(const tmt_config *cfg, const char *ab
   visited_dirs vd = {0};
   free(g_digest_built_shas);
   g_digest_built_shas = load_built_object_shas(workdir, build_id);
+  sb_free(&g_digest_loose_shas);
+  sb_init(&g_digest_loose_shas);
   walk_checkpoint_inputs(cfg, workdir, abs_proj, "", 0, &vd, &files);
   free(vd.dirs);
   if (files.count > 1) {

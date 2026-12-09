@@ -13,6 +13,24 @@
 /* Why a survivor was not re-run in the sanitizer build */
 /* A Markdown table cell: "|" (as in a || b) would end the cell, even in a code span; a line break
    (a source-only original over two lines) the row */
+/* A Markdown code span of text (already escaped for a table cell): its fence is one backtick
+   longer than the longest run inside, with a space at an end that is a backtick (CommonMark) */
+static const char *md_code(const char *text, char *out, size_t cap) {
+  size_t run = 0, longest = 0;
+  for (const char *p = text; *p; p++) {
+    run = *p == '`' ? run + 1 : 0;
+    if (run > longest) longest = run;
+  }
+  if (longest > 8) longest = 8;
+  char fence[10];
+  memset(fence, '`', longest + 1);
+  fence[longest + 1] = '\0';
+  size_t tl = strlen(text);
+  bool pad = longest > 0 && (text[0] == '`' || (tl && text[tl - 1] == '`'));
+  snprintf(out, cap, "%s%s%s%s%s", fence, pad ? " " : "", text, pad ? " " : "", fence);
+  return out;
+}
+
 static const char *md_cell(const char *s, char *buf, size_t cap) {
   size_t o = 0;
   for (const char *p = s; *p && o + 3 < cap; p++) {
@@ -354,12 +372,13 @@ static void emit_markdown(const tmt_config *cfg, const tmt_mutant_list *mutants,
     const tmt_mutant *m = &mutants->items[i];
     if (!is_gap_verdict(m->verdict) || m->suppressed) continue;
     char orig_cell[2 * sizeof(m->original)], repl_cell[2 * sizeof(m->replacement)], wit_cell[2 * sizeof(m->witness)];
-    fprintf(fp, "| `%s`%s%s%s | `%s:%u` | `%s` | `%s` -> `%s` | %s |\n",
+    char orig_code[sizeof(orig_cell) + 24], repl_code[sizeof(repl_cell) + 24];
+    fprintf(fp, "| `%s`%s%s%s | `%s:%u` | `%s` | %s -> %s | %s |\n",
             tmt_verdict_name(m->verdict), m->oob_suspect ? " (out-of-bounds suspect)" : "",
             m->limit_suspect ? " (limit guard suspect)" : "",
             m->ignore_unmatched ? " (not covered by the tmt:ignore here)" : "", m->file, m->line,
-            tmt_rule_name(m->rule), md_cell(m->original, orig_cell, sizeof(orig_cell)),
-            md_cell(m->replacement, repl_cell, sizeof(repl_cell)),
+            tmt_rule_name(m->rule), md_code(md_cell(m->original, orig_cell, sizeof(orig_cell)), orig_code, sizeof(orig_code)),
+            md_code(md_cell(m->replacement, repl_cell, sizeof(repl_cell)), repl_code, sizeof(repl_code)),
             m->witness[0] ? md_cell(m->witness, wit_cell, sizeof(wit_cell)) : "-");
   }
   if (cfg->markdown_summary) fprintf(fp, "\n</details>\n");

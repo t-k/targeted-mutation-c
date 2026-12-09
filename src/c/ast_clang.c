@@ -228,6 +228,10 @@ typedef struct scan_ctx_s {
   /* The written spans (expansion offsets) of the operators around the cursor being visited */
   unsigned enclosing_s[256], enclosing_e[256];
   int n_enclosing;
+  /* The operators already taken (start and operator offsets): GNU a ?: b holds its condition more
+     than once in the tree */
+  unsigned *seen_s, *seen_op;
+  size_t n_seen, cap_seen;
 } scan_ctx;
 
 typedef struct child_pair_s {
@@ -500,10 +504,14 @@ static enum CXChildVisitResult ast_visit(CXCursor cursor, CXCursor parent, CXCli
   scan_ctx *ctx = (scan_ctx *)data;
   enum CXChildVisitResult r = ast_visit_node(cursor, data);
   enum CXCursorKind k = g_lc.getCursorKind(cursor);
-  if (r != CXChildVisit_Recurse ||
-      (k != CXCursor_BinaryOperator && k != CXCursor_ConditionalOperator && k != CXCursor_CompoundAssignOperator)) {
-    return r;
+  bool op = k == CXCursor_BinaryOperator || k == CXCursor_ConditionalOperator || k == CXCursor_CompoundAssignOperator;
+  if (r == CXChildVisit_Recurse && k == CXCursor_UnexposedExpr) {
+    /* GNU a ?: b (BinaryConditionalOperator) is unexposed; an implicit cast has one child */
+    child_pair cp = { .count = 0 };
+    g_lc.visitChildren(cursor, collect_two_children, &cp);
+    op = cp.count >= 2;
   }
+  if (r != CXChildVisit_Recurse || !op) return r;
   unsigned s_off = 0, e_off = 0;
   CXSourceRange range = g_lc.getCursorExtent(cursor);
   g_lc.getExpansionLocation(g_lc.getRangeStart(range), NULL, NULL, NULL, &s_off);
@@ -638,6 +646,26 @@ static enum CXChildVisitResult ast_visit_node(CXCursor cursor, CXClientData data
                  nor a rewrite keeps the directives of both branches in their places */
               if (in_scope) ctx->out->skipped_macro++;
               return CXChildVisit_Recurse;
+            }
+
+            /* The same operator reached again (the condition of GNU a ?: b): taken once */
+            for (size_t k = 0; k < ctx->n_seen; k++) {
+              if (ctx->seen_s[k] == s_off && ctx->seen_op[k] == op_s) return CXChildVisit_Continue;
+            }
+            if (ctx->n_seen == ctx->cap_seen) {
+              size_t ncap = ctx->cap_seen ? ctx->cap_seen * 2 : 64;
+              unsigned *ns = (unsigned *)realloc(ctx->seen_s, ncap * sizeof(unsigned));
+              if (ns) ctx->seen_s = ns;
+              unsigned *no = ns ? (unsigned *)realloc(ctx->seen_op, ncap * sizeof(unsigned)) : NULL;
+              if (no) {
+                ctx->seen_op = no;
+                ctx->cap_seen = ncap;
+              }
+            }
+            if (ctx->n_seen < ctx->cap_seen) {
+              ctx->seen_s[ctx->n_seen] = s_off;
+              ctx->seen_op[ctx->n_seen] = op_s;
+              ctx->n_seen++;
             }
 
             uint32_t occ = ++ctx->fn_occ_counter;
@@ -855,6 +883,8 @@ int tmt_ast_scan_file(const char *abs_path, const char *rel_path,
   CXCursor root = g_lc.getTranslationUnitCursor(tu);
   g_lc.visitChildren(root, ast_visit, &ctx);
   tmt_ignore_map_free(&ctx.ignores);
+  free(ctx.seen_s);
+  free(ctx.seen_op);
 
   g_lc.disposeTranslationUnit(tu);
   g_lc.disposeIndex(idx);

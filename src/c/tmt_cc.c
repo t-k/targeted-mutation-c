@@ -411,10 +411,13 @@ static void collect_link_archives(const arg_vec *args, arg_vec *out) {
   const char *lp_env = getenv("LIBRARY_PATH");
   char *lib_path = lp_env && lp_env[0] ? strdup(lp_env) : NULL;
   for (int pass = 0; pass < 2; pass++) {
-    if (pass == 1) {
-      for (char *save = NULL, *d = lib_path ? strtok_r(lib_path, ":", &save) : NULL; d && nd < 63;
-           d = strtok_r(NULL, ":", &save)) {
-        dirs[nd++] = d;
+    if (pass == 1 && lib_path) {
+      /* an empty entry (:vendor, vendor:, a::b) is the working directory, as for the driver */
+      for (char *d = lib_path; d && nd < 63;) {
+        char *colon = strchr(d, ':');
+        if (colon) *colon = '\0';
+        dirs[nd++] = d[0] ? d : ".";
+        d = colon ? colon + 1 : NULL;
       }
     }
     for (int i = 0; i < seq.count; i++) {
@@ -425,7 +428,7 @@ static void collect_link_archives(const arg_vec *args, arg_vec *out) {
         i++;
       } else if (strncmp(a, "-L", 2) == 0 && a[2]) {
         if (mine && nd < 63) dirs[nd++] = a + 2;
-      } else if (pass == 0 && !linker[i] && strcmp(a, "-static") == 0) {
+      } else if (pass == 0 && !linker[i] && (strcmp(a, "-static") == 0 || strcmp(a, "-static-pie") == 0)) {
         all_static = true;
       }
     }
@@ -1592,8 +1595,22 @@ int tmt_cc_main(int argc, char **argv, bool is_cxx) {
   arg_vec linked_objs = {0};
   for (int i = 0; i < o_inputs.count; i++) av_push(&linked_objs, o_inputs.items[i]);
 
-  /* If compile_only with single in-scope .c, compile directly to target -o */
-  if (compile_only && c_inputs.count == 1) {
+  /* Sources of every kind the command compiles (C, assembly, C++, after -x) */
+  int n_compile_sources = 0;
+  {
+    bool forced = false;
+    for (int i = 0; i < args.count; i++) {
+      const char *a = args.items[i];
+      if (strcmp(a, "-x") == 0 && i + 1 < args.count) { forced = strcmp(args.items[++i], "none") != 0; continue; }
+      if (strncmp(a, "-x", 2) == 0 && a[2]) { forced = strcmp(a + 2, "none") != 0; continue; }
+      if (strcmp(a, "-o") == 0 || strcmp(a, "-MF") == 0 || strcmp(a, "-MT") == 0 || strcmp(a, "-MQ") == 0 ||
+          strcmp(a, "-include") == 0 || strcmp(a, "-I") == 0 || strcmp(a, "-D") == 0) { i++; continue; }
+      if (compile_source_arg(a) || (forced && a[0] != '-')) n_compile_sources++;
+    }
+  }
+
+  /* If compile_only with a single source, an in-scope .c, compile directly to target -o */
+  if (compile_only && c_inputs.count == 1 && n_compile_sources == 1) {
     char abs_src[PATH_MAX];
     char rel_src[512];
     if (realpath(c_inputs.items[0], abs_src) &&
@@ -1691,6 +1708,7 @@ int tmt_cc_main(int argc, char **argv, bool is_cxx) {
   }
 
   /* 3. Link command (possibly with direct .c inputs): split-compile in-scope .c, then link + runtime */
+  int n_compiled_here = 0;
   for (int i = 0; i < args.count; i++) {
     const char *a = args.items[i];
     if (has_ext(a, ".c")) {
@@ -1759,6 +1777,8 @@ int tmt_cc_main(int argc, char **argv, bool is_cxx) {
                 av_push(&cc_cmd, mt_buf);
               }
             }
+            /* -c of several sources: the object goes where the compiler puts it (foo.c -> foo.o) */
+            if (compile_only) plain_object_path(NULL, a, tmp_o, sizeof(tmp_o));
             av_push(&cc_cmd, "-c");
             av_push(&cc_cmd, tmp_c);
             av_push(&cc_cmd, "-o");
@@ -1772,8 +1792,12 @@ int tmt_cc_main(int argc, char **argv, bool is_cxx) {
             if (crc == 0) {
               write_obj_sidecar(workdir, tmp_o, &sites, base_id);
               if (has_dep_gen && dep_path[0]) fix_depfile(dep_path, tmp_c, a);
-              av_push(&final_cmd, tmp_o);
-              av_push(&linked_objs, tmp_o);
+              if (compile_only) {
+                n_compiled_here++; /* written already; the rest of the command compiles the others */
+              } else {
+                av_push(&final_cmd, tmp_o);
+                av_push(&linked_objs, tmp_o);
+              }
               tmt_site_list_free(&sites);
               continue;
             }
@@ -1806,7 +1830,7 @@ int tmt_cc_main(int argc, char **argv, bool is_cxx) {
 #endif
   }
   char rt_archive[1024];
-  if (ensure_runtime_archive(rt_cc, workdir, rt_dir, &abi_flags, rt_archive) == 0) {
+  if (!compile_only && ensure_runtime_archive(rt_cc, workdir, rt_dir, &abi_flags, rt_archive) == 0) {
     av_push(&final_cmd, rt_archive);
     av_push(&final_cmd, "-lm");
     av_push(&final_cmd, "-lpthread");
@@ -1821,8 +1845,11 @@ int tmt_cc_main(int argc, char **argv, bool is_cxx) {
   int rc = 0;
   /* a -c of several sources: the objects of those passed through are the build's own (an
      instrumented one carries the marker, so listing it as well changes nothing) */
-  if (compile_only) record_plain_compile(workdir, &args, out_path, final_cmd.items, &rc);
-  else rc = run_argv_sync(final_cmd.items);
+  if (compile_only) {
+    if (n_compiled_here < n_compile_sources) record_plain_compile(workdir, &args, out_path, final_cmd.items, &rc);
+  } else {
+    rc = run_argv_sync(final_cmd.items);
+  }
   if (rc == 0) {
     /* (a dry run, -###, never gets here: it is passed through) The output may be named to the
        linker alone (-Wl,-o,app): the manifest is written all the same, and only an output seen

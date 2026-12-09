@@ -1478,11 +1478,14 @@ def section_d28():
 
 
 
+def real_cc():
+    """The compiler tmt-cc runs: TMT_REAL_CC, else /usr/bin/clang on macOS and cc elsewhere."""
+    return os.environ.get("TMT_REAL_CC") or ("/usr/bin/clang" if sys.platform == "darwin" else "cc")
+
+
 def cc_is_gcc():
-    """Whether the compiler tmt-cc runs (TMT_REAL_CC, else cc) is GCC; Ubuntu runs it as cc, whose
-    banner does not say gcc."""
-    out = subprocess.run((os.environ.get("TMT_REAL_CC") or "cc") + " -dM -E -x c /dev/null", shell=True,
-                         capture_output=True, text=True).stdout
+    """Whether the compiler tmt-cc runs is GCC; Ubuntu runs it as cc, whose banner does not say gcc."""
+    out = subprocess.run(real_cc() + " -dM -E -x c /dev/null", shell=True, capture_output=True, text=True).stdout
     return "__GNUC__" in out and "__clang__" not in out
 
 
@@ -1583,9 +1586,10 @@ def section_d30():
     extra = {f"p{i}.c": f"int p{i}(void) {{ return {i}; }}\n" for i in range(17)}
     plist = " ".join(f"p{i}.c" for i in range(17))
     olist = " ".join(f"p{i}.o" for i in range(17))
-    root = project("plain-batch", dict(lib, gen=lib["bar.c"], **extra, **{
+    # (gen.src: make has no rule to remake it from gen.o)
+    root = project("plain-batch", dict(lib, **{"gen.src": lib["bar.c"]}, **extra, **{
         "Makefile": "app: main.c libfoo.a\n\t$(CC) main.c -L. -lfoo -o app\n"
-                    f"libfoo.a: foo.c gen {plist}\n\t$(CC) -c foo.c -o foo.o && $(CC) -xc -c gen && $(CC) -c {plist} && "
+                    f"libfoo.a: foo.c gen.src {plist}\n\t$(CC) -c foo.c -o foo.o && $(CC) -xc -c gen.src && $(CC) -c {plist} && "
                     f"ar rcs libfoo.a foo.o gen.o {olist}\n"}))
     res, rp = analyze(root, 'make CC="$CC"', "./app")
     assert rp["summary"]["killed"] >= 1, (rp["summary"], res.stderr[-400:])
@@ -1593,7 +1597,7 @@ def section_d30():
     plain = subprocess.run("make && ./app", shell=True, cwd=root, capture_output=True, text=True)
     assert plain.returncode == 0, plain.stdout + plain.stderr
     # A stamped object compiled plain with -flto (LLVM bitcode) beside the link: the checkpoint resumes
-    if subprocess.run("cc -flto -c -x c /dev/null -o /dev/null", shell=True, capture_output=True).returncode == 0 \
+    if subprocess.run(real_cc() + " -flto -c -x c /dev/null -o /dev/null", shell=True, capture_output=True).returncode == 0 \
             and not cc_is_gcc():
         root = project("stamp-lto", dict(lib, **{"bar.c": lib["bar.c"] + "const char *bar_stamp = __TIME__;\n"}))
         ckpt = os.path.join(scratch, "stamp-lto.ckpt")
@@ -1609,7 +1613,80 @@ def section_d30():
     print("[cli] S26 macros through casts, LIBRARY_PATH order, universal links, -xc and batches, stamped LTO objects.")
 
 
+
+# --- D31: Codex review round 20 -------------------------------------------------------------------
+def section_d31():
+    lib = {"foo.c": "int lt(int a, int b) { return a < b; }\n",
+           "bar.c": "int gt(int a, int b) { return a > b; }\n",
+           "main.c": "int lt(int, int);\nint gt(int, int);\nint main(void) { return lt(1, 2) && !lt(2, 2) && gt(2, 1) ? 0 : 1; }\n"}
+
+    def analyze(root, build, test, *extra, paths=("foo.c",), fmt="json"):
+        res = run([tmtc, "analyze", "--dir", root, "--no-config", "--format", fmt, *extra,
+                   "--build-cmd", build, "--test-cmd", test, *paths])
+        if fmt != "json":
+            return res, res.stdout
+        return res, json.loads(res.stdout) if res.stdout.strip() else None
+
+    # One -c of a target and other sources (C, assembly): every object where the compiler puts it
+    for name, build in (("batch-c", "$CC -c foo.c bar.c && $CC main.c foo.o bar.o -o app"),
+                        ("batch-asm", "$CC -c foo.c z.S && $CC -c bar.c && $CC main.c foo.o bar.o z.o -o app")):
+        root = project(name, dict(lib, **{"z.S": "  .text\n"}))
+        res, rp = analyze(root, build, "./app")
+        assert rp and rp["evaluation"] == "complete" and rp["summary"]["killed"] >= 1, \
+            (name, rp and rp["summary"], res.stderr[-400:])
+    # An empty LIBRARY_PATH entry is the working directory, searched before vendor
+    root = project("library-path-empty", lib)
+    os.makedirs(os.path.join(root, "vendor"))
+    vend_src = os.path.join(scratch, "vend-lt2.c")
+    with open(vend_src, "w") as f:
+        f.write("int lt(int a, int b) { return a < b; }\n")
+    subprocess.run(f"cc -c {vend_src} -o vend.o && ar rcs libfoo.a vend.o && rm vend.o", shell=True,
+                   cwd=os.path.join(root, "vendor"), check=True)
+    res, rp = analyze(root, "$CC -c foo.c -o foo.o && ar rcs libfoo.a foo.o && LIBRARY_PATH=:vendor $CC main.c bar.c -lfoo -o app",
+                      "./app")
+    assert rp["evaluation"] == "complete" and rp["summary"]["killed"] >= 1, (rp["summary"], res.stderr[-400:])
+    assert os.path.exists(os.path.join(root, "vendor", "libfoo.a")) and not os.path.exists(os.path.join(root, "libfoo.a")), \
+        os.listdir(root)
+    # GNU ?: with and without a macro: the baseline keeps its meaning, one site per comparison
+    root = project("elvis", {"c.c": "#define FALLBACK b ?: c\nint f(int a, int b, int c) {\n  return a || FALLBACK;\n}\n"
+                                    "int g(int a, int b, int c) { return (a < b) ?: c; }\n",
+                             "t.c": "int f(int, int, int);\nint g(int, int, int);\n"
+                                    "int main(void) { return f(0, 0, 7) == 7 && g(1, 2, 9) == 1 && g(2, 1, 9) == 9 ? 0 : 1; }\n"})
+    res, rp = analyze(root, "$CC c.c t.c -o app", "./app", "--full", paths=("c.c",))
+    assert res.returncode in (0, 2) and rp is not None, res.stderr[-400:]
+    assert rp["summary"]["sites"] == 1 and not [f for f in rp["findings"] if f["original"] == "a || FALLBACK"] and \
+        rp["summary"]["unreached"] == 0, (rp["summary"], [(f["original"], f["verdict"]) for f in rp["findings"]])
+    # An incremental make that reuses an object outside the targets: the checkpoint resumes
+    root = project("incremental-archive", dict(lib, **{
+        "Makefile": "app: main.c libfoo.a\n\t$(CC) main.c -L. -lfoo -o app\n"
+                    "libfoo.a: foo.o bar.o\n\trm -f libfoo.a && ar rcs libfoo.a foo.o bar.o\n"
+                    "foo.o: foo.c\n\t$(CC) -c foo.c -o foo.o\nbar.o: bar.c\n\t$(CC) -c bar.c -o bar.o\n"}))
+    ckpt = os.path.join(scratch, "incremental-archive.ckpt")
+    runs = []
+    for _ in range(2):
+        res, rp = analyze(root, 'make CC="$CC"', "./app", "--checkpoint", ckpt)
+        assert res.returncode in (0, 2), (res.returncode, res.stderr[-400:])
+        runs.append(rp["summary"])
+    assert os.path.exists(os.path.join(root, "bar.o")), os.listdir(root)
+    assert runs[0]["killed"] >= 1 and runs[1]["killed"] == runs[0]["killed"] and runs[1]["probe_replays"] == 0, runs
+    # -static-pie takes the archive beside a shared library (Linux, where static-pie links)
+    if sys.platform.startswith("linux") and subprocess.run(
+            "printf 'int main(void){return 0;}' | cc -static-pie -x c - -o /dev/null", shell=True,
+            capture_output=True).returncode == 0:
+        root = project("static-pie", lib)
+        subprocess.run(f"cc -shared -fPIC {vend_src} -o libfoo.so", shell=True, cwd=root, check=True)
+        res, rp = analyze(root, "$CC -fPIE -c foo.c -o foo.o && ar rcs libfoo.a foo.o && "
+                                "$CC -static-pie main.c bar.c -L. -lfoo -o app", "./app")
+        assert rp["evaluation"] == "complete" and rp["summary"]["killed"] >= 1, (rp["summary"], res.stderr[-400:])
+    # A survivor whose text holds a backtick: the Markdown code span keeps it whole
+    root = project("md-backtick", {"c.c": "int tick(char c) { return c == '`'; }\n",
+                                   "t.c": "int tick(char);\nint main(void) { (void)tick('a'); return 0; }\n"})
+    res, md = analyze(root, "$CC c.c t.c -o app", "./app", "--full", paths=("c.c",), fmt="markdown")
+    assert "``c == '`'``" in md, md[-1200:]
+    print("[cli] S26 mixed -c batches, empty LIBRARY_PATH entries, GNU ?:, incremental archives, static-pie, backticks.")
+
+
 only = {t for t in os.environ.get("S26_ONLY", "").split(",") if t}
-for tag, fn in (("D1", section_d1), ("D2", section_d2), ("D3", section_d3), ("D8/D9", section_d8_d9), ("D4", section_d4), ("D5", section_d5), ("D6", section_d6), ("D13", section_d13), ("D14", section_d14), ("D15", section_d15), ("D17", section_d17), ("D19", section_d19), ("D20", section_d20), ("D21", section_d21), ("D22", section_d22), ("D23", section_d23), ("D24", section_d24), ("D25", section_d25), ("D26", section_d26), ("D27", section_d27), ("D28", section_d28), ("D29", section_d29), ("D30", section_d30)):
+for tag, fn in (("D1", section_d1), ("D2", section_d2), ("D3", section_d3), ("D8/D9", section_d8_d9), ("D4", section_d4), ("D5", section_d5), ("D6", section_d6), ("D13", section_d13), ("D14", section_d14), ("D15", section_d15), ("D17", section_d17), ("D19", section_d19), ("D20", section_d20), ("D21", section_d21), ("D22", section_d22), ("D23", section_d23), ("D24", section_d24), ("D25", section_d25), ("D26", section_d26), ("D27", section_d27), ("D28", section_d28), ("D29", section_d29), ("D30", section_d30), ("D31", section_d31)):
     if not only or any(t in only for t in tag.split("/")):
         fn()
