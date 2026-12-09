@@ -422,7 +422,7 @@ void tmt_resolve_parse_arg(const char *abs_proj, const char *prev_arg, const cha
 }
 
 int tmt_clone_exclude_normalize(const char *in, char *out, size_t out_cap, char *err, size_t err_cap) {
-  if (!in || !in[0]) {
+  if (!in[0]) {
     snprintf(err, err_cap, "clone exclusion must not be empty");
     return -1;
   }
@@ -472,8 +472,9 @@ int tmt_clone_exclude_relation(const char *rel, const char (*excludes)[TMT_CLONE
   for (int i = 0; i < count; i++) {
     const char *ex = excludes[i];
     size_t el = strlen(ex);
-    if (el <= rl && strncmp(rel, ex, el) == 0 && (rel[el] == '\0' || rel[el] == '/')) return TMT_CLONE_SKIP;
-    if (el > rl && strncmp(ex, rel, rl) == 0 && ex[rl] == '/') relation = TMT_CLONE_DESCEND;
+    /* A matching strncmp also bounds the index that follows: neither string ends before it */
+    if (strncmp(rel, ex, el) == 0 && (rel[el] == '\0' || rel[el] == '/')) return TMT_CLONE_SKIP;
+    if (strncmp(ex, rel, rl) == 0 && ex[rl] == '/') relation = TMT_CLONE_DESCEND;
   }
   return relation;
 }

@@ -171,6 +171,10 @@ static void test_clone_excludes(void) {
   expect_clone_norm("a/..", NULL);
   expect_clone_norm("a\tb", NULL);
   expect_clone_norm("a\x7f", NULL);
+  expect_clone_norm("a\x1f", NULL);
+  expect_clone_norm("a ~", "a ~");                    /* 0x20 and 0x7e are printable */
+  expect_clone_norm("ab/cd", "ab/cd");                /* two-byte components other than ".." */
+  expect_clone_norm("a./.b", "a./.b");
   {
     char longp[TMT_CLONE_EXCLUDE_LEN + 8];
     memset(longp, 'a', sizeof(longp) - 1);
@@ -180,6 +184,20 @@ static void test_clone_excludes(void) {
     char out[TMT_CLONE_EXCLUDE_LEN], err[512];
     assert(tmt_clone_exclude_normalize(longp, out, sizeof(out), err, sizeof(err)) == 0);
     assert(strlen(out) == TMT_CLONE_EXCLUDE_LEN - 1);
+    longp[TMT_CLONE_EXCLUDE_LEN] = '\0'; /* 256 bytes: one too many */
+    longp[TMT_CLONE_EXCLUDE_LEN - 1] = 'a';
+    expect_clone_norm(longp, NULL);
+    /* the separator counts: "a/" + 253 bytes fits, "a/" + 254 bytes does not */
+    char sep[TMT_CLONE_EXCLUDE_LEN + 8];
+    sep[0] = 'a';
+    sep[1] = '/';
+    memset(sep + 2, 'b', 253);
+    sep[255] = '\0';
+    assert(tmt_clone_exclude_normalize(sep, out, sizeof(out), err, sizeof(err)) == 0);
+    assert(strcmp(out, sep) == 0);
+    sep[255] = 'b';
+    sep[256] = '\0';
+    expect_clone_norm(sep, NULL);
   }
 
   const char ex[3][TMT_CLONE_EXCLUDE_LEN] = { "build/fuzz", ".git", "tools/oracle/target" };
@@ -197,6 +215,10 @@ static void test_clone_excludes(void) {
   assert(tmt_clone_exclude_relation("tools/oracle/src", ex, 3) == TMT_CLONE_KEEP);
   assert(tmt_clone_exclude_relation("src/main.c", ex, 3) == TMT_CLONE_KEEP);
   assert(tmt_clone_exclude_relation("src/main.c", ex, 0) == TMT_CLONE_KEEP);
+  /* only the first count entries count */
+  assert(tmt_clone_exclude_relation("tools/oracle/target", ex, 2) == TMT_CLONE_KEEP);
+  assert(tmt_clone_exclude_relation("tools", ex, 2) == TMT_CLONE_KEEP);
+  assert(tmt_clone_exclude_relation(".git", ex, 1) == TMT_CLONE_KEEP);
   /* an exclusion of the parent wins over a deeper one listed later */
   const char nested[2][TMT_CLONE_EXCLUDE_LEN] = { "a/b/c", "a" };
   assert(tmt_clone_exclude_relation("a", nested, 2) == TMT_CLONE_SKIP);
