@@ -2528,7 +2528,11 @@ static void settle_instrumented_outputs(const tmt_config *cfg, const char *log_p
       if (dlen == 0 || dlen >= sizeof(dir)) continue;
       memcpy(dir, e->path, dlen);
       dir[dlen] = '\0';
-      if (!realpath(dir, real_dir) || strcmp(real_dir, dir) != 0) continue;
+      if (!realpath(dir, real_dir)) {
+        if (errno == ENOENT) gone[ngone++] = e; /* its directory was moved (mv build release) */
+        continue;
+      }
+      if (strcmp(real_dir, dir) != 0) continue;
     }
     struct stat st;
     if (lstat(e->path, &st) != 0 && errno == ENOENT) {

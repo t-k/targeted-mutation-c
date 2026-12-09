@@ -152,6 +152,9 @@ static void test_multiline_source_mutant(void) {
   /* One the rewrite leaves in place (the replacement's tail) stays on its line */
   apply_one(src15, "1 &&\n    (__LINE__ == 3)", "1 &&     (__LINE__ == 3)", "(__LINE__ == 3)",
             "int g(void) {\n  return \n(__LINE__ == 3);\n}\n");
+  /* A line comment carried onto the next line by a backslash: what follows is comment, refused */
+  static const char src16[] = "int g(int a, int b, int c) {\n  return (a // note \\\n+ 1\n+ b) && c;\n}\n";
+  apply_refused(src16, "(a // note \\\n+ 1\n+ b) && c", "(a // note \\ + 1 + b) && c", "!!((a // note \\ + 1 + b))");
   /* An expression that ends the buffer */
   static const char src3[] = "a\n< 10";
   apply_one(src3, "a\n< 10", "a < 10", "a <= 10", "a\n<= 10");

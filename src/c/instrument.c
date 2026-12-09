@@ -301,6 +301,8 @@ static char *block_line_comments(const char *src, size_t s0, size_t s1, const ch
       if (nc == CAP) return NULL;
       size_t e = k;
       while (e < s1 && src[e] != '\n' && src[e] != '\r') e++;
+      /* A backslash at its end carries the comment onto the next line: not rewritten */
+      if (e > k && src[e - 1] == '\\') return NULL;
       starts[nc] = k;
       lens[nc++] = e - k;
       k = e;

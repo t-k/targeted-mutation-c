@@ -102,6 +102,78 @@ static int run_argv_sync(char *const *argv) {
   return 1;
 }
 
+/* run_argv_sync for the instrumented compile: its stderr still reaches ours, and the first line
+   naming an error is kept for inst-failures.log (tabs and line breaks as spaces) */
+static int run_argv_first_error(char *const *argv, char *first_err, size_t cap) {
+  first_err[0] = '\0';
+  int fds[2];
+  if (pipe(fds) != 0) return run_argv_sync(argv);
+  pid_t pid = fork();
+  if (pid < 0) {
+    close(fds[0]);
+    close(fds[1]);
+    return 127;
+  }
+  if (pid == 0) {
+    close(fds[0]);
+    dup2(fds[1], 2);
+    close(fds[1]);
+    execvp(argv[0], argv);
+    _exit(127);
+  }
+  close(fds[1]);
+  char line[512];
+  size_t ll = 0;
+  bool overflow = false;
+  char buf[4096];
+  for (;;) {
+    ssize_t n = read(fds[0], buf, sizeof(buf));
+    if (n < 0 && errno == EINTR) continue;
+    if (n <= 0) break;
+    ssize_t w = write(2, buf, (size_t)n);
+    (void)w;
+    for (ssize_t i = 0; i < n && !first_err[0]; i++) {
+      if (buf[i] != '\n') {
+        if (ll + 1 < sizeof(line)) line[ll++] = buf[i] == '\t' || buf[i] == '\r' ? ' ' : buf[i];
+        else overflow = true;
+        continue;
+      }
+      line[ll] = '\0';
+      if (strstr(line, "error:") || strstr(line, "error :")) snprintf(first_err, cap, "%s%s", line, overflow ? "..." : "");
+      ll = 0;
+      overflow = false;
+    }
+  }
+  close(fds[0]);
+  int status = 0;
+  while (waitpid(pid, &status, 0) < 0) {
+    if (errno == EINTR) continue;
+    return 127;
+  }
+  if (WIFEXITED(status)) return WEXITSTATUS(status);
+  if (WIFSIGNALED(status)) return 128 + WTERMSIG(status);
+  return 1;
+}
+
+/* The instrumented TU names the runtime header by its full path: a header of the project with the
+   same name neither hides it nor is hidden by it (no -I to the runtime directory) */
+static char *include_runtime_by_path(const char *inst_src, size_t *inst_len, const char *rt_dir) {
+  static const char line[] = "#include \"tmt_c_rt.h\"\n";
+  const char *at = strstr(inst_src, line);
+  if (!at || strpbrk(rt_dir, "\"\\\n\r")) return NULL;
+  size_t pre = (size_t)(at - inst_src), ll = sizeof(line) - 1, rl = strlen(rt_dir);
+  size_t len = *inst_len - ll + rl + 24;
+  char *out = (char *)malloc(len + 1);
+  if (!out) return NULL;
+  int n = snprintf(out, len + 1, "%.*s#include \"%s/tmt_c_rt.h\"\n%s", (int)pre, inst_src, rt_dir, at + ll);
+  if (n < 0 || (size_t)n > len) {
+    free(out);
+    return NULL;
+  }
+  *inst_len = (size_t)n;
+  return out;
+}
+
 static bool has_ext(const char *path, const char *ext) {
   size_t lp = strlen(path), le = strlen(ext);
   return lp > le && strcmp(path + lp - le, ext) == 0;
@@ -282,6 +354,13 @@ static void record_inst_failure(const char *workdir, const char *src_path, const
   (void)w1; (void)w2; (void)w3; (void)w4;
   lock_fd(fd, false);
   close(fd);
+}
+
+static void record_compile_failure(const char *workdir, const char *rel_src, const char *first_err) {
+  char reason[640];
+  if (first_err[0]) snprintf(reason, sizeof(reason), "instrumented-compile-failed: %s", first_err);
+  else snprintf(reason, sizeof(reason), "instrumented-compile-failed");
+  record_inst_failure(workdir, rel_src, reason);
 }
 
 static void write_obj_sidecar(const char *workdir, const char *obj_path,
@@ -909,7 +988,11 @@ int tmt_cc_main(int argc, char **argv, bool is_cxx) {
         uint32_t base_id = reserve_site_ids(workdir, (uint32_t)sites.count);
         char *inst_src = NULL;
         size_t inst_len = 0;
-        if (src && tmt_instrument_source(src, slen, &sites, base_id, build_id, &inst_src, &inst_len) == 0) {
+        char *by_path = NULL;
+        if (src && tmt_instrument_source(src, slen, &sites, base_id, build_id, &inst_src, &inst_len) == 0 &&
+            (by_path = include_runtime_by_path(inst_src, &inst_len, rt_dir)) != NULL) {
+          free(inst_src);
+          inst_src = by_path;
           char tmp_c[1280];
           snprintf(tmp_c, sizeof(tmp_c), "%s/tu_%ld_%u.c", inst_dir, (long)getpid(), base_id);
           tmt_write_file_atomic(tmp_c, inst_src, inst_len);
@@ -918,9 +1001,6 @@ int tmt_cc_main(int argc, char **argv, bool is_cxx) {
           av_push(&cc_cmd, real_cc);
           av_push(&cc_cmd, "-iquote");
           av_push(&cc_cmd, orig_dir);
-          char rt_inc[1100];
-          snprintf(rt_inc, sizeof(rt_inc), "-I%s", rt_dir);
-          av_push(&cc_cmd, rt_inc);
           for (int i = 0; i < args.count; i++) {
             if (strcmp(args.items[i], c_inputs.items[0]) == 0) av_push(&cc_cmd, tmp_c);
             else av_push(&cc_cmd, args.items[i]);
@@ -938,7 +1018,8 @@ int tmt_cc_main(int argc, char **argv, bool is_cxx) {
             av_push(&cc_cmd, obj_path);
           }
           out_state obj_before = output_state(obj_path);
-          int rc = run_argv_sync(cc_cmd.items);
+          char first_err[512];
+          int rc = run_argv_first_error(cc_cmd.items, first_err, sizeof(first_err));
           av_free(&cc_cmd);
 
           /* Only an object this compile wrote (-### writes none): an untouched one is no
@@ -962,8 +1043,11 @@ int tmt_cc_main(int argc, char **argv, bool is_cxx) {
             av_free(&c_inputs); av_free(&o_inputs); av_free(&abi_flags); av_free(&clang_parse_flags); av_free(&narrow_parse_flags); av_free(&compile_flags);
             return 0;
           }
-          record_inst_failure(workdir, rel_src, "instrumented-compile-failed");
+          record_compile_failure(workdir, rel_src, first_err);
           free(inst_src);
+        } else if (src && inst_src) {
+          free(inst_src);
+          record_inst_failure(workdir, rel_src, "runtime-include-failed");
         }
         free(src);
       } else if (scan_rc != 0) {
@@ -1003,7 +1087,11 @@ int tmt_cc_main(int argc, char **argv, bool is_cxx) {
           uint32_t base_id = reserve_site_ids(workdir, (uint32_t)sites.count);
           char *inst_src = NULL;
           size_t inst_len = 0;
-          if (src && tmt_instrument_source(src, slen, &sites, base_id, build_id, &inst_src, &inst_len) == 0) {
+          char *by_path = NULL;
+          if (src && tmt_instrument_source(src, slen, &sites, base_id, build_id, &inst_src, &inst_len) == 0 &&
+              (by_path = include_runtime_by_path(inst_src, &inst_len, rt_dir)) != NULL) {
+            free(inst_src);
+            inst_src = by_path;
             char tmp_c[1280], tmp_o[1280];
             snprintf(tmp_c, sizeof(tmp_c), "%s/tu_%ld_%u.c", inst_dir, (long)getpid(), base_id);
             snprintf(tmp_o, sizeof(tmp_o), "%s/tu_%ld_%u.o", inst_dir, (long)getpid(), base_id);
@@ -1013,9 +1101,6 @@ int tmt_cc_main(int argc, char **argv, bool is_cxx) {
             av_push(&cc_cmd, real_cc);
             av_push(&cc_cmd, "-iquote");
             av_push(&cc_cmd, orig_dir);
-            char rt_inc[1100];
-            snprintf(rt_inc, sizeof(rt_inc), "-I%s", rt_dir);
-            av_push(&cc_cmd, rt_inc);
             /* The command's own flags minus output, dependency, linker and warning flags */
             for (int j = 0; j < clang_parse_flags.count; j++) av_push(&cc_cmd, clang_parse_flags.items[j]);
             for (int j = 0; j < compile_flags.count; j++) av_push(&cc_cmd, compile_flags.items[j]);
@@ -1052,7 +1137,8 @@ int tmt_cc_main(int argc, char **argv, bool is_cxx) {
             av_push(&cc_cmd, "-o");
             av_push(&cc_cmd, tmp_o);
 
-            int crc = run_argv_sync(cc_cmd.items);
+            char first_err[512];
+            int crc = run_argv_first_error(cc_cmd.items, first_err, sizeof(first_err));
             av_free(&cc_cmd);
             free(inst_src); free(src);
 
@@ -1065,8 +1151,10 @@ int tmt_cc_main(int argc, char **argv, bool is_cxx) {
               continue;
             }
             /* Never fall back to the plain source silently: its sites would vanish from the report */
-            record_inst_failure(workdir, rel_src, "instrumented-compile-failed");
+            record_compile_failure(workdir, rel_src, first_err);
           } else {
+            if (src && inst_src) record_inst_failure(workdir, rel_src, "runtime-include-failed");
+            free(inst_src);
             free(src);
           }
         } else if (scan_rc != 0) {
@@ -1103,9 +1191,11 @@ int tmt_cc_main(int argc, char **argv, bool is_cxx) {
   out_state link_before = output_state(link_out);
   int rc = run_argv_sync(final_cmd.items);
   if (rc == 0) {
-    /* A link that wrote nothing leaves the manifest of the program there as it was */
-    bool wrote = compile_only || output_written(&link_before, link_out);
-    if (wrote) finalize_link_manifest(workdir, build_id, &linked_objs, out_path);
+    /* (a dry run, -###, never gets here: it is passed through) The output may be named to the
+       linker alone (-Wl,-o,app): the manifest is written all the same, and only an output seen
+       written is recorded for removal */
+    bool wrote = !compile_only && output_written(&link_before, link_out);
+    finalize_link_manifest(workdir, build_id, &linked_objs, out_path);
     /* Only a program that holds instrumented code (from an object, or an archive member the link
        pulled in): one of plain sources, such as a generator, is left whatever it links */
     struct stat checked;

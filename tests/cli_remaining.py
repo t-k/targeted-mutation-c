@@ -369,14 +369,31 @@ def section_d5():
     plain, _ = verdicts("$CC -std=c11 main.c lib.c -o app")
     dry, res = verdicts("$CC -std=c11 main.c lib.c -o app && $CC -### -std=c11 main.c lib.c -o app 2>/dev/null")
     assert dry == plain and not any(v == "unreached" for _, v in dry), (plain, dry, res.stderr[-400:])
-    # -object-file-name= is a debug option, not -o: the object is still lib.o and recorded
-    root = project("outs-objname", lib_files)
+    # -object-file-name= is a debug option, not -o: the object is still lib.o and recorded (where
+    # the compiler takes the option)
+    if subprocess.run(["cc", "-c", "-x", "c", "/dev/null", "-object-file-name=x.o", "-o", "/dev/null"],
+                      capture_output=True).returncode == 0:
+        root = project("outs-objname", lib_files)
+        res = run([tmtc, "analyze", "--dir", root, "--no-config", "--format", "json", "--timeout-as-killed",
+                   "--build-cmd", "$CC -std=c11 -c lib.c -object-file-name=dbg/lib.o && $CC -std=c11 main.c lib.o -o app",
+                   "--test-cmd", "./app", "lib.c"])
+        assert res.returncode in (0, 2), res.stderr[-600:]
+        assert "removed 2 instrumented build outputs" in res.stderr, res.stderr[-400:]
+        assert not os.path.exists(os.path.join(root, "lib.o")), res.stderr[-400:]
+    # The output named to the linker alone (-Wl,-o,app): the program still has its manifest
+    root = project("outs-wl-o", lib_files)
     res = run([tmtc, "analyze", "--dir", root, "--no-config", "--format", "json", "--timeout-as-killed",
-               "--build-cmd", "$CC -std=c11 -c lib.c -object-file-name=dbg/lib.o 2>/dev/null || "
-                              "$CC -std=c11 -c lib.c; $CC -std=c11 main.c lib.o -o app",
-               "--test-cmd", "./app", "lib.c"])
+               "--build-cmd", "$CC -std=c11 main.c lib.c -Wl,-o,app", "--test-cmd", "./app", "lib.c"])
     assert res.returncode in (0, 2), res.stderr[-600:]
-    assert not os.path.exists(os.path.join(root, "lib.o")), res.stderr[-400:]
+    rep = json.loads(res.stdout)
+    assert rep["evaluation"] == "complete" and rep["summary"]["killed"] >= 3, (rep.get("error"), res.stderr[-600:])
+    # A build that moves the directory it wrote into: noted as well
+    root = project("outs-mvdir", lib_files)
+    res = run([tmtc, "analyze", "--dir", root, "--no-config", "--format", "json", "--timeout-as-killed",
+               "--build-cmd", "rm -rf release && mkdir -p build && $CC -std=c11 main.c lib.c -o build/app && mv build release",
+               "--test-cmd", "./release/app", "lib.c"])
+    assert res.returncode in (0, 2), res.stderr[-600:]
+    assert "no longer where the build wrote it (build/app)" in res.stderr, res.stderr[-600:]
     # A build that renames its output: the run says the new name is still instrumented
     root = project("outs-rename", lib_files)
     res = run([tmtc, "analyze", "--dir", root, "--no-config", "--format", "json", "--timeout-as-killed",
@@ -618,7 +635,30 @@ def section_d14():
           " one the test command started is named.")
 
 
+
+# --- D15: a project header named like the runtime's; the first compile error is reported ----------
+def section_d15():
+    files = {"tmt_c_rt.h": "#define PROJECT_LIMIT 5\n",
+             "lib.c": "#include \"tmt_c_rt.h\"\nint lib_ge(int x) {\n  return x >= PROJECT_LIMIT;\n}\n",
+             "main.c": lib_files["main.c"]}
+    root = project("rt-header-clash", files)
+    res = run([tmtc, "analyze", "--dir", root, "--no-config", "--format", "json", "--timeout-as-killed",
+               "--build-cmd", "$CC -std=c11 -I. main.c lib.c -o app", "--test-cmd", "./app", "lib.c"])
+    assert res.returncode == 0, res.stderr[-800:]
+    rep = json.loads(res.stdout)
+    assert rep["evaluation"] == "complete" and rep["summary"]["killed"] >= 3, (rep["summary"], res.stderr[-600:])
+    # A macro that only the instrumented code meets: the reason quotes the compiler
+    root = project("rt-compile-error", lib_files)
+    res = run([tmtc, "analyze", "--dir", root, "--no-config", "--format", "json", "--timeout-as-killed",
+               "--build-cmd", "$CC -std=c11 -Dtmt_rt_register_build=+ main.c lib.c -o app", "--test-cmd", "./app",
+               "lib.c"])
+    assert res.returncode == 3, res.stderr[-800:]
+    assert "instrumented-compile-failed:" in res.stderr and "error" in res.stderr.split("instrumented-compile-failed:")[1][:300], \
+        res.stderr[-800:]
+    print("[cli] S26 a project header named tmt_c_rt.h is its own; a failed instrumented compile quotes the compiler.")
+
+
 only = {t for t in os.environ.get("S26_ONLY", "").split(",") if t}
-for tag, fn in (("D1", section_d1), ("D2", section_d2), ("D3", section_d3), ("D8/D9", section_d8_d9), ("D4", section_d4), ("D5", section_d5), ("D6", section_d6), ("D13", section_d13), ("D14", section_d14)):
+for tag, fn in (("D1", section_d1), ("D2", section_d2), ("D3", section_d3), ("D8/D9", section_d8_d9), ("D4", section_d4), ("D5", section_d5), ("D6", section_d6), ("D13", section_d13), ("D14", section_d14), ("D15", section_d15)):
     if not only or any(t in only for t in tag.split("/")):
         fn()

@@ -387,3 +387,25 @@ plus = [fd for fd in rep["findings"] if fd["rule"] == "comparison-margin" and fd
 assert len(plus) == 1 and plus[0]["verdict"] != "killed" and plus[0].get("sanitizer") == "survived", \
     f"limit: {plus} {res.stderr[-800:]}"
 print("[cli] S22 a rebuilt margin mutant keeps the original result at the type's limit, as its probe does.")
+
+# An unsigned 64-bit bound (size_t), as a key scanner has it: at < len + 1 reads key[len] as
+# at <= len does, and the sanitizer build catches both
+u64 = os.path.join(scratch, "u64")
+os.makedirs(u64)
+with open(os.path.join(u64, "f.c"), "w") as f:
+    f.write("#include <stddef.h>\nint has_dot(const char *key, size_t len) {\n"
+            "  for (size_t at = 0; at < len; at++) {\n    if (key[at] == '.') return 1;\n  }\n  return 0;\n}\n")
+with open(os.path.join(u64, "t.c"), "w") as f:
+    f.write("#include <stdlib.h>\n#include <string.h>\n#include <stddef.h>\nint has_dot(const char *key, size_t len);\n"
+            "int main(void) {\n  char *k = malloc(3);\n  if (!k) return 2;\n  memcpy(k, \"abc\", 3);\n"
+            "  int r = has_dot(k, 3);\n  free(k);\n  return r == 0 ? 0 : 1;\n}\n")
+res = subprocess.run([tmtc, "analyze", "--dir", u64, "--no-config", "--format", "json", "--quiet",
+                      "--build-cmd", PLAIN_BUILD, "--test-cmd", "./app",
+                      "--sanitizer-build-cmd", f"$CC {SAN_FLAGS} f.c t.c -o app_san", "--sanitizer-test-cmd", "./app_san",
+                      "f.c"], capture_output=True, text=True, timeout=600)
+rep = json.loads(res.stdout)
+widen = {fd["replacement"].replace(" ", ""): fd for fd in rep["findings"] if fd["line"] == 3}
+assert widen["at<=len"]["verdict"] == "killed" and widen["at<=len"].get("evidence") == "sanitizer", f"u64: {widen}"
+plus1 = widen["at<((unsignedlonglong)(len)+1ULL)"]
+assert plus1["verdict"] == "killed" and plus1.get("evidence") == "sanitizer", f"u64: {plus1} {res.stderr[-800:]}"
+print("[cli] S22 an unsigned 64-bit at < len + 1 is caught in the sanitizer build as at <= len is.")
