@@ -400,6 +400,18 @@ static void test_ignore_map(void) {
   expect_map("x = a < 1; /\\\n/ tmt:ignore r\n", "a < 1", "*\x1er");
   expect_map("x = a < 1; /\\\n* tmt:ignore r *\\\n/ y = 0;\nz = b < 2;\n", "b < 2", "");
   expect_map("x = a < 1; /\\\n* tmt:ignore r *\\\n/ y = 0;\nz = b < 2;\n", "a < 1", "*\x1er");
+  /* C23 numbers with a '.', an exponent and digit separators: no character literal starts */
+  expect_map("return x < 1.e0'0; // tmt:ignore r\n", "x < 1.e0'0", "*\x1er");
+  expect_map("return x < 0x1.p0'0; // tmt:ignore r\n", "x < 0x1.p0'0", "*\x1er");
+  expect_map("return x < .5e-1'0; // tmt:ignore r\n", "x < .5e-1'0", "*\x1er");
+  expect_map("return x < 1e+1'0; // tmt:ignore r\n", "x < 1e+1'0", "*\x1er");
+  /* a ' after a number that is not followed by a digit or letter starts a character literal */
+  expect_map("c = 1'+'; x = a < 1; // tmt:ignore r\n", "a < 1", "*\x1er");
+  /* form feed and vertical tab inside a splice still splice (clang) */
+  expect_map("s = \"a\\\f\n// tmt:ignore r\"; x = a < 1;\n", "a < 1", "");
+  expect_map("s = \"a\\\v\n// tmt:ignore r\"; x = a < 1;\n", "a < 1", "");
+  /* a file ending in a bare backslash */
+  expect_map("x = a < 1; // tmt:ignore r\\", "a < 1", "*\x1er\\");
   /* an empty continuation line: the comment ends on line 2, which has no code */
   expect_map("// tmt:ignore r\\\n\nx = a < 1;\n", "a < 1", "*\x1er");
   /* the tag may come after a long comment text */

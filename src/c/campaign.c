@@ -705,17 +705,26 @@ static bool sanitizer_may_rerun(const tmt_config *scfg, const char *abs_proj, co
   return !tmt_source_replay_excluded(scfg, abs_proj, workdir, m->file);
 }
 
+/* A mutant --audit may rebuild from source (step 5b): a probed one, killed or survived, or one
+   still to be probed; not a pr-revert mutant or a sanitizer kill */
+static bool audit_may_rebuild(const tmt_config *cfg, const tmt_mutant *m) {
+  if (cfg->audit_count <= 0 || !cfg->test_cmd[0] || !m->probe_eligible || m->rule == TMT_RULE_PR_REVERT) return false;
+  if (strcmp(m->evidence, "sanitizer") == 0) return false;
+  return m->verdict == 0 || m->verdict == TMT_V_KILLED || m->verdict == TMT_V_INPUT_GAP ||
+         m->verdict == TMT_V_ASSERTION_GAP || m->verdict == TMT_V_PROBED_SURVIVOR;
+}
+
 /* A mutant whose source a build copy may rewrite: one replayed from source, or one --audit may
-   rebuild once killed (sanitizer kills are not audited) */
+   rebuild */
 static bool copy_may_rewrite(const tmt_config *cfg, const char *abs_proj, const char *workdir, bool source_only,
                              const tmt_mutant *m) {
-  bool audited = cfg->audit_count > 0 && cfg->test_cmd[0] &&
-                 (m->verdict == 0 || (m->verdict == TMT_V_KILLED && strcmp(m->evidence, "sanitizer") != 0));
+  bool audited = audit_may_rebuild(cfg, m);
   bool replayed = m->verdict == 0 && (!m->probe_eligible || source_only || m->rule == TMT_RULE_PR_REVERT);
   return (audited || replayed) && !tmt_source_replay_excluded(cfg, abs_proj, workdir, m->file);
 }
 
-/* The distinct sources of the mutants keep() accepts, for an incremental build to recompile */
+/* The distinct sources of the mutants keep() accepts, for an incremental build to recompile (NULL
+   when out of memory) */
 static const char **touch_list(const tmt_mutant_list *mutants, size_t *count,
                                bool (*keep)(const void *ctx, const tmt_mutant *m), const void *ctx) {
   const char **touch = (const char **)calloc(mutants->count + 1, sizeof(char *));
@@ -3093,17 +3102,26 @@ int tmt_run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_stat
   copy_ctx sctx = {sanitizer_cfg, abs_proj, workdir, is_source_only};
   size_t ncopy = 0, nsan = 0;
   const char **copy_touch = NULL, **san_touch = NULL;
-  if (!cfg->report_only && cfg->clone_exclude_count > 0) copy_touch = touch_list(mutants, &ncopy, keep_copy, &cctx);
+  bool want_copy = !cfg->report_only && cfg->clone_exclude_count > 0;
+  if (want_copy) copy_touch = touch_list(mutants, &ncopy, keep_copy, &cctx);
   if (sanitizer_cfg) san_touch = touch_list(mutants, &nsan, keep_sanitizer, &sctx);
+  /* Without its list a check cannot run, and a failure of the copy itself would be blamed on mutants */
+  bool touch_oom = (want_copy && !copy_touch) || (sanitizer_cfg && !san_touch);
   bool check_copy = ncopy > 0;
   bool check_sanitizer = nsan > 0;
-  if (!check_copy && !check_sanitizer) {
+  if (!check_copy && !check_sanitizer && !touch_oom) {
     free(copy_touch);
     free(san_touch);
   } else {
-    int copy_rc = check_copy ? tmt_source_replay_check_copy(cfg, abs_proj, workdir, mutant_timeout, copy_touch, ncopy,
-                                                            false, stats->baseline_error, sizeof(stats->baseline_error))
-                             : 0;
+    int copy_rc = -1;
+    if (touch_oom) {
+      snprintf(stats->baseline_error, sizeof(stats->baseline_error),
+               "out of memory listing the sources to check in a build copy");
+    } else {
+      copy_rc = check_copy ? tmt_source_replay_check_copy(cfg, abs_proj, workdir, mutant_timeout, copy_touch, ncopy,
+                                                          false, stats->baseline_error, sizeof(stats->baseline_error))
+                           : 0;
+    }
     if (copy_rc == 0 && check_sanitizer) {
       copy_rc = tmt_source_replay_check_copy(sanitizer_cfg, abs_proj, workdir, sanitizer_timeout(mutant_timeout),
                                              san_touch, nsan, true, stats->baseline_error,
@@ -3359,13 +3377,10 @@ int tmt_run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_stat
         break;
       }
       tmt_mutant *m = &mutants->items[i];
-      if (!m->probe_eligible || m->rule == TMT_RULE_PR_REVERT) continue;
       /* A sanitizer kill (restored from a checkpoint) has no probe verdict to cross-check */
-      if (strcmp(m->evidence, "sanitizer") == 0) continue;
+      if (!audit_may_rebuild(cfg, m) || m->verdict == 0) continue;
       bool probe_killed = (m->verdict == TMT_V_KILLED);
-      bool probe_survived = (m->verdict == TMT_V_INPUT_GAP || m->verdict == TMT_V_ASSERTION_GAP ||
-                             m->verdict == TMT_V_PROBED_SURVIVOR);
-      if (!probe_killed && !probe_survived) continue;
+      bool probe_survived = !probe_killed;
 
       uint32_t sv = TMT_V_ERROR;
       char sev[32] = {0}, sdet[256] = {0};

@@ -69,7 +69,7 @@ int main(int argc, char **argv) {
   snprintf(ck, sizeof(ck), "%s/ck.jsonl", dir);
   FILE *cf = fopen(ck, "w");
   assert(cf);
-  fprintf(cf, "FP\tfp1\nRES\tabc\t%u\treplayed\tadd input where lhs == 5\tdiverged\t.\nRES\tabc\t%u\tsanitizer\t-\t-\t.\n",
+  fprintf(cf, "FP2\tfp1\nRES\tabc\t%u\treplayed\tadd input where lhs == 5\tdiverged\t.\nRES\tabc\t%u\tsanitizer\t-\t-\t.\n",
           (unsigned)TMT_V_INPUT_GAP, (unsigned)TMT_V_KILLED);
   fclose(cf);
   tmt_mutant_list ml = {0};
@@ -89,7 +89,7 @@ int main(int argc, char **argv) {
      of its own: here the cut one would have made the mutant a survivor again */
   cf = fopen(ck, "w");
   assert(cf);
-  fprintf(cf, "FP\tfp1\nRES\tabc\t%u\treplayed\t-\t-\t.\nRES\tabc\t%u\treplayed\t-\t-", (unsigned)TMT_V_KILLED,
+  fprintf(cf, "FP2\tfp1\nRES\tabc\t%u\treplayed\t-\t-\t.\nRES\tabc\t%u\treplayed\t-\t-", (unsigned)TMT_V_KILLED,
           (unsigned)TMT_V_INPUT_GAP);
   fclose(cf);
   ml.items[0].verdict = 0;
@@ -119,9 +119,43 @@ int main(int argc, char **argv) {
   assert(tmt_checkpoint_append(fresh, "fp2", &again) == 0);
   size_t flen = 0;
   char *fbody = tmt_read_file(fresh, &flen);
-  assert(fbody && strncmp(fbody, "FP\tfp2\nRES\tabc\t", 13) == 0 && fbody[flen - 1] == '\n');
+  assert(fbody && strncmp(fbody, "FP2\tfp2\nRES\tabc\t", 14) == 0 && fbody[flen - 1] == '\n');
   assert(strstr(fbody, "\t.\n") == fbody + flen - 3);
   free(fbody);
+  /* A header cut short is written again, and the records after it count */
+  for (int cut = 0; cut < 3; cut++) {
+    static const char *const heads[] = {"FP", "FP2\t", "FP2\tfp"};
+    cf = fopen(fresh, "w");
+    assert(cf);
+    fputs(heads[cut], cf);
+    fclose(cf);
+    assert(tmt_checkpoint_append(fresh, "fp2", &again) == 0);
+    ml.items[0].verdict = 0;
+    assert(tmt_checkpoint_load(fresh, "fp2", &ml, false) == 0);
+    assert(ml.items[0].verdict == TMT_V_ASSERTION_GAP);
+  }
+  /* A record cut right after its mark counts, before and after the next append */
+  cf = fopen(fresh, "w");
+  assert(cf);
+  fprintf(cf, "FP2\tfp2\nRES\tabc\t%u\treplayed\t-\t-\t.", (unsigned)TMT_V_KILLED);
+  fclose(cf);
+  ml.items[0].verdict = 0;
+  assert(tmt_checkpoint_load(fresh, "fp2", &ml, false) == 0 && ml.items[0].verdict == TMT_V_KILLED);
+  tmt_mutant other = again;
+  snprintf(other.id, sizeof(other.id), "def");
+  assert(tmt_checkpoint_append(fresh, "fp2", &other) == 0);
+  ml.items[0].verdict = 0;
+  assert(tmt_checkpoint_load(fresh, "fp2", &ml, false) == 0 && ml.items[0].verdict == TMT_V_KILLED);
+  /* A checkpoint of the earlier format (FP, records without the mark) still loads */
+  cf = fopen(fresh, "w");
+  assert(cf);
+  fprintf(cf, "FP\tfp2\nRES\tabc\t%u\tobserved\tadd input x == 5\tdiverged\n", (unsigned)TMT_V_INPUT_GAP);
+  fclose(cf);
+  ml.items[0].verdict = 0;
+  assert(tmt_checkpoint_load(fresh, "fp2", &ml, false) == 0);
+  assert(ml.items[0].verdict == TMT_V_INPUT_GAP && strcmp(ml.items[0].witness, "add input x == 5") == 0 &&
+         strcmp(ml.items[0].timeout_evidence, "diverged") == 0);
+  assert(tmt_checkpoint_load(fresh, "other", &ml, false) == -1);
   tmt_mutant_list_free(&ml);
   printf("test_manifest: ALL PASSED\n");
   return 0;

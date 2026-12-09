@@ -715,7 +715,7 @@ static bool is_ident_char(char c) {
 static size_t splice_len(const char *src, size_t len, size_t i) {
   if (src[i] != '\\') return 0;
   size_t j = i + 1;
-  while (j < len && (src[j] == ' ' || src[j] == '\t' || src[j] == '\r')) j++;
+  while (j < len && (src[j] == ' ' || src[j] == '\t' || src[j] == '\r' || src[j] == '\f' || src[j] == '\v')) j++;
   return j < len && src[j] == '\n' ? j + 1 - i : 0;
 }
 
@@ -778,13 +778,19 @@ int tmt_ignore_map_build(const char *src, size_t len, tmt_ignore_map *map) {
       i = stop;
       continue;
     }
-    if (is_ident_char(c)) {
-      /* An identifier or a number. A number may hold ' digit separators (C23, C++14); an
-         identifier followed by ' is a prefix of a character literal (u8'a'). The rest of a number
-         (., exponent signs) cannot start a literal or a comment and needs no care. */
-      bool number = isdigit((unsigned char)c) != 0;
+    bool number = isdigit((unsigned char)c) || (c == '.' && i + 1 < n && isdigit((unsigned char)lg[i + 1]));
+    if (number || is_ident_char(c)) {
+      /* An identifier, or a preprocessing number: digits, letters, '.', an exponent sign after
+         e, E, p or P, and ' before a digit or letter (C23 and C++14 digit separators). An
+         identifier followed by ' is the prefix of a character literal (u8'a'). */
       size_t e = i + 1;
-      while (e < n && (is_ident_char(lg[e]) || (number && lg[e] == '\''))) e++;
+      while (e < n) {
+        char d = lg[e];
+        if (is_ident_char(d) || (number && d == '.')) e++;
+        else if (number && (d == '+' || d == '-') && strchr("eEpP", lg[e - 1])) e++;
+        else if (number && d == '\'' && e + 1 < n && is_ident_char(lg[e + 1])) e += 2;
+        else break;
+      }
       for (size_t k = i; k < e; k++) map->code[ln[k] - 1] = 1;
       i = e;
       continue;

@@ -116,26 +116,29 @@ int tmt_checkpoint_load(const char *path, const char *expected_fp,
   if (!buf) return 0;
 
   bool matched_fp = false;
+  bool marked = false; /* records end with "\t." */
   char *line = buf;
   while (line && *line) {
     char *nl = strchr(line, '\n');
     if (nl) *nl = '\0';
-    if (strncmp(line, "FP\t", 3) == 0) {
-      if (strcmp(line + 3, expected_fp) != 0) {
+    bool fp2 = strncmp(line, "FP2\t", 4) == 0;
+    if (fp2 || strncmp(line, "FP\t", 3) == 0) {
+      if (strcmp(line + (fp2 ? 4 : 3), expected_fp) != 0) {
         free(buf);
         if (reset_on_mismatch) { unlink(path); return 0; }
         return -1;
       }
       matched_fp = true;
-    } else if (matched_fp && nl && strncmp(line, "RES\t", 4) == 0) {
-      /* Only a whole record: ended by its "\t." mark and by a newline */
+      marked = fp2;
+    } else if (matched_fp && strncmp(line, "RES\t", 4) == 0) {
+      /* A record counts once its mark is written, whatever follows */
       size_t ll = strlen(line);
-      bool whole = ll >= 2 && strcmp(line + ll - 2, "\t.") == 0;
-      if (whole) line[ll - 2] = '\0';
+      bool whole = !marked || (ll >= 2 && strcmp(line + ll - 2, "\t.") == 0);
+      if (marked && whole) line[ll - 2] = '\0';
       char id[32] = {0}, ev[32] = {0}, wit[128] = {0}, to_ev[16] = {0};
       unsigned v = 0;
       int nf = whole ? sscanf(line + 4, "%31[^\t]\t%u\t%31[^\t]\t%127[^\t\n]\t%15[^\t\n]", id, &v, ev, wit, to_ev) : 0;
-      if (nf == 5) {
+      if (marked ? nf == 5 : nf >= 3) {
         for (size_t i = 0; i < mutants->count; i++) {
           if (strcmp(mutants->items[i].id, id) == 0) {
             mutants->items[i].verdict = (uint32_t)v;
@@ -157,7 +160,9 @@ int tmt_checkpoint_load(const char *path, const char *expected_fp,
   return 0;
 }
 
-/* A record ends with "\t." so the loader can tell it from one cut short by a failed write */
+/* A checkpoint starts with "FP2\t<fingerprint>"; each record ends with "\t.", so the loader can tell
+   it from one cut short by a failed write. (Checkpoints that start with "FP\t" have records
+   without the mark.) */
 int tmt_checkpoint_append(const char *path, const char *fp, const tmt_mutant *m) {
   if (!path || !path[0]) return 0;
   int fd = open(path, O_CREAT | O_RDWR | O_APPEND, 0644);
@@ -165,13 +170,24 @@ int tmt_checkpoint_append(const char *path, const char *fp, const tmt_mutant *m)
   struct stat st;
   bool ok = fstat(fd, &st) == 0;
   bool need_hdr = ok && st.st_size == 0;
+  if (ok && st.st_size > 0) {
+    /* A header cut short holds no record yet: write it again */
+    char head[160];
+    size_t want = st.st_size < (off_t)sizeof(head) ? (size_t)st.st_size : sizeof(head);
+    ssize_t got = pread(fd, head, want, 0);
+    if (got != (ssize_t)want) ok = false;
+    else if (!memchr(head, '\n', want) && want < sizeof(head)) {
+      ok = ftruncate(fd, 0) == 0;
+      need_hdr = true;
+    }
+  }
   /* After a record cut short, start on a line of its own */
   char last = '\n';
-  if (ok && st.st_size > 0 && pread(fd, &last, 1, st.st_size - 1) != 1) ok = false;
+  if (ok && !need_hdr && pread(fd, &last, 1, st.st_size - 1) != 1) ok = false;
   tmt_strbuf sb;
   sb_init(&sb);
   if (ok && last != '\n') ok = sb_appendf(&sb, "\n") == 0;
-  if (ok && need_hdr) ok = sb_appendf(&sb, "FP\t%s\n", fp) == 0;
+  if (ok && need_hdr) ok = sb_appendf(&sb, "FP2\t%s\n", fp) == 0;
   if (ok) {
     ok = sb_appendf(&sb, "RES\t%s\t%u\t%s\t%s\t%s\t.\n", m->id, m->verdict,
                     m->evidence[0] ? m->evidence : "replayed", m->witness[0] ? m->witness : "-",

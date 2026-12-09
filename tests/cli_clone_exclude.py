@@ -294,7 +294,9 @@ for obj, src_c, extra in rules:
     mk += f"$(O)/{obj}: {src_c}\n\t@mkdir -p $(O)\n\t$(CC) {extra}-c {src_c} -o $@\n"
 mk += "app: $(O)/main.o $(O)/lib_a.o $(O)/oth.o\n\t$(CC) $^ -o app\napp2: $(O)/main2.o $(O)/lib_b.o\n\t$(CC) $^ -o app2\n"
 write(os.path.join(only, "Makefile"), mk)
-pre = run(["make", "-s", "CC=/usr/bin/clang"], cwd=only)
+# the compiler source replays build with (TMT_REAL_CC, else clang on macOS and cc elsewhere)
+replay_cc = os.environ.get("TMT_REAL_CC") or ("/usr/bin/clang" if sys.platform == "darwin" else "cc")
+pre = run(["make", "-s", f"CC={replay_cc}"], cwd=only)
 assert pre.returncode == 0, pre.stderr
 res = run([tmtc, "analyze", "--dir", only, "--no-config", "--format", "json", "--quiet",
            "--build-cmd", 'case "$CC" in *tmt-cc*) make -s -B;; *) make -s;; esac', "--test-cmd", "./app && ./app2",
@@ -305,6 +307,27 @@ assert res.returncode == 0 and rep["evaluation"] == "complete", ctx
 ev = {(fd["file"], fd["evidence"]) for fd in rep["findings"]}
 assert ("lib.c", "source-replay") in ev and ("oth.c", "replayed") in ev, ctx
 print("[cli] S19 the copy check touches only the sources rebuilt there.")
+
+# A run resumed with --audit rebuilds survivors from the checkpoint in a copy: it checks the copy
+# first (the fingerprint leaves --audit out), and does not report a disagreement for each
+aud = os.path.join(scratch, "audit-resume")
+write(os.path.join(aud, "lib.c"), LIB)
+write(os.path.join(aud, "main.c"), "int lib_ge(int x);\nint main(void) { return lib_ge(6) == 1 ? 0 : 1; }\n")
+write(os.path.join(aud, "inc/cfg.h"), "#define CFG 1\n")
+aud_args = [tmtc, "analyze", "--dir", aud, "--no-config", "--format", "json", "--quiet",
+            "--build-cmd", "$CC -std=c11 -include inc/cfg.h main.c lib.c -o app", "--test-cmd", "./app; exit 0",
+            "--clone-exclude", "inc", "--checkpoint", os.path.join(scratch, "audit-resume.ck"), "lib.c"]
+res = run(aud_args)
+rep = json.loads(res.stdout)
+# every mutant survives (the tests check nothing), so only survivors are there to audit
+assert res.returncode == 2 and rep["summary"]["survived"] == rep["summary"]["mutants_total"] > 0, \
+    f"audit first run: rc={res.returncode} {res.stdout[:1200]}"
+res = run(aud_args + ["--audit", "1"])
+ctx = f"audit resume: rc={res.returncode} {res.stderr[-800:]} {res.stdout[:1500]}"
+rep = json.loads(res.stdout)
+assert res.returncode == 1 and rep["evaluation"] == "baseline-failed" and "in the build copy" in rep["error"], ctx
+assert not any(fd["verdict"] == "audit-disagreement" for fd in rep["findings"]), ctx
+print("[cli] S19 a run resumed with --audit checks the copy before rebuilding survivors there.")
 
 # A signal while the copy is checked is an interrupted run (128+N), not a failed baseline
 import signal
