@@ -642,6 +642,20 @@ bool tmt_source_replay_excluded(const tmt_config *cfg, const char *abs_proj, con
          exclude_relation(&excludes, rel_file) == TMT_CLONE_SKIP;
 }
 
+/* Whether a failed build's output says a process of it was stopped by a signal: make's
+   "*** [target] Killed" (GNU) / "Killed: 9" (BSD) / "Error 137", the drivers' "Killed signal
+   terminated program cc1" (GCC) and "failed due to signal" / "unable to execute command: Killed"
+   (Clang), a shell's "Terminated" or "Segmentation fault" for a recipe line */
+static bool build_stopped_by_signal(const char *out) {
+  static const char *const k_marks[] = { "] Killed", "Killed: ", "Killed signal", "due to signal",
+                                         "] Terminated", "] Segmentation fault", "Error 137", "Error 143",
+                                         "terminated by signal", "execute command: Killed" };
+  for (size_t i = 0; i < sizeof(k_marks) / sizeof(k_marks[0]); i++) {
+    if (strstr(out, k_marks[i])) return true;
+  }
+  return false;
+}
+
 /* The end of the failing command's output in the copy check (which runs alone, with m == NULL) */
 static char g_check_tail[200];
 
@@ -782,6 +796,15 @@ int tmt_source_replay_mutant(const tmt_config *cfg, const char *abs_proj, const 
     snprintf(out_evidence, 32, "source-replay");
     snprintf(out_detail, 256, "isolated build command failed to execute (exit=%d)", bres.exit_code);
     return -1;
+  }
+  if (bres.exit_code != 0 && build_stopped_by_signal(bres.stderr_tail)) {
+    /* A compiler killed under make (out of memory, a stop from outside): make exits 2 and only its
+       message tells; that is no compiler that rejected the mutant */
+    iso_rm_rf(iso_dir);
+    *out_verdict = TMT_V_ERROR;
+    snprintf(out_evidence, 32, "source-replay");
+    snprintf(out_detail, 256, "a process of the isolated build was stopped by a signal (exit=%d)", bres.exit_code);
+    return 0;
   }
   if (bres.exit_code != 0) {
     iso_rm_rf(iso_dir);

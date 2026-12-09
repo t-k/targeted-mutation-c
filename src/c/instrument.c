@@ -37,6 +37,11 @@ static void render_probe_node(const char *src, const span_node *nodes, size_t n_
                               int idx, tmt_strbuf *out) {
   const tmt_site *s = nodes[idx].site;
   uint32_t sid = nodes[idx].assigned_id;
+  /* The probe starts with a name (tmt_rt_gate_...): after a letter, digit or _ it would merge with
+     it ("return(a) < b" as "returntmt_rt_gate_u32(...)") */
+  if (s->start_off > 0 && (isalnum((unsigned char)src[s->start_off - 1]) || src[s->start_off - 1] == '_')) {
+    sb_append(out, " ", 1);
+  }
 
   tmt_strbuf lhs, rhs;
   sb_init(&lhs);
@@ -566,6 +571,36 @@ int tmt_apply_single_source_mutant(const char *src, size_t src_len,
       rlens[0] = (uint32_t)(wlen + lost);
     }
   }
+  /* A written part that starts or ends with a letter, digit or _ next to one in the source would
+     merge with it into one token ("return(a) < b" as "return__extension__ ..."): a space keeps
+     them apart */
+  char *spaced = NULL;
+  if (rlens[0] > 0 && starts[0] <= ends[0] && ends[0] <= src_len) {
+#define TMT_IDENT_CH(c) (isalnum((unsigned char)(c)) || (c) == '_')
+    /* only at the edges of the expression: inside it the neighbour is part of the original text
+       ("18" written as "17" writes "7" after the "1") */
+    bool lead = starts[0] == m->start_off && starts[0] > 0 && TMT_IDENT_CH(src[starts[0] - 1]) &&
+                TMT_IDENT_CH(repl[0]);
+    bool trail = ends[0] == m->end_off && ends[0] < src_len && TMT_IDENT_CH(src[ends[0]]) &&
+                 TMT_IDENT_CH(repl[rlens[0] - 1]);
+#undef TMT_IDENT_CH
+    if (lead || trail) {
+      spaced = (char *)malloc((size_t)rlens[0] + 3);
+      if (!spaced) {
+        free(with_breaks);
+        free(spliced);
+        return -1;
+      }
+      size_t w = 0;
+      if (lead) spaced[w++] = ' ';
+      memcpy(spaced + w, repl, rlens[0]);
+      w += rlens[0];
+      if (trail) spaced[w++] = ' ';
+      spaced[w] = '\0';
+      repl = spaced;
+      rlens[0] = (uint32_t)w;
+    }
+  }
   uint32_t cap = (uint32_t)(src_len + rlens[0] + 64);
 
   uint32_t needed = TmtCPatch_validate_and_measure_spans(
@@ -574,6 +609,7 @@ int tmt_apply_single_source_mutant(const char *src, size_t src_len,
   if (!dst) {
     free(with_breaks);
     free(spliced);
+    free(spaced);
     return -1;
   }
   uint32_t written = TmtCPatch_apply_spans(
@@ -582,6 +618,7 @@ int tmt_apply_single_source_mutant(const char *src, size_t src_len,
     1, starts, ends, roffs, rlens, dst, needed);
   free(with_breaks);
   free(spliced);
+  free(spaced);
   if (written == TmtCPatch_patch_invalid) {
     free(dst);
     return -1;

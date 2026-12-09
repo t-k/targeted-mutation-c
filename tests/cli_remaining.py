@@ -935,10 +935,68 @@ def section_d22():
     # The next plain build makes the archive again from the source and links
     plain = subprocess.run("make && ./app", shell=True, cwd=root, capture_output=True, text=True)
     assert plain.returncode == 0, plain.stdout + plain.stderr
+
+    def judged(name, build, expect_gone=("libfoo.a",), extra=()):
+        r = os.path.join(scratch, name)
+        if not os.path.isdir(r):
+            r = project(name, {"foo.c": "int lt(int a, int b) { return a < b; }\n",
+                               "main.c": "int lt(int, int);\nint main(void) { return lt(1, 2) && !lt(2, 2) ? 0 : 1; }\n"})
+        res = run([tmtc, "analyze", "--dir", r, "--no-config", "--format", "json", *extra,
+                   "--build-cmd", build, "--test-cmd", "./app", "foo.c"])
+        rp = json.loads(res.stdout)
+        for g in expect_gone:
+            assert not os.path.exists(os.path.join(r, g)), (name, g, os.listdir(r))
+        return r, rp, res
+    # A link of archives alone gets the runtime and the archive's sites
+    _, rp, res = judged("archive-only", "$CC -c foo.c -o foo.o && $CC -c main.c -o main.o && ar rcs libfoo.a foo.o && "
+                                        "ar rcs libmain.a main.o && $CC -o app libmain.a libfoo.a")
+    assert rp["summary"]["sites"] >= 1 and rp["summary"]["killed"] >= 1 and rp["summary"]["incomplete"] == 0, (rp["summary"], res.stderr[-400:])
+    # A link that fails after the archive was made: the archive is removed all the same
+    judged("archive-failed-link", "$CC -c foo.c -o foo.o && ar rcs libfoo.a foo.o && $CC main.c -L. -lfoo -lnosuchlib -o app")
+    # Clang LTO: the members are bitcode, where the marker is not spelled out
+    cc_ver = subprocess.run(os.environ.get("CC", "cc") + " --version", shell=True, capture_output=True, text=True).stdout
+    if "clang" in cc_ver and sys.platform == "darwin":
+        _, rp, res = judged("archive-lto", "$CC -flto -c foo.c -o foo.o && ar rcs libfoo.a foo.o && $CC -flto main.c -L. -lfoo -o app")
+        assert rp["summary"]["sites"] >= 1 and rp["summary"]["killed"] >= 1, (rp["summary"], res.stderr[-400:])
+    # -Wl,-Bstatic takes the archive although a shared library sits beside it (GNU ld)
+    if sys.platform.startswith("linux"):
+        _, rp, res = judged("archive-bstatic", "cc -shared -fPIC foo.c -o libfoo.so && $CC -c foo.c -o foo.o && "
+                                               "ar rcs libfoo.a foo.o && $CC main.c -L. -Wl,-Bstatic -lfoo -Wl,-Bdynamic -o app")
+        assert rp["summary"]["sites"] >= 1 and rp["summary"]["killed"] >= 1, (rp["summary"], res.stderr[-400:])
+    # A checkpoint of an archive project matches on the next run (the archive's bytes are the build's)
+    ckpt = os.path.join(scratch, "archive.ckpt")
+    for _ in range(2):
+        _, rp, res = judged("archive-ckpt", "$CC -c foo.c -o foo.o && ar rcs libfoo.a foo.o && $CC main.c -L. -lfoo -o app",
+                            extra=("--checkpoint", ckpt))
+        assert res.returncode in (0, 2) and rp["summary"]["incomplete"] == 0, (res.returncode, res.stderr[-400:])
+    # A compiler killed under make (make exits 2) is no verdict, not a mutant that did not compile
+    r = project("make-killed", {"foo.c": "int lt(int a, int b) { return a < b; }\n",
+                                "main.c": "int lt(int, int);\nint main(void) { return lt(1, 2) ? 0 : 1; }\n",
+                                "Makefile": "app: main.c foo.c\n\tcase \"$$PWD\" in */iso-*) kill -9 $$$$;; esac; $(CC) main.c foo.c -o app\n"})
+    res = run([tmtc, "analyze", "--dir", r, "--no-config", "--format", "json", "--source-only",
+               "--build-cmd", 'make CC="$CC"', "--test-cmd", "./app", "foo.c"])
+    verdicts = {f["verdict"] for f in json.loads(res.stdout)["findings"]}
+    assert "non-viable" not in verdicts and "error" in verdicts, (verdicts, res.stderr[-400:])
     print("[cli] S26 code in a static archive is judged, and the instrumented archive is removed.")
 
 
+
+# --- D23: a comparison right after a keyword (return(a) < b): the probe and the rewrites stay apart from it, and
+#     --audit rebuilds a margin mutant in the form the probe runs -----------------------------------
+def section_d23():
+    root = project("audit-margin", {"c.c": "int below(unsigned a, unsigned b) {\n  return(a) < b;\n}\n",
+                                    "t.c": "#include <limits.h>\nint below(unsigned a, unsigned b);\n"
+                                           "int main(void) { return below(0u, UINT_MAX) == 1 ? 0 : 1; }\n"})
+    res = run([tmtc, "analyze", "--dir", root, "--no-config", "--format", "json", "--audit", "20",
+               "--rule", "comparison-margin", "--build-cmd", "$CC -std=c11 c.c t.c -o app", "--test-cmd", "./app", "c.c"])
+    rp = json.loads(res.stdout)
+    assert rp["findings"] and all(f["verdict"] != "audit-disagreement" for f in rp["findings"]), \
+        [(f["replacement"], f["verdict"], f.get("detail")) for f in rp["findings"]]
+    assert rp["evaluation"] == "complete", (rp["evaluation"], res.stderr[-400:])
+    print("[cli] S26 return(a) < b is instrumented and rewritten apart from the keyword; --audit agrees on its margins.")
+
+
 only = {t for t in os.environ.get("S26_ONLY", "").split(",") if t}
-for tag, fn in (("D1", section_d1), ("D2", section_d2), ("D3", section_d3), ("D8/D9", section_d8_d9), ("D4", section_d4), ("D5", section_d5), ("D6", section_d6), ("D13", section_d13), ("D14", section_d14), ("D15", section_d15), ("D17", section_d17), ("D19", section_d19), ("D20", section_d20), ("D21", section_d21), ("D22", section_d22)):
+for tag, fn in (("D1", section_d1), ("D2", section_d2), ("D3", section_d3), ("D8/D9", section_d8_d9), ("D4", section_d4), ("D5", section_d5), ("D6", section_d6), ("D13", section_d13), ("D14", section_d14), ("D15", section_d15), ("D17", section_d17), ("D19", section_d19), ("D20", section_d20), ("D21", section_d21), ("D22", section_d22), ("D23", section_d23)):
     if not only or any(t in only for t in tag.split("/")):
         fn()

@@ -181,6 +181,35 @@ static void test_multiline_source_mutant(void) {
   static const char src19[] = "int g(int a, int b, int c) {\n  return (a // see /* here\n + b) && c;\n}\n";
   apply_one(src19, "(a // see /* here\n + b) && c", "(a // see /* here  + b) && c", "!!((a // see /* here  + b))",
             "int g(int a, int b, int c) {\n  return !!((a /* see / * here*/  + b))\n;\n}\n");
+  /* A record that fills its buffer may be cut off: the rewrite is refused even when the cut-off text
+     would compile (a replacement of 255 bytes, an original of 255 bytes) */
+  {
+    static char long_src[600];
+    char expr[300];
+    memset(expr, ' ', 254);
+    expr[0] = 'a';
+    memcpy(expr + 245, "&& b || c", 9);
+    expr[254] = '\0';
+    snprintf(long_src, sizeof(long_src), "int f(int a, int b, int c) {\n  return %s;\n}\n", expr);
+    char repl[300];
+    snprintf(repl, sizeof(repl), "(%s)", expr); /* 256 bytes: cut to 255 in the record */
+    apply_refused(long_src, expr, expr, repl);
+    char shorter[300];
+    snprintf(shorter, sizeof(shorter), "%.253s", expr);
+    snprintf(repl, sizeof(repl), "(%s)", shorter); /* 255 bytes: fills the record */
+    apply_refused(long_src, expr, expr, repl);
+  }
+  /* A letter next to the written part is kept apart from it: return(a) < b */
+  static const char src25[] = "int f(int a, int b) {\n  return(a) < b;\n}\n";
+  apply_one(src25, "(a) < b", "(a) < b", "__extension__ ((a) <= b)",
+            "int f(int a, int b) {\n  return __extension__ ((a) <= b);\n}\n");
+  /* Inside the expression the neighbour is part of it: 18 as 17 writes 7 after the 1 */
+  static const char src27[] = "int f(int age) {\n  return age >= 18;\n}\n";
+  apply_one(src27, "age >= 18", "age >= 18", "age >= 17", "int f(int age) {\n  return age >= 17;\n}\n");
+  /* A line splice outside literals in a flattened record is put back from the source */
+  static const char src26[] = "int f(int a, int b) {\n  return a && \\\n         b;\n}\n";
+  apply_one(src26, "a && \\\n         b", "a && \\          b", "(a || \\          b)",
+            "int f(int a, int b) {\n  return (a || \\\n         b);\n}\n");
   /* An expression that ends the buffer */
   static const char src3[] = "a\n< 10";
   apply_one(src3, "a\n< 10", "a < 10", "a <= 10", "a\n<= 10");

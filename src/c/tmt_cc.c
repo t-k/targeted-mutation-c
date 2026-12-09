@@ -330,17 +330,27 @@ static void collect_link_archives(const arg_vec *args, arg_vec *out) {
     else if (strncmp(a, "-L", 2) == 0 && a[2]) dirs[nd++] = a + 2;
   }
   dirs[nd++] = ".";
+  bool all_static = false; /* -static: every -l is an archive */
+  for (int i = 0; i < args->count; i++) all_static |= strcmp(args->items[i], "-static") == 0;
+  bool bstatic = false;    /* -Wl,-Bstatic up to the next -Wl,-Bdynamic */
   for (int i = 0; i < args->count; i++) {
     const char *a = args->items[i];
     char path[PATH_MAX];
     path[0] = '\0';
+    if (strncmp(a, "-Wl,", 4) == 0 || (strcmp(a, "-Xlinker") == 0 && i + 1 < args->count)) {
+      const char *v = a[1] == 'W' ? a + 4 : args->items[i + 1];
+      const char *st = strstr(v, "-Bstatic"), *dy = strstr(v, "-Bdynamic");
+      if (st && (!dy || dy < st)) bstatic = true;
+      else if (dy) bstatic = false;
+      continue;
+    }
     if (a[0] != '-' && has_ext(a, ".a")) {
       snprintf(path, sizeof(path), "%s", a);
     } else if (strncmp(a, "-l", 2) == 0 && (a[2] || i + 1 < args->count)) {
       const char *name = a[2] ? a + 2 : args->items[++i];
       bool exact = name[0] == ':';
       for (int d = 0; d < nd && !path[0]; d++) {
-        if (!exact) {
+        if (!exact && !all_static && !bstatic) {
           static const char *const exts[] = { ".so", ".dylib", ".tbd" };
           bool shared = false;
           for (size_t e = 0; e < sizeof(exts) / sizeof(exts[0]) && !shared; e++) {
@@ -369,10 +379,20 @@ static void collect_link_archives(const arg_vec *args, arg_vec *out) {
 /* An archive that holds instrumented code was put together by the build from instrumented objects
    (ar runs without tmt-cc): it is recorded like an output. Left in place, it is newer than its
    sources, so the next plain build would link it and miss tmt_rt_* */
-static void record_instrumented_archives(const arg_vec *archives) {
+static int add_archive_members(const char *workdir, const char *archive, tmt_strbuf *manifest, arg_vec *added);
+
+/* Whether an archive holds instrumented objects: the marker, or a member that is an object tmt-cc
+   compiled (an LTO archive holds bitcode, where the marker is not spelled out) */
+static bool archive_instrumented(const char *workdir, const char *path, struct stat *checked) {
+  if (holds_instrumented_code(path, checked)) return true;
+  if (stat(path, checked) != 0) return false;
+  return add_archive_members(workdir, path, NULL, NULL) > 0;
+}
+
+static void record_instrumented_archives(const char *workdir, const arg_vec *archives) {
   for (int i = 0; i < archives->count; i++) {
     struct stat checked;
-    if (holds_instrumented_code(archives->items[i], &checked)) record_output(archives->items[i], &checked);
+    if (archive_instrumented(workdir, archives->items[i], &checked)) record_output(archives->items[i], &checked);
   }
 }
 
@@ -711,14 +731,18 @@ static int add_archive_members(const char *workdir, const char *archive, tmt_str
     tmt_sha256_hex((const uint8_t *)data, clen, sha);
     for (int i = 0; i < sc_shas.count; i++) {
       if (strcmp(sc_shas.items[i], sha) != 0) continue;
+      if (!manifest) {
+        found++;
+        break;
+      }
       bool dup = false;
-      for (int k = 0; k < added->count && !dup; k++) dup = strcmp(added->items[k], sc_paths.items[i]) == 0;
+      for (int k = 0; added && k < added->count && !dup; k++) dup = strcmp(added->items[k], sc_paths.items[i]) == 0;
       if (dup) break;
       size_t sl = 0;
       char *sc = tmt_read_file(sc_paths.items[i], &sl);
       if (sc) {
         sb_append(manifest, sc, sl);
-        av_push(added, sc_paths.items[i]);
+        if (added) av_push(added, sc_paths.items[i]);
         found++;
         free(sc);
       }
@@ -774,10 +798,7 @@ static int finalize_link_manifest(const char *workdir, uint64_t build_id,
     fprintf(stderr, "[tmt-cc] WARNING: %d linked object(s) differed from instrumented sidecar\n", mismatched);
   }
   for (int i = 0; archives && i < archives->count; i++) {
-    struct stat chk;
-    if (holds_instrumented_code(archives->items[i], &chk)) {
-      instrumented += add_archive_members(workdir, archives->items[i], &manifest, &added);
-    }
+    instrumented += add_archive_members(workdir, archives->items[i], &manifest, &added);
   }
   av_free(&added);
 
@@ -1138,7 +1159,19 @@ int tmt_cc_main(int argc, char **argv, bool is_cxx) {
     }
   }
 
-  if (passthrough || (c_inputs.count == 0 && o_inputs.count == 0)) {
+  /* A link of archives alone (cc -o tests libmain.a libfoo.a) needs the runtime when one of them holds
+     instrumented objects */
+  bool archive_link = false;
+  if (!passthrough && !compile_only && c_inputs.count == 0 && o_inputs.count == 0) {
+    arg_vec al = {0};
+    collect_link_archives(&args, &al);
+    for (int i = 0; i < al.count && !archive_link; i++) {
+      struct stat chk;
+      archive_link = archive_instrumented(workdir, al.items[i], &chk);
+    }
+    av_free(&al);
+  }
+  if (passthrough || (c_inputs.count == 0 && o_inputs.count == 0 && !archive_link)) {
     arg_vec pass = {0};
     av_push(&pass, real_cc);
     for (int i = 0; i < args.count; i++) av_push(&pass, args.items[i]);
@@ -1402,14 +1435,14 @@ int tmt_cc_main(int argc, char **argv, bool is_cxx) {
      instrumented) */
   const char *link_out = out_path ? out_path : "a.out";
   out_state link_before = output_state(link_out);
+  arg_vec archives = {0};
+  if (!compile_only) collect_link_archives(&args, &archives);
   int rc = run_argv_sync(final_cmd.items);
   if (rc == 0) {
     /* (a dry run, -###, never gets here: it is passed through) The output may be named to the
        linker alone (-Wl,-o,app): the manifest is written all the same, and only an output seen
        written is recorded for removal */
     bool wrote = !compile_only && output_written(&link_before, link_out);
-    arg_vec archives = {0};
-    if (!compile_only) collect_link_archives(&args, &archives);
     finalize_link_manifest(workdir, build_id, &linked_objs, &archives, out_path);
     /* Only a program that holds instrumented code (from an object, or an archive member the link
        pulled in): one of plain sources, such as a generator, is left whatever it links */
@@ -1417,9 +1450,11 @@ int tmt_cc_main(int argc, char **argv, bool is_cxx) {
     if (!compile_only && wrote && holds_instrumented_code(link_out, &checked)) {
       record_output(link_out, &checked);
     }
-    if (!compile_only) record_instrumented_archives(&archives);
-    av_free(&archives);
   }
+  /* Also after a failed link: the archive was made all the same, and its target depends on the
+     sources alone, so the next plain build would take it */
+  if (!compile_only) record_instrumented_archives(workdir, &archives);
+  av_free(&archives);
 
   targets_free(&targets); av_free(&final_cmd); av_free(&linked_objs); av_free(&args);
   av_free(&c_inputs); av_free(&o_inputs); av_free(&abi_flags); av_free(&clang_parse_flags); av_free(&narrow_parse_flags); av_free(&compile_flags);

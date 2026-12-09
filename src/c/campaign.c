@@ -1466,10 +1466,17 @@ static int walk_test_files(const char *abs_proj, const char *cur_dir, const char
 static bool is_build_artifact_file(const char *abs_path) {
   int fd = open(abs_path, O_RDONLY);
   if (fd < 0) return false;
-  unsigned char hdr[4] = {0};
+  unsigned char hdr[8] = {0};
   ssize_t n = read(fd, hdr, sizeof(hdr));
   close(fd);
   if (n < 4) return false;
+  /* Static archives (and thin ones): the objects in them carry the build id too */
+  if (n == 8 && (memcmp(hdr, "!<arch>\n", 8) == 0 || memcmp(hdr, "!<thin>\n", 8) == 0)) return true;
+  /* LLVM bitcode (-flto objects), raw or in its wrapper */
+  if ((hdr[0] == 'B' && hdr[1] == 'C' && hdr[2] == 0xC0 && hdr[3] == 0xDE) ||
+      (hdr[0] == 0xDE && hdr[1] == 0xC0 && hdr[2] == 0x17 && hdr[3] == 0x0B)) {
+    return true;
+  }
   /* ELF magic (instrumented binaries embed per-build random build_id) */
   if (hdr[0] == 0x7f && hdr[1] == 'E' && hdr[2] == 'L' && hdr[3] == 'F') return true;
   /* Mach-O / Fat Mach-O magic (non-deterministic UUID/codesign + build_id) */
@@ -3968,10 +3975,22 @@ static int run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_s
       if (!audit_may_rebuild(cfg, m) || m->verdict == 0) continue;
       bool probe_killed = (m->verdict == TMT_V_KILLED);
       bool probe_survived = !probe_killed;
+      /* A comparison-margin mutant is rebuilt in the form that does what the probe does (a raw
+         n + 1 wraps where the probe keeps the original result), as for the sanitizer re-run; one
+         with no such form, or over several lines, has no rebuild to compare */
+      const tmt_mutant *rebuilt = m;
+      tmt_mutant formed;
+      if (m->rule == TMT_RULE_CMP_MARGIN) {
+        char form[sizeof(formed.replacement)];
+        if (tmt_margin_source_form(m, form, sizeof(form)) != 0 || source_span_has_break(abs_proj, m)) continue;
+        formed = *m;
+        memcpy(formed.replacement, form, sizeof(formed.replacement));
+        rebuilt = &formed;
+      }
 
       uint32_t sv = TMT_V_ERROR;
       char sev[32] = {0}, sdet[256] = {0};
-      tmt_source_replay_mutant(cfg, abs_proj, workdir, 100000 + i, mutant_timeout, m, &sv, sev, sdet);
+      tmt_source_replay_mutant(cfg, abs_proj, workdir, 100000 + i, mutant_timeout, rebuilt, &sv, sev, sdet);
       if (tmt_runner_interrupted(&sig_code)) {
         stats->interrupted = true;
         stats->interrupted_code = sig_code;
