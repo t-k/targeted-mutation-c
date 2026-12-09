@@ -856,10 +856,89 @@ def section_d20():
                "--clone-exclude", "unused", "--build-cmd", slow_in_copy, "--test-cmd", "./app", "lib.c"])
     err = json.loads(res.stdout).get("error", "")
     assert res.returncode == 1 and "time limit of 1 s (raise it with --build-timeout" in err, (res.returncode, err)
+    # A copy whose tests run out of time, with --timeout-as-killed: the limit, not a failing test
+    slow_test = 'case "$PWD" in */iso-*) sleep 20;; esac; ./app'
+    res = run([tmtc, "analyze", "--dir", root, "--no-config", "--format", "json", "--source-only", "--timeout", "1",
+               "--timeout-as-killed", "--clone-exclude", "unused", "--build-cmd", "$CC -std=c11 main.c lib.c -o app",
+               "--test-cmd", slow_test, "lib.c"])
+    err = json.loads(res.stdout).get("error", "")
+    assert res.returncode == 1 and "the tests ran past their time limit of" in err and "--timeout <SEC>" in err, \
+        (res.returncode, err)
+    # A rebuild out of time on a loaded machine is tried again when the run resumes from its checkpoint
+    ckpt = os.path.join(scratch, "slow-copy.ckpt")
+    flag = os.path.join(scratch, "slow-copy.flag")  # outside the project, whose contents the checkpoint keys
+    open(flag, "w").close()
+    transient = f'case "$PWD" in */iso-*) [ -e "{flag}" ] && sleep 4;; esac; $CC -std=c11 main.c lib.c -o app'
+    args = [tmtc, "analyze", "--dir", root, "--no-config", "--format", "json", "--source-only", "--build-timeout", "1",
+            "--checkpoint", ckpt, "--build-cmd", transient, "--test-cmd", "./app", "lib.c"]
+    first = json.loads(run(args).stdout)
+    assert first["summary"]["incomplete"] > 0, first["summary"]
+    os.remove(flag)
+    res = run(args)
+    second = json.loads(res.stdout)
+    assert res.returncode in (0, 2) and second["summary"]["incomplete"] == 0 and second["summary"]["killed"] > 0, \
+        (res.returncode, second["summary"], res.stderr[-400:])
     print("[cli] S26 a source rebuild or copy check that runs out of time names the limit and leaves the run incomplete.")
 
 
+
+# --- D21: logical chains: probe size, a rewrite that does not fit, a line splice --------------------
+def section_d21():
+    # A 15-term guard: each operand is written once in the probe (3^14 copies before)
+    terms = " && ".join(f"x[{i}] > 0" for i in range(15))
+    root = project("guard15", {"g.c": "int guard(const int *x) {\n  return " + terms + ";\n}\n",
+                               "t.c": "int guard(const int *x);\nint main(void) { int a[15] = {1,1,1,1,1,1,1,1,1,1,1,1,1,1,1};"
+                                      " return guard(a) == 1 ? 0 : 1; }\n"})
+    work = os.path.join(scratch, "guard15-work")
+    res = run([tmtc, "analyze", "--dir", root, "--no-config", "--format", "json", "--full", "--work-dir", work,
+               "--rule", "logical-op", "--build-cmd", "$CC -std=c11 g.c t.c -o app", "--test-cmd", "./app", "g.c"])
+    rep_ = json.loads(res.stdout)
+    assert rep_["summary"]["incomplete"] == 0 and rep_["summary"]["mutants_total"] == 14, (rep_["summary"], res.stderr[-400:])
+    sizes = [os.path.getsize(os.path.join(dp, f)) for dp, _, fs in os.walk(work) for f in fs if f.startswith("tu_") and f.endswith(".c")]
+    assert sizes and max(sizes) < 64 * 1024, sizes
+    # An outer || whose parenthesized rewrite does not fit the record: the source rewrite is refused
+    # (non-viable), never a || b && c, which reads another expression and survives any3(1, 0, 0)
+    body = "(a" + " " * (254 - len("(a) || b || c")) + ") || b || c"
+    assert len(body) == 254, len(body)
+    root = project("long-or", {"c.c": "int any3(int a, int b, int c) {\n  return " + body + ";\n}\n",
+                               "t.c": "int any3(int a, int b, int c);\n"
+                                      "int main(void) { return any3(0, 0, 0) == 0 && any3(1, 0, 0) == 1 ? 0 : 1; }\n"})
+    for prof in ("--full", "--source-only"):
+        res = run([tmtc, "analyze", "--dir", root, "--no-config", "--format", "json", prof, "--rule", "logical-op",
+                   "--build-cmd", "$CC -std=c11 c.c t.c -o app", "--test-cmd", "./app", "c.c"])
+        outer = [f for f in json.loads(res.stdout)["findings"] if f["original"].count("||") == 2]
+        assert len(outer) == 1 and outer[0]["verdict"] in ("killed", "non-viable"), (prof, outer)
+    # A line splice in the expression: the rewrite from the build's record keeps it, so the probe and
+    # the source rebuild of --audit agree
+    root = project("splice", {"c.c": "int both(int a, int b) {\n  return a && \\\n         b;\n}\n",
+                              "t.c": "int both(int a, int b);\nint main(void) { return both(1, 1) == 1 ? 0 : 1; }\n"})
+    res = run([tmtc, "analyze", "--dir", root, "--no-config", "--format", "json", "--full", "--audit", "5",
+               "--rule", "logical-op", "--build-cmd", "$CC -std=c11 c.c t.c -o app", "--test-cmd", "./app", "c.c"])
+    rep_ = json.loads(res.stdout)
+    assert rep_["evaluation"] == "complete" and all(f["verdict"] != "audit-disagreement" for f in rep_["findings"]), \
+        (rep_["evaluation"], [(f["replacement"], f["verdict"], f.get("detail")) for f in rep_["findings"]])
+    print("[cli] S26 logical chains: the probe writes each operand once; a rewrite that does not fit or crosses a splice stays right.")
+
+
+# --- D22: code in a static archive is judged, and the archive is removed with the objects -----------
+def section_d22():
+    root = project("archive", {"foo.c": "int lt(int a, int b) { return a < b; }\n",
+                               "main.c": "int lt(int, int);\nint main(void) { return lt(1, 2) && !lt(2, 2) ? 0 : 1; }\n",
+                               "Makefile": "app: main.c libfoo.a\n\t$(CC) main.c -L. -lfoo -o app\n"
+                                           "libfoo.a: foo.c\n\t$(CC) -c foo.c -o foo.o && ar rcs libfoo.a foo.o\n"})
+    res = run([tmtc, "analyze", "--dir", root, "--no-config", "--format", "json",
+               "--build-cmd", 'make CC="$CC"', "--test-cmd", "./app", "foo.c"])
+    rep_ = json.loads(res.stdout)
+    assert rep_["summary"]["sites"] >= 1 and rep_["summary"]["killed"] >= 1 and rep_["summary"]["incomplete"] == 0, \
+        (rep_["summary"], res.stderr[-400:])
+    assert not os.path.exists(os.path.join(root, "libfoo.a")), os.listdir(root)
+    # The next plain build makes the archive again from the source and links
+    plain = subprocess.run("make && ./app", shell=True, cwd=root, capture_output=True, text=True)
+    assert plain.returncode == 0, plain.stdout + plain.stderr
+    print("[cli] S26 code in a static archive is judged, and the instrumented archive is removed.")
+
+
 only = {t for t in os.environ.get("S26_ONLY", "").split(",") if t}
-for tag, fn in (("D1", section_d1), ("D2", section_d2), ("D3", section_d3), ("D8/D9", section_d8_d9), ("D4", section_d4), ("D5", section_d5), ("D6", section_d6), ("D13", section_d13), ("D14", section_d14), ("D15", section_d15), ("D17", section_d17), ("D19", section_d19), ("D20", section_d20)):
+for tag, fn in (("D1", section_d1), ("D2", section_d2), ("D3", section_d3), ("D8/D9", section_d8_d9), ("D4", section_d4), ("D5", section_d5), ("D6", section_d6), ("D13", section_d13), ("D14", section_d14), ("D15", section_d15), ("D17", section_d17), ("D19", section_d19), ("D20", section_d20), ("D21", section_d21), ("D22", section_d22)):
     if not only or any(t in only for t in tag.split("/")):
         fn()

@@ -30,4 +30,6 @@ if len(sys.argv) > 3:
     short = sorted(set(re.findall(r'strcmp\(a, "(-[a-zA-Z])"\)', open(sys.argv[3], encoding="utf-8").read())))
     missing_short = [o for o in short if not re.search(r"(?<![\w-])" + re.escape(o) + r"(?![\w-])", help_text)]
     assert not missing_short, f"one-letter options the parser takes but --help does not name: {', '.join(missing_short)}"
+    short_undoc = [o for o in short if not re.search(r"(?<![\w-])" + re.escape(o) + r"(?![\w-])", code)]
+    assert not short_undoc, f"one-letter options missing from README.md: {', '.join(short_undoc)}"
 print(f"[cli] README documents all {len(options)} options of --help.")

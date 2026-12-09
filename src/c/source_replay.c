@@ -757,13 +757,6 @@ int tmt_source_replay_mutant(const tmt_config *cfg, const char *abs_proj, const 
     return -1;
   }
   if (bres.exit_code != 0 || bres.timed_out) keep_check_tail(m, &bres);
-  if (bres.term_sig == 0 && (bres.exit_code == 126 || bres.exit_code == 127)) {
-    iso_rm_rf(iso_dir);
-    *out_verdict = TMT_V_ERROR;
-    snprintf(out_evidence, 32, "source-replay");
-    snprintf(out_detail, 256, "isolated build command failed to execute (exit=%d)", bres.exit_code);
-    return -1;
-  }
   if (bres.timed_out) {
     /* Out of time is not a compiler that rejected the mutant: no verdict, and the run is incomplete
        (a cold rebuild or a loaded machine runs past the limit) */
@@ -773,6 +766,22 @@ int tmt_source_replay_mutant(const tmt_config *cfg, const char *abs_proj, const 
     snprintf(out_detail, 256, "the build ran past its time limit of %g s (raise it with --build-timeout <SEC> or "
                               "build_timeout in tmt.toml)", cfg->build_timeout_sec);
     return 0;
+  }
+  if (bres.term_sig != 0) {
+    /* A build killed by a signal (out of memory, a stop from outside) is not a compiler that
+       rejected the mutant */
+    iso_rm_rf(iso_dir);
+    *out_verdict = TMT_V_ERROR;
+    snprintf(out_evidence, 32, "source-replay");
+    snprintf(out_detail, 256, "the isolated build was killed by signal %d", bres.term_sig);
+    return 0;
+  }
+  if (bres.term_sig == 0 && (bres.exit_code == 126 || bres.exit_code == 127)) {
+    iso_rm_rf(iso_dir);
+    *out_verdict = TMT_V_ERROR;
+    snprintf(out_evidence, 32, "source-replay");
+    snprintf(out_detail, 256, "isolated build command failed to execute (exit=%d)", bres.exit_code);
+    return -1;
   }
   if (bres.exit_code != 0) {
     iso_rm_rf(iso_dir);
@@ -795,7 +804,7 @@ int tmt_source_replay_mutant(const tmt_config *cfg, const char *abs_proj, const 
   if (tres.exit_code != 0 || tres.term_sig != 0 || tres.timed_out) keep_check_tail(m, &tres);
 
   if (tres.timed_out) {
-    if (cfg->timeout_as_killed) {
+    if (cfg->timeout_as_killed && m) {
       *out_verdict = TMT_V_KILLED;
       snprintf(out_evidence, 32, "timeout-killed");
     } else {

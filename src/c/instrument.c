@@ -75,19 +75,31 @@ static void render_probe_node(const char *src, const span_node *nodes, size_t n_
   } else if (s->rule == TMT_RULE_LOGICAL_OP) {
     const char *orig_op = (s->op == 1u) ? "&&" : "||";
     const char *flip_op = (s->op == 1u) ? "||" : "&&";
-    /* Preserve exact short-circuit evaluation, evaluation count, 0/1 value, and avoid identifier shadowing */
+    /* Preserve exact short-circuit evaluation, evaluation count, 0/1 value, and avoid identifier shadowing.
+       Each operand is written once: in a && b && c the left operand holds the inner probe, and writing
+       it once per mode made the instrumented source grow as 3^(terms-1).
+       Modes: 0 the original operator, 1 the flipped one, 2 !!lhs, 3 !!rhs, 4 constant 1, else 0.
+       The operator that decides on the left operand alone does so when lhs differs from its
+       identity (&&: 0, ||: 1), and the value is then lhs */
+    int is_and = (s->op == 1u) ? 1 : 0;
+    (void)orig_op;
+    (void)flip_op;
     sb_appendf(out,
-      "(__extension__ ({ tmt_rt_u32 tmt_rt_m_%u_ = tmt_rt_gate_logic_mode(%uu); "
-      "tmt_rt_m_%u_ == 0u ? ((%s) %s (%s)) : "
-      "tmt_rt_m_%u_ == 1u ? ((%s) %s (%s)) : "
-      "tmt_rt_m_%u_ == 2u ? (!!(%s)) : "
-      "tmt_rt_m_%u_ == 3u ? (!!(%s)) : "
-      "tmt_rt_m_%u_ == 4u ? 1 : 0; }))",
+      "(__extension__ ({ tmt_rt_u32 tmt_rt_m_%u_ = tmt_rt_gate_logic_mode(%uu); int tmt_rt_v_%u_ = 0; "
+      "int tmt_rt_r_%u_ = 1; "
+      "if (tmt_rt_m_%u_ <= 2u) tmt_rt_v_%u_ = !!(%s); "
+      "if (tmt_rt_m_%u_ >= 4u) { tmt_rt_r_%u_ = 0; tmt_rt_v_%u_ = tmt_rt_m_%u_ == 4u; } "
+      "else if (tmt_rt_m_%u_ == 2u) tmt_rt_r_%u_ = 0; "
+      "else if (tmt_rt_m_%u_ != 3u && tmt_rt_v_%u_ != ((tmt_rt_m_%u_ == 0u) == %d)) tmt_rt_r_%u_ = 0; "
+      "if (tmt_rt_r_%u_) tmt_rt_v_%u_ = !!(%s); "
+      "tmt_rt_v_%u_; }))",
+      sid, sid, sid,
+      sid,
+      sid, sid, lhs.data ? lhs.data : "",
+      sid, sid, sid, sid,
       sid, sid,
-      sid, lhs.data ? lhs.data : "", orig_op, rhs.data ? rhs.data : "",
-      sid, lhs.data ? lhs.data : "", flip_op, rhs.data ? rhs.data : "",
-      sid, lhs.data ? lhs.data : "",
-      sid, rhs.data ? rhs.data : "",
+      sid, sid, sid, is_and, sid,
+      sid, sid, rhs.data ? rhs.data : "",
       sid);
   } else {
     sb_append(out, src + s->start_off, s->end_off - s->start_off);
@@ -306,6 +318,73 @@ static size_t skip_literal(const char *text, size_t k, size_t n) {
   return k;
 }
 
+/* A line splice outside literals in the source span (a backslash, spaces, then the line break)
+   reaches the part as a backslash and spaces: written so, the backslash stands alone in the code.
+   Each backslash of part outside literals gets back the bytes of a splice of src[s0, s1) whose
+   flattened bytes it has (the first unused one; the replacement adds no backslash, and two splices
+   with one flattened form have one set of bytes up to which spaces were the line break, which the
+   source decides). Returns a malloc'd copy with the splices restored, or NULL when a backslash has
+   no splice to come from (the rewrite is refused) or out of memory. */
+static char *restore_splices(const char *src, size_t s0, size_t s1, const char *part, size_t plen, size_t *out_len) {
+  enum { CAP = 64 };
+  size_t at[CAP], len[CAP];
+  bool used[CAP];
+  size_t n = 0;
+  for (size_t k = s0; k < s1;) {
+    size_t e = skip_literal(src, k, s1);
+    if (e > k) {
+      k = e;
+      continue;
+    }
+    size_t sl = splice_len(src, k, s1);
+    if (sl) {
+      if (n == CAP) return NULL;
+      at[n] = k;
+      len[n] = sl;
+      used[n] = false;
+      n++;
+      k += sl;
+      continue;
+    }
+    if (src[k] == '/' && k + 1 < s1 && src[k + 1] == '/') {
+      while (k < s1 && src[k] != '\n') k++;
+      continue;
+    }
+    k++;
+  }
+  char *out = (char *)malloc(plen + 1);
+  if (!out) return NULL;
+  memcpy(out, part, plen);
+  out[plen] = '\0';
+  for (size_t j = 0; j < plen;) {
+    size_t e = skip_literal(out, j, plen);
+    if (e > j) {
+      j = e;
+      continue;
+    }
+    if (out[j] != '\\') {
+      j++;
+      continue;
+    }
+    size_t pick = n;
+    for (size_t i = 0; i < n && pick == n; i++) {
+      if (used[i] || j + len[i] > plen) continue;
+      bool same = true;
+      for (size_t q = 0; q < len[i] && same; q++) same = flat_char(src[at[i] + q]) == flat_char(out[j + q]);
+      if (same) pick = i;
+    }
+    if (pick == n) {
+      free(out);
+      return NULL;
+    }
+    used[pick] = true;
+    memcpy(out + j, src + at[pick], len[pick]);
+    j += len[pick];
+  }
+  *out_len = plen;
+  return out;
+}
+
 /* The part a source mutant writes comes from the expression read on one line, with its tabs and
    line breaks as spaces. So a line comment the expression had would run on over the code after it
    ("!!((a // why + b))"), and a tab in a literal would become a space ('\t' typed as a tab byte).
@@ -428,6 +507,9 @@ int tmt_apply_single_source_mutant(const char *src, size_t src_len,
      where the replacement differs from it: line breaks and comments in the expression stay, so
      "x < // why\n 10" becomes "x <= // why\n 10", not a "10" inside the comment */
   size_t olen = strlen(m->original);
+  /* A text that fills its record may have been cut off there (an expression longer than the record,
+     or a replacement that did not fit): what it would write is not known, so the rewrite is refused */
+  if (olen >= sizeof(m->original) - 1 || rlens[0] >= sizeof(m->replacement) - 1) return -1;
   size_t span = m->end_off >= m->start_off && m->end_off <= src_len ? (size_t)(m->end_off - m->start_off) : 0;
   bool same = span > 0 && span == olen;
   for (size_t i = 0; same && i < olen; i++) same = flat_char(src[m->start_off + i]) == flat_char(m->original[i]);
@@ -448,6 +530,7 @@ int tmt_apply_single_source_mutant(const char *src, size_t src_len,
   /* The line breaks the written part replaces are put back after it: the code after the expression
      keeps its line numbers (__LINE__, assert messages, debug info) */
   char *with_breaks = NULL;
+  char *spliced = NULL;
   if (starts[0] <= ends[0] && ends[0] <= src_len) {
     size_t lost = 0;
     bool flattened = false; /* the span has bytes the record holds as spaces */
@@ -455,15 +538,28 @@ int tmt_apply_single_source_mutant(const char *src, size_t src_len,
       lost += src[k] == '\n';
       flattened |= src[k] == '\n' || src[k] == '\r' || src[k] == '\t';
     }
+    if (flattened) {
+      size_t slen = 0;
+      spliced = restore_splices(src, starts[0], ends[0], repl, rlens[0], &slen);
+      if (!spliced) return -1;
+      repl = spliced;
+      rlens[0] = (uint32_t)slen;
+    }
     for (uint32_t k = 0; k < rlens[0]; k++) lost -= lost > 0 && repl[k] == '\n';
     if (flattened) {
       /* Written on the first line of the span, a __LINE__ in it would read another line */
       for (uint32_t k = 0; k + 8 <= rlens[0]; k++) {
-        if (memcmp(repl + k, "__LINE__", 8) == 0) return -1;
+        if (memcmp(repl + k, "__LINE__", 8) == 0) {
+          free(spliced);
+          return -1;
+        }
       }
       size_t wlen = 0;
       with_breaks = block_line_comments(src, starts[0], ends[0], repl, rlens[0], lost, &wlen);
-      if (!with_breaks) return -1;
+      if (!with_breaks) {
+        free(spliced);
+        return -1;
+      }
       memset(with_breaks + wlen, '\n', lost);
       with_breaks[wlen + lost] = '\0';
       repl = with_breaks;
@@ -477,6 +573,7 @@ int tmt_apply_single_source_mutant(const char *src, size_t src_len,
   uint8_t *dst = needed == TmtCPatch_patch_invalid ? NULL : (uint8_t *)malloc((size_t)needed + 1);
   if (!dst) {
     free(with_breaks);
+    free(spliced);
     return -1;
   }
   uint32_t written = TmtCPatch_apply_spans(
@@ -484,6 +581,7 @@ int tmt_apply_single_source_mutant(const char *src, size_t src_len,
     (uint8_t *)repl, rlens[0],
     1, starts, ends, roffs, rlens, dst, needed);
   free(with_breaks);
+  free(spliced);
   if (written == TmtCPatch_patch_invalid) {
     free(dst);
     return -1;
@@ -699,8 +797,11 @@ void tmt_expand_site_mutants(const tmt_site *s, uint64_t build_id, int profile,
     if (s->op == 1u) {
       /* "a && b" of "a && b && c" written as "a || b" would read a || (b && c): as the probe
          flips this operator alone, the source gets (a || b) */
-      char wrapped[sizeof(repl)];
-      if (snprintf(wrapped, sizeof(wrapped), "(%s)", repl) < (int)sizeof(wrapped)) snprintf(repl, sizeof(repl), "%s", wrapped);
+      /* when "(...)" does not fit, the cut-off text fills the record and the source rewrite refuses
+         it: never the unparenthesized form, which reads another expression */
+      char wrapped[sizeof(repl) + 2];
+      snprintf(wrapped, sizeof(wrapped), "(%s)", repl);
+      snprintf(repl, sizeof(repl), "%s", wrapped);
     } else {
       /* The outer || of a || b || c written as "a || b && c" would read a || (b && c): the left
          operand that holds a || is parenthesized, (a || b) && c, as the probe evaluates it.
@@ -708,11 +809,12 @@ void tmt_expand_site_mutants(const tmt_site *s, uint64_t build_id, int profile,
       size_t lo = s->lhs_start_off - s->start_off;
       size_t ll = (s->lhs_end_off > s->lhs_start_off) ? (size_t)(s->lhs_end_off - s->lhs_start_off) : 0;
       size_t rl = strlen(repl);
-      if (s->lhs_start_off >= s->start_off && ll > 0 && lo + ll <= rl && rl + 2 < sizeof(repl)) {
+      if (s->lhs_start_off >= s->start_off && ll > 0 && lo + ll <= rl) {
         char lhs_text[sizeof(repl)];
         snprintf(lhs_text, sizeof(lhs_text), "%.*s", (int)ll, repl + lo);
         if (strstr(lhs_text, "||")) {
-          char wrapped[sizeof(repl)];
+          /* cut off when it does not fit: the source rewrite then refuses it (as above) */
+          char wrapped[sizeof(repl) + 2];
           snprintf(wrapped, sizeof(wrapped), "%.*s(%s)%s", (int)lo, repl, lhs_text, repl + lo + ll);
           snprintf(repl, sizeof(repl), "%s", wrapped);
         }

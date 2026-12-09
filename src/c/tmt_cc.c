@@ -11,6 +11,7 @@
 #include <fcntl.h>
 #include <inttypes.h>
 #include <libgen.h>
+#include <dirent.h>
 #include <limits.h>
 #include <stdlib.h>
 #include <string.h>
@@ -316,6 +317,65 @@ static bool holds_instrumented_code(const char *path, struct stat *checked) {
   return found;
 }
 
+static void record_output(const char *path, const struct stat *checked);
+
+/* The static archives a link takes, by path (lib.a) or as -lname / -l:file in a -L directory (or
+   the working directory; -lname takes a shared library first when the directory has one) */
+static void collect_link_archives(const arg_vec *args, arg_vec *out) {
+  const char *dirs[64];
+  int nd = 0;
+  for (int i = 0; i < args->count && nd < 63; i++) {
+    const char *a = args->items[i];
+    if (strcmp(a, "-L") == 0 && i + 1 < args->count) dirs[nd++] = args->items[++i];
+    else if (strncmp(a, "-L", 2) == 0 && a[2]) dirs[nd++] = a + 2;
+  }
+  dirs[nd++] = ".";
+  for (int i = 0; i < args->count; i++) {
+    const char *a = args->items[i];
+    char path[PATH_MAX];
+    path[0] = '\0';
+    if (a[0] != '-' && has_ext(a, ".a")) {
+      snprintf(path, sizeof(path), "%s", a);
+    } else if (strncmp(a, "-l", 2) == 0 && (a[2] || i + 1 < args->count)) {
+      const char *name = a[2] ? a + 2 : args->items[++i];
+      bool exact = name[0] == ':';
+      for (int d = 0; d < nd && !path[0]; d++) {
+        if (!exact) {
+          static const char *const exts[] = { ".so", ".dylib", ".tbd" };
+          bool shared = false;
+          for (size_t e = 0; e < sizeof(exts) / sizeof(exts[0]) && !shared; e++) {
+            char so[PATH_MAX];
+            struct stat sst;
+            int sn = snprintf(so, sizeof(so), "%s/lib%s%s", dirs[d], name, exts[e]);
+            shared = sn > 0 && (size_t)sn < sizeof(so) && stat(so, &sst) == 0;
+          }
+          if (shared) break; /* the linker takes the shared library from this directory */
+        }
+        char cand[PATH_MAX];
+        int cn = exact ? snprintf(cand, sizeof(cand), "%s/%s", dirs[d], name + 1)
+                       : snprintf(cand, sizeof(cand), "%s/lib%s.a", dirs[d], name);
+        struct stat st;
+        if (cn > 0 && (size_t)cn < sizeof(cand) && stat(cand, &st) == 0 && S_ISREG(st.st_mode) && has_ext(cand, ".a")) {
+          snprintf(path, sizeof(path), "%s", cand);
+        } else if (cn > 0 && (size_t)cn < sizeof(cand) && stat(cand, &st) == 0) {
+          break; /* found, but not an archive */
+        }
+      }
+    }
+    if (path[0]) av_push(out, path);
+  }
+}
+
+/* An archive that holds instrumented code was put together by the build from instrumented objects
+   (ar runs without tmt-cc): it is recorded like an output. Left in place, it is newer than its
+   sources, so the next plain build would link it and miss tmt_rt_* */
+static void record_instrumented_archives(const arg_vec *archives) {
+  for (int i = 0; i < archives->count; i++) {
+    struct stat checked;
+    if (holds_instrumented_code(archives->items[i], &checked)) record_output(archives->items[i], &checked);
+  }
+}
+
 /* checked: the file that was looked at (holds_instrumented_code), or NULL; when the path now names
    another file (a build replaced it meanwhile), nothing is recorded */
 static void record_output(const char *path, const struct stat *checked) {
@@ -587,10 +647,96 @@ static void fix_depfile(const char *dep_path, const char *tmp_src, const char *o
   free(buf);
 }
 
-/* Finalize link-time manifest from verified .o sidecars */
+/* The sidecars of the objects in a static archive the link takes: each member's bytes are the object
+   ar was given, so the sidecar whose OBJ line has the member's SHA-256 is that object's. Reads the
+   common ar format (BSD "#1/N" and GNU long names); a thin archive holds no member bytes and is
+   left out. Appends each matched sidecar once (added: the sidecar paths already in the manifest) */
+static int add_archive_members(const char *workdir, const char *archive, tmt_strbuf *manifest, arg_vec *added) {
+  size_t alen = 0;
+  char *ar = tmt_read_file(archive, &alen);
+  if (!ar) return 0;
+  if (alen < 8 || memcmp(ar, "!<arch>\n", 8) != 0) {
+    free(ar);
+    return 0;
+  }
+  /* The sidecars by the SHA-256 of their object, read once */
+  char objs_dir[1024];
+  snprintf(objs_dir, sizeof(objs_dir), "%s/objs", workdir);
+  DIR *dir = opendir(objs_dir);
+  if (!dir) {
+    free(ar);
+    return 0;
+  }
+  arg_vec sc_paths = {0}, sc_shas = {0};
+  struct dirent *de;
+  while ((de = readdir(dir)) != NULL) {
+    if (!has_ext(de->d_name, ".tsv")) continue;
+    char sc_path[1280];
+    snprintf(sc_path, sizeof(sc_path), "%s/%s", objs_dir, de->d_name);
+    size_t sl = 0;
+    char *sc = tmt_read_file(sc_path, &sl);
+    if (!sc) continue;
+    /* OBJ \t <path> \t <sha> \t ... */
+    char *t1 = strncmp(sc, "OBJ\t", 4) == 0 ? strchr(sc + 4, '\t') : NULL;
+    if (t1 && strlen(t1 + 1) >= 64) {
+      char sha[65];
+      memcpy(sha, t1 + 1, 64);
+      sha[64] = '\0';
+      av_push(&sc_paths, sc_path);
+      av_push(&sc_shas, sha);
+    }
+    free(sc);
+  }
+  closedir(dir);
+  int found = 0;
+  size_t off = 8;
+  while (off + 60 <= alen) {
+    const char *hdr = ar + off;
+    char size_txt[11];
+    memcpy(size_txt, hdr + 48, 10);
+    size_txt[10] = '\0';
+    char *end = NULL;
+    unsigned long long size = strtoull(size_txt, &end, 10);
+    if (end == size_txt || size > alen - off - 60) break;
+    const char *data = hdr + 60;
+    size_t clen = (size_t)size;
+    if (memcmp(hdr, "#1/", 3) == 0) {
+      /* BSD: the name is the first N bytes of the member's data */
+      unsigned long n = strtoul(hdr + 3, NULL, 10);
+      if (n > clen) break;
+      data += n;
+      clen -= n;
+    }
+    char sha[65];
+    tmt_sha256_hex((const uint8_t *)data, clen, sha);
+    for (int i = 0; i < sc_shas.count; i++) {
+      if (strcmp(sc_shas.items[i], sha) != 0) continue;
+      bool dup = false;
+      for (int k = 0; k < added->count && !dup; k++) dup = strcmp(added->items[k], sc_paths.items[i]) == 0;
+      if (dup) break;
+      size_t sl = 0;
+      char *sc = tmt_read_file(sc_paths.items[i], &sl);
+      if (sc) {
+        sb_append(manifest, sc, sl);
+        av_push(added, sc_paths.items[i]);
+        found++;
+        free(sc);
+      }
+      break;
+    }
+    off += 60 + (size_t)size + ((size_t)size & 1u);
+  }
+  av_free(&sc_paths);
+  av_free(&sc_shas);
+  free(ar);
+  return found;
+}
+
+/* Finalize link-time manifest from verified .o sidecars, and those of the objects in the static
+   archives the link takes */
 /* Returns the number of instrumented objects (with a matching sidecar) linked */
 static int finalize_link_manifest(const char *workdir, uint64_t build_id,
-                                  const arg_vec *linked_objs, const char *out_bin) {
+                                  const arg_vec *linked_objs, const arg_vec *archives, const char *out_bin) {
   char mdir[1024];
   snprintf(mdir, sizeof(mdir), "%s/manifests", workdir);
   tmt_mkdir_p(mdir);
@@ -600,6 +746,7 @@ static int finalize_link_manifest(const char *workdir, uint64_t build_id,
   sb_appendf(&manifest, "MANIFEST\t%016" PRIx64 "\t%s\n", build_id, out_bin ? out_bin : "a.out");
 
   int mismatched = 0, instrumented = 0;
+  arg_vec added = {0};
   for (int i = 0; i < linked_objs->count; i++) {
     char abs_obj[PATH_MAX];
     const char *key_path = realpath(linked_objs->items[i], abs_obj) ? abs_obj : linked_objs->items[i];
@@ -615,6 +762,7 @@ static int finalize_link_manifest(const char *workdir, uint64_t build_id,
     char actual_sha[65];
     if (tmt_sha256_file_hex(key_path, actual_sha) == 0 && strstr(sc, actual_sha) != NULL) {
       sb_append(&manifest, sc, slen);
+      av_push(&added, sc_path);
       instrumented++;
     } else {
       mismatched++;
@@ -625,6 +773,13 @@ static int finalize_link_manifest(const char *workdir, uint64_t build_id,
   if (mismatched > 0) {
     fprintf(stderr, "[tmt-cc] WARNING: %d linked object(s) differed from instrumented sidecar\n", mismatched);
   }
+  for (int i = 0; archives && i < archives->count; i++) {
+    struct stat chk;
+    if (holds_instrumented_code(archives->items[i], &chk)) {
+      instrumented += add_archive_members(workdir, archives->items[i], &manifest, &added);
+    }
+  }
+  av_free(&added);
 
   /* Keyed by where the binary lands: `-o app` run in two directories is two binaries */
   char out_sha[65];
@@ -1253,13 +1408,17 @@ int tmt_cc_main(int argc, char **argv, bool is_cxx) {
        linker alone (-Wl,-o,app): the manifest is written all the same, and only an output seen
        written is recorded for removal */
     bool wrote = !compile_only && output_written(&link_before, link_out);
-    finalize_link_manifest(workdir, build_id, &linked_objs, out_path);
+    arg_vec archives = {0};
+    if (!compile_only) collect_link_archives(&args, &archives);
+    finalize_link_manifest(workdir, build_id, &linked_objs, &archives, out_path);
     /* Only a program that holds instrumented code (from an object, or an archive member the link
        pulled in): one of plain sources, such as a generator, is left whatever it links */
     struct stat checked;
     if (!compile_only && wrote && holds_instrumented_code(link_out, &checked)) {
       record_output(link_out, &checked);
     }
+    if (!compile_only) record_instrumented_archives(&archives);
+    av_free(&archives);
   }
 
   targets_free(&targets); av_free(&final_cmd); av_free(&linked_objs); av_free(&args);

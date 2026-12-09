@@ -309,7 +309,9 @@ int tmt_checkpoint_load(const char *path, const char *expected_fp,
       char id[32] = {0}, ev[32] = {0}, wit[128] = {0}, to_ev[16] = {0};
       unsigned v = 0;
       int nf = whole ? sscanf(line + 4, "%31[^\t]\t%u\t%31[^\t]\t%127[^\t\n]\t%15[^\t\n]", id, &v, ev, wit, to_ev) : 0;
-      if (nf == 5) {
+      /* An error (a rebuild out of time on a loaded machine, a broken trace) is no verdict: the
+         resumed run tries the mutant again rather than keeping the run incomplete */
+      if (nf == 5 && v != TMT_V_ERROR && v != TMT_V_UNEVALUATED) {
         for (size_t i = 0; i < mutants->count; i++) {
           if (strcmp(mutants->items[i].id, id) == 0) {
             mutants->items[i].verdict = (uint32_t)v;
