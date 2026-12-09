@@ -2777,7 +2777,8 @@ int tmt_run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_stat
                cfg->kill_grace_sec, cfg->since_rev);
     /* What a rebuilt source mutant's copy leaves out can decide whether it builds */
     for (int ci = 0; ci < cfg->clone_exclude_count; ci++) {
-      sb_appendf(&fp_in, "|CX:%s", cfg->clone_excludes[ci]);
+      /* Length-prefixed: an exclusion may itself contain "|CX:" */
+      sb_appendf(&fp_in, "|CX%zu:%s", strlen(cfg->clone_excludes[ci]), cfg->clone_excludes[ci]);
     }
     for (size_t ti = 0; ti < tf_count; ti++) {
       sb_appendf(&fp_in, "|TF:%s:%d", tf_cov[ti].rel_path, tf_cov[ti].has_missing_fork_done ? 1 : 0);
@@ -2807,6 +2808,28 @@ int tmt_run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_stat
 
   /* The baseline build and test have written every output the replays will clone */
   tmt_source_replay_outputs_built();
+
+  /* The baseline ran in the project itself. With paths left out of the build copies, check that
+     the unmutated project still builds and passes there before blaming any mutant. */
+  if (!cfg->report_only && cfg->clone_exclude_count > 0) {
+    bool any_source = false;
+    for (size_t j = 0; j < mutants->count && !any_source; j++) {
+      const tmt_mutant *m = &mutants->items[j];
+      any_source = m->verdict == 0 && (!m->probe_eligible || is_source_only || m->rule == TMT_RULE_PR_REVERT) &&
+                   !tmt_source_replay_excluded(cfg, abs_proj, workdir, m->file);
+    }
+    if (any_source &&
+        tmt_source_replay_check_copy(cfg, abs_proj, workdir, mutant_timeout, stats->baseline_error,
+                                     sizeof(stats->baseline_error)) != 0) {
+      stats->baseline_failed = true;
+      trace_summary_free(&base_ts);
+      sb_free(&formatted_tf_cmd);
+      free(tf_cov);
+      tmt_site_list_free(&sites);
+      if (temp_workdir) rm_rf_dir(workdir);
+      return 1;
+    }
+  }
 
   /* 5. Evaluate mutants via parallel worker pool (-j N) */
   if (!cfg->report_only && mutants->count > 0) {

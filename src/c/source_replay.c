@@ -153,26 +153,42 @@ static const char *const k_default_clone_excludes[] = { ".git", ".tmt-c-work", "
 typedef struct {
   char items[CLONE_EXCLUDE_TOTAL][TMT_CLONE_EXCLUDE_LEN];
   int count;
+  bool fold_case; /* the project lives on a case-insensitive volume (APFS and HFS+ by default) */
 } clone_exclude_set;
 
-/* Defaults, the work directory when it lies inside the project, then --clone-exclude */
-static void build_clone_excludes(const tmt_config *cfg, const char *abs_proj, const char *workdir,
-                                 clone_exclude_set *set) {
+static int exclude_relation(const clone_exclude_set *set, const char *rel) {
+  return tmt_clone_exclude_relation(rel, (const char (*)[TMT_CLONE_EXCLUDE_LEN])set->items, set->count,
+                                    set->fold_case);
+}
+
+/* Defaults, the work directory when it lies inside the project, then --clone-exclude. Fails when
+   the work directory is the project itself or a path inside it that cannot be excluded (the copy
+   would then be cloned into itself). */
+static int build_clone_excludes(const tmt_config *cfg, const char *abs_proj, const char *workdir,
+                                clone_exclude_set *set) {
   set->count = 0;
+  set->fold_case = false;
+#ifdef _PC_CASE_SENSITIVE
+  set->fold_case = pathconf(abs_proj, _PC_CASE_SENSITIVE) == 0;
+#endif
   for (const char *const *d = k_default_clone_excludes; *d; d++) {
     snprintf(set->items[set->count++], TMT_CLONE_EXCLUDE_LEN, "%s", *d);
   }
   char abs_work[PATH_MAX];
   size_t pl = strlen(abs_proj);
-  if (realpath(workdir, abs_work) && strncmp(abs_work, abs_proj, pl) == 0 && abs_work[pl] == '/') {
+  if (realpath(workdir, abs_work) && strncmp(abs_work, abs_proj, pl) == 0 &&
+      (abs_work[pl] == '/' || abs_work[pl] == '\0')) {
     char norm[TMT_CLONE_EXCLUDE_LEN], why[256];
-    if (tmt_clone_exclude_normalize(abs_work + pl + 1, norm, sizeof(norm), why, sizeof(why)) == 0) {
-      memcpy(set->items[set->count++], norm, strlen(norm) + 1);
+    if (abs_work[pl] == '\0' ||
+        tmt_clone_exclude_normalize(abs_work + pl + 1, norm, sizeof(norm), why, sizeof(why)) != 0) {
+      return -1;
     }
+    memcpy(set->items[set->count++], norm, strlen(norm) + 1);
   }
   for (int i = 0; i < cfg->clone_exclude_count; i++) {
     snprintf(set->items[set->count++], TMT_CLONE_EXCLUDE_LEN, "%s", cfg->clone_excludes[i]);
   }
+  return 0;
 }
 
 /* Give a directory created entry by entry the mode and times `cp -Rp` would have kept */
@@ -200,8 +216,12 @@ static bool join_path(char *out, size_t cap, const char *dir, const char *name) 
    entry so the excluded paths are left out. */
 static int clone_dir_filtered(const char *src_dir, const char *dst_dir, const char *rel_dir,
                               const clone_exclude_set *set) {
-  DIR *d = opendir(src_dir);
-  if (!d) return -1;
+  /* Read the directory that was checked: a build replacing it with a symbolic link in the
+     meantime must not make the copy follow the link out of the project */
+  int fd = open(src_dir, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+  if (fd < 0) return -1;
+  DIR *d = fdopendir(fd);
+  if (!d) { close(fd); return -1; }
   struct dirent *de;
   int rc = 0;
   while ((de = readdir(d)) != NULL) {
@@ -214,7 +234,7 @@ static int clone_dir_filtered(const char *src_dir, const char *dst_dir, const ch
       rc = -1;
       break;
     }
-    int relation = tmt_clone_exclude_relation(rel, (const char (*)[TMT_CLONE_EXCLUDE_LEN])set->items, set->count);
+    int relation = exclude_relation(set, rel);
     if (relation == TMT_CLONE_SKIP) continue;
     struct stat st;
     if (relation == TMT_CLONE_DESCEND && lstat(src, &st) == 0 && S_ISDIR(st.st_mode)) {
@@ -367,37 +387,11 @@ static void wait_past_outputs_built_second(void) {
   while (time(NULL) <= g_outputs_built_sec) nanosleep(&pause, NULL);
 }
 
-int tmt_source_replay_mutant(const tmt_config *cfg, const char *abs_proj, const char *workdir,
-                             size_t trial_idx, double timeout_sec, const tmt_mutant *m,
-                             uint32_t *out_verdict, char out_evidence[32], char out_detail[256]) {
-  (void)trial_idx;
-  char iso_dir[1280];
-  int in = snprintf(iso_dir, sizeof(iso_dir), "%s/iso-XXXXXX", workdir);
-  if (in <= 0 || (size_t)in >= sizeof(iso_dir) || !mkdtemp(iso_dir)) {
-    *out_verdict = TMT_V_ERROR;
-    snprintf(out_evidence, 32, "source-replay");
-    snprintf(out_detail, 256, "failed to create isolated temp dir");
-    return -1;
-  }
-
-  clone_exclude_set excludes;
-  build_clone_excludes(cfg, abs_proj, workdir, &excludes);
-  if (tmt_clone_exclude_relation(m->file, (const char (*)[TMT_CLONE_EXCLUDE_LEN])excludes.items, excludes.count) == TMT_CLONE_SKIP) {
-    iso_rm_rf(iso_dir);
-    *out_verdict = TMT_V_ERROR;
-    snprintf(out_evidence, 32, "source-replay");
-    snprintf(out_detail, 256, "mutated source lies in a path left out of the build copy (clone_exclude)");
-    return -1;
-  }
-
-  if (clone_dir_filtered(abs_proj, iso_dir, "", &excludes) != 0) {
-    iso_rm_rf(iso_dir);
-    *out_verdict = TMT_V_ERROR;
-    snprintf(out_evidence, 32, "source-replay");
-    snprintf(out_detail, 256, "failed to clone isolated workspace");
-    return -1;
-  }
-
+/* Write the mutated source into the copy. On failure sets the verdict (NON_VIABLE when the patch
+   cannot be applied, ERROR when the target is unsafe) and returns -1. */
+static int apply_mutant_in_copy(const tmt_config *cfg, const char *abs_proj, const char *iso_dir,
+                                const tmt_mutant *m, uint32_t *out_verdict, char out_evidence[32],
+                                char out_detail[256]) {
   char target_path[1536];
   snprintf(target_path, sizeof(target_path), "%s/%s", iso_dir, m->file);
 
@@ -406,7 +400,6 @@ int tmt_source_replay_mutant(const tmt_config *cfg, const char *abs_proj, const 
   struct stat tst;
   if (!realpath(iso_dir, abs_iso) || lstat(target_path, &tst) != 0 || !S_ISREG(tst.st_mode) ||
       !realpath(target_path, abs_target)) {
-    iso_rm_rf(iso_dir);
     *out_verdict = TMT_V_ERROR;
     snprintf(out_evidence, 32, "source-replay");
     snprintf(out_detail, 256, "target path is missing or not a regular file inside isolated workspace");
@@ -414,7 +407,6 @@ int tmt_source_replay_mutant(const tmt_config *cfg, const char *abs_proj, const 
   }
   size_t isolen = strlen(abs_iso);
   if (strncmp(abs_target, abs_iso, isolen) != 0 || abs_target[isolen] != '/') {
-    iso_rm_rf(iso_dir);
     *out_verdict = TMT_V_ERROR;
     snprintf(out_evidence, 32, "source-replay");
     snprintf(out_detail, 256, "target path escapes isolated workspace");
@@ -449,14 +441,85 @@ int tmt_source_replay_mutant(const tmt_config *cfg, const char *abs_proj, const 
   }
 
   if (patch_rc != 0) {
-    iso_rm_rf(iso_dir);
     *out_verdict = TMT_V_NON_VIABLE;
     snprintf(out_evidence, 32, "source-replay");
     snprintf(out_detail, 256, "failed to apply source patch");
-    return 0;
+    return -1;
+  }
+  return 0;
+}
+
+bool tmt_source_replay_excluded(const tmt_config *cfg, const char *abs_proj, const char *workdir,
+                                const char *rel_file) {
+  clone_exclude_set excludes;
+  return build_clone_excludes(cfg, abs_proj, workdir, &excludes) == 0 &&
+         exclude_relation(&excludes, rel_file) == TMT_CLONE_SKIP;
+}
+
+int tmt_source_replay_check_copy(const tmt_config *cfg, const char *abs_proj, const char *workdir,
+                                 double timeout_sec, char *err, size_t err_cap) {
+  uint32_t verdict = 0;
+  char evidence[32] = "", detail[256] = "";
+  int rc = tmt_source_replay_mutant(cfg, abs_proj, workdir, 0, timeout_sec, NULL, &verdict, evidence, detail);
+  if (rc == 0 && verdict == TMT_V_SOURCE_SURVIVOR) return 0;
+  const char *what = detail[0] ? detail
+                     : verdict == TMT_V_NON_VIABLE ? "the build failed"
+                     : verdict == TMT_V_TIMEOUT    ? "the tests timed out"
+                                                   : "the tests failed";
+  if (verdict == TMT_V_NON_VIABLE && strncmp(detail, "source mutant did not compile", 29) == 0) {
+    what = "the build failed";
+  }
+  snprintf(err, err_cap,
+           "the unmutated project does not build and pass its tests in the build copy (%s); a path "
+           "left out with clone_exclude is likely needed by the build or the tests", what);
+  return -1;
+}
+
+int tmt_source_replay_mutant(const tmt_config *cfg, const char *abs_proj, const char *workdir,
+                             size_t trial_idx, double timeout_sec, const tmt_mutant *m,
+                             uint32_t *out_verdict, char out_evidence[32], char out_detail[256]) {
+  (void)trial_idx;
+  char iso_dir[1280];
+  int in = snprintf(iso_dir, sizeof(iso_dir), "%s/iso-XXXXXX", workdir);
+  if (in <= 0 || (size_t)in >= sizeof(iso_dir) || !mkdtemp(iso_dir)) {
+    *out_verdict = TMT_V_ERROR;
+    snprintf(out_evidence, 32, "source-replay");
+    snprintf(out_detail, 256, "failed to create isolated temp dir");
+    return -1;
+  }
+
+  clone_exclude_set excludes;
+  if (build_clone_excludes(cfg, abs_proj, workdir, &excludes) != 0) {
+    iso_rm_rf(iso_dir);
+    *out_verdict = TMT_V_ERROR;
+    snprintf(out_evidence, 32, "source-replay");
+    snprintf(out_detail, 256, "the work directory lies in the project but cannot be left out of the build copy (use a shorter path outside it)");
+    return -1;
+  }
+  if (m && exclude_relation(&excludes, m->file) == TMT_CLONE_SKIP) {
+    iso_rm_rf(iso_dir);
+    *out_verdict = TMT_V_ERROR;
+    snprintf(out_evidence, 32, "source-replay");
+    snprintf(out_detail, 256, "mutated source lies in a path left out of the build copy (clone_exclude)");
+    return -1;
+  }
+
+  if (clone_dir_filtered(abs_proj, iso_dir, "", &excludes) != 0) {
+    iso_rm_rf(iso_dir);
+    *out_verdict = TMT_V_ERROR;
+    snprintf(out_evidence, 32, "source-replay");
+    snprintf(out_detail, 256, "failed to clone isolated workspace");
+    return -1;
+  }
+
+  if (m && apply_mutant_in_copy(cfg, abs_proj, iso_dir, m, out_verdict, out_evidence, out_detail) != 0) {
+    iso_rm_rf(iso_dir);
+    return *out_verdict == TMT_V_NON_VIABLE ? 0 : -1;
   }
 
   const char *real_cc = getenv("TMT_REAL_CC");
+
+
   const char *real_cxx = getenv("TMT_REAL_CXX");
 #ifdef __APPLE__
   if (!real_cc || !real_cc[0]) real_cc = "/usr/bin/clang";
@@ -520,7 +583,7 @@ int tmt_source_replay_mutant(const tmt_config *cfg, const char *abs_proj, const 
     *out_verdict = TMT_V_KILLED;
     snprintf(out_evidence, 32, tres.term_sig != 0 ? "replayed-crash" : "source-replay");
   } else {
-    *out_verdict = (m->rule == TMT_RULE_PR_REVERT) ? TMT_V_UNTESTED_CHANGE : TMT_V_SOURCE_SURVIVOR;
+    *out_verdict = (m && m->rule == TMT_RULE_PR_REVERT) ? TMT_V_UNTESTED_CHANGE : TMT_V_SOURCE_SURVIVOR;
     snprintf(out_evidence, 32, "source-replay");
   }
   return 0;

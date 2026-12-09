@@ -201,28 +201,33 @@ static void test_clone_excludes(void) {
   }
 
   const char ex[3][TMT_CLONE_EXCLUDE_LEN] = { "build/fuzz", ".git", "tools/oracle/target" };
-  assert(tmt_clone_exclude_relation("build", ex, 3) == TMT_CLONE_DESCEND);
-  assert(tmt_clone_exclude_relation("build/fuzz", ex, 3) == TMT_CLONE_SKIP);
-  assert(tmt_clone_exclude_relation("build/fuzz/corpus/1", ex, 3) == TMT_CLONE_SKIP);
-  assert(tmt_clone_exclude_relation("build/fuzzer", ex, 3) == TMT_CLONE_KEEP);   /* sibling sharing a prefix */
-  assert(tmt_clone_exclude_relation("build/obj", ex, 3) == TMT_CLONE_KEEP);
-  assert(tmt_clone_exclude_relation("buil", ex, 3) == TMT_CLONE_KEEP);
-  assert(tmt_clone_exclude_relation("builds", ex, 3) == TMT_CLONE_KEEP);
-  assert(tmt_clone_exclude_relation(".git", ex, 3) == TMT_CLONE_SKIP);
-  assert(tmt_clone_exclude_relation(".gitignore", ex, 3) == TMT_CLONE_KEEP);
-  assert(tmt_clone_exclude_relation("tools", ex, 3) == TMT_CLONE_DESCEND);
-  assert(tmt_clone_exclude_relation("tools/oracle", ex, 3) == TMT_CLONE_DESCEND);
-  assert(tmt_clone_exclude_relation("tools/oracle/src", ex, 3) == TMT_CLONE_KEEP);
-  assert(tmt_clone_exclude_relation("src/main.c", ex, 3) == TMT_CLONE_KEEP);
-  assert(tmt_clone_exclude_relation("src/main.c", ex, 0) == TMT_CLONE_KEEP);
+  assert(tmt_clone_exclude_relation("build", ex, 3, false) == TMT_CLONE_DESCEND);
+  assert(tmt_clone_exclude_relation("build/fuzz", ex, 3, false) == TMT_CLONE_SKIP);
+  assert(tmt_clone_exclude_relation("build/fuzz/corpus/1", ex, 3, false) == TMT_CLONE_SKIP);
+  assert(tmt_clone_exclude_relation("build/fuzzer", ex, 3, false) == TMT_CLONE_KEEP);   /* sibling sharing a prefix */
+  assert(tmt_clone_exclude_relation("build/obj", ex, 3, false) == TMT_CLONE_KEEP);
+  assert(tmt_clone_exclude_relation("buil", ex, 3, false) == TMT_CLONE_KEEP);
+  assert(tmt_clone_exclude_relation("builds", ex, 3, false) == TMT_CLONE_KEEP);
+  assert(tmt_clone_exclude_relation(".git", ex, 3, false) == TMT_CLONE_SKIP);
+  assert(tmt_clone_exclude_relation(".gitignore", ex, 3, false) == TMT_CLONE_KEEP);
+  assert(tmt_clone_exclude_relation("tools", ex, 3, false) == TMT_CLONE_DESCEND);
+  assert(tmt_clone_exclude_relation("tools/oracle", ex, 3, false) == TMT_CLONE_DESCEND);
+  assert(tmt_clone_exclude_relation("tools/oracle/src", ex, 3, false) == TMT_CLONE_KEEP);
+  assert(tmt_clone_exclude_relation("src/main.c", ex, 3, false) == TMT_CLONE_KEEP);
+  assert(tmt_clone_exclude_relation("src/main.c", ex, 0, false) == TMT_CLONE_KEEP);
   /* only the first count entries count */
-  assert(tmt_clone_exclude_relation("tools/oracle/target", ex, 2) == TMT_CLONE_KEEP);
-  assert(tmt_clone_exclude_relation("tools", ex, 2) == TMT_CLONE_KEEP);
-  assert(tmt_clone_exclude_relation(".git", ex, 1) == TMT_CLONE_KEEP);
+  assert(tmt_clone_exclude_relation("tools/oracle/target", ex, 2, false) == TMT_CLONE_KEEP);
+  assert(tmt_clone_exclude_relation("tools", ex, 2, false) == TMT_CLONE_KEEP);
+  assert(tmt_clone_exclude_relation(".git", ex, 1, false) == TMT_CLONE_KEEP);
   /* an exclusion of the parent wins over a deeper one listed later */
   const char nested[2][TMT_CLONE_EXCLUDE_LEN] = { "a/b/c", "a" };
-  assert(tmt_clone_exclude_relation("a", nested, 2) == TMT_CLONE_SKIP);
-  assert(tmt_clone_exclude_relation("a/b", nested, 2) == TMT_CLONE_SKIP);
+  assert(tmt_clone_exclude_relation("a", nested, 2, false) == TMT_CLONE_SKIP);
+  assert(tmt_clone_exclude_relation("a/b", nested, 2, false) == TMT_CLONE_SKIP);
+  /* A case-insensitive volume: "BUILD/Fuzz" names build/fuzz */
+  assert(tmt_clone_exclude_relation("BUILD/Fuzz", ex, 3, false) == TMT_CLONE_KEEP);
+  assert(tmt_clone_exclude_relation("BUILD/Fuzz", ex, 3, true) == TMT_CLONE_SKIP);
+  assert(tmt_clone_exclude_relation("Build", ex, 3, true) == TMT_CLONE_DESCEND);
+  assert(tmt_clone_exclude_relation("BUILD/Fuzzer", ex, 3, true) == TMT_CLONE_KEEP);
 }
 
 static void expect_flag(const char *flag, int cls, int nval, bool narrow) {
@@ -295,7 +300,14 @@ static void test_cc_flags(void) {
   expect_flag("-B", TMT_CCF_COMPILE, 1, false);
   expect_flag("-B/opt/bin", TMT_CCF_COMPILE, 0, false);
   expect_flag("-Wa,--noexecstack", TMT_CCF_COMPILE, 0, false);
-  expect_flag("-Xarch_arm64", TMT_CCF_COMPILE, 1, false);
+  expect_flag("-Xarch_arm64", TMT_CCF_PARSE, 1, false);   /* libclang applies -Xarch_<arch> <flag> */
+  expect_flag("-resource-dir", TMT_CCF_PARSE, 1, false);
+  expect_flag("-working-directory", TMT_CCF_PARSE, 1, false);
+  expect_flag("-cxx-isystem", TMT_CCF_PARSE, 1, false);
+  expect_flag("-Xanalyzer", TMT_CCF_COMPILE, 1, false);
+  expect_flag("-wrapper", TMT_CCF_COMPILE, 1, false);
+  expect_flag("-dumpbase", TMT_CCF_DROP, 1, false);
+  expect_flag("-dumpdir", TMT_CCF_DROP, 1, false);
   /* dropped: output, dependencies, linking, warnings */
   expect_flag("-o", TMT_CCF_DROP, 1, false);
   expect_flag("-c", TMT_CCF_DROP, 0, false);

@@ -484,32 +484,83 @@ static void build_parse_args(arg_vec *out, const char *orig_dir, const arg_vec *
   append_extra_parse_args(out);
 }
 
-/* Scan with every flag that can affect parsing. A flag libclang does not know (GCC-only options,
-   a precompiled header from another compiler) makes it report errors, so on errors the source is
-   scanned again with the narrower pre-0.4 set and the result with fewer errors is kept. The scan
-   record names the arguments of the kept result. */
+/* The flag a driver diagnostic names as unknown or unsupported ("error: unknown argument: '-x'",
+   "error: unknown argument '-x'; did you mean ...", "error: unsupported option '-x' for target ..."),
+   copied into out; false for any other diagnostic */
+static bool rejected_flag_in_diag(const char *diag, char *out, size_t cap) {
+  static const char *const k_markers[] = { "unknown argument: '", "unknown argument '", "unsupported option '" };
+  for (size_t i = 0; i < sizeof(k_markers) / sizeof(k_markers[0]); i++) {
+    const char *p = strstr(diag, k_markers[i]);
+    if (!p) continue;
+    p += strlen(k_markers[i]);
+    const char *q = strchr(p, '\'');
+    if (!q || q == p || (size_t)(q - p) >= cap) return false;
+    memcpy(out, p, (size_t)(q - p));
+    out[q - p] = '\0';
+    return true;
+  }
+  return false;
+}
+
+/* full without the flags libclang rejected in this scan; false when it rejected none of them */
+static bool drop_rejected_flags(const arg_vec *full, const tmt_site_list *sites, arg_vec *out) {
+  char rejected[TMT_SCAN_DIAG_MAX][TMT_SCAN_DIAG_LEN];
+  size_t nrej = 0;
+  for (uint32_t i = 0; i < sites->parse_diag_count && i < TMT_SCAN_DIAG_MAX; i++) {
+    if (rejected_flag_in_diag(sites->parse_diags[i], rejected[nrej], sizeof(rejected[nrej]))) nrej++;
+  }
+  bool dropped = false;
+  for (int i = 0; i < full->count; i++) {
+    bool drop = false;
+    for (size_t r = 0; r < nrej && !drop; r++) drop = strcmp(full->items[i], rejected[r]) == 0;
+    if (drop) dropped = true;
+    else av_push(out, full->items[i]);
+  }
+  return dropped;
+}
+
+/* Scan again with flags; keep that result when it parses where the kept one did not, or with
+   fewer errors */
+static void rescan_if_better(const char *abs_src, const char *rel_src, const char *orig_dir,
+                             const arg_vec *flags, const tmt_scan_opts *sopts, int *rc,
+                             tmt_site_list *sites, arg_vec *used) {
+  arg_vec retry = {0};
+  build_parse_args(&retry, orig_dir, flags);
+  tmt_site_list alt;
+  int alt_rc = tmt_ast_scan_file(abs_src, rel_src, (const char *const *)retry.items, retry.count, sopts, &alt);
+  if (alt_rc == 0 && (*rc != 0 || alt.parse_errors < sites->parse_errors)) {
+    tmt_site_list_free(sites);
+    *sites = alt;
+    *rc = 0;
+    arg_vec swap = *used;
+    *used = retry;
+    retry = swap;
+  } else {
+    tmt_site_list_free(&alt);
+  }
+  av_free(&retry);
+}
+
+/* Scan with every flag that can affect parsing. A flag libclang does not know (GCC-only options
+   such as -fconserve-stack) makes it report errors. On errors the source is scanned again first
+   without the flags libclang named, which keeps everything else that selects code (-O2 defines
+   __OPTIMIZE__), and then, if errors remain, with the narrower pre-0.4 set. The result with the
+   fewest errors is kept, and the scan record names its arguments. */
 static int scan_source(const char *workdir, uint64_t build_id, const char *abs_src, const char *rel_src,
                        const char *orig_dir, const arg_vec *full, const arg_vec *narrow,
                        const tmt_scan_opts *sopts, tmt_site_list *sites) {
   arg_vec used = {0};
   build_parse_args(&used, orig_dir, full);
   int rc = tmt_ast_scan_file(abs_src, rel_src, (const char *const *)used.items, used.count, sopts, sites);
-  if ((rc != 0 || sites->parse_errors > 0) && narrow->count < full->count) {
-    arg_vec retry = {0};
-    build_parse_args(&retry, orig_dir, narrow);
-    tmt_site_list alt;
-    int alt_rc = tmt_ast_scan_file(abs_src, rel_src, (const char *const *)retry.items, retry.count, sopts, &alt);
-    if (alt_rc == 0 && (rc != 0 || alt.parse_errors < sites->parse_errors)) {
-      tmt_site_list_free(sites);
-      *sites = alt;
-      rc = 0;
-      arg_vec swap = used;
-      used = retry;
-      retry = swap;
-    } else {
-      tmt_site_list_free(&alt);
+  if (rc == 0 && sites->parse_errors > 0) {
+    arg_vec pruned = {0};
+    if (drop_rejected_flags(full, sites, &pruned)) {
+      rescan_if_better(abs_src, rel_src, orig_dir, &pruned, sopts, &rc, sites, &used);
     }
-    av_free(&retry);
+    av_free(&pruned);
+  }
+  if ((rc != 0 || sites->parse_errors > 0) && narrow->count < full->count) {
+    rescan_if_better(abs_src, rel_src, orig_dir, narrow, sopts, &rc, sites, &used);
   }
   if (rc == 0) {
     tmt_scan_record_write(workdir, build_id, abs_src, rel_src, sites,

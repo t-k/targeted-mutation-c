@@ -135,7 +135,8 @@ for idx, row in enumerate(rows):
     assert res.returncode == 0, ctx
     assert rep["summary"]["killed"] == total, ctx
     copies = [json.load(open(os.path.join(reports, n))) for n in sorted(os.listdir(reports))]
-    assert len(copies) == total, f"{ctx} copies={len(copies)}"
+    # With exclusions given, the unmutated project is built in one more copy before the mutants
+    assert len(copies) == total + (0 if src == "none" else 1), f"{ctx} copies={len(copies)}"
 
     excluded = {".claude/worktrees", ".claude/worktrees/wt1/build/x", ".tmtwork"}
     norm = SHAPE_NORMALIZED.get(shape, excl)
@@ -193,3 +194,62 @@ res = run(ck_args + ["--clone-exclude", "build/fuzz"])
 assert res.returncode == 1 and "fingerprint mismatch" in res.stdout + res.stderr, \
     f"rc={res.returncode} {res.stderr} {res.stdout[:800]}"
 print("[cli] S19 clone exclusions are part of the checkpoint fingerprint.")
+
+# A path the build or the tests need, left out: the unmutated project is built and tested in a copy
+# first, so the run fails instead of counting every mutant as killed or non-viable
+for case, extra_build, test_cmd in (("fixture", "", "./app && test -f fixtures/expected.txt"),
+                                    ("header", " -Iinc -include cfg.h", "./app")):
+    need = os.path.join(scratch, f"need-{case}")
+    make_project(need, "absent")
+    write(os.path.join(need, "fixtures/expected.txt"), "x\n")
+    write(os.path.join(need, "inc/cfg.h"), "#define CFG 1\n")
+    excl = "fixtures" if case == "fixture" else "inc"
+    res = run([tmtc, "analyze", "--dir", need, "--no-config", "--source-only", "--format", "json", "--quiet",
+               "--build-cmd", f"$CC -std=c11{extra_build} main.c lib.c -o app", "--test-cmd", test_cmd,
+               "--clone-exclude", excl, "lib.c"])
+    ctx = f"{case}: rc={res.returncode} {res.stderr[-800:]} {res.stdout[:1200]}"
+    rep = json.loads(res.stdout)
+    assert res.returncode == 1 and rep["evaluation"] == "baseline-failed", ctx
+    assert "clone_exclude" in rep["error"], ctx
+    assert ("build failed" if case == "header" else "tests failed") in rep["error"], ctx
+    assert rep["summary"]["killed"] == 0 and rep["summary"]["non_viable"] == 0, ctx
+print("[cli] S19 a path the build or tests need is reported before any mutant runs.")
+
+# Exclusions are length-prefixed in the fingerprint: one exclusion "a|CX:b" is not "a" plus "b"
+ckpt2 = os.path.join(scratch, "ck2.jsonl")
+ck_args2 = [a if a != ckpt else ckpt2 for a in ck_args]
+res = run(ck_args2 + ["--clone-exclude", "a|CX:b"])
+assert res.returncode == 0, res.stderr
+res = run(ck_args2 + ["--clone-exclude", "a", "--clone-exclude", "b"])
+assert res.returncode == 1 and "fingerprint mismatch" in res.stdout + res.stderr, \
+    f"rc={res.returncode} {res.stderr} {res.stdout[:800]}"
+print("[cli] S19 the fingerprint tells one exclusion with '|CX:' from two.")
+
+# A work directory that cannot be left out of the copy (the project itself, or a path inside it too
+# long for an exclusion) would be cloned into itself: every mutant is an error instead
+wd = os.path.join(scratch, "wd")
+os.makedirs(wd)
+make_project(wd, "absent")
+long_dir = os.path.join(wd, *(["d" * 60] * 5))
+for label, work in (("project root", wd), ("long path", long_dir)):
+    res = run([tmtc, "analyze", "--dir", wd, "--no-config", "--source-only", "--format", "json", "--quiet",
+               "--build-cmd", "$CC -std=c11 main.c lib.c -o app", "--test-cmd", "./app", "--work-dir", work, "lib.c"])
+    ctx = f"{label}: rc={res.returncode} {res.stderr[-800:]} {res.stdout[:1200]}"
+    rep = json.loads(res.stdout)
+    assert res.returncode == 3 and rep["summary"]["incomplete"] == rep["summary"]["mutants_total"] > 0, ctx
+    assert all("work directory" in (fd.get("detail") or "") for fd in rep["findings"]), ctx
+print("[cli] S19 a work directory that cannot be excluded is an error, not a self-copy.")
+
+# On a case-insensitive volume (the macOS default) another spelling names the same directory
+ci = os.path.join(scratch, "case")
+make_project(ci, "absent")
+if os.path.exists(os.path.join(ci, "BUILD", "FUZZ", "flib.c")):
+    res = run([tmtc, "analyze", "--dir", ci, "--no-config", "--source-only", "--format", "json", "--quiet",
+               "--build-cmd", "$CC -std=c11 main.c build/fuzz/flib.c -o app", "--test-cmd", "./app",
+               "--clone-exclude", "BUILD/Fuzz", "build/fuzz/flib.c"])
+    ctx = f"rc={res.returncode} {res.stderr[-800:]} {res.stdout[:1200]}"
+    rep = json.loads(res.stdout)
+    assert res.returncode == 3 and all("clone_exclude" in (fd.get("detail") or "") for fd in rep["findings"]), ctx
+    print("[cli] S19 exclusions match without case on a case-insensitive volume.")
+else:
+    print("[cli] S19 skipped the case-insensitive check: the scratch volume is case-sensitive.")

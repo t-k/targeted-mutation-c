@@ -5,16 +5,27 @@ tmt-cc used to pass libclang only an allowlist (-I, -D, -U, -std=, ...). Flags t
 source parses (-funsigned-char, -fms-extensions, -x, ...) were lost, so libclang could fail where
 the real compiler succeeds. Now every flag goes to libclang except output, dependency, linker and
 warning flags (and code generation flags, which go to the instrumented compile only). When libclang
-reports errors with the full set (a flag only the real compiler knows), the source is scanned again
-with the old allowlist and the result with fewer errors is kept.
+reports errors with the full set, the source is scanned again without the flags libclang named as
+unknown, then with the old allowlist, and the result with the fewest errors is kept.
 
 Columns:
   Flag      unsigned_char        -funsigned-char; the source refuses to parse without it
             unknown_to_libclang  a flag libclang rejects (the real compiler, a wrapper, drops it)
-            unknown_and_needed_worse / _equal
+            unknown_and_needed   that flag plus -funsigned-char, which the source needs: only the
+                                 unknown flag is dropped
+            unknown_with_optimize
+                                 that flag plus -O2; the source needs __OPTIMIZE__, which the old
+                                 allowlist would have lost
+            confusing            -ffast-math, which libclang accepts but which makes the source
+                                 refuse to parse (the real compiler, a wrapper, drops it): the
+                                 allowlist rescan wins
+            confusing_and_needed_worse / _equal
                                  that flag plus -funsigned-char, which the source needs: the
-                                 narrow rescan has more (two #error) or as many (one) errors,
-                                 so the full scan, with its one unknown-argument error, is kept
+                                 allowlist rescan has more (two #error) or as many (one) errors,
+                                 so the full scan, with its one error, is kept
+            xarch_macro          -arch <host> -Xarch_<host> -DTMT_VAL=3 (macOS clang only)
+            resource_dir         -resource-dir <dir>, a flag whose value is a separate argument
+                                 (clang only)
             warning_and_linker   -Werror -Wall -lm: never handed to libclang
             macro_value          -D NAME=VALUE with a separate value; the source needs it
             dependency           -MD -MF prog.d -MQ fake.o: never handed to libclang, fake.o is
@@ -29,36 +40,57 @@ Usage: cli_cc_parse_flags.py <tmtc> <scratch dir> <pict tsv>
 import csv
 import json
 import os
+import platform
 import stat
 import subprocess
 import sys
 
 tmtc, scratch, pict_tsv = sys.argv[1], os.path.realpath(sys.argv[2]), sys.argv[3]
 UNKNOWN = "-fbogus-tmt-parse-flag"
+CONFUSING = "-ffast-math"
 REAL_CC = os.environ.get("TMT_REAL_CC") or ("/usr/bin/clang" if sys.platform == "darwin" else "cc")
+IS_CLANG = "clang" in subprocess.run([REAL_CC, "--version"], capture_output=True, text=True).stdout
+ARCH = platform.machine()
 
-# The "real compiler" drops the flag only it knows about; libclang still sees it via tmt-cc
+# The "real compiler" drops the flags only it is meant to see; libclang still sees them via tmt-cc
 WRAPPER = f"""#!/bin/sh
 for a in "$@"; do
   shift
-  [ "$a" = "{UNKNOWN}" ] || set -- "$@" "$a"
+  [ "$a" = "{UNKNOWN}" ] || [ "$a" = "{CONFUSING}" ] || set -- "$@" "$a"
 done
 exec {REAL_CC} "$@"
 """
+RESOURCE_DIR = (subprocess.run([REAL_CC, "-print-resource-dir"], capture_output=True, text=True).stdout.strip()
+                if IS_CLANG else "")
+UNSUPPORTED = {
+    "xarch_macro": None if sys.platform == "darwin" and IS_CLANG else "needs Apple clang (-arch)",
+    "resource_dir": None if RESOURCE_DIR else "needs clang (-resource-dir)",
+}
 
 GUARDS = {
     "unsigned_char": "#ifndef __CHAR_UNSIGNED__\n#error \"needs -funsigned-char\"\n#endif\n",
     "macro_value": "#if !defined(TMT_VAL) || TMT_VAL != 3\n#error \"needs -D TMT_VAL=3\"\n#endif\n",
-    "unknown_and_needed_worse": "#ifndef __CHAR_UNSIGNED__\n#error \"needs -funsigned-char\"\n#error \"still needs it\"\n#endif\n",
-    "unknown_and_needed_equal": "#ifndef __CHAR_UNSIGNED__\n#error \"needs -funsigned-char\"\n#endif\n",
+    "unknown_and_needed": "#ifndef __CHAR_UNSIGNED__\n#error \"needs -funsigned-char\"\n#endif\n",
+    "unknown_with_optimize": "#ifndef __OPTIMIZE__\n#error \"needs -O2\"\n#endif\n",
+    "confusing": "#ifdef __FAST_MATH__\n#error \"parse-only\"\n#endif\n",
+    "confusing_and_needed_worse": "#ifdef __FAST_MATH__\n#error \"parse-only\"\n#endif\n"
+                                  "#ifndef __CHAR_UNSIGNED__\n#error \"needs -funsigned-char\"\n#error \"still needs it\"\n#endif\n",
+    "confusing_and_needed_equal": "#ifdef __FAST_MATH__\n#error \"parse-only\"\n#endif\n"
+                                  "#ifndef __CHAR_UNSIGNED__\n#error \"needs -funsigned-char\"\n#endif\n",
+    "xarch_macro": "#if !defined(TMT_VAL) || TMT_VAL != 3\n#error \"needs -D TMT_VAL=3\"\n#endif\n",
 }
-# The full scan is kept, so libclang's one complaint is the unknown argument
-KEEPS_UNKNOWN_ERROR = {"unknown_and_needed_worse", "unknown_and_needed_equal"}
+# The full scan is kept, so libclang's one complaint is the one -ffast-math causes
+KEEPS_FULL_ERROR = {"confusing_and_needed_worse", "confusing_and_needed_equal"}
 FLAGS = {
     "unsigned_char": ["-funsigned-char"],
     "unknown_to_libclang": [UNKNOWN],
-    "unknown_and_needed_worse": [UNKNOWN, "-funsigned-char"],
-    "unknown_and_needed_equal": [UNKNOWN, "-funsigned-char"],
+    "unknown_and_needed": [UNKNOWN, "-funsigned-char"],
+    "unknown_with_optimize": [UNKNOWN, "-O2"],
+    "confusing": [CONFUSING],
+    "confusing_and_needed_worse": [CONFUSING, "-funsigned-char"],
+    "confusing_and_needed_equal": [CONFUSING, "-funsigned-char"],
+    "xarch_macro": ["-arch", ARCH, f"-Xarch_{ARCH}", "-DTMT_VAL=3"],
+    "resource_dir": ["-resource-dir", RESOURCE_DIR],
     "warning_and_linker": ["-Werror", "-Wall", "-lm"],
     "macro_value": ["-D", "TMT_VAL=3"],
     "dependency": ["-MD", "-MF", "prog.d", "-MQ", "fake.o"],
@@ -66,12 +98,19 @@ FLAGS = {
 }
 EXPECT_PARSER = {
     "unsigned_char": ["-funsigned-char"],
-    "unknown_and_needed_worse": [UNKNOWN, "-funsigned-char"],
-    "unknown_and_needed_equal": [UNKNOWN, "-funsigned-char"],
+    "unknown_and_needed": ["-funsigned-char"],
+    "unknown_with_optimize": ["-O2"],
+    "confusing_and_needed_worse": [CONFUSING, "-funsigned-char"],
+    "confusing_and_needed_equal": [CONFUSING, "-funsigned-char"],
+    "xarch_macro": [f"-arch {ARCH} -Xarch_{ARCH} -DTMT_VAL=3"],
+    "resource_dir": [f"-resource-dir {RESOURCE_DIR}"],
     "macro_value": ["-D TMT_VAL=3"],
 }
 NEVER_PARSER = {
     "unknown_to_libclang": [UNKNOWN],
+    "unknown_and_needed": [UNKNOWN],
+    "unknown_with_optimize": [UNKNOWN],
+    "confusing": [CONFUSING],
     "warning_and_linker": ["-Werror", "-Wall", "-lm"],
     "dependency": ["-MD", "-MF", "prog.d", "-MQ", "fake.o"],
     "compile_only": ["-g", "-fdiagnostics-color"],
@@ -88,8 +127,12 @@ with open(pict_tsv, newline="") as f:
     rows = list(csv.DictReader(f, delimiter="\t"))
 assert rows, "empty PICT table"
 
+skipped = []
 for idx, row in enumerate(rows):
     flag, build, pos, parse_arg = row["Flag"], row["Build"], row["Position"], row["ParseArg"]
+    if UNSUPPORTED.get(flag):
+        skipped.append(f"row {idx} {flag}: {UNSUPPORTED[flag]}")
+        continue
     proj = os.path.join(scratch, f"row{idx}")
     os.makedirs(proj)
     with open(os.path.join(proj, "prog.c"), "w") as f:
@@ -123,9 +166,9 @@ for idx, row in enumerate(rows):
     total = rep["summary"]["mutants_total"]
     assert total >= 3 and rep["summary"]["killed"] == total, ctx
     assert rep["summary"]["probe_replays"] > 0, ctx
-    if flag in KEEPS_UNKNOWN_ERROR:
+    if flag in KEEPS_FULL_ERROR:
         assert scan["parse_error_files"] == 1 and scan["parse_errors"] == 1, ctx
-        assert len(scan["diagnostics"]) == 1 and UNKNOWN in scan["diagnostics"][0], ctx
+        assert len(scan["diagnostics"]) == 1 and "parse-only" in scan["diagnostics"][0], ctx
     else:
         assert scan["parse_error_files"] == 0 and scan["diagnostics"] == [], ctx
     parser = scan["parser_args"]
@@ -139,4 +182,6 @@ for idx, row in enumerate(rows):
         assert words_seen[-1] == "-DTMT_EXTRA=1", f"{ctx} --parse-arg not last: {parser!r}"
     if flag == "dependency":
         assert os.path.exists(os.path.join(proj, "prog.d")), ctx
-print(f"[cli] S20 compiler flags handed to libclang PICT matrix: {len(rows)}/{len(rows)} rows verified.")
+for note in skipped:
+    print(f"[cli] S20 skipped {note}")
+print(f"[cli] S20 compiler flags handed to libclang PICT matrix: {len(rows) - len(skipped)}/{len(rows)} rows verified.")

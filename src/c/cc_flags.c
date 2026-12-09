@@ -31,10 +31,13 @@ static const flag_rule k_value_flags[] = {
   { "-iwithsysroot", TMT_CCF_PARSE }, { "-ivfsoverlay", TMT_CCF_PARSE }, { "-F", TMT_CCF_PARSE },
   { "--sysroot", TMT_CCF_PARSE }, { "-x", TMT_CCF_PARSE }, { "-Xpreprocessor", TMT_CCF_PARSE },
   { "-A", TMT_CCF_PARSE }, { "-gcc-toolchain", TMT_CCF_PARSE }, { "-target", TMT_CCF_PARSE },
-  { "-arch", TMT_CCF_PARSE },
+  { "-arch", TMT_CCF_PARSE }, { "-resource-dir", TMT_CCF_PARSE }, { "-working-directory", TMT_CCF_PARSE },
+  { "-cxx-isystem", TMT_CCF_PARSE },
   { "-Xclang", TMT_CCF_COMPILE }, { "-mllvm", TMT_CCF_COMPILE }, { "-Xassembler", TMT_CCF_COMPILE },
   { "-include-pch", TMT_CCF_COMPILE }, { "--param", TMT_CCF_COMPILE }, { "-B", TMT_CCF_COMPILE },
   { "--serialize-diagnostics", TMT_CCF_COMPILE }, { "-aux-info", TMT_CCF_COMPILE },
+  { "-Xanalyzer", TMT_CCF_COMPILE }, { "-wrapper", TMT_CCF_COMPILE }, { "-dumpbase", TMT_CCF_DROP },
+  { "-dumpdir", TMT_CCF_DROP },
   { "-o", TMT_CCF_DROP }, { "-MF", TMT_CCF_DROP }, { "-MT", TMT_CCF_DROP }, { "-MQ", TMT_CCF_DROP },
   { "-MJ", TMT_CCF_DROP }, { "-dependency-file", TMT_CCF_DROP }, { "-Xlinker", TMT_CCF_DROP },
   { "-framework", TMT_CCF_DROP }, { "-weak_framework", TMT_CCF_DROP }, { "-L", TMT_CCF_DROP },
@@ -75,7 +78,9 @@ static const flag_rule k_prefix_flags[] = {
   { "-ftime-", TMT_CCF_COMPILE }, { "-fcrash-", TMT_CCF_COMPILE },
   { "-fsave-optimization-record", TMT_CCF_COMPILE }, { "-save-temps", TMT_CCF_COMPILE },
   { "-specs=", TMT_CCF_COMPILE }, { "--param=", TMT_CCF_COMPILE }, { "-B", TMT_CCF_COMPILE },
-  { "--driver-mode=", TMT_CCF_COMPILE }, { "-Xarch_", TMT_CCF_COMPILE },
+  { "--driver-mode=", TMT_CCF_COMPILE },
+  /* -Xarch_<arch> <flag> applies <flag> when compiling for <arch>; libclang honours it too */
+  { "-Xarch_", TMT_CCF_PARSE },
 };
 
 #define COUNT_OF(a) (sizeof(a) / sizeof((a)[0]))

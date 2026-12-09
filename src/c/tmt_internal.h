@@ -320,7 +320,9 @@ int tmt_clone_exclude_normalize(const char *in, char *out, size_t out_cap, char 
 #define TMT_CLONE_KEEP    0 /* clone the entry as a whole */
 #define TMT_CLONE_DESCEND 1 /* an exclusion lies below this directory: copy it entry by entry */
 #define TMT_CLONE_SKIP    2 /* the entry is excluded or lies inside an exclusion */
-int tmt_clone_exclude_relation(const char *rel, const char (*excludes)[TMT_CLONE_EXCLUDE_LEN], int count);
+/* fold_case: compare ASCII letters without case (a case-insensitive volume) */
+int tmt_clone_exclude_relation(const char *rel, const char (*excludes)[TMT_CLONE_EXCLUDE_LEN], int count,
+                               bool fold_case);
 bool tmt_glob_match(const char *pattern, const char *text);
 bool tmt_path_matches_pattern(const char *abs_proj, const char *raw_pat, const char *rel_path);
 const char *tmt_rule_name(uint32_t rule);
@@ -412,6 +414,13 @@ int tmt_git_apply_since(tmt_config *cfg, const char *abs_proj,
                         tmt_mutant_list *undo_mutants, char *err, size_t err_cap);
 /* Call once the project's build outputs exist (after the baseline), before any source replay */
 void tmt_source_replay_outputs_built(void);
+/* Build and test the unmutated project in a build copy (clone_exclude applied). Source mutants are
+   judged in such copies, so a copy that fails on its own would count every one as killed. */
+int tmt_source_replay_check_copy(const tmt_config *cfg, const char *abs_proj, const char *workdir,
+                                 double timeout_sec, char *err, size_t err_cap);
+/* rel_file lies in a path left out of the build copies (such a mutant is reported as an error) */
+bool tmt_source_replay_excluded(const tmt_config *cfg, const char *abs_proj, const char *workdir,
+                                const char *rel_file);
 int tmt_source_replay_mutant(const tmt_config *cfg, const char *abs_proj, const char *workdir,
                              size_t trial_idx, double timeout_sec, const tmt_mutant *m,
                              uint32_t *out_verdict, char out_evidence[32], char out_detail[256]);

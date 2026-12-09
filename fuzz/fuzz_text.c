@@ -84,8 +84,8 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
     char one[1][TMT_CLONE_EXCLUDE_LEN];
     memcpy(one[0], norm, strlen(norm) + 1);
     const char (*set)[TMT_CLONE_EXCLUDE_LEN] = (const char (*)[TMT_CLONE_EXCLUDE_LEN])one;
-    if (tmt_clone_exclude_relation(norm, set, 1) != TMT_CLONE_SKIP) abort();
-    (void)tmt_clone_exclude_relation(text, set, 1);
+    if (tmt_clone_exclude_relation(norm, set, 1, false) != TMT_CLONE_SKIP) abort();
+    (void)tmt_clone_exclude_relation(text, set, 1, true);
   }
 
   char id[32];

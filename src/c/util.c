@@ -11,6 +11,7 @@
 #include <stdarg.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
@@ -466,15 +467,17 @@ int tmt_clone_exclude_normalize(const char *in, char *out, size_t out_cap, char 
   return 0;
 }
 
-int tmt_clone_exclude_relation(const char *rel, const char (*excludes)[TMT_CLONE_EXCLUDE_LEN], int count) {
+int tmt_clone_exclude_relation(const char *rel, const char (*excludes)[TMT_CLONE_EXCLUDE_LEN], int count,
+                               bool fold_case) {
+  int (*cmp)(const char *, const char *, size_t) = fold_case ? strncasecmp : strncmp;
   int relation = TMT_CLONE_KEEP;
   size_t rl = strlen(rel);
   for (int i = 0; i < count; i++) {
     const char *ex = excludes[i];
     size_t el = strlen(ex);
-    /* A matching strncmp also bounds the index that follows: neither string ends before it */
-    if (strncmp(rel, ex, el) == 0 && (rel[el] == '\0' || rel[el] == '/')) return TMT_CLONE_SKIP;
-    if (strncmp(ex, rel, rl) == 0 && ex[rl] == '/') relation = TMT_CLONE_DESCEND;
+    /* A match also bounds the index that follows: neither string ends before it */
+    if (cmp(rel, ex, el) == 0 && (rel[el] == '\0' || rel[el] == '/')) return TMT_CLONE_SKIP;
+    if (cmp(ex, rel, rl) == 0 && ex[rl] == '/') relation = TMT_CLONE_DESCEND;
   }
   return relation;
 }
