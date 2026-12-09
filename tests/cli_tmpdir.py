@@ -122,6 +122,8 @@ def pict_row(idx, row):
         assert os.path.exists(os.path.join(outside, "sentinel")) and (os.stat(outside).st_mode & 0o777) == 0o750, ctx
         if leaves == "fixed_path":
             assert f"appeared in {real_base} during the run" in res.stderr and f"{tag}left-" in res.stderr, ctx
+            # once, also when TMPDIR is /tmp itself
+            assert res.stderr.count(f"appeared in {real_base} during the run") == 1, ctx
         if mode == "private" and leaves != "fixed_path" and base_kind != "unset":
             assert f"appeared in {real_base} " not in res.stderr, ctx
         assert "could not be removed whole" not in res.stderr, ctx
