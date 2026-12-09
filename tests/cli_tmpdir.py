@@ -334,7 +334,7 @@ procs = []
 for k in range(2):
     procs.append(subprocess.Popen(
         [tmtc, "analyze", "--dir", root, "--no-config", "--format", "json", "--quiet", "--source-only", "-j", "2",
-         "--work-dir", os.path.join(scratch, f"twice-wd{k}"),
+         "--work-dir", os.path.join(scratch, f"twice-wd{k}"), "--allow-concurrent-runs",
          # each run its own program: the linker removes its output before writing it, so a shared
          # one is briefly missing while the other run rebuilds it
          "--build-cmd", f"$CC -std=c11 main.c lib.c -o app{k}",

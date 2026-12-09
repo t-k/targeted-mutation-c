@@ -40,7 +40,7 @@ static const char *known_flags[] = {
   "--jobs", "-j", "--timeout", "--baseline-timeout", "--build-timeout",
   "--kill-grace", "--timeout-as-killed", "--timeout-recheck",
   "--after-abnormal-exit", "--after-failed-trial", "--network", "--shared-tmpdir",
-  "--keep-instrumented-outputs",
+  "--keep-instrumented-outputs", "--allow-concurrent-runs",
   "--shard", "--checkpoint", "--checkpoint-reset-on-mismatch", "--report-only",
   "--baseline", "--write-baseline", "--replace-baseline",
   "--skip-killed-from", "--sample-prior-killed",
@@ -575,6 +575,8 @@ int tmt_cli_parse(int argc, char **argv, tmt_config *cfg, char *err, size_t err_
       cfg->shared_tmpdir = true;
     } else if (strcmp(a, "--keep-instrumented-outputs") == 0) {
       cfg->keep_instrumented_outputs = true;
+    } else if (strcmp(a, "--allow-concurrent-runs") == 0) {
+      cfg->allow_concurrent_runs = true;
     } else if (strcmp(a, "--shard") == 0 && i + 1 < argc) {
       if (sscanf(argv[++i], "%d/%d", &cfg->shard_index, &cfg->shard_count) != 2 ||
           cfg->shard_index < 1 || cfg->shard_count < 1 || cfg->shard_index > cfg->shard_count) {

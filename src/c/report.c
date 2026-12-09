@@ -12,10 +12,15 @@
 
 /* Why a survivor was not re-run in the sanitizer build */
 static const char *sanitizer_skip_reason(const tmt_mutant *m) {
-  return m->sanitizer_skip == TMT_SAN_SKIP_EXCLUDED
-             ? "its source is left out of the copy (--clone-exclude)"
-             : "a comparison-margin mutant whose expression holds a comment or is too long to rebuild without "
-               "the overflow its probe avoids";
+  switch (m->sanitizer_skip) {
+    case TMT_SAN_SKIP_EXCLUDED: return "its source is left out of the copy (--clone-exclude)";
+    case TMT_SAN_SKIP_MULTILINE:
+      return "a comparison-margin mutant on an expression over several lines: rebuilt on one line, what it "
+             "reads of __LINE__ would change";
+    default:
+      return "a comparison-margin mutant whose expression holds a comment or is too long to rebuild without "
+             "the overflow its probe avoids";
+  }
 }
 
 static bool is_gap_verdict(uint32_t v) {

@@ -188,6 +188,25 @@ static void append_expected_obj(const char *workdir, const char *obj_path) {
 
 /* An instrumented output written (TMT_OUTPUTS_LOG): "<dev>\t<ino>\t<size>\t<mtime s>\t<mtime ns>\t<abs path>",
    so that tmtc can remove it at the end of the run if nothing has rewritten it since */
+/* A file's identity and last write, to tell whether a command wrote it */
+typedef struct { bool exists; struct stat st; } out_state;
+
+static out_state output_state(const char *path) {
+  out_state o;
+  memset(&o, 0, sizeof(o));
+  o.exists = lstat(path, &o.st) == 0;
+  return o;
+}
+
+static bool output_written(const out_state *before, const char *path) {
+  out_state after = output_state(path);
+  if (!after.exists) return false;
+  return !before->exists || after.st.st_dev != before->st.st_dev || after.st.st_ino != before->st.st_ino ||
+         after.st.st_size != before->st.st_size ||
+         TMT_STAT_MTIME(after.st).tv_sec != TMT_STAT_MTIME(before->st).tv_sec ||
+         TMT_STAT_MTIME(after.st).tv_nsec != TMT_STAT_MTIME(before->st).tv_nsec;
+}
+
 static void record_output(const char *path) {
   const char *log = getenv("TMT_OUTPUTS_LOG");
   if (!log || !log[0] || !path) return;
@@ -446,8 +465,9 @@ static void fix_depfile(const char *dep_path, const char *tmp_src, const char *o
 }
 
 /* Finalize link-time manifest from verified .o sidecars */
-static void finalize_link_manifest(const char *workdir, uint64_t build_id,
-                                   const arg_vec *linked_objs, const char *out_bin) {
+/* Returns the number of instrumented objects (with a matching sidecar) linked */
+static int finalize_link_manifest(const char *workdir, uint64_t build_id,
+                                  const arg_vec *linked_objs, const char *out_bin) {
   char mdir[1024];
   snprintf(mdir, sizeof(mdir), "%s/manifests", workdir);
   tmt_mkdir_p(mdir);
@@ -456,7 +476,7 @@ static void finalize_link_manifest(const char *workdir, uint64_t build_id,
   sb_init(&manifest);
   sb_appendf(&manifest, "MANIFEST\t%016" PRIx64 "\t%s\n", build_id, out_bin ? out_bin : "a.out");
 
-  int mismatched = 0;
+  int mismatched = 0, instrumented = 0;
   for (int i = 0; i < linked_objs->count; i++) {
     char abs_obj[PATH_MAX];
     const char *key_path = realpath(linked_objs->items[i], abs_obj) ? abs_obj : linked_objs->items[i];
@@ -472,6 +492,7 @@ static void finalize_link_manifest(const char *workdir, uint64_t build_id,
     char actual_sha[65];
     if (tmt_sha256_file_hex(key_path, actual_sha) == 0 && strstr(sc, actual_sha) != NULL) {
       sb_append(&manifest, sc, slen);
+      instrumented++;
     } else {
       mismatched++;
       sb_appendf(&manifest, "MISMATCH\t%s\n", key_path);
@@ -496,6 +517,7 @@ static void finalize_link_manifest(const char *workdir, uint64_t build_id,
   snprintf(mpath, sizeof(mpath), "%s/%016" PRIx64 "-%.8s.tsv", mdir, build_id, out_sha);
   tmt_write_file_atomic(mpath, manifest.data ? manifest.data : "", manifest.len);
   sb_free(&manifest);
+  return instrumented;
 }
 
 static void append_extra_parse_args(arg_vec *parse_args);
@@ -744,8 +766,9 @@ int tmt_cc_main(int argc, char **argv, bool is_cxx) {
       explicit_mt = args.items[++i];
     } else if (strcmp(a, "-o") == 0 && i + 1 < args.count) {
       out_path = args.items[++i];
-    } else if (a[0] == '-' && a[1] == 'o' && a[2] != '\0' && strncmp(a, "-obj", 4) != 0) {
-      out_path = a + 2; /* the joined form, -oapp */
+    } else if (a[0] == '-' && a[1] == 'o' && a[2] != '\0' && strcmp(a, "-object") != 0 &&
+               strncmp(a, "-objcmt-", 8) != 0) {
+      out_path = a + 2; /* the joined form, -oapp (-obj.o too: clang reads it as -o bj.o) */
     } else if (strcmp(a, "-target") == 0 || strcmp(a, "-arch") == 0) {
       av_push(&abi_flags, a);
       av_push(&clang_parse_flags, a);
@@ -874,12 +897,14 @@ int tmt_cc_main(int argc, char **argv, bool is_cxx) {
             av_push(&cc_cmd, "-o");
             av_push(&cc_cmd, obj_path);
           }
+          out_state obj_before = output_state(obj_path);
           int rc = run_argv_sync(cc_cmd.items);
           av_free(&cc_cmd);
 
           if (rc == 0) {
             write_obj_sidecar(workdir, obj_path, &sites, base_id);
-            record_output(obj_path);
+            /* Only an object this compile wrote (-### writes none) */
+            if (output_written(&obj_before, obj_path)) record_output(obj_path);
             if (has_dep_gen) {
               char dep_path[1024];
               if (explicit_mf) snprintf(dep_path, sizeof(dep_path), "%s", explicit_mf);
@@ -1032,17 +1057,19 @@ int tmt_cc_main(int argc, char **argv, bool is_cxx) {
   /* What the link writes; recorded only when this link wrote it (a file it did not touch is not
      instrumented) */
   const char *link_out = out_path ? out_path : "a.out";
-  struct stat before;
-  bool had_before = !compile_only && lstat(link_out, &before) == 0;
+  out_state link_before = output_state(link_out);
   int rc = run_argv_sync(final_cmd.items);
   if (rc == 0) {
-    finalize_link_manifest(workdir, build_id, &linked_objs, out_path);
-    /* A link carries the runtime archive whether or not an object of it is instrumented */
-    struct stat after;
-    if (!compile_only && lstat(link_out, &after) == 0 &&
-        !(had_before && after.st_dev == before.st_dev && after.st_ino == before.st_ino &&
-          after.st_size == before.st_size && TMT_STAT_MTIME(after).tv_sec == TMT_STAT_MTIME(before).tv_sec &&
-          TMT_STAT_MTIME(after).tv_nsec == TMT_STAT_MTIME(before).tv_nsec)) {
+    int instrumented = finalize_link_manifest(workdir, build_id, &linked_objs, out_path);
+    /* A program that may hold instrumented code: an instrumented object, or an archive whose
+       members may be ones (a program of plain sources only, such as a generator, is left) */
+    bool archives = false;
+    for (int i = 0; i < args.count && !archives; i++) {
+      const char *a = args.items[i];
+      archives = (a[0] == '-' && a[1] == 'l') || (a[0] != '-' && (has_ext(a, ".a") || has_ext(a, ".so") ||
+                                                                 has_ext(a, ".dylib")));
+    }
+    if (!compile_only && (instrumented > 0 || archives) && output_written(&link_before, link_out)) {
       record_output(link_out);
     }
   }

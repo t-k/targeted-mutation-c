@@ -246,64 +246,81 @@ static char flat_char(char c) {
   return c == '\n' || c == '\r' || c == '\t' ? ' ' : c;
 }
 
+/* Skips a string or character literal, or a block comment, starting at text[k] (within n bytes):
+   returns the index just after it, or k when none starts there */
+static size_t skip_literal(const char *text, size_t k, size_t n) {
+  char c = text[k];
+  if (c == '"' || c == '\'') {
+    size_t j = k + 1;
+    while (j < n && text[j] != c && text[j] != '\n') j += text[j] == '\\' && j + 1 < n ? 2 : 1;
+    return j < n ? j + 1 : n;
+  }
+  if (c == '/' && k + 1 < n && text[k + 1] == '*') {
+    for (size_t j = k + 2; j + 1 < n; j++) {
+      if (text[j] == '*' && text[j + 1] == '/') return j + 2;
+    }
+    return n;
+  }
+  return k;
+}
+
 /* The part a source mutant writes comes from the expression read on one line, so a line comment
-   the expression had would run on over the code after it ("!!((a // why + b))"). Each line comment
-   of the source span src[s0, s1) found in part is written as a block comment instead. Returns a
-   malloc'd copy of part (with room for extra bytes after it), or NULL when out of memory. */
+   the expression had would run on over the code after it ("!!((a // why + b))"). Each "//" of part
+   outside literals and block comments that starts the text of a line comment of the source span
+   src[s0, s1) is written as a block comment ("* /" for a "*" "/" in it). Returns a malloc'd copy of
+   part with room for extra bytes after it, or NULL when out of memory. */
 static char *block_line_comments(const char *src, size_t s0, size_t s1, const char *part, size_t plen,
                                  size_t extra, size_t *out_len) {
-  size_t cap = plen + extra + 1;
+  /* The line comments of the span: offsets in src and lengths up to their line break */
+  size_t starts[64], lens[64], nc = 0;
+  for (size_t k = s0; k + 1 < s1 && nc < 64;) {
+    size_t j = skip_literal(src, k, s1);
+    if (j != k) {
+      k = j;
+      continue;
+    }
+    if (src[k] == '/' && src[k + 1] == '/') {
+      size_t e = k;
+      while (e < s1 && src[e] != '\n' && src[e] != '\r') e++;
+      starts[nc] = k;
+      lens[nc++] = e - k;
+      k = e;
+      continue;
+    }
+    k++;
+  }
+  /* Each comment grows by at most 2 bytes and 1 per "*" "/" in it */
+  size_t cap = plen * 2 + 4 * nc + extra + 1;
   char *out = (char *)malloc(cap);
   if (!out) return NULL;
-  memcpy(out, part, plen);
-  size_t len = plen;
-  size_t from = 0; /* comments come in order: each is looked for after the previous one */
-  char quote = 0;
-  for (size_t k = s0; k + 1 < s1; k++) {
-    char c = src[k];
-    if (quote) {
-      if (c == '\\') k++;
-      else if (c == quote) quote = 0;
+  size_t len = 0;
+  for (size_t k = 0; k < plen;) {
+    size_t j = skip_literal(part, k, plen);
+    if (j != k) {
+      memcpy(out + len, part + k, j - k);
+      len += j - k;
+      k = j;
       continue;
     }
-    if (c == '"' || c == '\'') {
-      quote = c;
-      continue;
-    }
-    if (c == '/' && src[k + 1] == '*') {
-      const char *close = NULL;
-      for (size_t j = k + 2; j + 1 < s1; j++) {
-        if (src[j] == '*' && src[j + 1] == '/') { close = src + j; break; }
+    size_t best = 0;
+    if (part[k] == '/' && k + 1 < plen && part[k + 1] == '/') {
+      for (size_t c = 0; c < nc; c++) {
+        if (lens[c] > best && k + lens[c] <= plen && memcmp(part + k, src + starts[c], lens[c]) == 0) best = lens[c];
       }
-      if (!close) break;
-      k = (size_t)(close - src) + 1;
+    }
+    if (best == 0) {
+      out[len++] = part[k++];
       continue;
     }
-    if (c != '/' || src[k + 1] != '/') continue;
-    size_t e = k;
-    while (e < s1 && src[e] != '\n') e++;
-    size_t clen = e - k; /* "// why" */
-    /* "*" "/" in the comment would end the block comment early: left as it is */
-    bool closes = false;
-    for (size_t j = k; j + 1 < e; j++) closes |= src[j] == '*' && src[j + 1] == '/';
-    size_t pos = len;
-    for (size_t j = from; !closes && j + clen <= len; j++) {
-      if (memcmp(out + j, src + k, clen) == 0) { pos = j; break; }
+    out[len++] = '/';
+    out[len++] = '*';
+    for (size_t q = k + 2; q < k + best; q++) {
+      out[len++] = part[q];
+      if (part[q] == '*' && q + 1 < k + best && part[q + 1] == '/') out[len++] = ' ';
     }
-    if (pos < len) {
-      /* "// why" -> "/" "* why *" "/": two bytes longer */
-      char *grown = (char *)realloc(out, cap + 2);
-      if (!grown) { free(out); return NULL; }
-      out = grown;
-      cap += 2;
-      memmove(out + pos + clen + 2, out + pos + clen, len - pos - clen);
-      out[pos + 1] = '*';
-      out[pos + clen] = '*';
-      out[pos + clen + 1] = '/';
-      len += 2;
-      from = pos + clen + 2;
-    }
-    k = e;
+    out[len++] = '*';
+    out[len++] = '/';
+    k += best;
   }
   *out_len = len;
   return out;

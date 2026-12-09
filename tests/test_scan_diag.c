@@ -494,6 +494,10 @@ static void test_expr_mentions_limit(void) {
     { "x < .2147483648", false }, { "x < .5e10", false }, { "x < 1.2147483648", false },
     /* A name of three letters or fewer, and MAX at the very end */
     { "x < MA", false }, { "x < AMAX", true },
+    /* Comments and literals are not read */
+    { "x < /* unrelated to SIZE_MAX */ 10", false }, { "x < 10 // not 4294967296", false },
+    { "s == \"SIZE_MAX\"", false }, { "c == '\\'' && n < 3", false }, { "s == \"a\\\"MAX\" && n < 3", false },
+    { "/* c */ x < SIZE_MAX", true }, { "x < /* unterminated SIZE_MAX", false },
   };
   for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
     bool got = tmt_expr_mentions_limit(cases[i].expr);

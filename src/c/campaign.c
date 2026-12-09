@@ -623,6 +623,19 @@ static void *sanitizer_worker(void *arg) {
   }
 }
 
+/* Whether the mutant's expression in its source spans a line break (true when it cannot be read) */
+static bool source_span_has_break(const char *abs_proj, const tmt_mutant *m) {
+  char path[PATH_MAX + 600];
+  snprintf(path, sizeof(path), "%s/%s", abs_proj, m->file);
+  size_t len = 0;
+  char *src = tmt_read_file(path, &len);
+  if (!src) return true;
+  bool brk = m->end_off < m->start_off || m->end_off > len;
+  for (size_t k = m->start_off; !brk && k < m->end_off; k++) brk = src[k] == '\n' || src[k] == '\r';
+  free(src);
+  return brk;
+}
+
 /* Rebuild each survivor with the sanitizer build and run its tests: a failure there kills it */
 static void run_sanitizer_replays(const tmt_config *scfg, const char *abs_proj, const char *workdir,
                                   tmt_mutant_list *mutants, double timeout, const char *ckpt_fp,
@@ -652,6 +665,14 @@ static void run_sanitizer_replays(const tmt_config *scfg, const char *abs_proj, 
       forms[n][0] = '\0';
       m->sanitizer_result = TMT_SAN_SKIPPED;
       m->sanitizer_skip = TMT_SAN_SKIP_MARGIN;
+      continue;
+    }
+    /* The form is the expression on one line: over several lines, the __LINE__ it reads would
+       change where the probe keeps it */
+    if (m->rule == TMT_RULE_CMP_MARGIN && source_span_has_break(abs_proj, m)) {
+      forms[n][0] = '\0';
+      m->sanitizer_result = TMT_SAN_SKIPPED;
+      m->sanitizer_skip = TMT_SAN_SKIP_MULTILINE;
       continue;
     }
     todo[n++] = i;
@@ -1466,10 +1487,17 @@ static void compute_project_content_digest(const tmt_config *cfg, const char *ab
   if (files.count > 1) {
     qsort(files.items, files.count, sizeof(target_file), cmp_target_file);
   }
+  /* This run's log of outputs, reached through a link to where TMPDIR is (its name is new each run) */
+  struct stat log_st;
+  bool have_log = cfg->outputs_log[0] && stat(cfg->outputs_log, &log_st) == 0;
   tmt_strbuf sb;
   sb_init(&sb);
   for (size_t i = 0; i < files.count; i++) {
-    struct stat lst;
+    struct stat lst, fst;
+    if (have_log && stat(files.items[i].abs_path, &fst) == 0 && fst.st_dev == log_st.st_dev &&
+        fst.st_ino == log_st.st_ino) {
+      continue;
+    }
     if (lstat(files.items[i].abs_path, &lst) == 0 && S_ISLNK(lst.st_mode)) {
       char link_target[PATH_MAX];
       ssize_t ln = readlink(files.items[i].abs_path, link_target, sizeof(link_target) - 1);
@@ -1901,7 +1929,7 @@ static void *eval_worker_fn(void *arg) {
       if (pre == TMT_RPRE_INTEGRITY_ERROR) {
         m->verdict = TMT_V_ERROR;
         snprintf(m->evidence, sizeof(m->evidence), "replayed");
-        snprintf(m->detail, sizeof(m->detail), "trace integrity failure during trial");
+        snprintf(m->detail, sizeof(m->detail), "trace integrity failure during trial (another build or test in this tree?)");
         finalized = true;
       } else if (pre == TMT_RPRE_MISSING_DONE_PASS) {
         m->verdict = TMT_V_ERROR;
@@ -2328,6 +2356,7 @@ static uint32_t count_unique_sites(const tmt_site_list *sites) {
 }
 
 static int run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_stats *stats);
+static int run_analyze_locked(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_stats *stats);
 
 typedef struct {
   unsigned long long dev, ino;
@@ -2434,7 +2463,76 @@ static void settle_instrumented_outputs(const tmt_config *cfg, const char *log_p
   free(buf);
 }
 
+/* One analyze at a time in a project: two runs in one tree rebuild the same outputs and run the
+   same programs, so each spoils the other's traces (every mutant incomplete). The lock is a file
+   in /tmp named by the user and the project's real path, so runs with other TMPDIRs meet too. It
+   is kept, not removed: a removed lock file lets a run that opened it before and one that makes
+   it again both hold "the" lock. Returns the descriptor to close at the end, -1 when another run
+   holds it (*holder: its pid, 0 when unknown), or -2 when no lock could be made (the run goes on). */
+static int take_tree_lock(const char *project_dir, long *holder) {
+  *holder = 0;
+  char real[PATH_MAX];
+  if (!realpath(project_dir, real)) return -2;
+  char hex[65];
+  tmt_sha256_hex((const uint8_t *)real, strlen(real), hex);
+  char path[128];
+  snprintf(path, sizeof(path), "/tmp/tmt-c-lock-%lu-%.16s", (unsigned long)getuid(), hex);
+  /* Close-on-exec: a build's daemon that outlives the run must not keep holding it */
+  int fd = open(path, O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0600);
+  if (fd < 0) return -2;
+  struct stat st;
+  if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_uid != getuid()) {
+    close(fd);
+    return -2;
+  }
+  if (flock(fd, LOCK_EX | LOCK_NB) != 0) {
+    int err = errno;
+    char buf[32] = "";
+    ssize_t n = pread(fd, buf, sizeof(buf) - 1, 0);
+    if (n > 0) {
+      buf[n] = '\0';
+      *holder = strtol(buf, NULL, 10);
+    }
+    close(fd);
+    return err == EWOULDBLOCK || err == EAGAIN ? -1 : -2;
+  }
+  char pid[32];
+  int pl = snprintf(pid, sizeof(pid), "%ld\n", (long)getpid());
+  if (ftruncate(fd, 0) == 0 && pl > 0) (void)!pwrite(fd, pid, (size_t)pl, 0);
+  return fd;
+}
+
 int tmt_run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_stats *stats) {
+  int lock_fd = -2;
+  if (!cfg_in->report_only && !cfg_in->allow_concurrent_runs) {
+    long holder = 0;
+    lock_fd = take_tree_lock(cfg_in->project_dir, &holder);
+    if (lock_fd == -1) {
+      memset(stats, 0, sizeof(*stats));
+      char clean[600];
+      tmt_sanitize_terminal(cfg_in->project_dir, clean, sizeof(clean));
+      stats->baseline_failed = true;
+      if (holder > 0) {
+        snprintf(stats->baseline_error, sizeof(stats->baseline_error),
+                 "another tmtc analyze (pid %ld) is running in %s: two runs in one tree rebuild the same outputs "
+                 "and spoil each other's traces; run them one after the other, or each in a worktree of its own "
+                 "(--allow-concurrent-runs when their builds write different outputs)",
+                 holder, clean);
+      } else {
+        snprintf(stats->baseline_error, sizeof(stats->baseline_error),
+                 "another tmtc analyze is running in %s: two runs in one tree rebuild the same outputs and spoil "
+                 "each other's traces; run them one after the other, or each in a worktree of its own "
+                 "(--allow-concurrent-runs when their builds write different outputs)", clean);
+      }
+      return 1;
+    }
+  }
+  int rc = run_analyze_locked(cfg_in, mutants, stats);
+  if (lock_fd >= 0) close(lock_fd);
+  return rc;
+}
+
+static int run_analyze_locked(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_stats *stats) {
   /* Large: kept off the stack; one run at a time */
   static tmt_config run_cfg;
   run_cfg = *cfg_in;
@@ -3223,7 +3321,8 @@ static int run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_s
       mutants->items[i].verdict = TMT_V_ERROR;
       snprintf(mutants->items[i].evidence, sizeof(mutants->items[i].evidence), "static");
       snprintf(mutants->items[i].detail, sizeof(mutants->items[i].detail),
-               "baseline trace incomplete (starts=%d expected_build=%d missing_done=%d corrupt=%d err=%d ovf=%d)",
+               "baseline trace incomplete (starts=%d expected_build=%d missing_done=%d corrupt=%d err=%d ovf=%d); "
+               "is another build or test running in this tree?",
                base_ts.start_count, base_ts.expected_build_starts,
                base_ts.any_missing_done ? 1 : 0, base_ts.any_corrupt_done ? 1 : 0,
                base_ts.any_error_marker ? 1 : 0, base_ts.any_overflow_or_reentrant ? 1 : 0);

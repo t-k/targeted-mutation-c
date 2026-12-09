@@ -46,6 +46,8 @@ static void print_help(void) {
     "                                of their own per run, removed when it ends\n"
     "  --keep-instrumented-outputs   Leave the instrumented objects and programs the baseline build\n"
     "                                wrote in the project (removed at the end by default)\n"
+    "  --allow-concurrent-runs       Run while another analyze runs in the same project (only when their\n"
+    "                                builds write different outputs; a second run stops by default)\n"
     "  --baseline <FILE>             Suppress known gaps from baseline\n"
     "  --write-baseline <FILE>       Write/merge baseline (refused on incomplete runs)\n"
     "  --checkpoint <FILE>           Crash-recoverable JSONL checkpoint\n"

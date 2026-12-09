@@ -718,6 +718,22 @@ bool tmt_expr_mentions_bound(const char *expr) {
 
 bool tmt_expr_mentions_limit(const char *expr) {
   for (const char *p = expr; *p;) {
+    /* Comments and string or character literals say nothing of the code */
+    if (p[0] == '/' && p[1] == '*') {
+      const char *close = strstr(p + 2, "*/");
+      p = close ? close + 2 : p + strlen(p);
+      continue;
+    }
+    if (p[0] == '/' && p[1] == '/') {
+      while (*p && *p != '\n') p++;
+      continue;
+    }
+    if (*p == '"' || *p == '\'') {
+      char q = *p++;
+      while (*p && *p != q) p += p[0] == '\\' && p[1] ? 2 : 1;
+      if (*p) p++;
+      continue;
+    }
     if (isalpha((unsigned char)*p) || *p == '_') {
       /* An all-uppercase name holding MAX (SIZE_MAX, UINT32_MAX, ARENA_MAX_BYTES) */
       const char *start = p;

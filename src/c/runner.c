@@ -267,6 +267,8 @@ static size_t random_suffix_len(const char *name) {
 /* tmtc's own temporary names (a command's tmt.XXXXXX, a run's tmt-c-XXXXXX, tmt-c-outputs-XXXXXX),
    left by another run at the same time or reported on their own when they could not be removed */
 static bool own_tmp_name(const char *name) {
+  /* The lock of a project's runs (kept: see take_tree_lock in campaign.c) */
+  if (strncmp(name, "tmt-c-lock-", 11) == 0) return true;
   static const char *const prefixes[] = { "tmt.", "tmt-c-outputs-", "tmt-c-" };
   for (size_t i = 0; i < sizeof(prefixes) / sizeof(prefixes[0]); i++) {
     size_t pl = strlen(prefixes[i]);
@@ -680,6 +682,15 @@ int tmt_runner_exec(const char *cmd, const char *cwd, const char *const *extra_e
 
 static int runner_exec(const char *cmd, const char *cwd, const char *const *extra_env, double timeout_sec,
                        double kill_grace_sec, bool network_none, tmt_proc_result *out, double t0) {
+  /* After a signal no command starts (one that trapped it and exited 0 lets the run go on to the
+     next): it ends as if the signal had stopped it */
+  int pending = (int)g_interrupted_sig;
+  if (pending != 0) {
+    out->term_sig = pending;
+    out->exit_code = 128 + pending;
+    out->elapsed_sec = tmt_now_sec() - t0;
+    return 0;
+  }
   char **child_envp = build_child_envp(extra_env);
   if (!child_envp) {
     out->spawn_failed = true;

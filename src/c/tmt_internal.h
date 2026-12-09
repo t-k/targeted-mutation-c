@@ -66,6 +66,7 @@ typedef struct tmt_strbuf_s {
 #define TMT_SAN_SKIPPED 3      /* not re-run there (sanitizer_skip says why) */
 #define TMT_SAN_SKIP_EXCLUDED 1 /* its source is left out of the copy */
 #define TMT_SAN_SKIP_MARGIN 2   /* a comparison-margin mutant with no overflow-free source form */
+#define TMT_SAN_SKIP_MULTILINE 3 /* a comparison-margin mutant on an expression over several lines */
 
 typedef struct tmt_site_s {
   uint32_t site_id;          /* runtime slot index within build */
@@ -256,6 +257,7 @@ typedef struct tmt_config_s {
   bool network_none;
   bool shared_tmpdir; /* run commands with the inherited TMPDIR, not one of their own */
   bool keep_instrumented_outputs; /* leave the build outputs tmt-cc wrote in the project */
+  bool allow_concurrent_runs;     /* take no lock on the project (take_tree_lock in campaign.c) */
   char outputs_log[1100]; /* set by tmt_run_analyze: where tmt-cc records its outputs (TMT_OUTPUTS_LOG) */
   bool markdown_summary;
   bool show_unreached;

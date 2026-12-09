@@ -93,7 +93,8 @@ def section_d2():
 
     # (stage, signal, exit code, what the stage's command does with the signal, stdout format)
     cases = [("test", signal.SIGTERM, 143, "dies", "json"), ("build", signal.SIGINT, 130, "dies", "json"),
-             ("test-trap", signal.SIGTERM, 143, "exits 0", "text")]
+             ("test-trap", signal.SIGTERM, 143, "exits 0", "text"),
+             ("build-trap", signal.SIGTERM, 143, "exits 0", "json")]
     for stage, sig, code, reaction, fmt in cases:
         root = project(f"sig-{stage}", lib_files)
         marker = os.path.join(scratch, f"sig-{stage}.started")
@@ -103,8 +104,13 @@ def section_d2():
             hold = f"trap 'exit 0' TERM; touch \"{marker}\"; sleep 60 & wait"
         build = "$CC -std=c11 main.c lib.c -o app" + (f"; {hold}" if stage == "build" else "")
         test = (f"{hold}; " if stage.startswith("test") else "") + "./app"
-        if reaction == "exits 0":
+        test_marker = os.path.join(scratch, f"sig-{stage}.test-started")
+        if stage == "test-trap":
             test = f"( {hold} ); ./app"
+        elif stage == "build-trap":
+            # The build's own shell traps it: the build passes, and the test must not start
+            build = f"$CC -std=c11 main.c lib.c -o app; {hold}"
+            test = f'touch "{test_marker}"; ./app'
         outs = {k: os.path.join(scratch, f"sig-{stage}.{k}") for k in ("json", "jsonl", "sarif", "md", "html")}
         pr = subprocess.Popen([tmtc, "analyze", "--dir", root, "--no-config", "--quiet", "--format", fmt,
                                "--json-out", outs["json"], "--jsonl-out", outs["jsonl"], "--sarif-out", outs["sarif"],
@@ -130,6 +136,7 @@ def section_d2():
         assert f"**Interrupted by signal {int(sig)} (exit {code})**" in open(outs["md"]).read()
         assert f"<strong>Interrupted by signal {int(sig)} (exit {code})</strong>" in open(outs["html"]).read()
         assert "the run stopped before judging mutants" not in err_txt, err_txt[-300:]
+        assert not os.path.exists(test_marker), f"{stage}: a command started after the signal"
     print("[cli] S26 a signal during the baseline build or test ends the run as interrupted (128+N) in every report,"
           " also when the command traps it and exits 0.")
 
@@ -323,6 +330,35 @@ def section_d5():
     assert not os.path.exists(os.path.join(root, "app")), res.stderr[-400:]
     assert "removed 1 instrumented build output" in res.stderr and "(app)" in res.stderr, res.stderr[-400:]
 
+    # A dry run (-###) writes no object: an object already there is not one of its outputs
+    root = project("outs-dry", lib_files)
+    with open(os.path.join(root, "lib.o"), "w") as f:
+        f.write("an object of another build\n")
+    res = run([tmtc, "analyze", "--dir", root, "--no-config", "--format", "json", "--timeout-as-killed",
+               "--build-cmd", "$CC -### -std=c11 -c lib.c -o lib.o 2>/dev/null && $CC -std=c11 main.c lib.c -o app",
+               "--test-cmd", "./app", "lib.c"])
+    assert res.returncode == 0, res.stderr[-600:]
+    assert open(os.path.join(root, "lib.o")).read() == "an object of another build\n", res.stderr[-400:]
+    # A program of sources outside the targets (a generator) is plain: it is left
+    files = dict(lib_files)
+    files["gen.c"] = "int main(void) { return 0; }\n"
+    root = project("outs-gen", files)
+    res = run([tmtc, "analyze", "--dir", root, "--no-config", "--format", "json", "--timeout-as-killed",
+               "--build-cmd", "$CC -std=c11 gen.c -o gen && ./gen && $CC -std=c11 main.c lib.c -o app",
+               "--test-cmd", "./app", "lib.c"])
+    assert res.returncode == 0, res.stderr[-600:]
+    assert os.path.isfile(os.path.join(root, "gen")), res.stderr[-400:]
+    assert not os.path.exists(os.path.join(root, "app")), res.stderr[-400:]
+    # -obj.o is -o bj.o to clang: that object is the output (and no lib.o is made beside it)
+    root = project("outs-obj", lib_files)
+    res = run([tmtc, "analyze", "--dir", root, "--no-config", "--format", "json", "--timeout-as-killed",
+               "--build-cmd", "$CC -std=c11 -c lib.c -obj.o && $CC -std=c11 main.c bj.o -o app",
+               "--test-cmd", "./app", "lib.c"])
+    assert res.returncode == 0, res.stderr[-600:]
+    assert not os.path.exists(os.path.join(root, "bj.o")) and not os.path.exists(os.path.join(root, "lib.o")), \
+        (os.listdir(root), res.stderr[-400:])
+    assert "removed 2 instrumented build outputs" in res.stderr, res.stderr[-400:]
+
     # A build directory moved out of the project and linked back: what it holds is not removed
     root = project("outs-moved", lib_files)
     stage = os.path.join(scratch, "outs-moved-stage")
@@ -344,6 +380,18 @@ def section_d5():
                    "--build-cmd", "$CC -std=c11 main.c lib.c -o app", "--test-cmd", "./app", "lib.c"],
                   env=dict(os.environ, TMPDIR=os.path.join(root, "tmp")))
         assert res.returncode == 0 and "fingerprint mismatch" not in res.stderr, (attempt, res.stderr[-600:])
+    # The same through a link in the project to a TMPDIR outside it (the digest follows the link)
+    root = project("outs-ckpt-link", lib_files)
+    linked_tmp = os.path.join(scratch, "outs-ckpt-link-tmp")
+    os.makedirs(linked_tmp)
+    os.symlink(linked_tmp, os.path.join(root, "tmp"))
+    ckpt = os.path.join(scratch, "outs-ckpt-link.jsonl")
+    for attempt in (1, 2):
+        res = run([tmtc, "analyze", "--dir", root, "--no-config", "--format", "json", "--quiet", "--timeout-as-killed",
+                   "--work-dir", work + "-link", "--checkpoint", ckpt,
+                   "--build-cmd", "$CC -std=c11 main.c lib.c -o app", "--test-cmd", "./app", "lib.c"],
+                  env=dict(os.environ, TMPDIR=os.path.join(root, "tmp")))
+        assert res.returncode == 0 and "fingerprint mismatch" not in res.stderr, ("link", attempt, res.stderr[-600:])
     print("[cli] S26 instrumented outputs in the project are removed at the end unless kept; others are left alone.")
 
 
@@ -417,7 +465,57 @@ def section_d6():
 
 
 
+# --- D13: one analyze at a time in a project ----------------------------------------------------------
+def section_d13():
+    root = project("lock", lib_files)
+    marker = os.path.join(scratch, "lock.started")
+    daemon_pid = os.path.join(scratch, "lock.daemon")
+    # The first run's test leaves a daemon of its own session behind: it must not hold the lock
+    daemon = ('python3 -c "import os, sys, time; os.fork() and sys.exit(0); os.setsid(); '
+              f'open(\'{daemon_pid}\', \'w\').write(str(os.getpid())); time.sleep(60)" < /dev/null > /dev/null 2>&1')
+    first = subprocess.Popen([tmtc, "analyze", "--dir", root, "--no-config", "--format", "json", "--quiet",
+                              "--timeout-as-killed", "--build-cmd", "$CC -std=c11 main.c lib.c -o app",
+                              "--test-cmd", f'if [ ! -f "{marker}" ]; then {daemon}; touch "{marker}"; sleep 3; fi; ./app',
+                              "lib.c"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    try:
+        deadline = time.time() + 120
+        while not os.path.exists(marker) and time.time() < deadline and first.poll() is None:
+            time.sleep(0.1)
+        assert os.path.exists(marker), first.communicate()
+        res = run([tmtc, "analyze", "--dir", root + "/.", "--no-config", "--format", "json", "--quiet",
+                   "--build-cmd", "$CC -std=c11 main.c lib.c -o app", "--test-cmd", "./app", "lib.c"])
+        assert res.returncode == 1, res.stderr[-600:]
+        assert f"another tmtc analyze (pid {first.pid}) is running in" in res.stderr, res.stderr[-600:]
+        assert "worktree of its own" in res.stderr, res.stderr[-600:]
+        # The report of the refused run is a clean baseline failure (its counts all zero)
+        rep = json.loads(res.stdout)
+        assert rep["evaluation"] == "baseline-failed" and rep["summary"]["mutants_total"] == 0 and \
+            rep["summary"]["sites"] == 0 and rep["summary"]["killed"] == 0, res.stdout[:400]
+        # --allow-concurrent-runs takes no lock (a run of its own with another output)
+        res = run([tmtc, "analyze", "--dir", root, "--no-config", "--format", "json", "--quiet", "--timeout-as-killed",
+                   "--allow-concurrent-runs", "--build-cmd", "$CC -std=c11 main.c lib.c -o app2",
+                   "--test-cmd", "./app2", "lib.c"])
+        assert res.returncode == 0, res.stderr[-600:]
+        out, err = first.communicate(timeout=300)
+        assert first.returncode == 0, err[-600:]
+        # The daemon is still there; a new run starts
+        pid = int(open(daemon_pid).read())
+        os.kill(pid, 0)
+        res = run([tmtc, "analyze", "--dir", root, "--no-config", "--format", "json", "--quiet", "--timeout-as-killed",
+                   "--build-cmd", "$CC -std=c11 main.c lib.c -o app", "--test-cmd", "./app", "lib.c"])
+        assert res.returncode == 0, res.stderr[-600:]
+    finally:
+        if first.poll() is None:
+            first.kill()
+        if os.path.exists(daemon_pid):
+            try:
+                os.kill(int(open(daemon_pid).read()), signal.SIGTERM)
+            except ProcessLookupError:
+                pass
+    print("[cli] S26 a second analyze in the same project stops with the first one's pid; a daemon a test left does not hold the lock.")
+
+
 only = {t for t in os.environ.get("S26_ONLY", "").split(",") if t}
-for tag, fn in (("D1", section_d1), ("D2", section_d2), ("D3", section_d3), ("D8/D9", section_d8_d9), ("D4", section_d4), ("D5", section_d5), ("D6", section_d6)):
+for tag, fn in (("D1", section_d1), ("D2", section_d2), ("D3", section_d3), ("D8/D9", section_d8_d9), ("D4", section_d4), ("D5", section_d5), ("D6", section_d6), ("D13", section_d13)):
     if not only or any(t in only for t in tag.split("/")):
         fn()

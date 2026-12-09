@@ -347,6 +347,23 @@ res = subprocess.run([tmtc, "analyze", "--dir", cm, "--no-config", "--format", "
                       "--sanitizer-build-cmd", f"$CC {SAN_FLAGS} f.c t.c -o app_san", "--sanitizer-test-cmd", "./app_san",
                       "f.c"], capture_output=True, text=True, timeout=600)
 assert "note: not re-run in the sanitizer build: a comparison-margin mutant" in res.stdout, res.stdout[-1500:]
+# Over several lines, with no comment: rebuilt on one line, what it reads of __LINE__ would change,
+# so it is not re-run either
+ml = os.path.join(scratch, "multiline")
+os.makedirs(ml)
+with open(os.path.join(ml, "f.c"), "w") as f:
+    f.write(SRC.replace("if (i < n)", "if (i <\n      n)"))
+with open(os.path.join(ml, "t.c"), "w") as f:
+    f.write(TEST)
+res = subprocess.run([tmtc, "analyze", "--dir", ml, "--no-config", "--format", "json", "--quiet",
+                      "--build-cmd", PLAIN_BUILD, "--test-cmd", "./app",
+                      "--sanitizer-build-cmd", f"$CC {SAN_FLAGS} f.c t.c -o app_san", "--sanitizer-test-cmd", "./app_san",
+                      "f.c"], capture_output=True, text=True, timeout=600)
+rep = json.loads(res.stdout)
+margin = [fd for fd in rep["findings"] if fd["rule"] == "comparison-margin" and fd["line"] == 2
+          and fd["replacement"].replace(" ", "").endswith("+1)")]
+assert len(margin) == 1 and margin[0]["verdict"] != "killed", f"multiline: {res.stdout[:1500]} {res.stderr[-600:]}"
+assert margin[0].get("sanitizer") == "skipped" and "several lines" in margin[0].get("sanitizer_skip_reason", ""), margin
 print("[cli] S22 margin mutants are re-run in the sanitizer build; one that cannot be says why.")
 
 # At the type's limit the rebuilt margin mutant does what its probe does (keeps the original

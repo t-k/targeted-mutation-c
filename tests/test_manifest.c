@@ -94,10 +94,19 @@ static void test_multiline_source_mutant(void) {
   static const char src6[] = "int g(int a, int b) {\n  return (a // one\n + b // two\n) && 1;\n}\n";
   apply_one(src6, "(a // one\n + b // two\n) && 1", "(a // one  + b // two ) && 1", "!!((a // one  + b // two ))",
             "int g(int a, int b) {\n  return !!((a /* one*/  + b /* two*/ ))\n\n;\n}\n");
-  /* A comment holding the end of a block comment stays a line comment (the build then fails: non-viable) */
+  /* A comment holding the end of a block comment: that end is broken up inside the block comment */
   static const char src7[] = "int g(int a, int b) {\n  return (a // x*/y\n + b) && 1;\n}\n";
   apply_one(src7, "(a // x*/y\n + b) && 1", "(a // x*/y  + b) && 1", "!!((a // x*/y  + b))",
-            "int g(int a, int b) {\n  return !!((a // x*/y  + b))\n;\n}\n");
+            "int g(int a, int b) {\n  return !!((a /* x* /y*/  + b))\n;\n}\n");
+  /* The comment's text in a string literal the mutant keeps is left as it is */
+  static const char src9[] = "int g(int a, int b, const char *s) {\n  return (a // why\n + b) && (s[1] == \"// why\"[1]);\n}\n";
+  apply_one(src9, "(a // why\n + b) && (s[1] == \"// why\"[1])", "(a // why  + b) && (s[1] == \"// why\"[1])",
+            "(!!((s[1] == \"// why\"[1])))",
+            "int g(int a, int b, const char *s) {\n  return (!!((s[1] == \"// why\"[1]))\n);\n}\n");
+  /* CRLF line endings: the comment ends before the carriage return */
+  static const char src10[] = "int g(int a, int b) {\r\n  return (a // why\r\n + b) && 1;\r\n}\r\n";
+  apply_one(src10, "(a // why\r\n + b) && 1", "(a // why   + b) && 1", "!!((a // why   + b))",
+            "int g(int a, int b) {\r\n  return !!((a /* why*/   + b))\n;\r\n}\r\n");
   /* "//" in a string literal or in a block comment is not a line comment */
   static const char src8[] = "int g(const char *s, int b) {\n  return (s[0] == \"//\"[0] /* a // b */\n + b) && 1;\n}\n";
   apply_one(src8, "(s[0] == \"//\"[0] /* a // b */\n + b) && 1", "(s[0] == \"//\"[0] /* a // b */  + b) && 1",
