@@ -862,7 +862,7 @@ static bool sanitizer_may_rerun(const tmt_config *scfg, const char *abs_proj, co
 
 /* A mutant --audit may rebuild from source (step 5b): a probed one, killed or survived, or one
    still to be probed; not a pr-revert mutant or a sanitizer kill */
-static bool audit_may_rebuild(const tmt_config *cfg, const char *abs_proj, const tmt_mutant *m) {
+static bool audit_may_rebuild(const tmt_config *cfg, const char *abs_proj, const char *workdir, const tmt_mutant *m) {
   if (cfg->audit_count <= 0 || !cfg->test_cmd[0] || !m->probe_eligible || m->rule == TMT_RULE_PR_REVERT) return false;
   if (strcmp(m->evidence, "sanitizer") == 0) return false;
   if (!tmt_mutant_texts_whole(m)) return false; /* the rewrite would be refused */
@@ -873,6 +873,8 @@ static bool audit_may_rebuild(const tmt_config *cfg, const char *abs_proj, const
     return false;
   }
   if (source_rewrite_refused(abs_proj, m, m->rule == TMT_RULE_CMP_MARGIN ? form : NULL)) return false;
+  /* a source left out of the copies cannot be rebuilt there: its probe verdict stands */
+  if (tmt_source_replay_excluded(cfg, abs_proj, workdir, m->file)) return false;
   return m->verdict == 0 || m->verdict == TMT_V_KILLED || m->verdict == TMT_V_INPUT_GAP ||
          m->verdict == TMT_V_ASSERTION_GAP || m->verdict == TMT_V_PROBED_SURVIVOR;
 }
@@ -881,7 +883,7 @@ static bool audit_may_rebuild(const tmt_config *cfg, const char *abs_proj, const
    rebuild */
 static bool copy_may_rewrite(const tmt_config *cfg, const char *abs_proj, const char *workdir, bool source_only,
                              const tmt_mutant *m) {
-  bool audited = audit_may_rebuild(cfg, abs_proj, m);
+  bool audited = audit_may_rebuild(cfg, abs_proj, workdir, m);
   bool replayed = m->verdict == 0 && (!m->probe_eligible || source_only || m->rule == TMT_RULE_PR_REVERT);
   return (audited || replayed) && !tmt_source_replay_excluded(cfg, abs_proj, workdir, m->file);
 }
@@ -1569,16 +1571,17 @@ static char *load_built_object_shas(const char *workdir) {
   return sb.data;
 }
 
-/* Whether bytes are what this run builds into an archive: an instrumented object (the marker), or
-   LLVM bitcode tmt-cc wrote in this run (its marker is not spelled out; a vendored LTO member is
-   an input) */
+/* Whether bytes are what this run builds into an archive: an object tmt-cc wrote in this run, or
+   an instrumented one (the marker). Other bitcode (a vendored LTO member) is an input */
 static bool built_member(const char *data, size_t len) {
-  if (len >= 4 && ((data[0] == 'B' && data[1] == 'C' && (unsigned char)data[2] == 0xC0 && (unsigned char)data[3] == 0xDE) ||
-                   ((unsigned char)data[0] == 0xDE && (unsigned char)data[1] == 0xC0 && data[2] == 0x17 && data[3] == 0x0B))) {
+  /* an object tmt-cc wrote in the run, whatever its form (bitcode, GCC's slim LTO objects, whose
+     marker is compressed) */
+  if (g_digest_built_shas) {
     char sha[65];
     tmt_sha256_hex((const uint8_t *)data, len, sha);
-    return g_digest_built_shas && strstr(g_digest_built_shas, sha) != NULL;
+    if (strstr(g_digest_built_shas, sha) != NULL) return true;
   }
+  /* an instrumented object of an earlier build (its sidecar is gone): it carries that build's id */
   static const char part1[] = "tmt-c-", part2[] = "instrumented-tu";
   char mark[32];
   volatile size_t l1 = sizeof(part1) - 1, l2 = sizeof(part2) - 1;
@@ -4324,7 +4327,7 @@ static int run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_s
       }
       tmt_mutant *m = &mutants->items[i];
       /* A sanitizer kill (restored from a checkpoint) has no probe verdict to cross-check */
-      if (!audit_may_rebuild(cfg, abs_proj, m) || m->verdict == 0) continue;
+      if (!audit_may_rebuild(cfg, abs_proj, workdir, m) || m->verdict == 0) continue;
       bool probe_killed = (m->verdict == TMT_V_KILLED);
       bool probe_survived = !probe_killed;
       /* A comparison-margin mutant is rebuilt in the form that does what the probe does (a raw

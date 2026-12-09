@@ -532,6 +532,52 @@ static void plain_object_path(const char *out_path, const char *src, char *obj, 
 /* An object this build compiled without instrumenting it (a source outside the targets): its
    SHA-256 goes to plain-objs.log, so that an archive holding it is known to be made of the build's
    own objects (and is removed at the end, to be made again) */
+static void record_plain_object(const char *workdir, const char *obj);
+
+static uint64_t current_build_id(const char *workdir) {
+  const char *bid_env = getenv("TMT_BUILD_ID");
+  uint64_t build_id = bid_env ? strtoull(bid_env, NULL, 16) : tmt_fnv1a64(workdir, strlen(workdir));
+  return build_id == 0 ? 1ULL : build_id;
+}
+
+/* Whether an argument names a source a -c compile turns into an object: C, assembly, C++,
+   Objective-C */
+static bool compile_source_arg(const char *a) {
+  static const char *const exts[] = { ".c", ".s", ".S", ".sx", ".cc", ".cpp", ".cxx", ".c++", ".C", ".m", ".mm" };
+  if (a[0] == '-') return false;
+  for (size_t e = 0; e < sizeof(exts) / sizeof(exts[0]); e++) {
+    if (has_ext(a, exts[e])) return true;
+  }
+  return false;
+}
+
+/* For a -c compile passed through as it is: the objects it wrote are recorded as the build's own */
+static void record_plain_compile(const char *workdir, const arg_vec *args, const char *out_path, char *const *argv,
+                                 int *rc) {
+  arg_vec srcs = {0};
+  for (int i = 0; i < args->count; i++) {
+    const char *a = args->items[i];
+    if (strcmp(a, "-o") == 0 || strcmp(a, "-MF") == 0 || strcmp(a, "-MT") == 0 || strcmp(a, "-MQ") == 0 ||
+        strcmp(a, "-include") == 0 || strcmp(a, "-x") == 0 || strcmp(a, "-I") == 0 || strcmp(a, "-D") == 0) {
+      i++;
+      continue;
+    }
+    if (compile_source_arg(a)) av_push(&srcs, a);
+  }
+  int n = srcs.count < 16 ? srcs.count : 16;
+  out_state before[16];
+  char objs[16][1024];
+  for (int i = 0; i < n; i++) {
+    plain_object_path(srcs.count == 1 ? out_path : NULL, srcs.items[i], objs[i], sizeof(objs[i]));
+    before[i] = output_state(objs[i]);
+  }
+  *rc = run_argv_sync(argv);
+  for (int i = 0; *rc == 0 && i < n; i++) {
+    if (output_written(&before[i], objs[i])) record_plain_object(workdir, objs[i]);
+  }
+  av_free(&srcs);
+}
+
 static void record_plain_object(const char *workdir, const char *obj) {
   size_t len = 0;
   char *data = tmt_read_file(obj, &len);
@@ -543,8 +589,9 @@ static void record_plain_object(const char *workdir, const char *obj) {
   snprintf(path, sizeof(path), "%s/plain-objs.log", workdir);
   int fd = open(path, O_CREAT | O_WRONLY | O_APPEND, 0644);
   if (fd < 0) return;
-  char line[80];
-  int n = snprintf(line, sizeof(line), "%s\n", sha);
+  /* with the run's build id: a work directory used again keeps the lines of earlier runs */
+  char line[100];
+  int n = snprintf(line, sizeof(line), "%016" PRIx64 " %s\n", current_build_id(workdir), sha);
   lock_fd(fd, true);
   ssize_t w = write(fd, line, (size_t)n);
   (void)w;
@@ -954,8 +1001,10 @@ static int add_archive_members(const char *workdir, const char *archive, tmt_str
       break;
     }
     bool marked = !matched && member_has_marker(data, clen);
+    char plain_key[100];
+    snprintf(plain_key, sizeof(plain_key), "%016" PRIx64 " %s", current_build_id(workdir), sha);
     if (!matched && !marked && foreign && !archive_index_member(hdr, data, clen) &&
-        !(plain_shas && strstr(plain_shas, sha))) {
+        !(plain_shas && strstr(plain_shas, plain_key))) {
       (*foreign)++;
     }
     if (marked && manifest) {
@@ -1394,7 +1443,9 @@ int tmt_cc_main(int argc, char **argv, bool is_cxx) {
     arg_vec pass = {0};
     av_push(&pass, real_cc);
     for (int i = 0; i < args.count; i++) av_push(&pass, args.items[i]);
-    int rc = run_argv_sync(pass.items);
+    int rc = 0;
+    if (compile_only) record_plain_compile(workdir, &args, out_path, pass.items, &rc); /* assembly, C++ */
+    else rc = run_argv_sync(pass.items);
     av_free(&pass); av_free(&args); av_free(&c_inputs); av_free(&o_inputs);
     av_free(&abi_flags); av_free(&clang_parse_flags); av_free(&narrow_parse_flags); av_free(&compile_flags);
     return rc;
@@ -1522,17 +1573,8 @@ int tmt_cc_main(int argc, char **argv, bool is_cxx) {
     }
     /* Out-of-scope or fallback pass-through for -c */
     for (int i = 0; i < args.count; i++) av_push(&final_cmd, args.items[i]);
-    out_state plain_before[16];
-    char plain_obj[16][1024];
-    int nplain = c_inputs.count < 16 ? c_inputs.count : 16;
-    for (int i = 0; i < nplain; i++) {
-      plain_object_path(c_inputs.count == 1 ? out_path : NULL, c_inputs.items[i], plain_obj[i], sizeof(plain_obj[i]));
-      plain_before[i] = output_state(plain_obj[i]);
-    }
-    int rc = run_argv_sync(final_cmd.items);
-    for (int i = 0; rc == 0 && i < nplain; i++) {
-      if (output_written(&plain_before[i], plain_obj[i])) record_plain_object(workdir, plain_obj[i]);
-    }
+    int rc = 0;
+    record_plain_compile(workdir, &args, out_path, final_cmd.items, &rc);
     targets_free(&targets); av_free(&final_cmd); av_free(&linked_objs); av_free(&args);
     av_free(&c_inputs); av_free(&o_inputs); av_free(&abi_flags); av_free(&clang_parse_flags); av_free(&narrow_parse_flags); av_free(&compile_flags);
     return rc;

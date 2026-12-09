@@ -103,10 +103,14 @@ static void rmdir_if_same(int dirfd, const char *name, const struct stat *id) {
   }
 }
 
+/* TMPDIR is inside the project (with --shared-tmpdir nothing private is made there) */
+static bool g_tmp_base_in_project = false;
+
 int tmt_runner_place_private_tmpdirs(const char *abs_proj) {
   close_private();
   const char *base = tmt_runner_tmp_base();
   size_t pl = strlen(abs_proj);
+  g_tmp_base_in_project = base[0] && strncmp(base, abs_proj, pl) == 0 && (base[pl] == '/' || base[pl] == '\0');
   if (!g_private_tmpdir || !base[0] || strncmp(base, abs_proj, pl) != 0 || (base[pl] != '/' && base[pl] != '\0')) {
     return 0;
   }
@@ -671,7 +675,7 @@ static int open_scratch_file(void) {
     }
   }
   const char *dir = tmt_runner_tmp_base();
-  if (!dir || !dir[0]) dir = "/tmp";
+  if (!dir || !dir[0] || g_tmp_base_in_project) dir = "/tmp"; /* never in the tree the copies take */
   char path[PATH_MAX];
   int n = snprintf(path, sizeof(path), "%s/tmt-c-out-XXXXXX", dir);
   if (n <= 0 || (size_t)n >= sizeof(path)) return -1;

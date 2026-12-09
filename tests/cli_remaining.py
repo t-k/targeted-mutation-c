@@ -11,6 +11,7 @@ import hashlib
 import json
 import re
 import os
+import platform
 import pty
 import shutil
 import signal
@@ -1373,16 +1374,20 @@ def section_d27():
                                              "         && \\\n         b;\n}\n",
                                       "t.c": "int both(int, int);\nint main(void) { return both(1, 0) == 0 && both(1, 1) == 1 ? 0 : 1; }\n"})
     res, rp = analyze(root, "$CC c.c t.c -o app", "./app", "--full", "--audit", "5", "--rule", "logical-op", paths=("c.c",))
-    assert rp["evaluation"] == "complete" and not any(f["verdict"] == "audit-disagreement" for f in rp["findings"]), \
-        [(f["replacement"], f["verdict"], f.get("detail")) for f in rp["findings"]]
-    # Source rebuilds in parallel with TMPDIR inside the project
-    root = project("tmpdir-parallel", lib)
-    os.makedirs(os.path.join(root, "tmp"))
-    env = dict(os.environ, TMPDIR=os.path.join(root, "tmp"))
-    res = run([tmtc, "analyze", "--dir", root, "--no-config", "--format", "json", "--source-only", "-j", "4", "--full",
-               "--build-cmd", "$CC main.c foo.c bar.c -o app", "--test-cmd", "./app", "foo.c", "bar.c"], env=env)
-    rp = json.loads(res.stdout)
-    assert rp["evaluation"] == "complete" and rp["summary"]["incomplete"] == 0, (rp["summary"], res.stderr[-400:])
+    assert rp["evaluation"] == "complete" and rp["summary"]["source_replays"] >= 1 and \
+        [f["verdict"] for f in rp["findings"]] == ["killed"], \
+        ([(f["replacement"], f["verdict"], f.get("detail")) for f in rp["findings"]], rp["summary"])
+    # Source rebuilds in parallel with TMPDIR inside the project, with private and shared TMPDIRs
+    # (a timing race: this does not fail every time without the fix)
+    for mode in ((), ("--shared-tmpdir",)):
+        root = project("tmpdir-parallel" + ("-shared" if mode else ""), lib)
+        os.makedirs(os.path.join(root, "tmp"))
+        env = dict(os.environ, TMPDIR=os.path.join(root, "tmp"))
+        res = run([tmtc, "analyze", "--dir", root, "--no-config", "--format", "json", "--source-only", "-j", "4", *mode,
+                   "--build-cmd", "$CC main.c foo.c bar.c -o app", "--test-cmd", "./app", "foo.c", "bar.c"], env=env)
+        rp = json.loads(res.stdout)
+        assert rp["evaluation"] == "complete" and rp["summary"]["incomplete"] == 0 and rp["summary"]["source_replays"] >= 4, \
+            (mode, rp["summary"], res.stderr[-400:])
     # A compiler aborting in a direct recipe: make says "Abort trap: 6" (macOS) or "Aborted"
     root = project("make-abort", dict(lib, Makefile=(
         "app: main.c foo.c\n\t@case \"$$PWD\" in */iso-*) kill -ABRT $$$$;; esac; $(CC) main.c foo.c bar.c -o app\n")))
@@ -1403,12 +1408,74 @@ def section_d27():
     res, rp = analyze(root, "$CC c.c t.c -o app", "./app", "--full", "--rule", "logical-operand",
                       "--sanitizer-build-cmd", "$CC c.c t.c -o app", paths=("c.c",))
     drop = [f for f in rp["findings"] if f["replacement"].startswith("(!!(__LINE__")]
-    assert drop and all(f.get("sanitizer") in (None, "skipped") for f in drop) and rp["summary"]["sanitizer_inconclusive"] == 0, \
+    assert drop and all(f.get("sanitizer") == "skipped" and "rewritten" in f.get("sanitizer_skip_reason", "")
+                        for f in drop) and rp["summary"]["sanitizer_inconclusive"] == 0, \
         ([(f["replacement"], f["verdict"], f.get("sanitizer"), f.get("sanitizer_skip_reason")) for f in rp["findings"]], rp["summary"])
     print("[cli] S26 vendored LTO, plain archive members, macro ||, comments before #if and backslashes, parallel TMPDIR, aborts, dylibs, refused rewrites.")
 
 
+
+# --- D28: Codex review round 17 -------------------------------------------------------------------
+def section_d28():
+    lib = {"foo.c": "int lt(int a, int b) { return a < b; }\n",
+           "bar.c": "int gt(int a, int b) { return a > b; }\n",
+           "main.c": "int lt(int, int);\nint gt(int, int);\nint main(void) { return lt(1, 2) && !lt(2, 2) && gt(2, 1) ? 0 : 1; }\n"}
+
+    def analyze(root, build, test, *extra, paths=("foo.c",)):
+        res = run([tmtc, "analyze", "--dir", root, "--no-config", "--format", "json", *extra,
+                   "--build-cmd", build, "--test-cmd", test, *paths])
+        return res, json.loads(res.stdout) if res.stdout.strip() else None
+
+    # A work directory used again: an object an earlier run compiled is no object of this run, so a
+    # vendor archive holding the same bytes is kept
+    work = os.path.join(scratch, "reused-work")
+    first = project("reused-a", {"glue.c": "int lt(int a, int b) { return a < b; }\n",
+                                 "vend.c": "int vend(void) { return 7; }\n",
+                                 "main.c": "int lt(int, int);\nint vend(void);\n"
+                                           "int main(void) { return lt(1, 2) && !lt(2, 2) && vend() == 7 ? 0 : 1; }\n"})
+    res, rp = analyze(first, "$CC -c vend.c -o vend.o && $CC main.c glue.c vend.o -o app", "./app", "--work-dir", work,
+                      paths=("glue.c",))
+    assert res.returncode in (0, 2), res.stderr[-400:]
+    second = project("reused-b", {"glue.c": "int lt(int a, int b) { return a < b; }\n",
+                                  "main.c": "int lt(int, int);\nint vend(void);\n"
+                                            "int main(void) { return lt(1, 2) && !lt(2, 2) && vend() == 7 ? 0 : 1; }\n"})
+    subprocess.run(f"ar rcs libvendor.a {first}/vend.o", shell=True, cwd=second, check=True)
+    res, rp = analyze(second, "$CC -c glue.c -o glue.o && ar rcs libvendor.a glue.o && $CC main.c -L. -lvendor -o app",
+                      "./app", "--work-dir", work, paths=("glue.c",))
+    assert rp["summary"]["killed"] >= 1 and os.path.exists(os.path.join(second, "libvendor.a")), (rp["summary"], os.listdir(second))
+    # An archive of C and assembly the build compiles: removed, and the next plain make links
+    root = project("archive-asm", {"foo.c": lib["foo.c"], "main.c": lib["main.c"],
+                                   "bar.S": "  .text\n  .globl " + ("_gt" if sys.platform == "darwin" else "gt") + "\n"
+                                            + ("_gt" if sys.platform == "darwin" else "gt") + ":\n"
+                                            + ("  cmp w0, w1\n  cset w0, gt\n  ret\n" if platform.machine() in ("arm64", "aarch64")
+                                               else "  xorl %eax, %eax\n  cmpl %esi, %edi\n  setg %al\n  ret\n"),
+                                   "Makefile": "app: main.c libfoo.a\n\t$(CC) main.c -L. -lfoo -o app\n"
+                                               "libfoo.a: foo.c bar.S\n\t$(CC) -c foo.c -o foo.o && $(CC) -c bar.S -o bar.o && "
+                                               "ar rcs libfoo.a foo.o bar.o\n"})
+    res, rp = analyze(root, 'make CC="$CC"', "./app")
+    assert rp["summary"]["killed"] >= 1, (rp["summary"], res.stderr[-400:])
+    assert not os.path.exists(os.path.join(root, "libfoo.a")), os.listdir(root)
+    plain = subprocess.run("make && ./app", shell=True, cwd=root, capture_output=True, text=True)
+    assert plain.returncode == 0, plain.stdout + plain.stderr
+    # --audit on a source left out of the copies: its probe verdicts stand, nothing is rebuilt
+    root = project("audit-excluded", lib)
+    res, rp = analyze(root, "$CC main.c foo.c bar.c -o app", "./app", "--audit", "3", "--clone-exclude", "foo.c")
+    assert rp["evaluation"] == "complete" and rp["summary"]["killed"] >= 1 and rp["summary"]["source_replays"] == 0 and \
+        not any(f["verdict"] == "audit-disagreement" for f in rp["findings"]), \
+        ([(f["replacement"], f["verdict"]) for f in rp["findings"]], rp["summary"])
+    # GCC slim LTO objects in an archive: an unchanged project resumes from its checkpoint
+    cc_ver = subprocess.run(os.environ.get("CC", "cc") + " --version", shell=True, capture_output=True, text=True).stdout
+    if sys.platform.startswith("linux") and "gcc" in cc_ver.lower() and "clang" not in cc_ver.lower():
+        root = project("slim-lto", lib)
+        ckpt = os.path.join(scratch, "slim-lto.ckpt")
+        for _ in range(2):
+            res, rp = analyze(root, "$CC -flto -fno-fat-lto-objects -c foo.c -o foo.o && gcc-ar rcs libfoo.a foo.o && "
+                                    "$CC -flto main.c bar.c -L. -lfoo -o app", "./app", "--checkpoint", ckpt)
+            assert res.returncode in (0, 2), res.stderr[-400:]
+    print("[cli] S26 reused work dirs, C and assembly archives, audit of an excluded source, slim LTO.")
+
+
 only = {t for t in os.environ.get("S26_ONLY", "").split(",") if t}
-for tag, fn in (("D1", section_d1), ("D2", section_d2), ("D3", section_d3), ("D8/D9", section_d8_d9), ("D4", section_d4), ("D5", section_d5), ("D6", section_d6), ("D13", section_d13), ("D14", section_d14), ("D15", section_d15), ("D17", section_d17), ("D19", section_d19), ("D20", section_d20), ("D21", section_d21), ("D22", section_d22), ("D23", section_d23), ("D24", section_d24), ("D25", section_d25), ("D26", section_d26), ("D27", section_d27)):
+for tag, fn in (("D1", section_d1), ("D2", section_d2), ("D3", section_d3), ("D8/D9", section_d8_d9), ("D4", section_d4), ("D5", section_d5), ("D6", section_d6), ("D13", section_d13), ("D14", section_d14), ("D15", section_d15), ("D17", section_d17), ("D19", section_d19), ("D20", section_d20), ("D21", section_d21), ("D22", section_d22), ("D23", section_d23), ("D24", section_d24), ("D25", section_d25), ("D26", section_d26), ("D27", section_d27), ("D28", section_d28)):
     if not only or any(t in only for t in tag.split("/")):
         fn()
