@@ -225,6 +225,9 @@ typedef struct scan_ctx_s {
   char current_fn[128];
   int in_const_ctx;
   uint32_t fn_occ_counter;
+  /* The written spans (expansion offsets) of the operators around the cursor being visited */
+  unsigned enclosing_s[256], enclosing_e[256];
+  int n_enclosing;
 } scan_ctx;
 
 typedef struct child_pair_s {
@@ -488,7 +491,35 @@ static bool cursor_expands_in_main_file(const scan_ctx *ctx, CXSourceLocation lo
   return expansion_file && g_lc.File_isEqual(expansion_file, ctx->main_file);
 }
 
+static enum CXChildVisitResult ast_visit_node(CXCursor cursor, CXClientData data);
+
+/* Visits a cursor; an operator's children are visited with its written span on the stack of
+   enclosing operators */
 static enum CXChildVisitResult ast_visit(CXCursor cursor, CXCursor parent, CXClientData data) {
+  (void)parent;
+  scan_ctx *ctx = (scan_ctx *)data;
+  enum CXChildVisitResult r = ast_visit_node(cursor, data);
+  enum CXCursorKind k = g_lc.getCursorKind(cursor);
+  if (r != CXChildVisit_Recurse ||
+      (k != CXCursor_BinaryOperator && k != CXCursor_ConditionalOperator && k != CXCursor_CompoundAssignOperator)) {
+    return r;
+  }
+  unsigned s_off = 0, e_off = 0;
+  CXSourceRange range = g_lc.getCursorExtent(cursor);
+  g_lc.getExpansionLocation(g_lc.getRangeStart(range), NULL, NULL, NULL, &s_off);
+  g_lc.getExpansionLocation(g_lc.getRangeEnd(range), NULL, NULL, NULL, &e_off);
+  bool pushed = ctx->n_enclosing < 256;
+  if (pushed) {
+    ctx->enclosing_s[ctx->n_enclosing] = s_off;
+    ctx->enclosing_e[ctx->n_enclosing] = e_off;
+    ctx->n_enclosing++;
+  }
+  g_lc.visitChildren(cursor, ast_visit, ctx);
+  if (pushed) ctx->n_enclosing--;
+  return CXChildVisit_Continue;
+}
+
+static enum CXChildVisitResult ast_visit_node(CXCursor cursor, CXClientData data) {
   scan_ctx *ctx = (scan_ctx *)data;
   enum CXCursorKind kind = g_lc.getCursorKind(cursor);
   CXSourceRange range = g_lc.getCursorExtent(cursor);
@@ -595,18 +626,12 @@ static enum CXChildVisitResult ast_visit(CXCursor cursor, CXCursor parent, CXCli
               loc_in_file_offset(g_lc.getRangeStart(rr), exp_file, &rs, NULL, NULL) &&
               loc_in_file_offset(g_lc.getRangeEnd(rr), exp_file, &re, NULL, NULL) &&
               s_off <= ls && ls < le && le <= op_s && op_s < op_e && op_e <= rs && rs < re && re <= e_off;
-            /* An operator around this one that covers the same text: a macro holds part of the
-               expression (#define EITHER b || c; a || EITHER is (a || b) || c), and the text
-               written there is not this expression */
+            /* An operator around this one (through casts and parentheses too) that covers the same
+               text: a macro holds part of the expression (#define EITHER b || c; a || EITHER is
+               (a || b) || c), and the text written there is not this expression */
             bool shares_text = false;
-            enum CXCursorKind pk = g_lc.getCursorKind(parent);
-            if (pk == CXCursor_BinaryOperator || pk == CXCursor_ConditionalOperator ||
-                pk == CXCursor_CompoundAssignOperator) {
-              unsigned ps = 0, pe = 0;
-              CXSourceRange pr = g_lc.getCursorExtent(parent);
-              g_lc.getExpansionLocation(g_lc.getRangeStart(pr), NULL, NULL, NULL, &ps);
-              g_lc.getExpansionLocation(g_lc.getRangeEnd(pr), NULL, NULL, NULL, &pe);
-              shares_text = ps == s_off && pe == e_off;
+            for (int k = 0; k < ctx->n_enclosing && !shares_text; k++) {
+              shares_text = ctx->enclosing_s[k] == s_off && ctx->enclosing_e[k] == e_off;
             }
             if (!bounds_ok || shares_text || span_has_directive(ctx->src, s_off, e_off)) {
               /* A preprocessor line inside the expression (a && b &&\n#if X ...): neither the probe

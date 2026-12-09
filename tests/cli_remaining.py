@@ -1467,17 +1467,22 @@ def section_d28():
     if sys.platform.startswith("linux") and cc_is_gcc():
         root = project("slim-lto", lib)
         ckpt = os.path.join(scratch, "slim-lto.ckpt")
+        runs = []
         for _ in range(2):
             res, rp = analyze(root, "$CC -flto -fno-fat-lto-objects -c foo.c -o foo.o && gcc-ar rcs libfoo.a foo.o && "
                                     "$CC -flto main.c bar.c -L. -lfoo -o app", "./app", "--checkpoint", ckpt)
             assert res.returncode in (0, 2), res.stderr[-400:]
+            runs.append(rp["summary"])
+        assert runs[0]["killed"] >= 1 and runs[1]["killed"] == runs[0]["killed"] and runs[1]["probe_replays"] == 0, runs
     print("[cli] S26 reused work dirs, C and assembly archives, audit of an excluded source, slim LTO.")
 
 
 
 def cc_is_gcc():
-    """Whether $CC is GCC (Ubuntu runs it as cc, whose banner does not say gcc)."""
-    out = subprocess.run(os.environ.get("CC", "cc") + " -dM -E -x c /dev/null", shell=True, capture_output=True, text=True).stdout
+    """Whether the compiler tmt-cc runs (TMT_REAL_CC, else cc) is GCC; Ubuntu runs it as cc, whose
+    banner does not say gcc."""
+    out = subprocess.run((os.environ.get("TMT_REAL_CC") or "cc") + " -dM -E -x c /dev/null", shell=True,
+                         capture_output=True, text=True).stdout
     return "__GNUC__" in out and "__clang__" not in out
 
 
@@ -1524,16 +1529,87 @@ def section_d29():
     # A plain archive member with a build stamp: an unchanged project resumes from its checkpoint
     root = project("stamp-member", dict(lib, **{"bar.c": lib["bar.c"] + "const char *bar_stamp = __TIME__;\n"}))
     ckpt = os.path.join(scratch, "stamp-member.ckpt")
+    runs = []
     for k in range(2):
         if k:
             time.sleep(1.2)
         res, rp = analyze(root, "$CC -c bar.c -o bar.o && ar rcs libbar.a bar.o && $CC main.c foo.c -L. -lbar -o app",
                           "./app", "--checkpoint", ckpt)
         assert res.returncode in (0, 2), (k, res.returncode, res.stderr[-400:])
+        runs.append(rp["summary"])
+    assert runs[0]["killed"] >= 1 and runs[1]["killed"] == runs[0]["killed"] and runs[1]["probe_replays"] == 0, runs
     print("[cli] S26 macros right of ||, LIBRARY_PATH, .i compiles, universal objects, stamped members.")
 
 
+
+# --- D30: Codex review round 19 -------------------------------------------------------------------
+def section_d30():
+    lib = {"foo.c": "int lt(int a, int b) { return a < b; }\n",
+           "bar.c": "int gt(int a, int b) { return a > b; }\n",
+           "main.c": "int lt(int, int);\nint gt(int, int);\nint main(void) { return lt(1, 2) && !lt(2, 2) && gt(2, 1) ? 0 : 1; }\n"}
+
+    def analyze(root, build, test, *extra, paths=("foo.c",)):
+        res = run([tmtc, "analyze", "--dir", root, "--no-config", "--format", "json", *extra,
+                   "--build-cmd", build, "--test-cmd", test, *paths])
+        return res, json.loads(res.stdout) if res.stdout.strip() else None
+
+    # A macro on the right of < with a conversion between the operators: a < CHECK is
+    # (a < b) == expected; the baseline keeps its meaning and no mutant claims the written <
+    root = project("macro-cast", {"c.c": "#define CHECK b == expected\nint f(int a, int b, long expected) {\n  return a < CHECK;\n}\n",
+                                  "t.c": "int f(int, int, long);\nint main(void) { return f(2, 3, 1) == 1 && f(3, 2, 1) == 0 ? 0 : 1; }\n"})
+    res, rp = analyze(root, "$CC c.c t.c -o app", "./app", "--full", paths=("c.c",))
+    assert res.returncode in (0, 2) and rp is not None, res.stderr[-400:]
+    assert not [f for f in rp["findings"] if f["original"] == "a < CHECK"], \
+        [(f["original"], f["replacement"], f["verdict"]) for f in rp["findings"]]
+    # LIBRARY_PATH comes before the -L directories given to the linker: build/libfoo.a is the one linked
+    root = project("library-path-order", lib)
+    os.makedirs(os.path.join(root, "vendor"))
+    vend_src = os.path.join(scratch, "vend-lt.c")
+    with open(vend_src, "w") as f:
+        f.write("int lt(int a, int b) { return a < b; }\n")
+    subprocess.run(f"cc -c {vend_src} -o vend.o && ar rcs libfoo.a vend.o && rm vend.o", shell=True,
+                   cwd=os.path.join(root, "vendor"), check=True)
+    res, rp = analyze(root, "mkdir -p build && $CC -c foo.c -o build/foo.o && ar rcs build/libfoo.a build/foo.o && "
+                            "LIBRARY_PATH=build $CC main.c bar.c -Wl,-L,vendor -lfoo -o app", "./app")
+    assert rp["evaluation"] == "complete" and rp["summary"]["killed"] >= 1, (rp["summary"], res.stderr[-400:])
+    assert os.path.exists(os.path.join(root, "vendor", "libfoo.a")) and \
+        not os.path.exists(os.path.join(root, "build", "libfoo.a")), (os.listdir(root), os.listdir(os.path.join(root, "build")))
+    # A universal compile and link in one command (macOS)
+    if sys.platform == "darwin":
+        root = project("universal-direct", lib)
+        res, rp = analyze(root, "$CC -arch arm64 -arch x86_64 main.c foo.c bar.c -o app", "./app")
+        assert rp["evaluation"] == "complete" and rp["summary"]["killed"] >= 1, (rp["summary"], res.stderr[-600:])
+    # -xc joined, without -o, and a batch of 17 plain sources: removed, and the next plain make links
+    extra = {f"p{i}.c": f"int p{i}(void) {{ return {i}; }}\n" for i in range(17)}
+    plist = " ".join(f"p{i}.c" for i in range(17))
+    olist = " ".join(f"p{i}.o" for i in range(17))
+    root = project("plain-batch", dict(lib, gen=lib["bar.c"], **extra, **{
+        "Makefile": "app: main.c libfoo.a\n\t$(CC) main.c -L. -lfoo -o app\n"
+                    f"libfoo.a: foo.c gen {plist}\n\t$(CC) -c foo.c -o foo.o && $(CC) -xc -c gen && $(CC) -c {plist} && "
+                    f"ar rcs libfoo.a foo.o gen.o {olist}\n"}))
+    res, rp = analyze(root, 'make CC="$CC"', "./app")
+    assert rp["summary"]["killed"] >= 1, (rp["summary"], res.stderr[-400:])
+    assert not os.path.exists(os.path.join(root, "libfoo.a")), os.listdir(root)
+    plain = subprocess.run("make && ./app", shell=True, cwd=root, capture_output=True, text=True)
+    assert plain.returncode == 0, plain.stdout + plain.stderr
+    # A stamped object compiled plain with -flto (LLVM bitcode) beside the link: the checkpoint resumes
+    if subprocess.run("cc -flto -c -x c /dev/null -o /dev/null", shell=True, capture_output=True).returncode == 0 \
+            and not cc_is_gcc():
+        root = project("stamp-lto", dict(lib, **{"bar.c": lib["bar.c"] + "const char *bar_stamp = __TIME__;\n"}))
+        ckpt = os.path.join(scratch, "stamp-lto.ckpt")
+        runs = []
+        for k in range(2):
+            if k:
+                time.sleep(1.2)
+            res, rp = analyze(root, "$CC -flto -c bar.c -o bar.o && $CC -flto main.c foo.c bar.o -o app", "./app",
+                              "--checkpoint", ckpt)
+            assert res.returncode in (0, 2), (k, res.returncode, res.stderr[-400:])
+            runs.append(rp["summary"])
+        assert runs[0]["killed"] >= 1 and runs[1]["killed"] == runs[0]["killed"] and runs[1]["probe_replays"] == 0, runs
+    print("[cli] S26 macros through casts, LIBRARY_PATH order, universal links, -xc and batches, stamped LTO objects.")
+
+
 only = {t for t in os.environ.get("S26_ONLY", "").split(",") if t}
-for tag, fn in (("D1", section_d1), ("D2", section_d2), ("D3", section_d3), ("D8/D9", section_d8_d9), ("D4", section_d4), ("D5", section_d5), ("D6", section_d6), ("D13", section_d13), ("D14", section_d14), ("D15", section_d15), ("D17", section_d17), ("D19", section_d19), ("D20", section_d20), ("D21", section_d21), ("D22", section_d22), ("D23", section_d23), ("D24", section_d24), ("D25", section_d25), ("D26", section_d26), ("D27", section_d27), ("D28", section_d28), ("D29", section_d29)):
+for tag, fn in (("D1", section_d1), ("D2", section_d2), ("D3", section_d3), ("D8/D9", section_d8_d9), ("D4", section_d4), ("D5", section_d5), ("D6", section_d6), ("D13", section_d13), ("D14", section_d14), ("D15", section_d15), ("D17", section_d17), ("D19", section_d19), ("D20", section_d20), ("D21", section_d21), ("D22", section_d22), ("D23", section_d23), ("D24", section_d24), ("D25", section_d25), ("D26", section_d26), ("D27", section_d27), ("D28", section_d28), ("D29", section_d29), ("D30", section_d30)):
     if not only or any(t in only for t in tag.split("/")):
         fn()

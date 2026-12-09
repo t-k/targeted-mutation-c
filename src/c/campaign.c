@@ -1932,9 +1932,9 @@ static void compute_project_content_digest(const tmt_config *cfg, const char *ab
                                            const char *workdir, uint64_t build_id, char out_hex[65]) {
   target_file_list files = {0};
   visited_dirs vd = {0};
-  walk_checkpoint_inputs(cfg, workdir, abs_proj, "", 0, &vd, &files);
   free(g_digest_built_shas);
   g_digest_built_shas = load_built_object_shas(workdir, build_id);
+  walk_checkpoint_inputs(cfg, workdir, abs_proj, "", 0, &vd, &files);
   free(vd.dirs);
   if (files.count > 1) {
     qsort(files.items, files.count, sizeof(target_file), cmp_target_file);

@@ -406,7 +406,17 @@ static void collect_link_archives(const arg_vec *args, arg_vec *out) {
   const char *dirs[64];
   int nd = 0;
   bool all_static = false;
+  /* The compiler driver passes LIBRARY_PATH on as -L directories after its own, before the
+     arguments it passes through (GCC's %D, clang's AddLinkerInputs) */
+  const char *lp_env = getenv("LIBRARY_PATH");
+  char *lib_path = lp_env && lp_env[0] ? strdup(lp_env) : NULL;
   for (int pass = 0; pass < 2; pass++) {
+    if (pass == 1) {
+      for (char *save = NULL, *d = lib_path ? strtok_r(lib_path, ":", &save) : NULL; d && nd < 63;
+           d = strtok_r(NULL, ":", &save)) {
+        dirs[nd++] = d;
+      }
+    }
     for (int i = 0; i < seq.count; i++) {
       const char *a = seq.items[i];
       bool mine = linker[i] == (pass == 1);
@@ -419,13 +429,6 @@ static void collect_link_archives(const arg_vec *args, arg_vec *out) {
         all_static = true;
       }
     }
-  }
-  /* The compiler driver passes LIBRARY_PATH on as -L directories after those of the command */
-  const char *lp_env = getenv("LIBRARY_PATH");
-  char *lib_path = lp_env && lp_env[0] ? strdup(lp_env) : NULL;
-  for (char *save = NULL, *d = lib_path ? strtok_r(lib_path, ":", &save) : NULL; d && nd < 63;
-       d = strtok_r(NULL, ":", &save)) {
-    dirs[nd++] = d;
   }
   dirs[nd++] = ".";
   bool bstatic = false;
@@ -619,6 +622,10 @@ static void record_plain_compile(const char *workdir, const arg_vec *args, const
       i++;
       continue;
     }
+    if (strncmp(a, "-x", 2) == 0 && a[2]) { /* the joined form, -xc */
+      forced_lang = strcmp(a + 2, "none") != 0;
+      continue;
+    }
     if (strcmp(a, "-o") == 0 || strcmp(a, "-MF") == 0 || strcmp(a, "-MT") == 0 || strcmp(a, "-MQ") == 0 ||
         strcmp(a, "-include") == 0 || strcmp(a, "-I") == 0 || strcmp(a, "-D") == 0) {
       i++;
@@ -627,18 +634,22 @@ static void record_plain_compile(const char *workdir, const arg_vec *args, const
     if (compile_source_arg(a) || (forced_lang && a[0] != '-')) av_push(&srcs, a);
   }
   bool one_output = out_path && out_path[0];
-  int n = one_output ? 1 : (srcs.count < 16 ? srcs.count : 16);
-  out_state before[16];
-  char objs[16][1024];
-  for (int i = 0; i < n; i++) {
-    if (one_output) snprintf(objs[i], sizeof(objs[i]), "%s", out_path);
-    else plain_object_path(NULL, srcs.items[i], objs[i], sizeof(objs[i]));
-    before[i] = output_state(objs[i]);
+  int n = one_output ? 1 : srcs.count;
+  out_state *before = (out_state *)calloc(n > 0 ? (size_t)n : 1, sizeof(out_state));
+  arg_vec objs = {0};
+  for (int i = 0; before && i < n; i++) {
+    char obj[1024];
+    if (one_output) snprintf(obj, sizeof(obj), "%s", out_path);
+    else plain_object_path(NULL, srcs.items[i], obj, sizeof(obj));
+    av_push(&objs, obj);
+    before[i] = output_state(obj);
   }
   *rc = run_argv_sync(argv);
-  for (int i = 0; *rc == 0 && i < n; i++) {
-    if (output_written(&before[i], objs[i])) record_plain_object(workdir, objs[i]);
+  for (int i = 0; before && *rc == 0 && i < objs.count; i++) {
+    if (output_written(&before[i], objs.items[i])) record_plain_object(workdir, objs.items[i]);
   }
+  free(before);
+  av_free(&objs);
   av_free(&srcs);
 }
 
@@ -1249,9 +1260,27 @@ static void rescan_if_better(const char *abs_src, const char *rel_src, const cha
    without the flags libclang named, which keeps everything else that selects code (-O2 defines
    __OPTIMIZE__), and then, if errors remain, with the narrower pre-0.4 set. The result with the
    fewest errors is kept, and the scan record names its arguments. */
+static int scan_source_one_arch(const char *workdir, uint64_t build_id, const char *abs_src, const char *rel_src,
+                                const char *orig_dir, const arg_vec *full, const arg_vec *narrow,
+                                const tmt_scan_opts *sopts, tmt_site_list *sites);
+
+/* libclang parses for one target: a universal compile (-arch arm64 -arch x86_64) is parsed for its
+   first; the instrumented compile still builds every slice from the same text */
 static int scan_source(const char *workdir, uint64_t build_id, const char *abs_src, const char *rel_src,
                        const char *orig_dir, const arg_vec *full, const arg_vec *narrow,
                        const tmt_scan_opts *sopts, tmt_site_list *sites) {
+  arg_vec one_full = {0}, one_narrow = {0};
+  one_arch_flags(full, &one_full);
+  one_arch_flags(narrow, &one_narrow);
+  int rc = scan_source_one_arch(workdir, build_id, abs_src, rel_src, orig_dir, &one_full, &one_narrow, sopts, sites);
+  av_free(&one_full);
+  av_free(&one_narrow);
+  return rc;
+}
+
+static int scan_source_one_arch(const char *workdir, uint64_t build_id, const char *abs_src, const char *rel_src,
+                                const char *orig_dir, const arg_vec *full, const arg_vec *narrow,
+                                const tmt_scan_opts *sopts, tmt_site_list *sites) {
   arg_vec used = {0};
   build_parse_args(&used, orig_dir, full);
   int rc = tmt_ast_scan_file(abs_src, rel_src, (const char *const *)used.items, used.count, sopts, sites);
@@ -1576,15 +1605,8 @@ int tmt_cc_main(int argc, char **argv, bool is_cxx) {
       tmt_scan_opts sopts = { .project_root = proj_root, .profile = profile, .include_headers = false,
                               .line_ranges = targets.lrs, .line_range_count = targets.nlr };
       tmt_site_list sites;
-      /* libclang parses for one target: a universal compile (-arch arm64 -arch x86_64) is parsed
-         for its first; the instrumented compile still builds every slice from the same text */
-      arg_vec scan_flags = {0}, scan_narrow = {0};
-      one_arch_flags(&clang_parse_flags, &scan_flags);
-      one_arch_flags(&narrow_parse_flags, &scan_narrow);
-      int scan_rc = scan_source(workdir, build_id, abs_src, rel_src, orig_dir, &scan_flags,
-                                &scan_narrow, &sopts, &sites);
-      av_free(&scan_flags);
-      av_free(&scan_narrow);
+      int scan_rc = scan_source(workdir, build_id, abs_src, rel_src, orig_dir, &clang_parse_flags,
+                                &narrow_parse_flags, &sopts, &sites);
 
       if (scan_rc == 0 && sites.count > 0) {
         size_t slen = 0;
@@ -1796,7 +1818,11 @@ int tmt_cc_main(int argc, char **argv, bool is_cxx) {
   out_state link_before = output_state(link_out);
   arg_vec archives = {0};
   if (!compile_only) collect_link_archives(&args, &archives);
-  int rc = run_argv_sync(final_cmd.items);
+  int rc = 0;
+  /* a -c of several sources: the objects of those passed through are the build's own (an
+     instrumented one carries the marker, so listing it as well changes nothing) */
+  if (compile_only) record_plain_compile(workdir, &args, out_path, final_cmd.items, &rc);
+  else rc = run_argv_sync(final_cmd.items);
   if (rc == 0) {
     /* (a dry run, -###, never gets here: it is passed through) The output may be named to the
        linker alone (-Wl,-o,app): the manifest is written all the same, and only an output seen
