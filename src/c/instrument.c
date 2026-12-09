@@ -241,12 +241,39 @@ int tmt_instrument_source(const char *src, size_t src_len,
   return 0;
 }
 
+/* Line breaks and tabs read as spaces (the scan record carries the expression on one line) */
+static char flat_char(char c) {
+  return c == '\n' || c == '\r' || c == '\t' ? ' ' : c;
+}
+
 int tmt_apply_single_source_mutant(const char *src, size_t src_len,
                                    const tmt_mutant *m, char **out_src, size_t *out_len) {
   uint32_t starts[1] = { m->start_off };
   uint32_t ends[1] = { m->end_off };
   uint32_t roffs[1] = { 0 };
   uint32_t rlens[1] = { (uint32_t)strlen(m->replacement) };
+  const char *repl = m->replacement;
+  /* When the source span is the recorded expression (line breaks aside), write only the part
+     where the replacement differs from it: line breaks and comments in the expression stay, so
+     "x < // why\n 10" becomes "x <= // why\n 10", not a "10" inside the comment */
+  size_t olen = strlen(m->original);
+  size_t span = m->end_off >= m->start_off && m->end_off <= src_len ? (size_t)(m->end_off - m->start_off) : 0;
+  bool same = span > 0 && span == olen;
+  for (size_t i = 0; same && i < olen; i++) same = flat_char(src[m->start_off + i]) == flat_char(m->original[i]);
+  if (same) {
+    size_t rlen = rlens[0];
+    size_t pre = 0;
+    while (pre < olen && pre < rlen && flat_char(m->original[pre]) == flat_char(repl[pre])) pre++;
+    size_t post = 0;
+    while (post < olen - pre && post < rlen - pre &&
+           flat_char(m->original[olen - 1 - post]) == flat_char(repl[rlen - 1 - post])) {
+      post++;
+    }
+    starts[0] = m->start_off + (uint32_t)pre;
+    ends[0] = m->end_off - (uint32_t)post;
+    repl += pre;
+    rlens[0] = (uint32_t)(rlen - pre - post);
+  }
   uint32_t cap = (uint32_t)(src_len + rlens[0] + 64);
 
   uint32_t needed = TmtCPatch_validate_and_measure_spans(
@@ -257,7 +284,7 @@ int tmt_apply_single_source_mutant(const char *src, size_t src_len,
   if (!dst) return -1;
   uint32_t written = TmtCPatch_apply_spans(
     (uint8_t *)src, (uint32_t)src_len,
-    (uint8_t *)m->replacement, rlens[0],
+    (uint8_t *)repl, rlens[0],
     1, starts, ends, roffs, rlens, dst, needed);
   if (written == TmtCPatch_patch_invalid) {
     free(dst);

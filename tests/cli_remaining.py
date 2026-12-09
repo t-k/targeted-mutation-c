@@ -112,3 +112,17 @@ for stage, sig, code in cases:
     assert inv["executionSuccessful"] is False and inv.get("exitSignalNumber") == int(sig), inv
     assert "the run stopped before judging mutants" not in err_txt, err_txt[-300:]
 print("[cli] S26 a signal during the baseline build or test ends the run as interrupted (128+N) in every report.")
+
+# --- D3: a source rebuild of an expression with a line comment and a line break in it ------------
+root = project("multiline", {
+    "lib.c": "int lib_lt(int x) {\n  return x < // why\n         10;\n}\n",
+    "main.c": "int lib_lt(int x);\nint main(void) { return lib_lt(9) == 1 && lib_lt(10) == 0 ? 0 : 1; }\n"})
+# Linked into two programs that the test runs both: mutants are judged by rebuilding the source
+res = run([tmtc, "analyze", "--dir", root, "--no-config", "--format", "json", "--quiet", "--timeout-as-killed",
+           "--build-cmd", "$CC -std=c11 main.c lib.c -o app1 && $CC -std=c11 main.c lib.c -o app2",
+           "--test-cmd", "./app1 && ./app2", "lib.c"])
+rep = json.loads(res.stdout)
+verdicts = {(f["rule"], f["replacement"]): (f["verdict"], f.get("evidence")) for f in rep["findings"]}
+assert rep["summary"]["source_replays"] > 0, rep["summary"]
+assert all(v == "killed" for v, _ in verdicts.values()), verdicts
+print("[cli] S26 a source rebuild keeps the line comment and the line break of a multi-line expression.")

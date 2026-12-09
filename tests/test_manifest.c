@@ -44,7 +44,41 @@ static long file_size(const char *p) {
   return stat(p, &st) == 0 ? (long)st.st_size : -1;
 }
 
+/* A source mutant on an expression with a line comment and a line break in it: only the part
+   that differs is written, the comment and the break stay */
+static void apply_one(const char *src, const char *expr_in_src, const char *original, const char *replacement,
+                      const char *want) {
+  tmt_mutant m;
+  memset(&m, 0, sizeof(m));
+  const char *at = strstr(src, expr_in_src);
+  assert(at);
+  m.start_off = (uint32_t)(at - src);
+  m.end_off = m.start_off + (uint32_t)strlen(expr_in_src);
+  snprintf(m.original, sizeof(m.original), "%s", original);
+  snprintf(m.replacement, sizeof(m.replacement), "%s", replacement);
+  char *out = NULL;
+  size_t out_len = 0;
+  assert(tmt_apply_single_source_mutant(src, strlen(src), &m, &out, &out_len) == 0);
+  if (strcmp(out, want) != 0) fprintf(stderr, "got:\n%s\nwant:\n%s\n", out, want);
+  assert(strcmp(out, want) == 0 && out_len == strlen(want));
+  free(out);
+}
+
+static void test_multiline_source_mutant(void) {
+  static const char src[] = "int f(int x) {\n  return x < // why\n         10;\n}\n";
+  static const char expr[] = "x < // why\n         10";
+  static const char recorded[] = "x < // why          10"; /* as the scan record carries it */
+  apply_one(src, expr, recorded, "x <= // why          10", "int f(int x) {\n  return x <= // why\n         10;\n}\n");
+  apply_one(src, expr, recorded, "x >= // why          10", "int f(int x) {\n  return x >= // why\n         10;\n}\n");
+  apply_one(src, expr, recorded, "x < 9", "int f(int x) {\n  return x < 9;\n}\n");
+  /* The text as a direct scan records it (with the line break) */
+  apply_one(src, expr, expr, "x <= // why\n         10", "int f(int x) {\n  return x <= // why\n         10;\n}\n");
+  /* A span that is not the recorded expression: replaced whole, as before */
+  apply_one(src, expr, "y < 10", "y <= 10", "int f(int x) {\n  return y <= 10;\n}\n");
+}
+
 int main(int argc, char **argv) {
+  test_multiline_source_mutant();
   assert(argc == 2);
   const char *dir = argv[1];
   /* SITE2: the site's tmt:ignore directives as a spec ("<entries>\x1e<reason>", joined by \x1f) */
