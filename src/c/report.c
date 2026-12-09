@@ -33,6 +33,20 @@ static void emit_scan_text(const tmt_stats *stats, FILE *fp) {
   sb_free(&sb);
 }
 
+/* What a human report says of a stopped run: "Interrupted by signal 15 (exit 143)", or "" when the
+   run was not interrupted */
+static void interrupted_line(const tmt_stats *stats, char *out, size_t cap) {
+  out[0] = '\0';
+  if (!stats->interrupted) return;
+  if (stats->interrupted_code > 128) {
+    snprintf(out, cap, "Interrupted by signal %u (exit %u)", stats->interrupted_code - 128u, stats->interrupted_code);
+  } else {
+    snprintf(out, cap, "Interrupted");
+  }
+}
+
+#define TMT_INTERRUPTED_NOTE "mutants not judged are counted incomplete"
+
 static void emit_text(const tmt_config *cfg, const tmt_mutant_list *mutants,
                       const tmt_stats *stats, FILE *fp) {
   if (stats->baseline_failed) {
@@ -83,9 +97,11 @@ static void emit_text(const tmt_config *cfg, const tmt_mutant_list *mutants,
       }
     }
     if (m->limit_suspect) {
+      /* --mutators logic leaves out the threshold and margin mutants, not the boundary ones */
+      bool logic_drops = m->rule == TMT_RULE_INT_THRESHOLD || m->rule == TMT_RULE_CMP_MARGIN;
       fprintf(fp, "  note: limit guard suspect: a check against a limit near a type's maximum; only an input at "
-                  "that limit tells it apart. tmt:ignore[%s] or --mutators logic leaves such mutants out\n",
-              tmt_rule_name(m->rule));
+                  "that limit tells it apart. tmt:ignore[%s]%s leaves such mutants out\n",
+              tmt_rule_name(m->rule), logic_drops ? " or --mutators logic" : "");
     }
     if (m->oob_suspect) {
       fprintf(fp, "  note: out-of-bounds suspect: a bound on an index or length; %s\n",
@@ -118,6 +134,9 @@ static void emit_text(const tmt_config *cfg, const tmt_mutant_list *mutants,
       stats->killed, stats->survived, stats->unreached, stats->non_viable, stats->ignored, stats->incomplete,
       stats->total_sec);
   }
+  char stopped[128];
+  interrupted_line(stats, stopped, sizeof(stopped));
+  if (stopped[0]) fprintf(fp, "%s: " TMT_INTERRUPTED_NOTE "\n", stopped);
   if (cfg->sanitizer_build_cmd[0]) {
     fprintf(fp, "sanitizer build: %u survivors re-run, %u killed there, %u not judged\n", stats->sanitizer_replays,
             stats->sanitizer_kills, stats->sanitizer_inconclusive);
@@ -296,6 +315,9 @@ static void emit_markdown(const tmt_config *cfg, const tmt_mutant_list *mutants,
   }
   uint32_t denom = stats->killed + stats->survived;
   fprintf(fp, "## targeted-mutation-c Report\n\n");
+  char stopped[128];
+  interrupted_line(stats, stopped, sizeof(stopped));
+  if (stopped[0]) fprintf(fp, "**%s**: " TMT_INTERRUPTED_NOTE "\n\n", stopped);
   fprintf(fp, "| Metric | Count |\n|---|---|\n");
   fprintf(fp, "| Sites | %u |\n| Killed | %u |\n| Survived (reported / suppressed) | %u (%u / %u) |\n",
           stats->total_sites, stats->killed, stats->survived, stats->reported_gaps, stats->suppressed_gaps);
@@ -339,6 +361,9 @@ static void emit_html(const tmt_mutant_list *mutants, const tmt_stats *stats, FI
           stats->total_sites, stats->killed, stats->survived, stats->incomplete);
   if (denom > 0) fprintf(fp, "%.1f%%", 100.0 * (double)stats->killed / (double)denom);
   else fprintf(fp, "N/A");
+  char stopped[128];
+  interrupted_line(stats, stopped, sizeof(stopped));
+  if (stopped[0]) fprintf(fp, "</p><p><strong>%s</strong>: " TMT_INTERRUPTED_NOTE, stopped);
   fprintf(fp, "</p><table><tr><th>Verdict</th><th>Location</th><th>Rule</th><th>Original</th><th>Replacement</th><th>Witness</th></tr>");
   for (size_t i = 0; i < mutants->count; i++) {
     const tmt_mutant *m = &mutants->items[i];

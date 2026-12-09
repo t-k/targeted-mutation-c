@@ -4,10 +4,10 @@
  * at any stage (src/c/campaign.c tmt_run_analyze and its inner run).
  *
  * The inner run stops at the first failing step of the baseline stages (setup checks, the
- * baseline build, the baseline test, the copy check), reporting baseline-failed; in the mutant
- * stage a received signal ends the run as interrupted. A signal makes the running command fail,
- * so a baseline step running when it arrives fails too. The wrapper then turns baseline-failed
- * into interrupted when a signal was received.
+ * baseline build, the baseline test, the copy check), reporting baseline-failed. A signal usually
+ * makes the running command fail, but a command may also trap it and exit 0, so a step may pass
+ * after a signal too; the run then goes on and may end incomplete (no trace) instead of noticing
+ * the signal. The wrapper therefore reports any run that received a signal as interrupted.
  *)
 EXTENDS TLC
 
@@ -36,10 +36,9 @@ ReceiveSignal ==
   /\ signal' = TRUE
   /\ UNCHANGED <<stage, inner, outcome, signalBeforeFailure>>
 
-\* A baseline step passes (not while a signal stops its command, except for setup checks)
+\* A baseline step passes (also after a signal, when its command traps it and exits 0)
 StepPasses ==
   /\ stage \in Baseline
-  /\ (signal => stage = "setup")
   /\ stage' = Next_(stage)
   /\ UNCHANGED <<signal, inner, outcome, signalBeforeFailure>>
 
@@ -51,17 +50,19 @@ StepFails ==
   /\ signalBeforeFailure' = signal
   /\ UNCHANGED <<signal, outcome>>
 
+\* The mutant stage ends complete, or incomplete (a trace missing); one that saw the signal stops
+\* as interrupted, but a signal that came before it may go unnoticed there
 MutantsEnd ==
   /\ stage = "mutants"
   /\ stage' = "report"
-  /\ inner' = IF signal THEN "interrupted" ELSE "complete"
+  /\ inner' \in (IF signal THEN {"interrupted", "incomplete"} ELSE {"complete", "incomplete"})
   /\ UNCHANGED <<signal, outcome, signalBeforeFailure>>
 
-\* The wrapper (tmt_run_analyze): a baseline failure with a signal received is an interrupted run
+\* The wrapper (tmt_run_analyze): a run that received a signal is an interrupted run
 Report ==
   /\ stage = "report"
   /\ stage' = "done"
-  /\ outcome' = IF inner = "baseline-failed" /\ signal THEN "interrupted" ELSE inner
+  /\ outcome' = IF signal THEN "interrupted" ELSE inner
   /\ UNCHANGED <<signal, inner, signalBeforeFailure>>
 
 Done == stage = "done" /\ UNCHANGED vars
@@ -73,8 +74,8 @@ Spec == Init /\ [][Next]_vars /\ WF_vars(StepPasses \/ StepFails \/ MutantsEnd \
 TypeOK ==
   /\ stage \in Stages
   /\ signal \in BOOLEAN
-  /\ inner \in {"none", "baseline-failed", "interrupted", "complete"}
-  /\ outcome \in {"none", "baseline-failed", "interrupted", "complete"}
+  /\ inner \in {"none", "baseline-failed", "interrupted", "complete", "incomplete"}
+  /\ outcome \in {"none", "baseline-failed", "interrupted", "complete", "incomplete"}
   /\ signalBeforeFailure \in BOOLEAN
 
 \* Interrupted only when a signal was received
@@ -86,8 +87,8 @@ SignalNotBaselineFailure == (stage = "done" /\ signalBeforeFailure) => outcome =
 \* Without a signal, a failing baseline step is reported as one
 FailureWithoutSignal == (stage = "done" /\ inner = "baseline-failed" /\ ~signal) => outcome = "baseline-failed"
 
-\* With a signal received and the mutants not all judged, never complete
-SignalNeverComplete == (stage = "done" /\ signal /\ inner # "complete") => outcome = "interrupted"
+\* A run that received a signal is reported interrupted, whatever its inner result
+SignalIsInterrupted == (stage = "done" /\ signal) => outcome = "interrupted"
 
 Terminates == <>(stage = "done")
 =============================================================================

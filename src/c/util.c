@@ -726,30 +726,40 @@ bool tmt_expr_mentions_limit(const char *expr) {
         if (islower((unsigned char)*p)) upper = false;
         p++;
       }
-      if (upper) {
-        for (const char *q = start; q + 3 <= p; q++) {
-          if (memcmp(q, "MAX", 3) == 0) return true;
-        }
+      size_t nlen = (size_t)(p - start);
+      for (size_t k = 0; upper && k + 3 <= nlen; k++) {
+        if (memcmp(start + k, "MAX", 3) == 0) return true;
       }
     } else if (isdigit((unsigned char)*p)) {
-      /* An integer literal of 2^31 or more (a floating literal is not one) */
-      const char *start = p;
-      bool hex = p[0] == '0' && (p[1] == 'x' || p[1] == 'X');
-      if (hex) p += 2;
+      /* An integer literal of 2^31 or more (a floating literal is not one), in its base */
+      unsigned base = 10;
+      if (p[0] == '0' && (p[1] == 'x' || p[1] == 'X')) {
+        base = 16;
+        p += 2;
+      } else if (p[0] == '0' && (p[1] == 'b' || p[1] == 'B')) {
+        base = 2;
+        p += 2;
+      } else if (p[0] == '0') {
+        base = 8;
+      }
       const char *digits = p;
-      while (hex ? isxdigit((unsigned char)*p) : isdigit((unsigned char)*p)) p++;
+      while (base == 16 ? isxdigit((unsigned char)*p) : isdigit((unsigned char)*p)) p++;
       const char *end_digits = p;
-      bool floating = *p == '.' || (!hex && (*p == 'e' || *p == 'E')) || (hex && (*p == 'p' || *p == 'P'));
+      bool floating = *p == '.' || (base != 16 && (*p == 'e' || *p == 'E')) || (base == 16 && (*p == 'p' || *p == 'P'));
       while (isalnum((unsigned char)*p) || *p == '.') p++; /* suffixes (u, ULL), the rest of a float */
       if (floating || end_digits == digits) continue;
-      (void)start;
       /* Read until the value reaches 2^31: it cannot overflow before that */
       unsigned long long v = 0;
       for (const char *q = digits; q < end_digits; q++) {
         unsigned d = isdigit((unsigned char)*q) ? (unsigned)(*q - '0') : (unsigned)(tolower((unsigned char)*q) - 'a' + 10);
-        v = v * (hex ? 16u : 10u) + d;
+        if (d >= base) break; /* not a literal of this base (09, 0b2): judged no further */
+        v = v * base + d;
         if (v >= 0x80000000ULL) return true;
       }
+    } else if (*p == '.' && isdigit((unsigned char)p[1])) {
+      /* A floating literal that starts with its point (.2147483648) */
+      p++;
+      while (isalnum((unsigned char)*p) || *p == '.') p++;
     } else {
       p++;
     }

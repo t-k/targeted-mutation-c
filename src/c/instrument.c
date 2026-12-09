@@ -246,6 +246,69 @@ static char flat_char(char c) {
   return c == '\n' || c == '\r' || c == '\t' ? ' ' : c;
 }
 
+/* The part a source mutant writes comes from the expression read on one line, so a line comment
+   the expression had would run on over the code after it ("!!((a // why + b))"). Each line comment
+   of the source span src[s0, s1) found in part is written as a block comment instead. Returns a
+   malloc'd copy of part (with room for extra bytes after it), or NULL when out of memory. */
+static char *block_line_comments(const char *src, size_t s0, size_t s1, const char *part, size_t plen,
+                                 size_t extra, size_t *out_len) {
+  size_t cap = plen + extra + 1;
+  char *out = (char *)malloc(cap);
+  if (!out) return NULL;
+  memcpy(out, part, plen);
+  size_t len = plen;
+  size_t from = 0; /* comments come in order: each is looked for after the previous one */
+  char quote = 0;
+  for (size_t k = s0; k + 1 < s1; k++) {
+    char c = src[k];
+    if (quote) {
+      if (c == '\\') k++;
+      else if (c == quote) quote = 0;
+      continue;
+    }
+    if (c == '"' || c == '\'') {
+      quote = c;
+      continue;
+    }
+    if (c == '/' && src[k + 1] == '*') {
+      const char *close = NULL;
+      for (size_t j = k + 2; j + 1 < s1; j++) {
+        if (src[j] == '*' && src[j + 1] == '/') { close = src + j; break; }
+      }
+      if (!close) break;
+      k = (size_t)(close - src) + 1;
+      continue;
+    }
+    if (c != '/' || src[k + 1] != '/') continue;
+    size_t e = k;
+    while (e < s1 && src[e] != '\n') e++;
+    size_t clen = e - k; /* "// why" */
+    /* "*" "/" in the comment would end the block comment early: left as it is */
+    bool closes = false;
+    for (size_t j = k; j + 1 < e; j++) closes |= src[j] == '*' && src[j + 1] == '/';
+    size_t pos = len;
+    for (size_t j = from; !closes && j + clen <= len; j++) {
+      if (memcmp(out + j, src + k, clen) == 0) { pos = j; break; }
+    }
+    if (pos < len) {
+      /* "// why" -> "/" "* why *" "/": two bytes longer */
+      char *grown = (char *)realloc(out, cap + 2);
+      if (!grown) { free(out); return NULL; }
+      out = grown;
+      cap += 2;
+      memmove(out + pos + clen + 2, out + pos + clen, len - pos - clen);
+      out[pos + 1] = '*';
+      out[pos + clen] = '*';
+      out[pos + clen + 1] = '/';
+      len += 2;
+      from = pos + clen + 2;
+    }
+    k = e;
+  }
+  *out_len = len;
+  return out;
+}
+
 int tmt_apply_single_source_mutant(const char *src, size_t src_len,
                                    const tmt_mutant *m, char **out_src, size_t *out_len) {
   uint32_t starts[1] = { m->start_off };
@@ -274,18 +337,37 @@ int tmt_apply_single_source_mutant(const char *src, size_t src_len,
     repl += pre;
     rlens[0] = (uint32_t)(rlen - pre - post);
   }
+  /* The line breaks the written part replaces are put back after it: the code after the expression
+     keeps its line numbers (__LINE__, assert messages, debug info) */
+  char *with_breaks = NULL;
+  if (starts[0] <= ends[0] && ends[0] <= src_len) {
+    size_t lost = 0;
+    for (uint32_t k = starts[0]; k < ends[0]; k++) lost += src[k] == '\n';
+    for (uint32_t k = 0; k < rlens[0]; k++) lost -= lost > 0 && repl[k] == '\n';
+    if (lost > 0) {
+      size_t wlen = 0;
+      with_breaks = block_line_comments(src, starts[0], ends[0], repl, rlens[0], lost, &wlen);
+      if (!with_breaks) return -1;
+      memset(with_breaks + wlen, '\n', lost);
+      with_breaks[wlen + lost] = '\0';
+      repl = with_breaks;
+      rlens[0] = (uint32_t)(wlen + lost);
+    }
+  }
   uint32_t cap = (uint32_t)(src_len + rlens[0] + 64);
 
   uint32_t needed = TmtCPatch_validate_and_measure_spans(
     (uint32_t)src_len, rlens[0], 1, starts, ends, roffs, rlens, cap);
-  if (needed == TmtCPatch_patch_invalid) return -1;
-
-  uint8_t *dst = (uint8_t *)malloc((size_t)needed + 1);
-  if (!dst) return -1;
+  uint8_t *dst = needed == TmtCPatch_patch_invalid ? NULL : (uint8_t *)malloc((size_t)needed + 1);
+  if (!dst) {
+    free(with_breaks);
+    return -1;
+  }
   uint32_t written = TmtCPatch_apply_spans(
     (uint8_t *)src, (uint32_t)src_len,
     (uint8_t *)repl, rlens[0],
     1, starts, ends, roffs, rlens, dst, needed);
+  free(with_breaks);
   if (written == TmtCPatch_patch_invalid) {
     free(dst);
     return -1;
@@ -356,6 +438,8 @@ int tmt_margin_source_form(const tmt_mutant *m, char *out, size_t cap) {
   /* An expression a comment cuts: the form puts it on one line. (One cut at the record's length
      does not get here: its replacement, some 30 bytes longer, is cut too and loses its suffix.) */
   if (olen == 0 || strstr(orig, "//") || strstr(orig, "/*")) return -1;
+  /* The temporaries take names reserved for the implementation, which no operand can name */
+  if (strstr(orig, "__tmt_margin")) return -1;
   const char *ty = m->dom == TMT_DOM_I32 ? "int" : m->dom == TMT_DOM_U32 ? "unsigned int" :
                    m->dom == TMT_DOM_I64 ? "long long" : "unsigned long long";
   const char *one = m->dom == TMT_DOM_I32 ? "1" : m->dom == TMT_DOM_U32 ? "1U" : m->dom == TMT_DOM_I64 ? "1LL" : "1ULL";
@@ -396,8 +480,8 @@ int tmt_margin_source_form(const tmt_mutant *m, char *out, size_t cap) {
   while (lhs_len > 0 && orig[lhs_len - 1] == ' ') lhs_len--;
   if (lhs_len == 0) return -1;
   int n = snprintf(out, cap,
-                   "__extension__ ({ %s tmt_l_ = (%.*s), tmt_r_ = (%.*s); tmt_r_ == %s ? tmt_l_ %s tmt_r_ : "
-                   "tmt_l_ %s (%s)(tmt_r_ %c %s); })",
+                   "__extension__ ({ %s __tmt_margin_l = (%.*s), __tmt_margin_r = (%.*s); __tmt_margin_r == %s ? "
+                   "__tmt_margin_l %s __tmt_margin_r : __tmt_margin_l %s (%s)(__tmt_margin_r %c %s); })",
                    ty, (int)lhs_len, orig, (int)rhs_len, repl + plen + mlen, limit, op, op, ty, minus ? '-' : '+', one);
   return n > 0 && (size_t)n < cap ? 0 : -1;
 }

@@ -26,7 +26,7 @@ static void print_help(void) {
     "  [paths...]                    Target files/globs (max 256; overrides tmt.toml include)\n"
     "  --exclude <GLOB>              Exclude C source glob (repeatable, max 64)\n"
     "  --lines <PATH:FIRST[-LAST]>   Restrict to line range (repeatable, max 1024)\n"
-    "  --parse-arg <ARG>             Extra argument for the libclang parser only, e.g. -Iinclude (repeatable, max 16;\n"
+    "  --parse-arg <ARG>             Extra argument for the libclang parser only, e.g. -Iinclude (repeatable, max 256;\n"
     "                                tmt.toml: parse_arg). list and header scans otherwise know only the file's\n"
     "                                directory and the project root\n"
     "  --clone-exclude <PATH>        Leave a project path out of the copy a source mutant is rebuilt in, e.g.\n"

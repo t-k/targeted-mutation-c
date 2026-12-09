@@ -70,16 +70,39 @@ static void test_multiline_source_mutant(void) {
   static const char recorded[] = "x < // why          10"; /* as the scan record carries it */
   apply_one(src, expr, recorded, "x <= // why          10", "int f(int x) {\n  return x <= // why\n         10;\n}\n");
   apply_one(src, expr, recorded, "x >= // why          10", "int f(int x) {\n  return x >= // why\n         10;\n}\n");
-  apply_one(src, expr, recorded, "x < 9", "int f(int x) {\n  return x < 9;\n}\n");
+  /* (the line break of the part it drops comes after it: the lines below keep their numbers) */
+  apply_one(src, expr, recorded, "x < 9", "int f(int x) {\n  return x < 9\n;\n}\n");
   /* The text as a direct scan records it (with the line break) */
   apply_one(src, expr, expr, "x <= // why\n         10", "int f(int x) {\n  return x <= // why\n         10;\n}\n");
   /* A span that is not the recorded expression: replaced whole, as before */
-  apply_one(src, expr, "y < 10", "y <= 10", "int f(int x) {\n  return y <= 10;\n}\n");
-  /* Of the same length but another text: replaced whole too */
-  apply_one(src, expr, "y < // why          10", "y <= // why          10", "int f(int x) {\n  return y <= // why          10;\n}\n");
+  apply_one(src, expr, "y < 10", "y <= 10", "int f(int x) {\n  return y <= 10\n;\n}\n");
+  /* Of the same length but another text: replaced whole too (its line comment as a block comment) */
+  apply_one(src, expr, "y < // why          10", "y <= // why          10", "int f(int x) {\n  return y <= /* why*/          10\n;\n}\n");
   /* A line break before the change and none after it */
   static const char src2[] = "int g(int a) { return a\n    < 10; }\n";
   apply_one(src2, "a\n    < 10", "a     < 10", "a     <= 10", "int g(int a) { return a\n    <= 10; }\n");
+  /* Replaced whole across a line break: the break comes after it, so __LINE__ below stays */
+  static const char src4[] = "int h(int x, int n) {\n  int c = x < (n +\n 0);\n  return c + (__LINE__ == 4);\n}\n";
+  apply_one(src4, "x < (n +\n 0)", "x < (n +  0)", "M(x, n)",
+            "int h(int x, int n) {\n  int c = M(x, n\n);\n  return c + (__LINE__ == 4);\n}\n");
+  /* An operand with a line comment moved into a wrapper: the comment becomes a block comment, so it
+     does not run over the code after it */
+  static const char src5[] = "int g(int a, int b, int c) {\n  return (a // why\n + b) && c;\n}\n";
+  apply_one(src5, "(a // why\n + b) && c", "(a // why  + b) && c", "!!((a // why  + b))",
+            "int g(int a, int b, int c) {\n  return !!((a /* why*/  + b))\n;\n}\n");
+  /* Two comments, each converted where it is */
+  static const char src6[] = "int g(int a, int b) {\n  return (a // one\n + b // two\n) && 1;\n}\n";
+  apply_one(src6, "(a // one\n + b // two\n) && 1", "(a // one  + b // two ) && 1", "!!((a // one  + b // two ))",
+            "int g(int a, int b) {\n  return !!((a /* one*/  + b /* two*/ ))\n\n;\n}\n");
+  /* A comment holding the end of a block comment stays a line comment (the build then fails: non-viable) */
+  static const char src7[] = "int g(int a, int b) {\n  return (a // x*/y\n + b) && 1;\n}\n";
+  apply_one(src7, "(a // x*/y\n + b) && 1", "(a // x*/y  + b) && 1", "!!((a // x*/y  + b))",
+            "int g(int a, int b) {\n  return !!((a // x*/y  + b))\n;\n}\n");
+  /* "//" in a string literal or in a block comment is not a line comment */
+  static const char src8[] = "int g(const char *s, int b) {\n  return (s[0] == \"//\"[0] /* a // b */\n + b) && 1;\n}\n";
+  apply_one(src8, "(s[0] == \"//\"[0] /* a // b */\n + b) && 1", "(s[0] == \"//\"[0] /* a // b */  + b) && 1",
+            "!!((s[0] == \"//\"[0] /* a // b */  + b))",
+            "int g(const char *s, int b) {\n  return !!((s[0] == \"//\"[0] /* a // b */  + b))\n;\n}\n");
   /* An expression that ends the buffer */
   static const char src3[] = "a\n< 10";
   apply_one(src3, "a\n< 10", "a < 10", "a <= 10", "a\n<= 10");
@@ -109,35 +132,40 @@ static void margin_case(uint32_t dom, uint32_t op, uint32_t mode, const char *or
 
 static void test_margin_source_form(void) {
   margin_case(TMT_DOM_U64, TMT_OP_LT, 2, "lo < hi", "lo < ((unsigned long long)(hi) + 1ULL)",
-              "__extension__ ({ unsigned long long tmt_l_ = (lo), tmt_r_ = (hi); tmt_r_ == ~0ULL ? tmt_l_ < tmt_r_ : "
-              "tmt_l_ < (unsigned long long)(tmt_r_ + 1ULL); })");
+              "__extension__ ({ unsigned long long __tmt_margin_l = (lo), __tmt_margin_r = (hi); __tmt_margin_r == ~0ULL ? __tmt_margin_l < __tmt_margin_r : "
+              "__tmt_margin_l < (unsigned long long)(__tmt_margin_r + 1ULL); })");
   margin_case(TMT_DOM_I32, TMT_OP_GE, 1, "a->n >= b + c", "a->n >= ((int)(b + c) - 1)",
-              "__extension__ ({ int tmt_l_ = (a->n), tmt_r_ = (b + c); tmt_r_ == (-__INT_MAX__ - 1) ? tmt_l_ >= tmt_r_ : "
-              "tmt_l_ >= (int)(tmt_r_ - 1); })");
+              "__extension__ ({ int __tmt_margin_l = (a->n), __tmt_margin_r = (b + c); __tmt_margin_r == (-__INT_MAX__ - 1) ? __tmt_margin_l >= __tmt_margin_r : "
+              "__tmt_margin_l >= (int)(__tmt_margin_r - 1); })");
   margin_case(TMT_DOM_U32, TMT_OP_LE, 1, "x<=y", "x<= ((unsigned int)(y) - 1U)",
-              "__extension__ ({ unsigned int tmt_l_ = (x), tmt_r_ = (y); tmt_r_ == 0U ? tmt_l_ <= tmt_r_ : "
-              "tmt_l_ <= (unsigned int)(tmt_r_ - 1U); })");
+              "__extension__ ({ unsigned int __tmt_margin_l = (x), __tmt_margin_r = (y); __tmt_margin_r == 0U ? __tmt_margin_l <= __tmt_margin_r : "
+              "__tmt_margin_l <= (unsigned int)(__tmt_margin_r - 1U); })");
   /* Each type at both ends */
   margin_case(TMT_DOM_I32, TMT_OP_LT, 2, "i < n", "i < ((int)(n) + 1)",
-              "__extension__ ({ int tmt_l_ = (i), tmt_r_ = (n); tmt_r_ == __INT_MAX__ ? tmt_l_ < tmt_r_ : "
-              "tmt_l_ < (int)(tmt_r_ + 1); })");
+              "__extension__ ({ int __tmt_margin_l = (i), __tmt_margin_r = (n); __tmt_margin_r == __INT_MAX__ ? __tmt_margin_l < __tmt_margin_r : "
+              "__tmt_margin_l < (int)(__tmt_margin_r + 1); })");
   margin_case(TMT_DOM_U32, TMT_OP_LT, 2, "i < n", "i < ((unsigned int)(n) + 1U)",
-              "__extension__ ({ unsigned int tmt_l_ = (i), tmt_r_ = (n); tmt_r_ == ~0U ? tmt_l_ < tmt_r_ : "
-              "tmt_l_ < (unsigned int)(tmt_r_ + 1U); })");
+              "__extension__ ({ unsigned int __tmt_margin_l = (i), __tmt_margin_r = (n); __tmt_margin_r == ~0U ? __tmt_margin_l < __tmt_margin_r : "
+              "__tmt_margin_l < (unsigned int)(__tmt_margin_r + 1U); })");
   margin_case(TMT_DOM_I64, TMT_OP_LT, 1, "i < n", "i < ((long long)(n) - 1LL)",
-              "__extension__ ({ long long tmt_l_ = (i), tmt_r_ = (n); tmt_r_ == (-__LONG_LONG_MAX__ - 1LL) ? tmt_l_ < tmt_r_ : "
-              "tmt_l_ < (long long)(tmt_r_ - 1LL); })");
+              "__extension__ ({ long long __tmt_margin_l = (i), __tmt_margin_r = (n); __tmt_margin_r == (-__LONG_LONG_MAX__ - 1LL) ? __tmt_margin_l < __tmt_margin_r : "
+              "__tmt_margin_l < (long long)(__tmt_margin_r - 1LL); })");
   margin_case(TMT_DOM_U64, TMT_OP_LT, 1, "i < n", "i < ((unsigned long long)(n) - 1ULL)",
-              "__extension__ ({ unsigned long long tmt_l_ = (i), tmt_r_ = (n); tmt_r_ == 0ULL ? tmt_l_ < tmt_r_ : "
-              "tmt_l_ < (unsigned long long)(tmt_r_ - 1ULL); })");
+              "__extension__ ({ unsigned long long __tmt_margin_l = (i), __tmt_margin_r = (n); __tmt_margin_r == 0ULL ? __tmt_margin_l < __tmt_margin_r : "
+              "__tmt_margin_l < (unsigned long long)(__tmt_margin_r - 1ULL); })");
   /* A domain or an operator outside the comparisons the probe takes */
   margin_case(TMT_DOM_I32 - 1, TMT_OP_LT, 2, "i < n", "i < ((unsigned long long)(n) + 1ULL)", NULL);
   margin_case(TMT_DOM_U64 + 1, TMT_OP_LT, 2, "i < n", "i < ((unsigned long long)(n) + 1ULL)", NULL);
   margin_case(TMT_DOM_I32, TMT_OP_LT - 1, 2, "i >= n", "i >= ((int)(n) + 1)", NULL);
   margin_case(TMT_DOM_I32, TMT_OP_GE + 1, 2, "i >= n", "i >= ((int)(n) + 1)", NULL);
   margin_case(TMT_DOM_I64, TMT_OP_GT, 2, "(a > b) > c", "(a > b) > ((long long)(c) + 1LL)",
-              "__extension__ ({ long long tmt_l_ = ((a > b)), tmt_r_ = (c); tmt_r_ == __LONG_LONG_MAX__ ? tmt_l_ > tmt_r_ : "
-              "tmt_l_ > (long long)(tmt_r_ + 1LL); })");
+              "__extension__ ({ long long __tmt_margin_l = ((a > b)), __tmt_margin_r = (c); __tmt_margin_r == __LONG_LONG_MAX__ ? __tmt_margin_l > __tmt_margin_r : "
+              "__tmt_margin_l > (long long)(__tmt_margin_r + 1LL); })");
+  /* Operands named like the old temporaries are left alone; the reserved names refuse the form */
+  margin_case(TMT_DOM_I32, TMT_OP_LT, 1, "0 < tmt_l_", "0 < ((int)(tmt_l_) - 1)",
+              "__extension__ ({ int __tmt_margin_l = (0), __tmt_margin_r = (tmt_l_); __tmt_margin_r == (-__INT_MAX__ - 1) ? "
+              "__tmt_margin_l < __tmt_margin_r : __tmt_margin_l < (int)(__tmt_margin_r - 1); })");
+  margin_case(TMT_DOM_I32, TMT_OP_LT, 1, "0 < __tmt_margin_r", "0 < ((int)(__tmt_margin_r) - 1)", NULL);
   /* A comment in the expression, a replacement of another shape, another rule: no form */
   margin_case(TMT_DOM_U64, TMT_OP_LT, 2, "i < // why n", "i < // why ((unsigned long long)(n) + 1ULL)", NULL);
   margin_case(TMT_DOM_U64, TMT_OP_LT, 2, "i < n", "i <= n", NULL);

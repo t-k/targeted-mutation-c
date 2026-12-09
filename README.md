@@ -106,7 +106,7 @@ The baseline runs in the project itself, so when paths are excluded the unmutate
 
 Probes and the baseline run in the project itself, so do not rebuild or change the project's build outputs while a run is in progress: a binary replaced mid-run is detected as a trace integrity failure and those mutants are reported incomplete.
 
-The objects and programs the baseline build writes through `tmt-cc` are instrumented. At the end of `analyze` (also when it fails or is interrupted), those in the project that nothing has rewritten since (same file, size and modification time) are removed, and stderr names them: a later plain `make` would otherwise not remake them, since they are newer than their sources. `--keep-instrumented-outputs` (`keep_instrumented_outputs = true`) leaves them, with a note that they are still instrumented. Outputs outside the project are never touched.
+The objects and programs the baseline build writes through `tmt-cc` are instrumented (`-o out`, `-oout`, or `a.out` / `name.o` without `-o`; a link that leaves its output untouched records nothing). At the end of `analyze` (also when it fails or is interrupted), those in the project that nothing has rewritten since (same file, size and modification time, under the same directory: one moved away and linked back is left alone) are removed, and stderr names them: a later plain `make` would otherwise not remake them, since they are newer than their sources. `--keep-instrumented-outputs` (`keep_instrumented_outputs = true`) leaves them, with a note that they are still instrumented. Outputs outside the project are never touched.
 
 On macOS the copy is an APFS clone, which gives each directory it creates the time of the copy (files keep theirs). A make rule with a directory as an ordinary prerequisite therefore rebuilds in the copy; the verdicts do not change. Restoring the times took 0.2 to 0.8 s per copy on a tree of 1,400 directories, so tmtc leaves them; make such a prerequisite order-only (`| dir`).
 
@@ -184,7 +184,7 @@ Checkpoints are written in a format whose records carry an end mark, so a record
 | `1` | CLI/config error, baseline build/test failure, no mutation site because a target failed to parse, or `--fail-on-empty` / `--require-reached` failure |
 | `2` | Complete run (`incomplete == 0`) with unsuppressed gaps or score below `--min-score` |
 | `3` | Incomplete run (`incomplete > 0`: trace integrity error, failed instrumented compile, timeout, unstable, audit disagreement) |
-| `130` / `143` | Interrupted by `SIGINT` / `SIGTERM` (child process groups reaped, partial report flushed) |
+| `130` / `143` | Interrupted by `SIGINT` / `SIGTERM` (child process groups reaped, partial report flushed). Also when the signal comes during the baseline build or test, and when the command running then traps it and exits 0. Every report format marks the run as interrupted |
 
 ## Formal Verification (Maintainers)
 

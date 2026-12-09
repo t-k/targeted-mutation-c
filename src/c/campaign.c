@@ -1102,6 +1102,8 @@ static int scan_single_file_direct(const tmt_config *cfg, const char *abs_proj,
                                    const char *abs_path, const char *rel_path,
                                    const tmt_scan_opts *sopts, tmt_site_list *out,
                                    tmt_scan_summary *scan) {
+  /* Empty until the scan fills it: the callers free it and read its diagnostics on failure too */
+  memset(out, 0, sizeof(*out));
   char dir_copy[PATH_MAX];
   snprintf(dir_copy, sizeof(dir_copy), "%s", abs_path);
   char *orig_dir = dirname(dir_copy);
@@ -2391,6 +2393,17 @@ static void settle_instrumented_outputs(const tmt_config *cfg, const char *log_p
     bool later = false; /* the last record of a path is the one that counts */
     for (size_t j = i + 1; j < n && !later; j++) later = strcmp(entries[j].path, e->path) == 0;
     if (later || strncmp(e->path, abs_proj, plen) != 0 || e->path[plen] != '/') continue;
+    /* The path was logged resolved: a directory on it that has become a link since (build/ moved
+       away and linked back) would take the removal elsewhere */
+    {
+      char dir[PATH_MAX], real_dir[PATH_MAX];
+      const char *slash = strrchr(e->path, '/');
+      size_t dlen = (size_t)(slash - e->path);
+      if (dlen == 0 || dlen >= sizeof(dir)) continue;
+      memcpy(dir, e->path, dlen);
+      dir[dlen] = '\0';
+      if (!realpath(dir, real_dir) || strcmp(real_dir, dir) != 0) continue;
+    }
     struct stat st;
     if (lstat(e->path, &st) != 0 || !S_ISREG(st.st_mode) || (unsigned long long)st.st_dev != e->dev ||
         (unsigned long long)st.st_ino != e->ino || (long long)st.st_size != e->size ||
@@ -2429,6 +2442,12 @@ int tmt_run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_stat
   {
     const char *tmp_base = tmt_runner_tmp_base();
     if (!tmp_base[0]) tmp_base = "/tmp";
+    /* Not inside the project: the checkpoint's digest of the project would see it */
+    char real_base[PATH_MAX], real_proj[PATH_MAX];
+    if (realpath(tmp_base, real_base) && realpath(run_cfg.project_dir, real_proj)) {
+      size_t pl = strlen(real_proj);
+      if (strncmp(real_base, real_proj, pl) == 0 && (real_base[pl] == '/' || real_base[pl] == '\0')) tmp_base = "/tmp";
+    }
     int ln = snprintf(run_cfg.outputs_log, sizeof(run_cfg.outputs_log), "%s/tmt-c-outputs-XXXXXX", tmp_base);
     int fd = ln > 0 && (size_t)ln < sizeof(run_cfg.outputs_log) ? mkstemp(run_cfg.outputs_log) : -1;
     if (fd >= 0) close(fd);
@@ -2440,9 +2459,10 @@ int tmt_run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_stat
     unlink(run_cfg.outputs_log);
   }
   uint32_t sig_code = 0;
-  if (stats->baseline_failed && tmt_runner_interrupted(&sig_code)) {
-    /* A signal stops the command running in the baseline (build, test, copy check), which then
-       fails: an interrupted run, not a failed baseline (verification/tla/RunOutcome.tla) */
+  if (tmt_runner_interrupted(&sig_code) && !stats->interrupted) {
+    /* A signal usually makes the running command fail (a failed baseline), but a command may also
+       trap it and exit 0, and the run goes on to end incomplete: either way it is an interrupted
+       run (verification/tla/RunOutcome.tla) */
     stats->baseline_failed = false;
     stats->baseline_error[0] = '\0';
     stats->interrupted = true;

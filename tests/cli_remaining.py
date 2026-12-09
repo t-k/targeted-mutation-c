@@ -91,16 +91,24 @@ def section_d1():
 # --- D2: a signal during the baseline is an interrupted run, not a failed baseline ---------------
 def section_d2():
 
-    cases = [("test", signal.SIGTERM, 143), ("build", signal.SIGINT, 130)]
-    for stage, sig, code in cases:
+    # (stage, signal, exit code, what the stage's command does with the signal, stdout format)
+    cases = [("test", signal.SIGTERM, 143, "dies", "json"), ("build", signal.SIGINT, 130, "dies", "json"),
+             ("test-trap", signal.SIGTERM, 143, "exits 0", "text")]
+    for stage, sig, code, reaction, fmt in cases:
         root = project(f"sig-{stage}", lib_files)
         marker = os.path.join(scratch, f"sig-{stage}.started")
         hold = f'touch "{marker}"; sleep 60'
+        if reaction == "exits 0":
+            # The command traps the signal and exits 0: its step passes and the run goes on
+            hold = f"trap 'exit 0' TERM; touch \"{marker}\"; sleep 60 & wait"
         build = "$CC -std=c11 main.c lib.c -o app" + (f"; {hold}" if stage == "build" else "")
-        test = (f"{hold}; " if stage == "test" else "") + "./app"
-        outs = {k: os.path.join(scratch, f"sig-{stage}.{k}") for k in ("json", "jsonl", "sarif")}
-        pr = subprocess.Popen([tmtc, "analyze", "--dir", root, "--no-config", "--quiet", "--format", "json",
+        test = (f"{hold}; " if stage.startswith("test") else "") + "./app"
+        if reaction == "exits 0":
+            test = f"( {hold} ); ./app"
+        outs = {k: os.path.join(scratch, f"sig-{stage}.{k}") for k in ("json", "jsonl", "sarif", "md", "html")}
+        pr = subprocess.Popen([tmtc, "analyze", "--dir", root, "--no-config", "--quiet", "--format", fmt,
                                "--json-out", outs["json"], "--jsonl-out", outs["jsonl"], "--sarif-out", outs["sarif"],
+                               "--markdown-out", outs["md"], "--html-out", outs["html"],
                                "--build-cmd", build, "--test-cmd", test, "lib.c"],
                               stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
         deadline = time.time() + 120
@@ -110,28 +118,41 @@ def section_d2():
         pr.send_signal(sig)
         out_txt, err_txt = pr.communicate(timeout=120)
         assert pr.returncode == code, f"{stage}: rc={pr.returncode} {out_txt[:300]} {err_txt[-300:]}"
-        assert json.loads(out_txt)["evaluation"] == "interrupted", out_txt[:300]
+        if fmt == "json":
+            assert json.loads(out_txt)["evaluation"] == "interrupted", out_txt[:300]
+        else:
+            assert f"Interrupted by signal {int(sig)} (exit {code}): mutants not judged" in out_txt, out_txt[-500:]
         assert json.load(open(outs["json"]))["evaluation"] == "interrupted"
         summary = [s for s in (json.loads(l) for l in open(outs["jsonl"]) if l.strip()) if s.get("type") == "summary"][0]
         assert summary["type"] == "summary" and summary["evaluation"] == "interrupted", summary
         inv = json.load(open(outs["sarif"]))["runs"][0]["invocations"][0]
         assert inv["executionSuccessful"] is False and inv.get("exitSignalNumber") == int(sig), inv
+        assert f"**Interrupted by signal {int(sig)} (exit {code})**" in open(outs["md"]).read()
+        assert f"<strong>Interrupted by signal {int(sig)} (exit {code})</strong>" in open(outs["html"]).read()
         assert "the run stopped before judging mutants" not in err_txt, err_txt[-300:]
-    print("[cli] S26 a signal during the baseline build or test ends the run as interrupted (128+N) in every report.")
+    print("[cli] S26 a signal during the baseline build or test ends the run as interrupted (128+N) in every report,"
+          " also when the command traps it and exits 0.")
 
 
 # --- D3: a source rebuild of an expression with a line comment and a line break in it ------------
 def section_d3():
     root = project("multiline", {
-        "lib.c": "int lib_lt(int x) {\n  return x < // why\n         10;\n}\n",
-        "main.c": "int lib_lt(int x);\nint main(void) { return lib_lt(9) == 1 && lib_lt(10) == 0 ? 0 : 1; }\n"})
+        "lib.c": "int lib_lt(int x) {\n  return x < // why\n         10;\n}\n"
+                 "int lib_and(int a, int b, int c) {\n  return (a // why\n + b) && c;\n}\n",
+        "main.c": "int lib_lt(int x);\nint lib_and(int a, int b, int c);\n"
+                  "int main(void) { return lib_lt(9) == 1 && lib_lt(10) == 0 && lib_and(1, 0, 1) == 1 &&"
+                  " lib_and(0, 0, 1) == 0 && lib_and(1, 0, 0) == 0 ? 0 : 1; }\n"})
     # Linked into two programs that the test runs both: mutants are judged by rebuilding the source
     res = run([tmtc, "analyze", "--dir", root, "--no-config", "--format", "json", "--quiet", "--timeout-as-killed",
+               "--mutators", "full",
                "--build-cmd", "$CC -std=c11 main.c lib.c -o app1 && $CC -std=c11 main.c lib.c -o app2",
                "--test-cmd", "./app1 && ./app2", "lib.c"])
     rep = json.loads(res.stdout)
     verdicts = {(f["rule"], f["replacement"]): (f["verdict"], f.get("evidence")) for f in rep["findings"]}
-    assert rep["summary"]["source_replays"] > 0, rep["summary"]
+    # Each by name: a rebuild that breaks the comment would make it non-viable, not killed
+    for key in (("comparison-boundary", "x <= // why          10"), ("integer-threshold", "x < 11"),
+                ("logical-operand", "(!!((a // why  + b)))"), ("logical-op", "(a // why  + b) || c")):
+        assert verdicts.get(key) == ("killed", "source-replay"), (key, verdicts)
     assert all(v == "killed" for v, _ in verdicts.values()), verdicts
     print("[cli] S26 a source rebuild keeps the line comment and the line break of a multi-line expression.")
 
@@ -156,6 +177,14 @@ def section_d8_d9():
     res = run([tmtc, "analyze", "--dir", root, "--no-config", "--format", "text", "--timeout-as-killed",
                "--build-cmd", "$CC -std=c11 main.c g.c -o app", "--test-cmd", "./app", "g.c"])
     assert "limit guard suspect" in res.stdout, res.stdout[-800:]
+    # The advice names --mutators logic only for the rules that profile leaves out
+    blocks = [b for b in res.stdout.split("\n\n") if "limit guard suspect" in b]
+    seen = set()
+    for b in blocks:
+        rule = b.splitlines()[0].rsplit("(", 1)[1].rstrip(")")
+        seen.add(rule)
+        assert ("--mutators logic" in b) == (rule in ("integer-threshold", "comparison-margin")), b
+    assert "comparison-boundary" in seen and seen & {"integer-threshold", "comparison-margin"}, (seen, res.stdout[-1500:])
 
     def rules_of(args):
         r = run([tmtc, "list", "--dir", root, "--format", "json"] + args + ["g.c"])
@@ -281,6 +310,40 @@ def section_d5():
     res = run([tmtc, "analyze", "--dir", root, "--format", "json", "--quiet", "--timeout-as-killed",
                "--build-cmd", "$CC -std=c11 main.c lib.c -o app", "--test-cmd", "./app", "lib.c"])
     assert res.returncode == 0 and not os.path.exists(os.path.join(root, "app")) and "removed" not in res.stderr, res.stderr[-400:]
+
+    # -oapp (joined) writes app: that is the output, and an a.out already there is not one
+    root = project("outs-joined", lib_files)
+    sentinel = os.path.join(root, "a.out")
+    with open(sentinel, "w") as f:
+        f.write("not built by this run\n")
+    res = run([tmtc, "analyze", "--dir", root, "--no-config", "--format", "json", "--timeout-as-killed",
+               "--build-cmd", "$CC -std=c11 main.c lib.c -oapp", "--test-cmd", "./app", "lib.c"])
+    assert res.returncode == 0, res.stderr[-600:]
+    assert open(sentinel).read() == "not built by this run\n", res.stderr[-400:]
+    assert not os.path.exists(os.path.join(root, "app")), res.stderr[-400:]
+    assert "removed 1 instrumented build output" in res.stderr and "(app)" in res.stderr, res.stderr[-400:]
+
+    # A build directory moved out of the project and linked back: what it holds is not removed
+    root = project("outs-moved", lib_files)
+    stage = os.path.join(scratch, "outs-moved-stage")
+    move = f'if [ ! -L build ]; then mv build "{stage}" && ln -s "{stage}" build; fi'
+    res = run([tmtc, "analyze", "--dir", root, "--no-config", "--format", "json", "--timeout-as-killed",
+               "--build-cmd", "mkdir -p build && $CC -std=c11 main.c lib.c -o build/app",
+               "--test-cmd", f"{move}; ./build/app", "lib.c"])
+    assert res.returncode == 0, res.stderr[-600:]
+    assert os.path.isfile(os.path.join(stage, "app")), res.stderr[-400:]
+
+    # A TMPDIR in the project: the log of outputs is not put there, so a checkpoint still matches
+    root = project("outs-ckpt", lib_files)
+    os.makedirs(os.path.join(root, "tmp"))
+    work = os.path.join(scratch, "outs-ckpt-work")
+    ckpt = os.path.join(scratch, "outs-ckpt.jsonl")
+    for attempt in (1, 2):
+        res = run([tmtc, "analyze", "--dir", root, "--no-config", "--format", "json", "--quiet", "--timeout-as-killed",
+                   "--work-dir", work, "--checkpoint", ckpt,
+                   "--build-cmd", "$CC -std=c11 main.c lib.c -o app", "--test-cmd", "./app", "lib.c"],
+                  env=dict(os.environ, TMPDIR=os.path.join(root, "tmp")))
+        assert res.returncode == 0 and "fingerprint mismatch" not in res.stderr, (attempt, res.stderr[-600:])
     print("[cli] S26 instrumented outputs in the project are removed at the end unless kept; others are left alone.")
 
 
@@ -333,6 +396,9 @@ def section_d6():
     # Without a digit, '_' or capital, or with another character at the end, it is a word, not a random part
     w, _ = leftover("words", ["g-abcdef", "g-uvwxyz", "h-ab12c~", "h-ab34c~"])
     assert shown(w) == "g-abcdef, g-uvwxyz, h-ab12c~, h-ab34c~", w
+    # Python's mkdtemp: 8 characters that may hold '_' ("x_ab12cd" is one random part, not "ab12cd")
+    w, _ = leftover("python", ["femu-exec-x_ab12cd", "femu-exec-y_ef34gh"])
+    assert shown(w) == "femu-exec-* (2)", w
     # Six groups: five are shown
     w, _ = leftover("six", ["n1.txt", "n2.txt", "n3.txt", "n4.txt", "n5.txt", "n6.txt"])
     assert shown(w) == "n1.txt, n2.txt, n3.txt, n4.txt, n5.txt, ...", w

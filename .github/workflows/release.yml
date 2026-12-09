@@ -75,6 +75,12 @@ jobs:
           "$smoke/unpacked/targeted-mutation-c-$TARGET/bin/tmtc" --version
           "$smoke/unpacked/targeted-mutation-c-$TARGET/bin/tmtc" list --dir "$smoke/fixture" --no-config --format json x.c > "$smoke/list.json"
           python3 -c 'import json, sys; s = json.load(open(sys.argv[1]))["summary"]; assert s["mutants_total"] > 0, s; print("mutants:", s["mutants_total"])' "$smoke/list.json"
+          # An instrumented analyze through the packaged tmt-cc and runtime: a mutant judged by its probe
+          # (\$CC is left to the build command's shell, which tmtc points at tmt-cc)
+          printf 'int f(int a);\nint main(void) { return f(2) == 1 && f(3) == 0 ? 0 : 1; }\n' > "$smoke/fixture/main.c"
+          "$smoke/unpacked/targeted-mutation-c-$TARGET/bin/tmtc" analyze --dir "$smoke/fixture" --no-config --format json \
+            --timeout-as-killed --build-cmd "\$CC -std=c11 main.c x.c -o app" --test-cmd ./app x.c > "$smoke/analyze.json"
+          python3 -c 'import json, sys; r = json.load(open(sys.argv[1])); s = r["summary"]; assert r["evaluation"] == "complete" and s["killed"] > 0 and s["probe_replays"] > 0, s; print("killed:", s["killed"], "probe replays:", s["probe_replays"])' "$smoke/analyze.json"
 
       - uses: actions/upload-artifact@v4.6.2
         with:

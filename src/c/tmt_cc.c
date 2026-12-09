@@ -744,6 +744,8 @@ int tmt_cc_main(int argc, char **argv, bool is_cxx) {
       explicit_mt = args.items[++i];
     } else if (strcmp(a, "-o") == 0 && i + 1 < args.count) {
       out_path = args.items[++i];
+    } else if (a[0] == '-' && a[1] == 'o' && a[2] != '\0' && strncmp(a, "-obj", 4) != 0) {
+      out_path = a + 2; /* the joined form, -oapp */
     } else if (strcmp(a, "-target") == 0 || strcmp(a, "-arch") == 0) {
       av_push(&abi_flags, a);
       av_push(&clang_parse_flags, a);
@@ -1027,11 +1029,22 @@ int tmt_cc_main(int argc, char **argv, bool is_cxx) {
     av_push(&final_cmd, "-lpthread");
   }
 
+  /* What the link writes; recorded only when this link wrote it (a file it did not touch is not
+     instrumented) */
+  const char *link_out = out_path ? out_path : "a.out";
+  struct stat before;
+  bool had_before = !compile_only && lstat(link_out, &before) == 0;
   int rc = run_argv_sync(final_cmd.items);
   if (rc == 0) {
     finalize_link_manifest(workdir, build_id, &linked_objs, out_path);
     /* A link carries the runtime archive whether or not an object of it is instrumented */
-    if (!compile_only) record_output(out_path ? out_path : "a.out");
+    struct stat after;
+    if (!compile_only && lstat(link_out, &after) == 0 &&
+        !(had_before && after.st_dev == before.st_dev && after.st_ino == before.st_ino &&
+          after.st_size == before.st_size && TMT_STAT_MTIME(after).tv_sec == TMT_STAT_MTIME(before).tv_sec &&
+          TMT_STAT_MTIME(after).tv_nsec == TMT_STAT_MTIME(before).tv_nsec)) {
+      record_output(link_out);
+    }
   }
 
   targets_free(&targets); av_free(&final_cmd); av_free(&linked_objs); av_free(&args);

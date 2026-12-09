@@ -245,10 +245,11 @@ void tmt_tmp_snapshot_take(tmt_tmp_snapshot snaps[2]) {
 
 /* The length of the random part ending name after its last '-', '_' or '.' (as mkstemp's XXXXXX or
    Python's mkdtemp make it: 6 to 12 letters, digits or '_', one of them a digit, '_' or capital),
-   or 0 when the name has none */
+   or 0 when the name has none. The longest such part: a '_' may be in it ("femu-exec-x_ab12cd") */
 static size_t random_suffix_len(const char *name) {
   size_t len = strlen(name);
-  for (size_t cut = 6; cut <= 12 && cut < len; cut++) {
+  for (size_t cut = 12; cut >= 6; cut--) {
+    if (cut >= len) continue;
     char sep = name[len - cut - 1];
     if (sep != '-' && sep != '.' && sep != '_') continue;
     const char *suf = name + len - cut;

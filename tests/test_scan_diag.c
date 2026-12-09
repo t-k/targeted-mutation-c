@@ -486,6 +486,14 @@ static void test_expr_mentions_limit(void) {
     { "x > 10", false }, { "i < n", false }, { "max_len > 3", false }, { "MaxLen > 3", false }, { "x < MAXIMUM", true },
     { "x < LIMIT", false }, { "x < MIN", false }, { "x < 1e10", false }, { "x < 3.0e12", false }, { "", false },
     { "var2147483648 < 3", false }, { "x < 99999999999999999999999", true }, { "a_MAX_b < 3", false },
+    /* In the literal's base: octal 03000000000 is 402653184, 020000000000 is 2^31 */
+    { "x > 03000000000", false }, { "x >= 020000000000", true }, { "x >= 017777777777", false },
+    { "x > 0b10000000000000000000000000000000", true }, { "x > 0b1111111111111111111111111111111", false },
+    { "x < 0", false }, { "x < 09999999999", false },
+    /* The digits after a point are a fraction */
+    { "x < .2147483648", false }, { "x < .5e10", false }, { "x < 1.2147483648", false },
+    /* A name of three letters or fewer, and MAX at the very end */
+    { "x < MA", false }, { "x < AMAX", true },
   };
   for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
     bool got = tmt_expr_mentions_limit(cases[i].expr);
