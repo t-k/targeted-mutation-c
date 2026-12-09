@@ -613,7 +613,7 @@ static void scan_stderr_rt_err(const char *buf, size_t n, size_t *pos, bool *saw
    so that these are what is printed */
 static bool says_stopped_by_signal(const char *text) {
   static const char *const k_marks[] = { "] Killed", "Killed: ", "Killed signal", "due to signal",
-                                         "] Terminated", "] Segmentation fault", "Error 137", "Error 143",
+                                         "] Terminated", "Terminated: ", "] Segmentation fault", "Error 137", "Error 143",
                                          "terminated by signal", "execute command: Killed" };
   for (size_t i = 0; i < sizeof(k_marks) / sizeof(k_marks[0]); i++) {
     if (strstr(text, k_marks[i])) return true;
@@ -646,6 +646,25 @@ static void scan_stderr_signal(const char *buf, size_t n, char *carry, size_t *c
   }
 }
 
+
+/* Reads up to chunks blocks of the child's stdout, scanning them for the signal messages; true at
+   the end of it (the descriptor is then closed and set to -1) */
+static bool drain_stdout_for_signals(int *fd, int chunks, char *carry, size_t *carry_len, bool *saw) {
+  for (int chunk = 0; chunk < chunks; chunk++) {
+    char buf[512];
+    ssize_t r = read(*fd, buf, sizeof(buf));
+    if (r > 0) {
+      scan_stderr_signal(buf, (size_t)r, carry, carry_len, saw);
+    } else if (r == 0) {
+      close(*fd);
+      *fd = -1;
+      return true;
+    } else if (errno != EINTR) {
+      return false; /* EAGAIN */
+    }
+  }
+  return false;
+}
 
 static int runner_exec(const char *cmd, const char *cwd, const char *const *extra_env, double timeout_sec,
                        double kill_grace_sec, bool network_none, tmt_proc_result *out, double t0);
@@ -760,6 +779,15 @@ static int runner_exec(const char *cmd, const char *cwd, const char *const *extr
   fcntl(err_pipe[0], F_SETFD, FD_CLOEXEC);
   fcntl(err_pipe[1], F_SETFD, FD_CLOEXEC);
   fcntl(err_pipe[0], F_SETFL, O_NONBLOCK);
+  /* stdout is read only for the signal messages (make 2>&1 sends them there) and then dropped */
+  int out_pipe[2] = { -1, -1 };
+  if (pipe(out_pipe) == 0) {
+    fcntl(out_pipe[0], F_SETFD, FD_CLOEXEC);
+    fcntl(out_pipe[1], F_SETFD, FD_CLOEXEC);
+    fcntl(out_pipe[0], F_SETFL, O_NONBLOCK);
+  } else {
+    out_pipe[0] = out_pipe[1] = -1;
+  }
 
   pid_t pid = fork();
   if (pid < 0) {
@@ -767,6 +795,10 @@ static int runner_exec(const char *cmd, const char *cwd, const char *const *extr
     free(child_envp);
     close(err_pipe[0]);
     close(err_pipe[1]);
+    if (out_pipe[0] >= 0) {
+      close(out_pipe[0]);
+      close(out_pipe[1]);
+    }
     out->spawn_failed = true;
     return -1;
   }
@@ -777,8 +809,14 @@ static int runner_exec(const char *cmd, const char *cwd, const char *const *extr
     close(err_pipe[0]);
     int devnull = open("/dev/null", O_RDONLY);
     if (devnull >= 0) { dup2(devnull, STDIN_FILENO); close(devnull); }
-    int devnull_w = open("/dev/null", O_WRONLY);
-    if (devnull_w >= 0) { dup2(devnull_w, STDOUT_FILENO); close(devnull_w); }
+    if (out_pipe[1] >= 0) {
+      close(out_pipe[0]);
+      dup2(out_pipe[1], STDOUT_FILENO);
+      close(out_pipe[1]);
+    } else {
+      int devnull_w = open("/dev/null", O_WRONLY);
+      if (devnull_w >= 0) { dup2(devnull_w, STDOUT_FILENO); close(devnull_w); }
+    }
     dup2(err_pipe[1], STDERR_FILENO);
     close(err_pipe[1]);
 
@@ -803,6 +841,7 @@ static int runner_exec(const char *cmd, const char *cwd, const char *const *extr
   }
 
   close(err_pipe[1]);
+  if (out_pipe[1] >= 0) close(out_pipe[1]);
   pthread_mutex_unlock(&g_spawn_mu);
   free(child_envp);
   setpgid(pid, pid);
@@ -825,6 +864,9 @@ static int runner_exec(const char *cmd, const char *cwd, const char *const *extr
   size_t rt_err_pos = 0;
   char sig_carry[32];
   size_t sig_carry_len = 0;
+  char out_carry[32];
+  size_t out_carry_len = 0;
+  bool out_eof = out_pipe[0] < 0;
   bool err_eof = false;
   bool sent_term = false;
   double term_sent_at = 0.0;
@@ -833,6 +875,7 @@ static int runner_exec(const char *cmd, const char *cwd, const char *const *extr
   bool status_valid = false;
 
   while (!reaped) {
+    if (!out_eof) out_eof = drain_stdout_for_signals(&out_pipe[0], 16, out_carry, &out_carry_len, &out->saw_signal_msg);
     /* Drain stderr pipe with bounded chunks per iteration so waitpid/timeout are never starved */
     for (int chunk = 0; chunk < 16 && !err_eof; chunk++) {
       char buf[512];
@@ -902,12 +945,19 @@ static int runner_exec(const char *cmd, const char *cwd, const char *const *extr
     }
 
     int wait_ms = 20;
-    if (!err_eof) {
-      struct pollfd pfds[2];
+    if (!err_eof || !out_eof) {
+      struct pollfd pfds[3];
       nfds_t nfds = 0;
-      pfds[nfds].fd = err_pipe[0];
-      pfds[nfds].events = POLLIN;
-      nfds++;
+      if (!err_eof) {
+        pfds[nfds].fd = err_pipe[0];
+        pfds[nfds].events = POLLIN;
+        nfds++;
+      }
+      if (!out_eof) {
+        pfds[nfds].fd = out_pipe[0];
+        pfds[nfds].events = POLLIN;
+        nfds++;
+      }
       if (kq >= 0) {
         pfds[nfds].fd = kq;
         pfds[nfds].events = POLLIN;
@@ -949,6 +999,8 @@ static int runner_exec(const char *cmd, const char *cwd, const char *const *extr
     }
     close(err_pipe[0]);
   }
+  if (!out_eof) drain_stdout_for_signals(&out_pipe[0], 4096, out_carry, &out_carry_len, &out->saw_signal_msg);
+  if (out_pipe[0] >= 0) close(out_pipe[0]);
   if (kq >= 0) close(kq);
 
   out->elapsed_sec = tmt_now_sec() - t0;

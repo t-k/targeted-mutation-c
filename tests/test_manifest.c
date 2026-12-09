@@ -306,6 +306,52 @@ static void test_margin_source_form(void) {
     assert(tmt_margin_source_form(&m, out, len + 1) == 0);
     assert(tmt_margin_source_form(&m, out, len) != 0);
   }
+  /* A form that the record holds goes through the rewrite; one that would fill the record is not
+     made (the rewrite refuses a text that fills it: it may have been cut there). The names grow
+     until the raw +1 replacement itself fills its record */
+  {
+    int made = 0, refused_after = 0;
+    for (int k = 1; k <= 220; k++) {
+      /* the right operand grows one byte at a time, so every length of the form comes up */
+      char lhs[] = "l", rhs[240];
+      memset(rhs, 'r', (size_t)k);
+      rhs[k] = '\0';
+      tmt_mutant m;
+      memset(&m, 0, sizeof(m));
+      m.rule = TMT_RULE_CMP_MARGIN;
+      m.dom = TMT_DOM_U64;
+      m.orig_op = TMT_OP_LT;
+      m.mut_op_or_mode = 2;
+      snprintf(m.original, sizeof(m.original), "%s < %s", lhs, rhs);
+      snprintf(m.replacement, sizeof(m.replacement), "%s < ((unsigned long long)(%s) + 1ULL)", lhs, rhs);
+      char src[800];
+      snprintf(src, sizeof(src), "int f(void) { return %s; }\n", m.original);
+      m.start_off = (uint32_t)strlen("int f(void) { return ");
+      m.end_off = m.start_off + (uint32_t)strlen(m.original);
+      char form[256];
+      if (tmt_margin_source_form(&m, form, sizeof(form)) == 0) {
+        assert(strlen(form) < sizeof(m.replacement) - 1);
+        tmt_mutant formed = m;
+        memcpy(formed.replacement, form, sizeof(formed.replacement));
+        char *out_src = NULL;
+        size_t out_len = 0;
+        assert(tmt_apply_single_source_mutant(src, strlen(src), &formed, &out_src, &out_len) == 0);
+        free(out_src);
+        made++;
+        assert(refused_after == 0); /* longer names do not make it again */
+      } else {
+        if (made > 0 && refused_after == 0) refused_after = k;
+      }
+      /* the raw replacement: rewritten while it is shorter than its record, refused once it fills it */
+      char *out_src = NULL;
+      size_t out_len = 0;
+      bool whole = strlen(m.replacement) < sizeof(m.replacement) - 1;
+      assert(tmt_mutant_texts_whole(&m) == whole);
+      assert((tmt_apply_single_source_mutant(src, strlen(src), &m, &out_src, &out_len) == 0) == whole);
+      free(out_src);
+    }
+    assert(made > 0 && refused_after > 0);
+  }
 }
 
 int main(int argc, char **argv) {

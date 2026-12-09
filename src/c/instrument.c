@@ -33,6 +33,14 @@ static void render_range_with_children(const char *src, uint32_t range_start, ui
                                        const span_node *nodes, size_t n_nodes, int parent_idx,
                                        tmt_strbuf *out);
 
+/* The line breaks of src[a, b), written as plain newlines: the probe drops the text between and
+   around the operands, and the lines after it must keep their numbers (__LINE__, diagnostics) */
+static void append_line_breaks(const char *src, uint32_t a, uint32_t b, tmt_strbuf *out) {
+  for (uint32_t i = a; i < b; i++) {
+    if (src[i] == '\n') sb_append(out, "\n", 1);
+  }
+}
+
 static void render_probe_node(const char *src, const span_node *nodes, size_t n_nodes,
                               int idx, tmt_strbuf *out) {
   const tmt_site *s = nodes[idx].site;
@@ -46,8 +54,11 @@ static void render_probe_node(const char *src, const span_node *nodes, size_t n_
   tmt_strbuf lhs, rhs;
   sb_init(&lhs);
   sb_init(&rhs);
+  append_line_breaks(src, s->start_off, s->lhs_start_off, &lhs);
   render_range_with_children(src, s->lhs_start_off, s->lhs_end_off, nodes, n_nodes, idx, &lhs);
+  append_line_breaks(src, s->lhs_end_off, s->rhs_start_off, &lhs);
   render_range_with_children(src, s->rhs_start_off, s->rhs_end_off, nodes, n_nodes, idx, &rhs);
+  append_line_breaks(src, s->rhs_end_off, s->end_off, &rhs);
 
   if (s->rule == TMT_RULE_CMP_BOUNDARY || s->rule == TMT_RULE_CMP_NEGATION) {
     switch (s->dom) {
@@ -501,6 +512,11 @@ static char *block_line_comments(const char *src, size_t s0, size_t s1, const ch
   return out;
 }
 
+bool tmt_mutant_texts_whole(const tmt_mutant *m) {
+  return strnlen(m->original, sizeof(m->original)) < sizeof(m->original) - 1 &&
+         strnlen(m->replacement, sizeof(m->replacement)) < sizeof(m->replacement) - 1;
+}
+
 int tmt_apply_single_source_mutant(const char *src, size_t src_len,
                                    const tmt_mutant *m, char **out_src, size_t *out_len) {
   uint32_t starts[1] = { m->start_off };
@@ -514,7 +530,7 @@ int tmt_apply_single_source_mutant(const char *src, size_t src_len,
   size_t olen = strlen(m->original);
   /* A text that fills its record may have been cut off there (an expression longer than the record,
      or a replacement that did not fit): what it would write is not known, so the rewrite is refused */
-  if (olen >= sizeof(m->original) - 1 || rlens[0] >= sizeof(m->replacement) - 1) return -1;
+  if (!tmt_mutant_texts_whole(m)) return -1;
   size_t span = m->end_off >= m->start_off && m->end_off <= src_len ? (size_t)(m->end_off - m->start_off) : 0;
   bool same = span > 0 && span == olen;
   for (size_t i = 0; same && i < olen; i++) same = flat_char(src[m->start_off + i]) == flat_char(m->original[i]);
@@ -684,6 +700,7 @@ int tmt_margin_source_form(const tmt_mutant *m, char *out, size_t cap) {
       m->orig_op < TMT_OP_LT || m->orig_op > TMT_OP_GE || (m->mut_op_or_mode != 1u && m->mut_op_or_mode != 2u)) {
     return -1;
   }
+  if (!tmt_mutant_texts_whole(m)) return -1;
   const char *orig = m->original;
   size_t olen = strlen(orig);
   /* An expression a comment cuts: the form puts it on one line. (One cut at the record's length
@@ -744,7 +761,8 @@ int tmt_margin_source_form(const tmt_mutant *m, char *out, size_t cap) {
                    "__extension__ ({ %s __tmt_margin_l = (%.*s), __tmt_margin_r = (%.*s); __tmt_margin_r == %s ? "
                    "__tmt_margin_l %s __tmt_margin_r : __tmt_margin_l %s (%s)(__tmt_margin_r %c %s); })",
                    ty, (int)lhs_len, orig, (int)rhs_len, repl + plen + mlen, limit, op, op, ty, minus ? '-' : '+', one);
-  return n > 0 && (size_t)n < cap ? 0 : -1;
+  /* the form goes into a mutant's record in its turn: one that fills it would be refused there */
+  return n > 0 && (size_t)n < cap && (size_t)n < sizeof(m->replacement) - 1 ? 0 : -1;
 }
 
 void tmt_expand_site_mutants(const tmt_site *s, uint64_t build_id, int profile,

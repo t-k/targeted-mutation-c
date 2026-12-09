@@ -747,13 +747,28 @@ int tmt_source_replay_mutant(const tmt_config *cfg, const char *abs_proj, const 
   snprintf(env_cc, sizeof(env_cc), "CC=%s", real_cc);
   snprintf(env_cxx, sizeof(env_cxx), "CXX=%s", real_cxx);
   /* Messages in English, the rest of the locale as it was: whether a process of the build was
-     stopped by a signal is read from what make and the compiler drivers print (LC_ALL would
-     override LC_MESSAGES: its value moves to LANG, and an empty LC_ALL counts as unset) */
-  char env_lang[300] = "";
+     stopped by a signal is read from what make and the compiler drivers print. LC_ALL would
+     override LC_MESSAGES: it is emptied (an empty value counts as unset) and its value given to
+     each of the other categories, so that none falls back to another inherited LC_* */
+  static const char *const k_categories[] = { "LANG", "LC_CTYPE", "LC_COLLATE", "LC_NUMERIC", "LC_TIME",
+                                              "LC_MONETARY", "LC_PAPER", "LC_NAME", "LC_ADDRESS",
+                                              "LC_TELEPHONE", "LC_MEASUREMENT", "LC_IDENTIFICATION" };
+  enum { NCAT = sizeof(k_categories) / sizeof(k_categories[0]) };
+  char cat_env[NCAT][300];
+  const char *benv[NCAT + 6];
+  size_t nb = 0;
+  benv[nb++] = env_cc;
+  benv[nb++] = env_cxx;
+  benv[nb++] = "LC_MESSAGES=C";
   const char *lc_all = getenv("LC_ALL");
-  bool move_all = lc_all && lc_all[0];
-  if (move_all) snprintf(env_lang, sizeof(env_lang), "LANG=%s", lc_all);
-  const char *benv[] = { env_cc, env_cxx, "LC_MESSAGES=C", move_all ? "LC_ALL=" : NULL, move_all ? env_lang : NULL, NULL };
+  if (lc_all && lc_all[0]) {
+    benv[nb++] = "LC_ALL=";
+    for (size_t c = 0; c < NCAT; c++) {
+      snprintf(cat_env[c], sizeof(cat_env[c]), "%s=%s", k_categories[c], lc_all);
+      benv[nb++] = cat_env[c];
+    }
+  }
+  benv[nb] = NULL;
 
   tmt_proc_result bres;
   if (tmt_runner_exec(cfg->build_cmd, iso_dir, benv, cfg->build_timeout_sec, cfg->kill_grace_sec, false, &bres) != 0 || bres.spawn_failed) {
@@ -790,7 +805,10 @@ int tmt_source_replay_mutant(const tmt_config *cfg, const char *abs_proj, const 
     snprintf(out_detail, 256, "isolated build command failed to execute (exit=%d)", bres.exit_code);
     return -1;
   }
-  if (bres.exit_code != 0 && bres.saw_signal_msg) {
+  /* A shell step killed by a stop signal leaves its status: dash prints nothing for it */
+  bool stop_status = bres.exit_code == 128 + SIGHUP || bres.exit_code == 128 + SIGINT ||
+                     bres.exit_code == 128 + SIGKILL || bres.exit_code == 128 + SIGTERM;
+  if (bres.exit_code != 0 && (bres.saw_signal_msg || stop_status)) {
     /* A compiler killed under make (out of memory, a stop from outside): make exits 2 and only its
        message tells; that is no compiler that rejected the mutant */
     iso_rm_rf(iso_dir);

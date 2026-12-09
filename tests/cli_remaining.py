@@ -1018,7 +1018,8 @@ def section_d24():
                "--build-cmd", "$CC -g -c foo.c -o foo.o && ar rcs libfoo.a foo.o && strip -S libfoo.a && "
                               "$CC main.c bar.c -L. -lfoo -o app", "--test-cmd", "./app", "foo.c", "bar.c"])
     rp = json.loads(res.stdout)
-    assert res.returncode in (1, 3) and rp["evaluation"] != "complete", (res.returncode, rp["evaluation"], res.stderr[-400:])
+    assert res.returncode == 3 and rp["evaluation"] == "incomplete" and "SHA-256 mismatch" in res.stderr, \
+        (res.returncode, rp["evaluation"], res.stderr[-400:])
     # A prebuilt archive is an input of the checkpoint: replacing it is a mismatch, not old verdicts
     root = project("prebuilt-archive", {"c.c": "int lt3(int a) { return a < 3; }\n",
                                         "t.c": "int lt3(int);\nint fixture_value(void);\n"
@@ -1062,7 +1063,121 @@ def section_d24():
     print("[cli] S26 archives behind -Wl and stripped or prebuilt ones, a signal under make -j, Markdown to --out.")
 
 
+
+# --- D25: Codex review round 14 -------------------------------------------------------------------
+def section_d25():
+    linux = sys.platform.startswith("linux")
+    lib = {"foo.c": "int lt(int a, int b) { return a < b; }\n",
+           "bar.c": "int gt(int a, int b) { return a > b; }\n",
+           "main.c": "int lt(int, int);\nint gt(int, int);\nint main(void) { return lt(1, 2) && !lt(2, 2) && gt(2, 1) ? 0 : 1; }\n"}
+    # __LINE__ after a comparison and a logical chain over several lines: the probe keeps the lines
+    root = project("multiline-line", {
+        "c.c": "int f(int a, int b, int c) {\n  int r = a && b &&\n         c;\n  return r * 1000 + __LINE__;\n}\n"
+               "int g(int x) {\n  int r = x <\n          10;\n  return r * 1000 + __LINE__;\n}\n",
+        "t.c": "int f(int, int, int);\nint g(int);\nint main(void) { return f(1, 1, 1) == 1004 && g(1) == 1009 ? 0 : 1; }\n"})
+    for prof in ((), ("--full",)):
+        res = run([tmtc, "analyze", "--dir", root, "--no-config", "--format", "json", *prof,
+                   "--build-cmd", "$CC c.c t.c -o app", "--test-cmd", "./app", "c.c"])
+        rp = json.loads(res.stdout)
+        assert rp["evaluation"] == "complete", (prof, rp["evaluation"], rp.get("error"))
+    # A build that adds its own object to a shipped archive: the archive is kept (its other members
+    # come from nowhere else), and a plain build afterwards still links
+    root = project("vendor-shim", {"glue.c": "int lt(int a, int b) { return a < b; }\n",
+                                   "main.c": "int lt(int, int);\nint vend(void);\n"
+                                             "int main(void) { return lt(1, 2) && !lt(2, 2) && vend() == 7 ? 0 : 1; }\n"})
+    vsrc = os.path.join(scratch, "vend.c")
+    with open(vsrc, "w") as f:
+        f.write("int vend(void) { return 7; }\n")
+    subprocess.run(f"cc -c {vsrc} -o vend.o && ar rcs libvendor.a vend.o && rm vend.o", shell=True, cwd=root, check=True)
+    res = run([tmtc, "analyze", "--dir", root, "--no-config", "--format", "json",
+               "--build-cmd", "$CC -c glue.c -o glue.o && ar rcs libvendor.a glue.o && $CC main.c -L. -lvendor -o app",
+               "--test-cmd", "./app", "glue.c"])
+    rp = json.loads(res.stdout)
+    assert rp["summary"]["killed"] >= 1, (rp["summary"], res.stderr[-400:])
+    assert os.path.exists(os.path.join(root, "libvendor.a")), os.listdir(root)
+    assert "still instrumented" in res.stderr and "libvendor.a" in res.stderr, res.stderr[-600:]
+    plain = subprocess.run("cc -c glue.c -o glue.o && ar rcs libvendor.a glue.o && cc main.c -L. -lvendor -o app && ./app",
+                           shell=True, cwd=root, capture_output=True, text=True)
+    assert plain.returncode == 0, plain.stdout + plain.stderr
+    # -L and -l given to the linker: the archive's sites are judged and the archive removed
+    links = ["-Wl,-Lbuild,-lfoo"]
+    if linux:
+        links += ["-Wl,-L,build,-lfoo", "-Lbuild -Xlinker -l -Xlinker foo"]
+    for k, link in enumerate(links):
+        root = project(f"linker-l-{k}", lib)
+        res = run([tmtc, "analyze", "--dir", root, "--no-config", "--format", "json",
+                   "--build-cmd", f"mkdir -p build && $CC -c foo.c -o build/foo.o && ar rcs build/libfoo.a build/foo.o && "
+                                  f"$CC -c main.c -o main.o && $CC -c bar.c -o bar.o && $CC main.o bar.o {link} -o app",
+                   "--test-cmd", "./app", "foo.c", "bar.c"])
+        rp = json.loads(res.stdout)
+        files = {f["file"] for f in rp["findings"] if f["verdict"] == "killed"}
+        assert "foo.c" in files and rp["evaluation"] == "complete", (link, files, rp["evaluation"], res.stderr[-400:])
+        assert not os.path.exists(os.path.join(root, "build", "libfoo.a")), (link, os.listdir(os.path.join(root, "build")))
+    # A symlink to the archive the build makes: an unchanged project resumes from its checkpoint
+    root = project("archive-symlink", lib)
+    ckpt = os.path.join(scratch, "archive-symlink.ckpt")
+    args = [tmtc, "analyze", "--dir", root, "--no-config", "--format", "json", "--checkpoint", ckpt,
+            "--build-cmd", "$CC -c foo.c -o foo.o && ar rcs libfoo-impl.a foo.o && ln -sf libfoo-impl.a libfoo.a && "
+                           "$CC main.c bar.c -L. -lfoo -o app", "--test-cmd", "./app", "foo.c"]
+    for _ in range(2):
+        res = run(args)
+        assert res.returncode in (0, 2), (res.returncode, res.stderr[-400:])
+    # A prebuilt thin archive (GNU ar T) whose member changes: a fingerprint mismatch
+    if linux:
+        root = project("thin-prebuilt", {"c.c": "int lt3(int a) { return a < 3; }\n",
+                                         "t.c": "int lt3(int);\nint fixture_value(void);\n"
+                                                "int main(void) { return lt3(fixture_value()) && !lt3(3) ? 0 : 1; }\n"})
+        fix_src = os.path.join(scratch, "thin-fix.c")
+        with open(fix_src, "w") as f:
+            f.write("int fixture_value(void) { return 1; }\n")
+        os.makedirs(os.path.join(root, "vendor"))
+        subprocess.run(f"cc -c {fix_src} -o fix.o && ar crsT libfixture.a fix.o", shell=True, cwd=os.path.join(root, "vendor"), check=True)
+        ckpt = os.path.join(scratch, "thin.ckpt")
+        args = [tmtc, "analyze", "--dir", root, "--no-config", "--format", "json", "--checkpoint", ckpt,
+                "--build-cmd", "$CC c.c t.c -Lvendor -lfixture -o app", "--test-cmd", "./app", "c.c"]
+        assert run(args).returncode in (0, 2)
+        with open(fix_src, "w") as f:
+            f.write("int fixture_value(void) { return 2; }\n")
+        subprocess.run(f"cc -c {fix_src} -o fix.o", shell=True, cwd=os.path.join(root, "vendor"), check=True)
+        res = run(args)
+        assert res.returncode == 1 and "fingerprint mismatch" in res.stderr, (res.returncode, res.stderr[-400:])
+    # A compiler stopped by a signal: in a shell chain (dash says nothing, the status is 143) and under
+    # make 2>&1 (the message goes to stdout)
+    stop = 'case "$$PWD" in */iso-*) kill -9 $$$$;; esac; '
+    builds = {"chain": 'case "$PWD" in */iso-*) sh -c \'kill -TERM $$\';; esac && $CC main.c foo.c bar.c -o app',
+              "make-stdout": 'make CC="$CC" 2>&1'}
+    for name, build in builds.items():
+        root = project(f"stopped-{name}", dict(lib, Makefile="app: main.c foo.c\n\t@" + stop + "$(CC) main.c foo.c bar.c -o app\n"))
+        res = run([tmtc, "analyze", "--dir", root, "--no-config", "--format", "json", "--source-only",
+                   "--build-cmd", build, "--test-cmd", "./app", "foo.c"])
+        verdicts = {f["verdict"] for f in json.loads(res.stdout)["findings"]}
+        assert "non-viable" not in verdicts and "error" in verdicts, (name, verdicts, res.stderr[-400:])
+    # A signal during the baseline that the tests trap (exit 0): no saved verdict comes back
+    root = project("ckpt-interrupted", lib)
+    ckpt = os.path.join(scratch, "interrupted.ckpt")
+    flag = os.path.join(scratch, "interrupted.flag")
+    base = [tmtc, "analyze", "--dir", root, "--no-config", "--format", "json", "--checkpoint", ckpt,
+            "--build-cmd", "$CC main.c foo.c bar.c -o app"]
+    # the same command in both runs (it is in the fingerprint); a file outside the project arms the trap
+    arm = os.path.join(scratch, "interrupted.arm")
+    test = f"./app && if [ -e {arm} ]; then rm {arm}; touch {flag}; trap 'exit 0' TERM; sleep 20 & wait; fi"
+    first = run(base + ["--test-cmd", test, "foo.c"])
+    assert first.returncode in (0, 2) and json.loads(first.stdout)["summary"]["killed"] >= 1, first.stderr[-400:]
+    open(arm, "w").close()
+    proc = subprocess.Popen(base + ["--test-cmd", test, "foo.c"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    deadline = time.time() + 120
+    while not os.path.exists(flag) and time.time() < deadline and proc.poll() is None:
+        time.sleep(0.1)
+    assert os.path.exists(flag), "the baseline test did not start"
+    proc.send_signal(signal.SIGTERM)
+    out, err = proc.communicate(timeout=120)
+    rp = json.loads(out)
+    assert proc.returncode == 143 and not any(f["verdict"] in ("killed", "survived", "input-gap", "assertion-gap")
+                                              for f in rp["findings"]), (proc.returncode, rp["summary"], err[-400:])
+    print("[cli] S26 __LINE__ under the probe, shipped and linker-given archives, thin archives, stopped builds, an interrupted baseline.")
+
+
 only = {t for t in os.environ.get("S26_ONLY", "").split(",") if t}
-for tag, fn in (("D1", section_d1), ("D2", section_d2), ("D3", section_d3), ("D8/D9", section_d8_d9), ("D4", section_d4), ("D5", section_d5), ("D6", section_d6), ("D13", section_d13), ("D14", section_d14), ("D15", section_d15), ("D17", section_d17), ("D19", section_d19), ("D20", section_d20), ("D21", section_d21), ("D22", section_d22), ("D23", section_d23), ("D24", section_d24)):
+for tag, fn in (("D1", section_d1), ("D2", section_d2), ("D3", section_d3), ("D8/D9", section_d8_d9), ("D4", section_d4), ("D5", section_d5), ("D6", section_d6), ("D13", section_d13), ("D14", section_d14), ("D15", section_d15), ("D17", section_d17), ("D19", section_d19), ("D20", section_d20), ("D21", section_d21), ("D22", section_d22), ("D23", section_d23), ("D24", section_d24), ("D25", section_d25)):
     if not only or any(t in only for t in tag.split("/")):
         fn()

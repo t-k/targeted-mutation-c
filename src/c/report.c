@@ -27,6 +27,8 @@ static const char *md_cell(const char *s, char *buf, size_t cap) {
 static const char *sanitizer_skip_reason(const tmt_mutant *m) {
   switch (m->sanitizer_skip) {
     case TMT_SAN_SKIP_EXCLUDED: return "its source is left out of the copy (--clone-exclude)";
+    case TMT_SAN_SKIP_LONG:
+      return "its expression or replacement is too long for the source to be rewritten from the record";
     case TMT_SAN_SKIP_MULTILINE:
       return "a comparison-margin mutant on an expression over several lines: rebuilt on one line, what it "
              "reads of __LINE__ would change";

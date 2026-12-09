@@ -67,6 +67,7 @@ typedef struct tmt_strbuf_s {
 #define TMT_SAN_SKIP_EXCLUDED 1 /* its source is left out of the copy */
 #define TMT_SAN_SKIP_MARGIN 2   /* a comparison-margin mutant with no overflow-free source form */
 #define TMT_SAN_SKIP_MULTILINE 3 /* a comparison-margin mutant on an expression over several lines */
+#define TMT_SAN_SKIP_LONG 4      /* its expression or replacement fills the record (may be cut there) */
 
 typedef struct tmt_site_s {
   uint32_t site_id;          /* runtime slot index within build */
@@ -449,6 +450,9 @@ int tmt_instrument_source(const char *src, size_t src_len,
    __extension__). -1 when the mutant is not one, its expression holds a comment or was cut, or the
    form does not fit in cap. */
 int tmt_margin_source_form(const tmt_mutant *m, char *out, size_t cap);
+/* Whether the source can be rewritten from the mutant's record: a text that fills its record may
+   have been cut off there */
+bool tmt_mutant_texts_whole(const tmt_mutant *m);
 int tmt_apply_single_source_mutant(const char *src, size_t src_len,
                                    const tmt_mutant *m, char **out_src, size_t *out_len);
 void tmt_expand_site_mutants(const tmt_site *s, uint64_t build_id, int profile,

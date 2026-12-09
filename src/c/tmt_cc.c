@@ -318,6 +318,7 @@ static bool holds_instrumented_code(const char *path, struct stat *checked) {
 }
 
 static void record_output(const char *path, const struct stat *checked);
+static void record_output_kept(const char *path, const struct stat *checked, bool keep);
 
 /* The archive -lname (or -l:file) names in the search directories, into path ("" when none): a
    directory with a shared library of that name gives the shared one unless static is set */
@@ -345,87 +346,125 @@ static void resolve_link_lib(const char *const *dirs, int nd, const char *name, 
   }
 }
 
-/* The static archives a link takes: by path (lib.a), or as -lname / -l:file in a -L directory (or
-   the working directory), also inside -Wl,... and -Xlinker, read in order with -Bstatic /
-   -Bdynamic (and -static for all) */
-static void collect_link_archives(const arg_vec *args, arg_vec *out) {
-  const char *dirs[64];
-  int nd = 0;
-  for (int i = 0; i < args->count && nd < 63; i++) {
+/* The link's arguments in order with the linker's own spread out: -Wl,a,b gives a and b,
+   -Xlinker a gives a. linker[i] says whether seq[i] came from there */
+static void flatten_link_args(const arg_vec *args, arg_vec *seq, bool *linker, int cap) {
+  for (int i = 0; i < args->count && seq->count < cap; i++) {
     const char *a = args->items[i];
-    if (strcmp(a, "-L") == 0 && i + 1 < args->count) dirs[nd++] = args->items[++i];
-    else if (strncmp(a, "-L", 2) == 0 && a[2]) dirs[nd++] = a + 2;
-  }
-  dirs[nd++] = ".";
-  bool all_static = false;
-  for (int i = 0; i < args->count; i++) all_static |= strcmp(args->items[i], "-static") == 0;
-  bool bstatic = false;
-  char path[PATH_MAX];
-  for (int i = 0; i < args->count; i++) {
-    const char *a = args->items[i];
-    const char *linker = NULL;
-    if (strncmp(a, "-Wl,", 4) == 0) linker = a + 4;
-    else if (strcmp(a, "-Xlinker") == 0 && i + 1 < args->count) linker = args->items[++i];
-    if (linker) {
-      /* comma-separated linker arguments, in order */
-      char tok[PATH_MAX];
-      const char *p = linker;
-      while (*p) {
+    if (strcmp(a, "-Xlinker") == 0 && i + 1 < args->count) {
+      linker[seq->count] = true;
+      av_push(seq, args->items[++i]);
+    } else if (strncmp(a, "-Wl,", 4) == 0) {
+      const char *p = a + 4;
+      while (*p && seq->count < cap) {
         const char *c = strchr(p, ',');
         size_t tl = c ? (size_t)(c - p) : strlen(p);
+        char tok[PATH_MAX];
         if (tl < sizeof(tok)) {
           memcpy(tok, p, tl);
           tok[tl] = '\0';
-          if (strcmp(tok, "-Bstatic") == 0 || strcmp(tok, "-static") == 0 || strcmp(tok, "-dn") == 0 ||
-              strcmp(tok, "-non_shared") == 0) {
-            bstatic = true;
-          } else if (strcmp(tok, "-Bdynamic") == 0 || strcmp(tok, "-dy") == 0 || strcmp(tok, "-call_shared") == 0) {
-            bstatic = false;
-          } else if (strncmp(tok, "-l", 2) == 0 && tok[2]) {
-            resolve_link_lib(dirs, nd, tok + 2, all_static || bstatic, path, sizeof(path));
-            if (path[0]) av_push(out, path);
-          } else if (tok[0] != '-' && has_ext(tok, ".a")) {
-            av_push(out, tok);
-          }
+          linker[seq->count] = true;
+          av_push(seq, tok);
         }
         p += tl;
         if (*p == ',') p++;
       }
-      continue;
+    } else {
+      linker[seq->count] = false;
+      av_push(seq, a);
     }
-    if (a[0] != '-' && has_ext(a, ".a")) {
+  }
+}
+
+/* The static archives a link takes: by path (lib.a), or as -lname / -l:file in a -L directory (or
+   the working directory), also given to the linker (-Wl,... / -Xlinker), read in order with
+   -Bstatic / -Bdynamic, --push-state / --pop-state, and -static for all */
+static void collect_link_archives(const arg_vec *args, arg_vec *out) {
+  enum { CAP = 4096 };
+  arg_vec seq = {0};
+  bool *linker = (bool *)calloc(CAP, sizeof(bool));
+  if (!linker) return;
+  flatten_link_args(args, &seq, linker, CAP);
+  const char *dirs[64];
+  int nd = 0;
+  bool all_static = false;
+  for (int i = 0; i < seq.count; i++) {
+    const char *a = seq.items[i];
+    if (strcmp(a, "-L") == 0 && i + 1 < seq.count) {
+      if (nd < 63) dirs[nd++] = seq.items[i + 1];
+      i++;
+    } else if (strncmp(a, "-L", 2) == 0 && a[2]) {
+      if (nd < 63) dirs[nd++] = a + 2;
+    } else if (!linker[i] && strcmp(a, "-static") == 0) {
+      all_static = true;
+    }
+  }
+  dirs[nd++] = ".";
+  bool bstatic = false;
+  bool stack[32];
+  int depth = 0;
+  char path[PATH_MAX];
+  for (int i = 0; i < seq.count; i++) {
+    const char *a = seq.items[i];
+    if (strcmp(a, "-L") == 0 || (!linker[i] && strcmp(a, "-o") == 0)) {
+      i++; /* a directory, or the output */
+    } else if (linker[i] && (strcmp(a, "-Bstatic") == 0 || strcmp(a, "-static") == 0 || strcmp(a, "-dn") == 0 ||
+                             strcmp(a, "-non_shared") == 0)) {
+      bstatic = true;
+    } else if (linker[i] && (strcmp(a, "-Bdynamic") == 0 || strcmp(a, "-dy") == 0 || strcmp(a, "-call_shared") == 0)) {
+      bstatic = false;
+    } else if (linker[i] && strcmp(a, "--push-state") == 0) {
+      if (depth < 32) stack[depth] = bstatic;
+      depth++;
+    } else if (linker[i] && strcmp(a, "--pop-state") == 0) {
+      if (depth > 0 && --depth < 32) bstatic = stack[depth];
+    } else if (a[0] != '-' && has_ext(a, ".a")) {
       av_push(out, a);
-    } else if (strncmp(a, "-l", 2) == 0 && (a[2] || i + 1 < args->count)) {
-      const char *name = a[2] ? a + 2 : args->items[++i];
+    } else if (strncmp(a, "-l", 2) == 0 && (a[2] || i + 1 < seq.count)) {
+      const char *name = a[2] ? a + 2 : seq.items[++i];
       resolve_link_lib(dirs, nd, name, all_static || bstatic, path, sizeof(path));
       if (path[0]) av_push(out, path);
     }
   }
+  free(linker);
+  av_free(&seq);
 }
 
 /* An archive that holds instrumented code was put together by the build from instrumented objects
    (ar runs without tmt-cc): it is recorded like an output. Left in place, it is newer than its
    sources, so the next plain build would link it and miss tmt_rt_* */
-static int add_archive_members(const char *workdir, const char *archive, tmt_strbuf *manifest, arg_vec *added);
+static int add_archive_members(const char *workdir, const char *archive, tmt_strbuf *manifest, arg_vec *added,
+                               int *foreign);
 
 /* Whether an archive holds instrumented objects: the marker, or a member that is an object tmt-cc
    compiled (an LTO archive holds bitcode, where the marker is not spelled out) */
-static bool archive_instrumented(const char *workdir, const char *path, struct stat *checked) {
-  if (holds_instrumented_code(path, checked)) return true;
-  if (stat(path, checked) != 0) return false;
-  return add_archive_members(workdir, path, NULL, NULL) > 0;
+static bool archive_instrumented(const char *workdir, const char *path, struct stat *checked, int *foreign) {
+  bool marked = holds_instrumented_code(path, checked);
+  if (!marked && stat(path, checked) != 0) return false;
+  int found = add_archive_members(workdir, path, NULL, NULL, foreign);
+  return marked || found > 0;
 }
 
+/* An archive that also holds objects the build did not compile (a vendor library it added its own
+   to) cannot be made again from the sources: it is recorded to be kept, not removed */
 static void record_instrumented_archives(const char *workdir, const arg_vec *archives) {
   for (int i = 0; i < archives->count; i++) {
     struct stat checked;
-    if (archive_instrumented(workdir, archives->items[i], &checked)) record_output(archives->items[i], &checked);
+    int foreign = 0;
+    if (archive_instrumented(workdir, archives->items[i], &checked, &foreign)) {
+      record_output_kept(archives->items[i], &checked, foreign > 0);
+    }
   }
 }
 
 /* checked: the file that was looked at (holds_instrumented_code), or NULL; when the path now names
    another file (a build replaced it meanwhile), nothing is recorded */
 static void record_output(const char *path, const struct stat *checked) {
+  record_output_kept(path, checked, false);
+}
+
+/* keep: the line says the file is to be kept at the end (only named as still instrumented) */
+static void record_output_kept(const char *path, const struct stat *checked, bool keep) {
   const char *log = getenv("TMT_OUTPUTS_LOG");
   if (!log || !log[0] || !path) return;
   char abs_path[PATH_MAX];
@@ -440,9 +479,9 @@ static void record_output(const char *path, const struct stat *checked) {
   int fd = open(log, O_WRONLY | O_APPEND | O_NOFOLLOW);
   if (fd < 0) return;
   char line[PATH_MAX + 160];
-  int n = snprintf(line, sizeof(line), "%llu\t%llu\t%lld\t%lld\t%ld\t%s\n", (unsigned long long)st.st_dev,
+  int n = snprintf(line, sizeof(line), "%llu\t%llu\t%lld\t%lld\t%ld\t%s%s\n", (unsigned long long)st.st_dev,
                    (unsigned long long)st.st_ino, (long long)st.st_size, (long long)TMT_STAT_MTIME(st).tv_sec,
-                   (long)TMT_STAT_MTIME(st).tv_nsec, abs_path);
+                   (long)TMT_STAT_MTIME(st).tv_nsec, keep ? "K\t" : "", abs_path);
   if (n > 0 && (size_t)n < sizeof(line)) {
     lock_fd(fd, true);
     ssize_t w = write(fd, line, (size_t)n);
@@ -712,7 +751,23 @@ static bool member_has_marker(const char *data, size_t len) {
    ar was given, so the sidecar whose OBJ line has the member's SHA-256 is that object's. Reads the
    common ar format (BSD "#1/N" and GNU long names); a thin archive holds no member bytes and is
    left out. Appends each matched sidecar once (added: the sidecar paths already in the manifest) */
-static int add_archive_members(const char *workdir, const char *archive, tmt_strbuf *manifest, arg_vec *added) {
+/* Whether an archive member is the index the archiver writes (symbol table, long names) */
+static bool archive_index_member(const char *hdr, const char *data, size_t clen) {
+  if (memcmp(hdr, "#1/", 3) == 0) {
+    unsigned long n = strtoul(hdr + 3, NULL, 10);
+    const char *name = data - n;
+    return n >= 9 && memcmp(name, "__.SYMDEF", 9) == 0;
+  }
+  (void)clen;
+  return memcmp(hdr, "/ ", 2) == 0 || memcmp(hdr, "// ", 3) == 0 || memcmp(hdr, "/SYM64/", 7) == 0 ||
+         memcmp(hdr, "__.SYMDEF", 9) == 0;
+}
+
+/* foreign (may be NULL): the number of members that hold no instrumented code (a prebuilt object
+   the build added its own to) */
+static int add_archive_members(const char *workdir, const char *archive, tmt_strbuf *manifest, arg_vec *added,
+                               int *foreign) {
+  if (foreign) *foreign = 0;
   size_t alen = 0;
   char *ar = tmt_read_file(archive, &alen);
   if (!ar) return 0;
@@ -791,7 +846,9 @@ static int add_archive_members(const char *workdir, const char *archive, tmt_str
       }
       break;
     }
-    if (!matched && manifest && member_has_marker(data, clen)) {
+    bool marked = !matched && member_has_marker(data, clen);
+    if (!matched && !marked && foreign && !archive_index_member(hdr, data, clen)) (*foreign)++;
+    if (marked && manifest) {
       /* Instrumented, but not the bytes tmt-cc wrote (strip --strip-debug, objcopy): its sites
          cannot be known, so the run is incomplete rather than missing them */
       sb_appendf(manifest, "MISMATCH\t%s (member at %zu)\n", archive, off);
@@ -848,7 +905,7 @@ static int finalize_link_manifest(const char *workdir, uint64_t build_id,
     fprintf(stderr, "[tmt-cc] WARNING: %d linked object(s) differed from instrumented sidecar\n", mismatched);
   }
   for (int i = 0; archives && i < archives->count; i++) {
-    instrumented += add_archive_members(workdir, archives->items[i], &manifest, &added);
+    instrumented += add_archive_members(workdir, archives->items[i], &manifest, &added, NULL);
   }
   av_free(&added);
 
@@ -1217,7 +1274,7 @@ int tmt_cc_main(int argc, char **argv, bool is_cxx) {
     collect_link_archives(&args, &al);
     for (int i = 0; i < al.count && !archive_link; i++) {
       struct stat chk;
-      archive_link = archive_instrumented(workdir, al.items[i], &chk);
+      archive_link = archive_instrumented(workdir, al.items[i], &chk, NULL);
     }
     av_free(&al);
   }

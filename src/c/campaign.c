@@ -729,6 +729,12 @@ static void run_sanitizer_replays(const tmt_config *scfg, const char *abs_proj, 
       m->sanitizer_skip = TMT_SAN_SKIP_EXCLUDED;
       continue;
     }
+    if (!tmt_mutant_texts_whole(m)) {
+      /* the rewrite would be refused: not a result of the sanitizer build */
+      m->sanitizer_result = TMT_SAN_SKIPPED;
+      m->sanitizer_skip = TMT_SAN_SKIP_LONG;
+      continue;
+    }
     /* A comparison-margin mutant rebuilt as a raw n + 1 / n - 1 could overflow where the probe
        keeps the original result, and the sanitizer would kill it on that overflow: it is rebuilt
        in a form that does what the probe does */
@@ -818,6 +824,7 @@ static bool sanitizer_may_rerun(const tmt_config *scfg, const char *abs_proj, co
                                 const tmt_mutant *m) {
   if (m->rule == TMT_RULE_PR_REVERT) return false;
   if (m->verdict != 0 && !is_code_survivor(m)) return false;
+  if (!tmt_mutant_texts_whole(m)) return false;
   char form[256];
   if (m->rule == TMT_RULE_CMP_MARGIN && tmt_margin_source_form(m, form, sizeof(form)) != 0) return false;
   /* as run_sanitizer_replays skips it */
@@ -830,6 +837,7 @@ static bool sanitizer_may_rerun(const tmt_config *scfg, const char *abs_proj, co
 static bool audit_may_rebuild(const tmt_config *cfg, const tmt_mutant *m) {
   if (cfg->audit_count <= 0 || !cfg->test_cmd[0] || !m->probe_eligible || m->rule == TMT_RULE_PR_REVERT) return false;
   if (strcmp(m->evidence, "sanitizer") == 0) return false;
+  if (!tmt_mutant_texts_whole(m)) return false; /* the rewrite would be refused */
   return m->verdict == 0 || m->verdict == TMT_V_KILLED || m->verdict == TMT_V_INPUT_GAP ||
          m->verdict == TMT_V_ASSERTION_GAP || m->verdict == TMT_V_PROBED_SURVIVOR;
 }
@@ -1624,6 +1632,78 @@ static int walk_checkpoint_inputs(const tmt_config *cfg, const char *workdir,
   return rc;
 }
 
+/* A thin archive (ar T) holds only the names of its members: their contents are the input. The
+   members of a prebuilt one are added to the digest (one this run built is not hashed at all) */
+static void append_thin_archive_members(const char *abs_path, tmt_strbuf *sb) {
+  size_t len = 0;
+  char *ar = tmt_read_file(abs_path, &len);
+  if (!ar || len < 8 || memcmp(ar, "!<thin>\n", 8) != 0) {
+    free(ar);
+    return;
+  }
+  char dir[PATH_MAX];
+  snprintf(dir, sizeof(dir), "%s", abs_path);
+  char *slash = strrchr(dir, '/');
+  if (slash) *slash = '\0';
+  const char *names = NULL;
+  size_t names_len = 0;
+  size_t off = 8;
+  while (off + 60 <= len) {
+    const char *hdr = ar + off;
+    char size_txt[11];
+    memcpy(size_txt, hdr + 48, 10);
+    size_txt[10] = '\0';
+    char *end = NULL;
+    unsigned long long size = strtoull(size_txt, &end, 10);
+    if (end == size_txt) break;
+    char name[PATH_MAX] = "";
+    bool inline_data = false;
+    if (memcmp(hdr, "// ", 3) == 0) {
+      inline_data = true;
+      if (size <= len - off - 60) {
+        names = hdr + 60;
+        names_len = (size_t)size;
+      }
+    } else if (memcmp(hdr, "/ ", 2) == 0 || memcmp(hdr, "/SYM64/", 7) == 0) {
+      inline_data = true;
+    } else if (hdr[0] == '/' && hdr[1] >= '0' && hdr[1] <= '9') {
+      unsigned long at = strtoul(hdr + 1, NULL, 10);
+      if (names && at < names_len) {
+        size_t k = at;
+        while (k < names_len && names[k] != '\n') k++;
+        size_t nl = k - at;
+        if (nl > 0 && names[at + nl - 1] == '/') nl--;
+        if (nl < sizeof(name)) {
+          memcpy(name, names + at, nl);
+          name[nl] = '\0';
+        }
+      }
+    } else {
+      size_t nl = 0;
+      while (nl < 16 && hdr[nl] != '/' && hdr[nl] != ' ') nl++;
+      memcpy(name, hdr, nl);
+      name[nl] = '\0';
+    }
+    if (name[0]) {
+      char member[PATH_MAX];
+      char mhex[65] = "unreadable";
+      int mn = name[0] == '/' ? snprintf(member, sizeof(member), "%s", name)
+                              : snprintf(member, sizeof(member), "%s/%s", dir, name);
+      if (mn > 0 && (size_t)mn < sizeof(member) && tmt_sha256_file_hex(member, mhex) != 0) {
+        snprintf(mhex, sizeof(mhex), "unreadable");
+      }
+      sb_appendf(sb, "T:%s=%s\n", name, mhex);
+    }
+    if (!inline_data) {
+      off += 60; /* a thin archive keeps no member data */
+    } else {
+      if (size > len - off - 60) break;
+      off += 60 + (size_t)size + ((size_t)size & 1u);
+    }
+  }
+  free(ar);
+}
+
 static void compute_project_content_digest(const tmt_config *cfg, const char *abs_proj,
                                            const char *workdir, char out_hex[65]) {
   target_file_list files = {0};
@@ -1652,7 +1732,11 @@ static void compute_project_content_digest(const tmt_config *cfg, const char *ab
       struct stat tst;
       char fhex[65] = "dangling";
       if (stat(files.items[i].abs_path, &tst) == 0) {
-        if (S_ISREG(tst.st_mode)) {
+        char real_target[PATH_MAX];
+        if (S_ISREG(tst.st_mode) && realpath(files.items[i].abs_path, real_target) &&
+            is_build_artifact_file(cfg, real_target)) {
+          snprintf(fhex, sizeof(fhex), "built"); /* a link to this run's output: its name is what counts */
+        } else if (S_ISREG(tst.st_mode)) {
           if (tmt_sha256_file_hex(files.items[i].abs_path, fhex) != 0) {
             snprintf(fhex, sizeof(fhex), "unreadable");
           }
@@ -1667,6 +1751,7 @@ static void compute_project_content_digest(const tmt_config *cfg, const char *ab
       char fhex[65];
       if (tmt_sha256_file_hex(files.items[i].abs_path, fhex) == 0) {
         sb_appendf(&sb, "F:%s=%s\n", files.items[i].rel_path, fhex);
+        append_thin_archive_members(files.items[i].abs_path, &sb);
       }
     }
   }
@@ -2508,6 +2593,7 @@ typedef struct {
   unsigned long long dev, ino;
   long long size, sec;
   long nsec;
+  bool keep; /* an archive that also holds objects the build did not compile: never removed */
   const char *path;
 } out_entry;
 
@@ -2547,8 +2633,13 @@ static void settle_instrumented_outputs(const tmt_config *cfg, const char *log_p
     out_entry e;
     int off = 0;
     if (sscanf(line, "%llu\t%llu\t%lld\t%lld\t%ld\t%n", &e.dev, &e.ino, &e.size, &e.sec, &e.nsec, &off) != 5 ||
-        off <= 0 || line[off] != '/') {
+        off <= 0 || (line[off] != '/' && line[off] != 'K')) {
       continue;
+    }
+    e.keep = false;
+    if (line[off] == 'K' && line[off + 1] == '\t' && line[off + 2] == '/') {
+      e.keep = true; /* holds objects the build did not compile as well (tmt-cc) */
+      off += 2;
     }
     e.path = line + off;
     if (n == cap) {
@@ -2594,7 +2685,7 @@ static void settle_instrumented_outputs(const tmt_config *cfg, const char *log_p
         (long long)TMT_STAT_MTIME(st).tv_sec != e->sec || (long)TMT_STAT_MTIME(st).tv_nsec != e->nsec) {
       continue; /* gone, or rewritten since: not an instrumented output any more */
     }
-    if (!cfg->keep_instrumented_outputs && unlink(e->path) == 0) removed[nremoved++] = e;
+    if (!cfg->keep_instrumented_outputs && !e->keep && unlink(e->path) == 0) removed[nremoved++] = e;
     else kept[nkept++] = e;
   }
   char names[1024];
@@ -3614,6 +3705,25 @@ static int run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_s
 
   /* 4. Apply checkpoint with full fingerprint (only when --checkpoint is configured) */
   char ckpt_fp[65] = {0};
+  /* A signal during the baseline that its tests trapped (exit 0): the baseline is not known good,
+     so no saved verdict is applied to it */
+  {
+    uint32_t sig_code = 0;
+    if (tmt_runner_interrupted(&sig_code)) {
+      stats->interrupted = true;
+      stats->interrupted_code = sig_code;
+      for (size_t j = 0; j < mutants->count; j++) {
+        if (mutants->items[j].verdict == 0) mutants->items[j].verdict = TMT_V_UNEVALUATED;
+      }
+      compute_stats(mutants, stats);
+      trace_summary_free(&base_ts);
+      sb_free(&formatted_tf_cmd);
+      free(tf_cov);
+      tmt_site_list_free(&sites);
+      if (temp_workdir) rm_rf_dir(workdir);
+      return (int)TmtCTypes_compute_exit_code(sig_code, false, stats->incomplete, 0, false, false);
+    }
+  }
   if (cfg->checkpoint_path[0]) {
     char proj_digest[65];
     compute_project_content_digest(cfg, abs_proj, workdir, proj_digest);
