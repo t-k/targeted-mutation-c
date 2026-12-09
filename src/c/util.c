@@ -703,7 +703,7 @@ static void map_add_comment(tmt_ignore_map *map, const char *src, size_t start, 
   d->item = strdup(item);
   if (!d->item) return;
   d->first_line = map_line_of(map, cstart);
-  d->last_line = map_line_of(map, cend > cstart ? cend - 1 : cstart);
+  d->last_line = map_line_of(map, cend - 1); /* a comment has at least its two marker characters */
   map->ndir++;
 }
 
@@ -729,10 +729,6 @@ int tmt_ignore_map_build(const char *src, size_t len, tmt_ignore_map *map) {
   size_t i = 0;
   while (i < len) {
     char c = src[i];
-    if (c == '\\' && i + 1 < len && src[i + 1] == '\n') { /* line splice */
-      i += 2;
-      continue;
-    }
     if (c == '/' && i + 1 < len && src[i + 1] == '/') {
       size_t e = i + 2;
       while (e < len && !(src[e] == '\n' && src[e - 1] != '\\')) e++;
@@ -759,14 +755,13 @@ int tmt_ignore_map_build(const char *src, size_t len, tmt_ignore_map *map) {
       i = e < len && src[e] == c ? e + 1 : e;
       continue;
     }
-    if (is_ident_char(c) || (c == '.' && i + 1 < len && isdigit((unsigned char)src[i + 1]))) {
-      /* an identifier or a number; a number may hold ' digit separators (C23, C++14) */
-      bool number = isdigit((unsigned char)c) || c == '.';
+    if (is_ident_char(c)) {
+      /* An identifier or a number. A number may hold ' digit separators (C23, C++14); an
+         identifier followed by ' is a prefix of a character literal (u8'a'). The rest of a number
+         (., exponent signs) cannot start a literal or a comment and needs no care. */
+      bool number = isdigit((unsigned char)c) != 0;
       map_mark_code(map, i);
-      i++;
-      while (i < len && (is_ident_char(src[i]) || (number && (src[i] == '.' || src[i] == '\'')) ||
-                         (number && (src[i] == '+' || src[i] == '-') && src[i - 1] && strchr("eEpP", src[i - 1])))) {
-        i++;
+      for (i++; i < len && (is_ident_char(src[i]) || (number && src[i] == '\'')); i++) {
       }
       continue;
     }

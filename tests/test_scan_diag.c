@@ -293,7 +293,14 @@ static void test_ignore_directives(void) {
 /* The spec a site src[start, end) gets from the directives of src */
 static void map_spec(const char *src, const char *site_text, char spec[TMT_IGNORE_SPEC_LEN]) {
   tmt_ignore_map map;
-  assert(tmt_ignore_map_build(src, strlen(src), &map) == 0);
+  /* A copy of exactly the file's length, without a terminating NUL, so a sanitizer catches a read
+     past the end */
+  size_t len = strlen(src);
+  char *exact = (char *)malloc(len ? len : 1);
+  assert(exact);
+  memcpy(exact, src, len);
+  assert(tmt_ignore_map_build(exact, len, &map) == 0);
+  free(exact);
   const char *at = strstr(src, site_text);
   assert(at);
   spec[0] = '\0';
@@ -336,6 +343,45 @@ static void test_ignore_map(void) {
   expect_map("s = \"\\\"\"; x = a < 1; // tmt:ignore r\n", "a < 1", "*\x1er");
   expect_map("s = \"unterminated\nx = a < 1; // tmt:ignore r\n", "a < 1", "*\x1er");
   expect_map("c = u8'a'; x = a < 1; // tmt:ignore r\n", "a < 1", "*\x1er");
+  expect_map("c = u8'\"'; x = a < 1; // tmt:ignore r\n", "a < 1", "*\x1er");
+  /* the tail of a spliced string is code: the comment after it does not reach the next line */
+  expect_map("s = \"a\\\nb\" /* tmt:ignore r */\nx = a < 1;\n", "a < 1", "");
+  expect_map("s = \"a\\\nb\"\n/* tmt:ignore r */\nx = a < 1;\n", "a < 1", "*\x1er");
+  /* CRLF, form feed and vertical tab are blanks */
+  expect_map("/* tmt:ignore r */\r\nx = a < 1;\r\n", "a < 1", "*\x1er");
+  expect_map("/* tmt:ignore r */\f\v\t \nx = a < 1;\n", "a < 1", "*\x1er");
+  /* comments before and after; a '*' or '/' inside a block comment does not end it */
+  expect_map("// first\nx = a < 1; // tmt:ignore r\n", "a < 1", "*\x1er");
+  expect_map("/* first */ y = 0;\nx = a < 1; /* tmt:ignore r */\n", "a < 1", "*\x1er");
+  expect_map("x = a < 1; /* a*b/c tmt:ignore r */\n", "a < 1", "*\x1er");
+  expect_map("// tmt:ignore p\ny = 0;\nx = a < 1; // tmt:ignore r\n", "a < 1", "*\x1er");
+  expect_map("x = a < 1; /* tmt:ignore r */", "a < 1", "*\x1er");
+  expect_map("x = a < 1; // tmt:ignore r", "a < 1", "*\x1er");
+  expect_map("x = 'a", "x", "");
+  /* files that end inside a comment, a literal or a number (read with a sanitizer: nothing past
+     the end) */
+  static const char *const tails[] = {
+    "x = a < 1 /", "x = a < 1; //", "x = a < 1; /*", "x = a < 1; /* a *", "x = a < 1; \"a\\",
+    "x = a < 1; '\\", "x = a < 1; \"", "x = a < 1; 1'", "x = a < 1; s = \"x\\\n", "x = a < 1; u8",
+    "x = a < 1; /* tmt:ignore", "x = a < 1; // tmt:ignore", "x = a < 1; /*tmt:ignore r*",
+  };
+  for (size_t t = 0; t < sizeof(tails) / sizeof(tails[0]); t++) {
+    char got[TMT_IGNORE_SPEC_LEN];
+    map_spec(tails[t], "a < 1", got);
+    bool tagged = strstr(tails[t], "tmt:ignore") != NULL;
+    if (tagged != (got[0] != '\0')) {
+      fprintf(stderr, "tail '%s': spec '%s'\n", tails[t], got);
+      assert(0);
+    }
+  }
+  expect_map("x = a < 1; /*tmt:ignore r*", "a < 1", "*\x1er*");
+  /* a string over two lines marks both as code; a directive after it on its last line stays there */
+  expect_map("s = \"a\\\nb\\\nc\" /* tmt:ignore r */\nx = a < 1;\n", "a < 1", "");
+  expect_map("s = \"a\\\n\" /* tmt:ignore r */\nx = a < 1;\n", "a < 1", "");
+  /* an unterminated literal ends at its line: the next line can be a comment line */
+  expect_map("s = \"abc\n/* tmt:ignore r */\nx = a < 1;\n", "a < 1", "*\x1er");
+  /* a '*' right after a blank or an identifier starts no comment */
+  expect_map("  *p = 0; /* tmt:ignore r */\nx = a < 1;\n", "a < 1", "");
   /* digit separators and exponents are part of the number */
   expect_map("x = a < 1'000; // tmt:ignore r\n", "a < 1'000", "*\x1er");
   expect_map("x = a < 0x1'F; // tmt:ignore r\n", "a < 0x1'F", "*\x1er");
@@ -343,7 +389,22 @@ static void test_ignore_map(void) {
   expect_map("x = a < .5'0; // tmt:ignore r\n", "a < .5", "*\x1er");
   /* a line comment continued by a backslash covers the next line too */
   expect_map("// tmt:ignore r \\\nstill comment\nx = a < 1;\n", "a < 1", "*\x1er \\ still comment");
-  /* a full spec drops the directives that do not fit */
+  /* a full spec drops the directives that do not fit, and keeps later ones that do: items of
+     2 + 127 and 2 + 124 bytes with a separator need 256 bytes, one more than fits */
+  {
+    char text[800], r1[128], r2[128], r3[16];
+    memset(r1, 'a', 127); r1[127] = '\0';
+    memset(r2, 'b', 124); r2[124] = '\0';
+    memset(r3, 'c', 10); r3[10] = '\0';
+    char got[TMT_IGNORE_SPEC_LEN];
+    snprintf(text, sizeof(text), "x = a < 1; /* tmt:ignore %s */ /* tmt:ignore %s */ /* tmt:ignore %s */\n", r1, r2, r3);
+    map_spec(text, "a < 1", got);
+    assert(strlen(got) == (2 + 127) + 1 + (2 + 10));
+    r2[123] = '\0';
+    snprintf(text, sizeof(text), "x = a < 1; /* tmt:ignore %s */ /* tmt:ignore %s */\n", r1, r2);
+    map_spec(text, "a < 1", got);
+    assert(strlen(got) == TMT_IGNORE_SPEC_LEN - 1);
+  }
   char big[600];
   snprintf(big, sizeof(big), "x = a < 1; /* tmt:ignore %0100d */ /* tmt:ignore %0100d */ /* tmt:ignore %0100d */\n",
            1, 2, 3);
