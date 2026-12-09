@@ -194,6 +194,23 @@ static char *read_fd_all(int fd, size_t *out_len) {
   return buf;
 }
 
+/* Whether a whole line has the shape of a record of either version: "RES\t<id>\t<verdict number>\t"
+   followed by the rest of its fields */
+static bool record_shaped(const char *l, const char *end) {
+  if (end - l < 4 || strncmp(l, "RES\t", 4) != 0) return false;
+  const char *p = l + 4;
+  const char *id_end = memchr(p, '\t', (size_t)(end - p));
+  if (!id_end || id_end == p) return false;
+  const char *v = id_end + 1;
+  const char *c = v;
+  while (c < end && isdigit((unsigned char)*c)) c++;
+  if (c == v || c == end || *c != '\t') return false;
+  /* evidence, witness and timeout evidence follow */
+  int tabs = 0;
+  for (const char *t = c; t < end; t++) tabs += *t == '\t';
+  return tabs >= 3;
+}
+
 /* Whether text reads as a checkpoint of some version: a header line "FP2\t<fp>" or "FP\t<fp>" with
    a fingerprint of the form tmtc writes (as long as this run's, of letters, digits, '-' and '_'),
    and every other whole line a header or a record */
@@ -213,7 +230,7 @@ static bool looks_like_checkpoint(const char *buf, const char *expected_fp) {
       }
     } else if (l == buf) {
       return false;
-    } else if (nl ? strncmp(l, "RES\t", 4) != 0 : strncmp(l, "RES\t", (size_t)(end - l) < 4 ? (size_t)(end - l) : 4) != 0) {
+    } else if (nl ? !record_shaped(l, end) : strncmp(l, "RES\t", (size_t)(end - l) < 4 ? (size_t)(end - l) : 4) != 0) {
       /* a whole line must be a record; a last line cut short, the start of a record or header */
       return false;
     }

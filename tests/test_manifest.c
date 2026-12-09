@@ -291,6 +291,15 @@ int main(int argc, char **argv) {
       assert(ob && strcmp(ob, one_line[k]) == 0);
       free(ob);
     }
+    /* ... nor a summary with a header-like line and a result row that is no record */
+    static const char summary[] =
+        "FP\tfp2\nRES\tPASS\n";
+    tf = fopen(link_path, "w");
+    assert(tf);
+    fputs(summary, tf);
+    fclose(tf);
+    assert(tmt_checkpoint_load(link_path, "fp2", &ml, true) == -1);
+    assert(file_size(link_path) == (long)strlen(summary));
     unlink(link_path);
     unlink(user_file);
   }
