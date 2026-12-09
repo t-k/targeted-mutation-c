@@ -61,6 +61,7 @@ static int g_private_parent_fd = -1;
 static int g_private_dirs_fd[2] = {-1, -1}; /* <project>, <project>/.tmt-c-work */
 static char g_private_run_name[32];
 static bool g_private_made[2]; /* this run created .tmt-c-work, .tmt-c-work/tmp */
+static struct stat g_private_made_id[2]; /* ... and which directories those were */
 static atomic_uint g_private_seq;
 
 static const char *private_parent(void) {
@@ -81,10 +82,24 @@ static void close_private(void) {
 
 /* Create (or open the existing) real directory `name` under `dirfd`, never through a link, noting
    whether this call created it */
-static int open_real_dir_made(int dirfd, const char *name, bool *made) {
-  if (mkdirat(dirfd, name, 0700) == 0) *made = true;
+static int open_real_dir_made(int dirfd, const char *name, bool *made, struct stat *id) {
+  bool now = false;
+  if (mkdirat(dirfd, name, 0700) == 0) now = true;
   else if (errno != EEXIST) return -1;
-  return openat(dirfd, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+  int fd = openat(dirfd, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+  if (fd >= 0 && now) {
+    *made = fstat(fd, id) == 0;
+  }
+  return fd;
+}
+
+/* Remove the empty directory `name` under `dirfd` only if it is still the one recorded */
+static void rmdir_if_same(int dirfd, const char *name, const struct stat *id) {
+  struct stat now;
+  if (fstatat(dirfd, name, &now, AT_SYMLINK_NOFOLLOW) == 0 && S_ISDIR(now.st_mode) && now.st_dev == id->st_dev &&
+      now.st_ino == id->st_ino) {
+    (void)unlinkat(dirfd, name, AT_REMOVEDIR);
+  }
 }
 
 int tmt_runner_place_private_tmpdirs(const char *abs_proj) {
@@ -105,10 +120,18 @@ int tmt_runner_place_private_tmpdirs(const char *abs_proj) {
      them and making the run directory in them: open the chain again */
   for (int attempt = 0; attempt < 8 && g_private_parent_fd < 0; attempt++) {
     if (g_private_dirs_fd[1] >= 0) close(g_private_dirs_fd[1]);
-    g_private_dirs_fd[1] = open_real_dir_made(proj, ".tmt-c-work", &g_private_made[0]);
-    if (g_private_dirs_fd[1] < 0) { close_private(); return -1; }
-    int tmp = open_real_dir_made(g_private_dirs_fd[1], "tmp", &g_private_made[1]);
-    if (tmp < 0) { close_private(); return -1; }
+    g_private_dirs_fd[1] = open_real_dir_made(proj, ".tmt-c-work", &g_private_made[0], &g_private_made_id[0]);
+    if (g_private_dirs_fd[1] < 0) {
+      if (errno == ENOENT) continue; /* removed between mkdir and open: again */
+      close_private();
+      return -1;
+    }
+    int tmp = open_real_dir_made(g_private_dirs_fd[1], "tmp", &g_private_made[1], &g_private_made_id[1]);
+    if (tmp < 0) {
+      if (errno == ENOENT) continue; /* .tmt-c-work itself was removed meanwhile */
+      close_private();
+      return -1;
+    }
     for (unsigned k = 0; k < 64 && g_private_parent_fd < 0; k++) {
       uint64_t usec = (uint64_t)(tmt_now_sec() * 1e6);
       unsigned r = (unsigned)getpid() * 2654435761u ^ (unsigned)(usec & 0xffffffffu) ^ (k * 40503u);
@@ -145,8 +168,8 @@ void tmt_runner_unplace_private_tmpdirs(void) {
       close(tmp);
     }
     /* Only what this run made, and only when empty (another run's directory keeps them) */
-    if (g_private_made[1]) (void)unlinkat(g_private_dirs_fd[1], "tmp", AT_REMOVEDIR);
-    if (g_private_made[0]) (void)unlinkat(g_private_dirs_fd[0], ".tmt-c-work", AT_REMOVEDIR);
+    if (g_private_made[1]) rmdir_if_same(g_private_dirs_fd[1], "tmp", &g_private_made_id[1]);
+    if (g_private_made[0]) rmdir_if_same(g_private_dirs_fd[0], ".tmt-c-work", &g_private_made_id[0]);
   }
   close_private();
 }
@@ -393,7 +416,8 @@ static bool remove_entry(int parent, const char *name, dev_t dev, long mnt, int 
   return all && (unlinkat(parent, name, AT_REMOVEDIR) == 0 || errno == ENOENT);
 }
 
-static void remove_private_tmpdir(const char *dir) {
+/* Remove a command's TMPDIR, only if `dir` still names the directory made for it (`id`) */
+static void remove_private_tmpdir(const char *dir, const struct stat *id) {
   const char *slash = strrchr(dir, '/');
   if (!slash) return;
   char parent[1100];
@@ -417,7 +441,9 @@ static void remove_private_tmpdir(const char *dir) {
 #endif
     gone = true;
     if (fstatat(pfd, slash + 1, &st, AT_SYMLINK_NOFOLLOW) == 0) {
-      gone = S_ISDIR(st.st_mode) && remove_entry(pfd, slash + 1, st.st_dev, mnt, 0);
+      /* Another directory in its place (the command moved its own away): not ours to remove */
+      gone = S_ISDIR(st.st_mode) && st.st_dev == id->st_dev && st.st_ino == id->st_ino &&
+             remove_entry(pfd, slash + 1, st.st_dev, mnt, 0);
     } else if (errno != ENOENT) {
       gone = false;
     }
@@ -431,6 +457,16 @@ static void remove_private_tmpdir(const char *dir) {
 }
 
 static pthread_mutex_t g_spawn_mu = PTHREAD_MUTEX_INITIALIZER;
+
+/* Every fork of tmtc's worker threads holds this from creating its descriptors to forking, so no
+   child inherits another's pipe before it is marked close-on-exec */
+void tmt_runner_spawn_lock(void) {
+  pthread_mutex_lock(&g_spawn_mu);
+}
+
+void tmt_runner_spawn_unlock(void) {
+  pthread_mutex_unlock(&g_spawn_mu);
+}
 
 static void sig_handler(int sig) {
   g_interrupted_sig = sig;
@@ -522,6 +558,8 @@ int tmt_runner_exec(const char *cmd, const char *cwd, const char *const *extra_e
   /* A TMPDIR of its own, unless the caller sets one: what a failed or killed test leaves there
      goes with it */
   char tmpdir[1100] = "";
+  struct stat tmp_id; /* the directory made for this command */
+  memset(&tmp_id, 0, sizeof(tmp_id));
   char tmpdir_env[1120] = "";
   const char *with_tmp[64];
   const char *const *env = extra_env;
@@ -532,6 +570,7 @@ int tmt_runner_exec(const char *cmd, const char *cwd, const char *const *extra_e
       nextra + 2 <= sizeof(with_tmp) / sizeof(with_tmp[0])) {
     bool made;
     if (g_private_parent_fd >= 0) {
+      memset(&tmp_id, 0, sizeof(tmp_id));
       /* In this run's own directory, by descriptor */
       made = false;
       for (int k = 0; k < 64 && !made; k++) {
@@ -542,9 +581,10 @@ int tmt_runner_exec(const char *cmd, const char *cwd, const char *const *extra_e
           /* The command gets a path: it must still lead to the directory made (the run directory
              may have been moved meanwhile) */
           snprintf(tmpdir, sizeof(tmpdir), "%s/%s", g_private_parent, name);
-          struct stat by_fd, by_path;
-          if (fstatat(g_private_parent_fd, name, &by_fd, AT_SYMLINK_NOFOLLOW) != 0 ||
-              lstat(tmpdir, &by_path) != 0 || by_fd.st_dev != by_path.st_dev || by_fd.st_ino != by_path.st_ino) {
+          struct stat by_path;
+          if (fstatat(g_private_parent_fd, name, &tmp_id, AT_SYMLINK_NOFOLLOW) != 0 || !S_ISDIR(tmp_id.st_mode) ||
+              lstat(tmpdir, &by_path) != 0 || !S_ISDIR(by_path.st_mode) || tmp_id.st_dev != by_path.st_dev ||
+              tmp_id.st_ino != by_path.st_ino) {
             (void)unlinkat(g_private_parent_fd, name, AT_REMOVEDIR);
             made = false;
             break;
@@ -555,7 +595,7 @@ int tmt_runner_exec(const char *cmd, const char *cwd, const char *const *extra_e
       }
     } else {
       snprintf(tmpdir, sizeof(tmpdir), "%s/tmt.XXXXXX", private_parent());
-      made = mkdtemp(tmpdir) != NULL;
+      made = mkdtemp(tmpdir) != NULL && lstat(tmpdir, &tmp_id) == 0 && S_ISDIR(tmp_id.st_mode);
     }
     if (made) {
       snprintf(tmpdir_env, sizeof(tmpdir_env), "TMPDIR=%s", tmpdir);
@@ -576,7 +616,7 @@ int tmt_runner_exec(const char *cmd, const char *cwd, const char *const *extra_e
     env = with_tmp;
   }
   int rc = runner_exec(cmd, cwd, env, timeout_sec, kill_grace_sec, network_none, out, t0);
-  if (tmpdir[0]) remove_private_tmpdir(tmpdir);
+  if (tmpdir[0]) remove_private_tmpdir(tmpdir, &tmp_id);
   return rc;
 }
 

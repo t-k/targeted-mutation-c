@@ -2473,7 +2473,10 @@ int tmt_run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_stat
                             cfg->build_timeout_sec, cfg->kill_grace_sec, false, &bres);
   stats->baseline_build_sec = bres.elapsed_sec;
   /* Only this build reads the target list: a kept --work-dir does not collect one per run */
-  if (env_targets[0]) (void)unlink(env_targets + strlen("TMT_TARGETS_FILE="));
+  if (env_targets[0] && unlink(env_targets + strlen("TMT_TARGETS_FILE=")) != 0 && errno != ENOENT && !cfg->quiet) {
+    fprintf(stderr, "[tmtc] warning: could not remove the target list %s: %s\n", env_targets + strlen("TMT_TARGETS_FILE="),
+            strerror(errno));
+  }
   if (brc != 0 || bres.spawn_failed || bres.exit_code != 0 || bres.timed_out) {
     stats->baseline_failed = true;
     snprintf(stats->baseline_error, sizeof(stats->baseline_error),

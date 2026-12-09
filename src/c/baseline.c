@@ -117,6 +117,57 @@ static bool cut_header(const char *head, size_t len) {
   return memcmp(head, "FP2\t", n) == 0;
 }
 
+/* Whether every header in a checkpoint's text is this run's: the first line, and any other "FP"
+   line (another run started on the same empty file writes its own further down) */
+static bool headers_match(const char *buf, const char *expected_fp) {
+  size_t fpl = strlen(expected_fp);
+  const char *nl0 = strchr(buf, '\n');
+  if (strncmp(buf, "FP2\t", 4) != 0 || !nl0 || (size_t)(nl0 - buf - 4) != fpl || memcmp(buf + 4, expected_fp, fpl) != 0) {
+    return false;
+  }
+  for (const char *h = nl0 + 1; *h;) {
+    const char *nl = strchr(h, '\n');
+    if (nl && strncmp(h, "FP", 2) == 0 &&
+        (strncmp(h, "FP2\t", 4) != 0 || (size_t)(nl - h - 4) != fpl || memcmp(h + 4, expected_fp, fpl) != 0)) {
+      return false;
+    }
+    if (!nl) break;
+    h = nl + 1;
+  }
+  return true;
+}
+
+/* Lock a checkpoint for writing, across processes (released when fd is closed). A signal tmtc is
+   told to stop on ends the wait. */
+static bool lock_checkpoint(int fd) {
+  struct flock fl;
+  memset(&fl, 0, sizeof(fl));
+  fl.l_type = F_WRLCK;
+  fl.l_whence = SEEK_SET; /* the whole file */
+  while (fcntl(fd, F_SETLKW, &fl) != 0) {
+    if (errno != EINTR || tmt_runner_interrupted(NULL)) return false;
+  }
+  return true;
+}
+
+/* Empty a checkpoint whose header is not this run's, in place and under the lock: another run
+   that has written a matching checkpoint since is left alone, and an appender holding the file
+   sees it empty and writes the header */
+static void reset_checkpoint(const char *path, const char *expected_fp) {
+  int fd = open(path, O_RDWR | O_CLOEXEC);
+  if (fd < 0) return;
+  if (lock_checkpoint(fd)) {
+    /* Checked again under the lock: the file read before may have been replaced or rewritten */
+    size_t len = 0;
+    char *buf = tmt_read_file(path, &len);
+    struct stat a, b;
+    bool same = fstat(fd, &a) == 0 && stat(path, &b) == 0 && a.st_dev == b.st_dev && a.st_ino == b.st_ino;
+    if (same && buf && !(len == 0 || cut_header(buf, len)) && !headers_match(buf, expected_fp)) (void)ftruncate(fd, 0);
+    free(buf);
+  }
+  close(fd);
+}
+
 int tmt_checkpoint_load(const char *path, const char *expected_fp,
                         tmt_mutant_list *mutants, bool reset_on_mismatch) {
   size_t len = 0;
@@ -126,29 +177,14 @@ int tmt_checkpoint_load(const char *path, const char *expected_fp,
     free(buf);
     return 0;
   }
-  /* The header must be this run's. A checkpoint of an earlier version ("FP\t", records without the
-     end mark) has another fingerprint too, so it is a mismatch like any other. */
-  char *nl0 = strchr(buf, '\n');
-  if (strncmp(buf, "FP2\t", 4) != 0 || !nl0 || (size_t)(nl0 - buf - 4) != strlen(expected_fp) ||
-      memcmp(buf + 4, expected_fp, strlen(expected_fp)) != 0) {
+  /* Every header must be this run's, before any record is applied. A checkpoint of an earlier
+     version ("FP\t", records without the end mark) has another fingerprint too. */
+  if (!headers_match(buf, expected_fp)) {
     free(buf);
-    if (reset_on_mismatch) { unlink(path); return 0; }
+    if (reset_on_mismatch) { reset_checkpoint(path, expected_fp); return 0; }
     return -1;
   }
-  /* Every header first: another run's header further down (two runs started on one empty
-     checkpoint) makes the whole file another campaign's too, before any record is applied */
-  size_t fpl = strlen(expected_fp);
-  for (char *h = nl0 + 1; h && *h;) {
-    char *nl = strchr(h, '\n');
-    if (nl && strncmp(h, "FP", 2) == 0 &&
-        (strncmp(h, "FP2\t", 4) != 0 || (size_t)(nl - h - 4) != fpl || memcmp(h + 4, expected_fp, fpl) != 0)) {
-      free(buf);
-      if (reset_on_mismatch) { unlink(path); return 0; }
-      return -1;
-    }
-    h = nl ? nl + 1 : NULL;
-  }
-  char *line = nl0 + 1;
+  char *line = strchr(buf, '\n') + 1;
   while (line && *line) {
     char *nl = strchr(line, '\n');
     if (nl) *nl = '\0';
@@ -190,14 +226,7 @@ int tmt_checkpoint_append(const char *path, const char *fp, const tmt_mutant *m)
   if (fd < 0) return -1;
   /* One appender at a time, across processes: checking the header and writing it, or a record
      under it, is one step, so two runs started on one empty checkpoint cannot both write */
-  bool ok = true;
-  struct flock fl;
-  memset(&fl, 0, sizeof(fl));
-  fl.l_type = F_WRLCK;
-  fl.l_whence = SEEK_SET; /* the whole file; released when fd is closed */
-  while (fcntl(fd, F_SETLKW, &fl) != 0) {
-    if (errno != EINTR) { ok = false; break; }
-  }
+  bool ok = lock_checkpoint(fd);
   struct stat st;
   ok = ok && fstat(fd, &st) == 0;
   bool need_hdr = ok && st.st_size == 0;

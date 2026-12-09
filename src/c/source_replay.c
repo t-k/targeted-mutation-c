@@ -44,8 +44,17 @@ static void iso_rm_rf(const char *dir) {
 /* Execute command via argv array without shell interpolation; capture stdout */
 static char *exec_capture_argv(char *const *argv, size_t *out_len, int *out_exit) {
   int pfd[2];
-  if (pipe(pfd) != 0) { if (out_exit) *out_exit = -1; return NULL; }
+  tmt_runner_spawn_lock();
+  if (pipe(pfd) != 0) {
+    tmt_runner_spawn_unlock();
+    if (out_exit) *out_exit = -1;
+    return NULL;
+  }
+  /* A command another worker starts must not hold the write end, or reading here waits for it */
+  fcntl(pfd[0], F_SETFD, FD_CLOEXEC);
+  fcntl(pfd[1], F_SETFD, FD_CLOEXEC);
   pid_t pid = fork();
+  if (pid != 0) tmt_runner_spawn_unlock();
   if (pid < 0) { close(pfd[0]); close(pfd[1]); if (out_exit) *out_exit = -1; return NULL; }
   if (pid == 0) {
     close(pfd[0]);
@@ -123,7 +132,9 @@ static int run_cp(const char *src, const char *dst) {
   if (clonefile(src, dst, CLONE_NOFOLLOW) == 0) return 0;
   if (tmt_runner_interrupted(NULL)) return -1;
 #endif
+  tmt_runner_spawn_lock();
   pid_t pid = fork();
+  if (pid != 0) tmt_runner_spawn_unlock();
   if (pid < 0) return -1;
   if (pid == 0) {
     setpgid(0, 0);
@@ -140,7 +151,9 @@ static int run_cp(const char *src, const char *dst) {
   if (wait_cp_child(pid) == 0) return 0;
   if (tmt_runner_interrupted(NULL)) return -1;
 
+  tmt_runner_spawn_lock();
   pid = fork();
+  if (pid != 0) tmt_runner_spawn_unlock();
   if (pid < 0) return -1;
   if (pid == 0) {
     setpgid(0, 0);
@@ -388,7 +401,7 @@ int tmt_git_apply_since(tmt_config *cfg, const char *abs_proj,
       cur_file[0] = '\0';
     } else if (in_header && strncmp(line, "+++ ", 4) == 0) {
       int pr = diff_header_path(line + 4, new_file, sizeof(new_file));
-      if (pr < 0 || (pr > 0 && !since_name_ok(new_file))) {
+      if (pr < 0 || (pr > 0 && !since_name_ok(new_file) && since_file_selected(cfg, abs_proj, new_file, had_explicit_includes))) {
         overflow = "names a file this tool cannot take (a newline, or a path of 256 bytes or more)";
       } else if (pr > 0) {
         names_file = true; /* else "/dev/null": a deleted file */
@@ -472,7 +485,7 @@ int tmt_git_apply_since(tmt_config *cfg, const char *abs_proj,
     while (ul < ut_end) {
       char *eol = memchr(ul, '\0', (size_t)(ut_end - ul));
       if (!eol) eol = ut_end; /* exec_capture_argv ends the buffer with a NUL past ut_len */
-      if (ul[0] && !since_name_ok(ul)) {
+      if (ul[0] && !since_name_ok(ul) && since_file_selected(cfg, abs_proj, ul, had_explicit_includes)) {
         snprintf(err, err_cap, "--since: cannot take the untracked file '%.120s' (a newline or a path of 256 bytes or "
                  "more); rename it or pass target paths", ul);
         free(ut_out);

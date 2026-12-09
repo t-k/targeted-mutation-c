@@ -158,6 +158,9 @@ with open(os.path.join(proj, "new\nline.c"), "w") as f:
     f.write("int nl(int a) {\n  return a < 5;\n}\n")
 res = run([tmtc, "list", "--dir", proj, "--no-config", "--format", "json", "--since", "HEAD"])
 assert res.returncode == 1 and "cannot take the untracked file" in res.stderr, f"newline: {res.stdout[:300]} {res.stderr[-400:]}"
+# ... unless target paths leave it out
+res = run([tmtc, "list", "--dir", proj, "--no-config", "--format", "json", "--since", "HEAD", "x.c"])
+assert res.returncode == 0 and json.loads(res.stdout)["findings"] == [], f"newline outside the targets: {res.stderr[-400:]}"
 os.remove(os.path.join(proj, "new\nline.c"))
 # analyze with a target path on a clean tree, when the build has nothing to recompile: no mutant, no error
 with open(os.path.join(proj, "main.c"), "w") as f:

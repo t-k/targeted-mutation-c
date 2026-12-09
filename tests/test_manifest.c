@@ -39,6 +39,11 @@ static void expect_site(const char *dir, const char *site_line, uint8_t ignored,
   tmt_site_list_free(&sites);
 }
 
+static long file_size(const char *p) {
+  struct stat st;
+  return stat(p, &st) == 0 ? (long)st.st_size : -1;
+}
+
 int main(int argc, char **argv) {
   assert(argc == 2);
   const char *dir = argv[1];
@@ -172,7 +177,7 @@ int main(int argc, char **argv) {
   char *ubody = tmt_read_file(fresh, &ulen);
   assert(ubody && strcmp(ubody, legacy) == 0);
   free(ubody);
-  assert(tmt_checkpoint_load(fresh, "fp2", &ml, true) == 0 && access(fresh, F_OK) != 0);
+  assert(tmt_checkpoint_load(fresh, "fp2", &ml, true) == 0 && file_size(fresh) == 0);
   /* Neither is a header of another fingerprint that only shares a prefix with this one */
   cf = fopen(fresh, "w");
   assert(cf);
@@ -189,7 +194,7 @@ int main(int argc, char **argv) {
   /* ... and reset drops it before any of its records is applied */
   ml.items[0].verdict = 0;
   ml.items[0].evidence[0] = '\0';
-  assert(tmt_checkpoint_load(fresh, "fp2", &ml, true) == 0 && access(fresh, F_OK) != 0);
+  assert(tmt_checkpoint_load(fresh, "fp2", &ml, true) == 0 && file_size(fresh) == 0);
   assert(ml.items[0].verdict == 0 && ml.items[0].evidence[0] == '\0');
   /* An append under another fingerprint (a run that started on the same empty file) changes nothing */
   assert(tmt_checkpoint_append(fresh, "fp2", &again) == 0);

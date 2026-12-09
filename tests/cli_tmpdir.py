@@ -274,7 +274,7 @@ if os.getuid() != 0:
     finally:
         os.chmod(wonly, 0o700)
     rep = json.loads(res.stdout)
-    assert res.returncode == 0 and rep["summary"]["incomplete"] == 0, f"wonly: {res.stdout[:800]} {res.stderr[-600:]}"
+    assert res.returncode == 0 and rep["summary"]["incomplete"] == 0, f"wonly: {[(fd['verdict'], fd.get('detail')) for fd in rep['findings']]} {res.stderr[-600:]}"
     assert os.listdir(wonly) == [], f"wonly: left behind: {os.listdir(wonly)}"
 
 # With TMPDIR inside the project, the commands' own TMPDIRs go to .tmt-c-work/tmp, which no build copy
@@ -303,6 +303,19 @@ res = run([tmtc, "analyze", "--dir", root, "--no-config", "--format", "json", "-
 rep = json.loads(res.stdout)
 assert res.returncode == 0 and rep["summary"]["incomplete"] == 0, f"isroot: {res.stdout[:1200]} {res.stderr[-800:]}"
 assert not os.path.exists(marker + "-root") and not any(e.startswith("tmt.") for e in os.listdir(root)), os.listdir(root)
+# A command that moves its TMPDIR away and puts another directory in its place: cleanup leaves that
+# one alone (it removed whatever held the name)
+root = project("replaced")
+base = os.path.join(scratch, "tmp-replaced")
+os.makedirs(base)
+res = run([tmtc, "analyze", "--dir", root, "--no-config", "--format", "json", "--quiet", "--build-cmd",
+           "$CC -std=c11 main.c lib.c -o app", "--test-cmd",
+           'mv "$TMPDIR" "$TMPDIR.moved" && mkdir "$TMPDIR" && echo keep > "$TMPDIR/sentinel"; ./app', "lib.c"], base)
+assert res.returncode == 0, f"replaced: {res.stdout[:600]} {res.stderr[-600:]}"
+kept = [e for e in os.listdir(base) if e.startswith("tmt.") and not e.endswith(".moved")]
+assert kept and all(os.path.exists(os.path.join(base, e, "sentinel")) for e in kept), os.listdir(base)
+assert "could not be removed whole" in res.stderr, res.stderr[-600:]
+
 # A .tmt-c-work that is a link to another directory is not used: nothing is made there
 root = project("worklink")
 os.makedirs(os.path.join(root, "tmp"))
