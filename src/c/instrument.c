@@ -346,6 +346,10 @@ static char *restore_splices(const char *src, size_t s0, size_t s1, const char *
   size_t at[CAP], len[CAP];
   bool used[CAP];
   size_t n = 0;
+  /* the span's line comments (up to their line break): a backslash in one is no splice */
+  size_t cat[CAP], clen[CAP];
+  bool cused[CAP];
+  size_t nc = 0;
   for (size_t k = s0; k < s1;) {
     size_t e = skip_literal(src, k, s1);
     if (e > k) {
@@ -363,7 +367,13 @@ static char *restore_splices(const char *src, size_t s0, size_t s1, const char *
       continue;
     }
     if (src[k] == '/' && k + 1 < s1 && src[k + 1] == '/') {
+      size_t c0 = k;
       while (k < s1 && src[k] != '\n') k++;
+      if (nc == CAP) return NULL;
+      cat[nc] = c0;
+      clen[nc] = k - c0;
+      cused[nc] = false;
+      nc++;
       continue;
     }
     k++;
@@ -376,6 +386,23 @@ static char *restore_splices(const char *src, size_t s0, size_t s1, const char *
     size_t e = skip_literal(out, j, plen);
     if (e > j) {
       j = e;
+      continue;
+    }
+    if (out[j] == '/' && j + 1 < plen && out[j + 1] == '/') {
+      /* one of the span's line comments, read on one line: passed over whole */
+      size_t cpick = nc;
+      for (size_t i = 0; i < nc && cpick == nc; i++) {
+        if (cused[i] || j + clen[i] > plen) continue;
+        bool same = true;
+        for (size_t q = 0; q < clen[i] && same; q++) same = flat_char(src[cat[i] + q]) == flat_char(out[j + q]);
+        if (same) cpick = i;
+      }
+      if (cpick < nc) {
+        cused[cpick] = true;
+        j += clen[cpick];
+      } else {
+        j += 2;
+      }
       continue;
     }
     if (out[j] != '\\') {
@@ -859,25 +886,22 @@ void tmt_expand_site_mutants(const tmt_site *s, uint64_t build_id, int profile,
       snprintf(wrapped, sizeof(wrapped), "(%s)", repl);
       snprintf(repl, sizeof(repl), "%s", wrapped);
     } else {
-      /* The outer || of a || b || c written as "a || b && c" would read a || (b && c): the left
-         operand is parenthesized, (a || b) && c, as the probe evaluates it.
-         "||" and "&&" have one length, so the left operand stands where it did */
+      /* The outer || of a || b || c written as "a || b && c" would read a || (b && c): both
+         operands are parenthesized, (a || b) && (c), as the probe evaluates them. Always: a || may
+         hide in either as "or" (<iso646.h>) or in a macro (#define EITHER a || b), where nothing
+         in the text shows it. "||" and "&&" have one length, so the operands stand where they did */
       size_t lo = s->lhs_start_off - s->start_off;
       size_t ll = (s->lhs_end_off > s->lhs_start_off) ? (size_t)(s->lhs_end_off - s->lhs_start_off) : 0;
-      size_t rl = strlen(repl);
-      if (s->lhs_start_off >= s->start_off && ll > 0 && lo + ll <= rl) {
-        char lhs_text[sizeof(repl)];
-        snprintf(lhs_text, sizeof(lhs_text), "%.*s", (int)ll, repl + lo);
-        /* Any left operand but one name or number: a || may hide in it as "or" (<iso646.h>) or in a
-           macro, where a search for the text does not see it */
-        bool plain = true;
-        for (size_t k = 0; lhs_text[k] && plain; k++) plain = isalnum((unsigned char)lhs_text[k]) || lhs_text[k] == '_';
-        if (!plain) {
-          /* cut off when it does not fit: the source rewrite then refuses it (as above) */
-          char wrapped[sizeof(repl) + 2];
-          snprintf(wrapped, sizeof(wrapped), "%.*s(%s)%s", (int)lo, repl, lhs_text, repl + lo + ll);
-          snprintf(repl, sizeof(repl), "%s", wrapped);
-        }
+      size_t ro = s->rhs_start_off - s->start_off;
+      size_t rl_ = (s->rhs_end_off > s->rhs_start_off) ? (size_t)(s->rhs_end_off - s->rhs_start_off) : 0;
+      size_t total = strlen(repl);
+      if (s->lhs_start_off >= s->start_off && s->rhs_start_off >= s->lhs_end_off && ll > 0 && rl_ > 0 &&
+          lo + ll <= ro && ro + rl_ <= total) {
+        /* cut off when it does not fit: the source rewrite then refuses it (as above) */
+        char wrapped[sizeof(repl) + 4];
+        snprintf(wrapped, sizeof(wrapped), "%.*s(%.*s)%.*s(%.*s)%s", (int)lo, repl, (int)ll, repl + lo,
+                 (int)(ro - lo - ll), repl + lo + ll, (int)rl_, repl + ro, repl + ro + rl_);
+        snprintf(repl, sizeof(repl), "%s", wrapped);
       }
     }
     snprintf(desc, sizeof(desc), "replace %s with %s", s->op == 1u ? "&&" : "||", flip);

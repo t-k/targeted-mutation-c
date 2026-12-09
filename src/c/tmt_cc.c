@@ -322,20 +322,36 @@ static void record_output_kept(const char *path, const struct stat *checked, boo
 
 /* The archive -lname (or -l:file) names in the search directories, into path ("" when none): a
    directory with a shared library of that name gives the shared one unless static is set */
-static void resolve_link_lib(const char *const *dirs, int nd, const char *name, bool static_only, char *path,
-                             size_t cap) {
+/* Whether directory dir has the shared library -lname takes there: libname.so for GNU ld, the
+   .tbd / .dylib (and .so) ld64 looks for */
+static bool dir_has_shared_lib(const char *dir, const char *name) {
+#ifdef __APPLE__
+  static const char *const exts[] = { ".tbd", ".dylib", ".so" };
+#else
+  static const char *const exts[] = { ".so" };
+#endif
+  for (size_t e = 0; e < sizeof(exts) / sizeof(exts[0]); e++) {
+    char so[PATH_MAX];
+    struct stat sst;
+    int sn = snprintf(so, sizeof(so), "%s/lib%s%s", dir, name, exts[e]);
+    if (sn > 0 && (size_t)sn < sizeof(so) && stat(so, &sst) == 0) return true;
+  }
+  return false;
+}
+
+/* dylibs_first: ld64's -search_dylibs_first, a shared library in any directory before an archive
+   in any */
+static void resolve_link_lib(const char *const *dirs, int nd, const char *name, bool static_only, bool dylibs_first,
+                             char *path, size_t cap) {
   path[0] = '\0';
   bool exact = name[0] == ':';
-  for (int d = 0; d < nd; d++) {
-    if (!exact && !static_only) {
-      static const char *const exts[] = { ".so", ".dylib", ".tbd" };
-      for (size_t e = 0; e < sizeof(exts) / sizeof(exts[0]); e++) {
-        char so[PATH_MAX];
-        struct stat sst;
-        int sn = snprintf(so, sizeof(so), "%s/lib%s%s", dirs[d], name, exts[e]);
-        if (sn > 0 && (size_t)sn < sizeof(so) && stat(so, &sst) == 0) return; /* the shared one */
-      }
+  if (!exact && !static_only && dylibs_first) {
+    for (int d = 0; d < nd; d++) {
+      if (dir_has_shared_lib(dirs[d], name)) return;
     }
+  }
+  for (int d = 0; d < nd; d++) {
+    if (!exact && !static_only && dir_has_shared_lib(dirs[d], name)) return; /* the shared one */
     char cand[PATH_MAX];
     int cn = exact ? snprintf(cand, sizeof(cand), "%s/%s", dirs[d], name + 1)
                    : snprintf(cand, sizeof(cand), "%s/lib%s.a", dirs[d], name);
@@ -406,6 +422,8 @@ static void collect_link_archives(const arg_vec *args, arg_vec *out) {
   }
   dirs[nd++] = ".";
   bool bstatic = false;
+  bool dylibs_first = false;
+  for (int i = 0; i < seq.count; i++) dylibs_first |= linker[i] && strcmp(seq.items[i], "-search_dylibs_first") == 0;
   bool stack[32];
   int depth = 0;
   char path[PATH_MAX];
@@ -427,7 +445,7 @@ static void collect_link_archives(const arg_vec *args, arg_vec *out) {
       av_push(out, a);
     } else if (strncmp(a, "-l", 2) == 0 && (a[2] || i + 1 < seq.count)) {
       const char *name = a[2] ? a + 2 : seq.items[++i];
-      resolve_link_lib(dirs, nd, name, all_static || bstatic, path, sizeof(path));
+      resolve_link_lib(dirs, nd, name, all_static || bstatic, dylibs_first, path, sizeof(path));
       if (path[0]) av_push(out, path);
     }
   }
@@ -493,6 +511,44 @@ static void record_output_kept(const char *path, const struct stat *checked, boo
     (void)w;
     lock_fd(fd, false);
   }
+  close(fd);
+}
+
+/* The object a -c compile of src writes: out_path, or the source's name with .o in the working
+   directory */
+static void plain_object_path(const char *out_path, const char *src, char *obj, size_t cap) {
+  if (out_path) {
+    snprintf(obj, cap, "%s", out_path);
+    return;
+  }
+  char base_copy[512];
+  snprintf(base_copy, sizeof(base_copy), "%s", src);
+  char *bn = basename(base_copy);
+  size_t bl = strlen(bn);
+  const char *dot = strrchr(bn, '.');
+  snprintf(obj, cap, "%.*s.o", (int)(dot ? (size_t)(dot - bn) : bl), bn);
+}
+
+/* An object this build compiled without instrumenting it (a source outside the targets): its
+   SHA-256 goes to plain-objs.log, so that an archive holding it is known to be made of the build's
+   own objects (and is removed at the end, to be made again) */
+static void record_plain_object(const char *workdir, const char *obj) {
+  size_t len = 0;
+  char *data = tmt_read_file(obj, &len);
+  if (!data) return;
+  char sha[65];
+  tmt_sha256_hex((const uint8_t *)data, len, sha);
+  free(data);
+  char path[1024];
+  snprintf(path, sizeof(path), "%s/plain-objs.log", workdir);
+  int fd = open(path, O_CREAT | O_WRONLY | O_APPEND, 0644);
+  if (fd < 0) return;
+  char line[80];
+  int n = snprintf(line, sizeof(line), "%s\n", sha);
+  lock_fd(fd, true);
+  ssize_t w = write(fd, line, (size_t)n);
+  (void)w;
+  lock_fd(fd, false);
   close(fd);
 }
 
@@ -801,7 +857,10 @@ static int add_archive_members(const char *workdir, const char *archive, tmt_str
   if (foreign) *foreign = 0;
   size_t alen = 0;
   char *ar = tmt_read_file(archive, &alen);
-  if (!ar) return 0;
+  if (!ar) {
+    if (foreign) *foreign = 1; /* not read: what it holds is not known */
+    return 0;
+  }
   /* The archives inside: the file itself, or the slices of a universal one (lipo / libtool) */
   size_t slice_off[16], slice_len[16], nslices = 0;
   if (alen >= 8 && memcmp(ar, "!<arch>\n", 8) == 0) {
@@ -845,6 +904,10 @@ static int add_archive_members(const char *workdir, const char *archive, tmt_str
     free(sc);
   }
   closedir(dir);
+  char plain_path[1024];
+  snprintf(plain_path, sizeof(plain_path), "%s/plain-objs.log", workdir);
+  size_t plain_len = 0;
+  char *plain_shas = foreign ? tmt_read_file(plain_path, &plain_len) : NULL;
   int found = 0;
   for (size_t sl_i = 0; sl_i < nslices; sl_i++) {
   const char *base = ar + slice_off[sl_i];
@@ -891,7 +954,10 @@ static int add_archive_members(const char *workdir, const char *archive, tmt_str
       break;
     }
     bool marked = !matched && member_has_marker(data, clen);
-    if (!matched && !marked && foreign && !archive_index_member(hdr, data, clen)) (*foreign)++;
+    if (!matched && !marked && foreign && !archive_index_member(hdr, data, clen) &&
+        !(plain_shas && strstr(plain_shas, sha))) {
+      (*foreign)++;
+    }
     if (marked && manifest) {
       /* Instrumented, but not the bytes tmt-cc wrote (strip --strip-debug, objcopy): its sites
          cannot be known, so the run is incomplete rather than missing them */
@@ -904,6 +970,7 @@ static int add_archive_members(const char *workdir, const char *archive, tmt_str
   }
   av_free(&sc_paths);
   av_free(&sc_shas);
+  free(plain_shas);
   free(ar);
   return found;
 }
@@ -1455,7 +1522,17 @@ int tmt_cc_main(int argc, char **argv, bool is_cxx) {
     }
     /* Out-of-scope or fallback pass-through for -c */
     for (int i = 0; i < args.count; i++) av_push(&final_cmd, args.items[i]);
+    out_state plain_before[16];
+    char plain_obj[16][1024];
+    int nplain = c_inputs.count < 16 ? c_inputs.count : 16;
+    for (int i = 0; i < nplain; i++) {
+      plain_object_path(c_inputs.count == 1 ? out_path : NULL, c_inputs.items[i], plain_obj[i], sizeof(plain_obj[i]));
+      plain_before[i] = output_state(plain_obj[i]);
+    }
     int rc = run_argv_sync(final_cmd.items);
+    for (int i = 0; rc == 0 && i < nplain; i++) {
+      if (output_written(&plain_before[i], plain_obj[i])) record_plain_object(workdir, plain_obj[i]);
+    }
     targets_free(&targets); av_free(&final_cmd); av_free(&linked_objs); av_free(&args);
     av_free(&c_inputs); av_free(&o_inputs); av_free(&abi_flags); av_free(&clang_parse_flags); av_free(&narrow_parse_flags); av_free(&compile_flags);
     return rc;

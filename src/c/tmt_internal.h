@@ -68,6 +68,7 @@ typedef struct tmt_strbuf_s {
 #define TMT_SAN_SKIP_MARGIN 2   /* a comparison-margin mutant with no overflow-free source form */
 #define TMT_SAN_SKIP_MULTILINE 3 /* a comparison-margin mutant on an expression over several lines */
 #define TMT_SAN_SKIP_LONG 4      /* its expression or replacement fills the record (may be cut there) */
+#define TMT_SAN_SKIP_REWRITE 5   /* the source rewrite is refused (it would move a __LINE__, ...) */
 
 typedef struct tmt_site_s {
   uint32_t site_id;          /* runtime slot index within build */

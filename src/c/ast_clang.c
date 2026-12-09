@@ -386,12 +386,27 @@ static bool loc_in_file_offset(CXSourceLocation loc, CXFile expect_file, unsigne
 /* Verify operator token exists literally in source at expansion range and range does not straddle macro boundary.
    The operator is the first top-level expected_op token that starts at or after op_min_off: the end of the
    left operand, so that in a && b && c the outer node finds its own && and not the one inside a && b */
-/* Whether src[a, b) holds a line that starts (after blanks) with '#' */
+/* Whether src[a, b) holds a line that starts with '#' after blanks and block comments (a comment
+   counts as a blank there: "/" "* why *" "/ #if X" is a directive) */
 static bool span_has_directive(const char *src, unsigned a, unsigned b) {
   for (unsigned i = a; i < b; i++) {
     if (src[i] != '\n') continue;
     unsigned j = i + 1;
-    while (j < b && (src[j] == ' ' || src[j] == '\t')) j++;
+    for (;;) {
+      while (j < b && (src[j] == ' ' || src[j] == '\t' || src[j] == '\f' || src[j] == '\v')) j++;
+      if (j + 1 < b && src[j] == '/' && src[j + 1] == '*') {
+        unsigned k = j + 2;
+        while (k + 1 < b && !(src[k] == '*' && src[k + 1] == '/')) k++;
+        if (k + 1 >= b) break;
+        j = k + 2;
+        continue;
+      }
+      if (j + 1 < b && src[j] == '\\' && src[j + 1] == '\n') {
+        j += 2; /* a line splice */
+        continue;
+      }
+      break;
+    }
     if (j < b && src[j] == '#') return true;
   }
   return false;

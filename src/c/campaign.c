@@ -695,6 +695,8 @@ static void *sanitizer_worker(void *arg) {
 }
 
 /* Whether the mutant's expression in its source spans a line break (true when it cannot be read) */
+static bool source_rewrite_refused(const char *abs_proj, const tmt_mutant *m, const char *form);
+
 static bool source_span_has_break(const char *abs_proj, const tmt_mutant *m) {
   char path[PATH_MAX + 600];
   snprintf(path, sizeof(path), "%s/%s", abs_proj, m->file);
@@ -750,6 +752,12 @@ static void run_sanitizer_replays(const tmt_config *scfg, const char *abs_proj, 
       forms[n][0] = '\0';
       m->sanitizer_result = TMT_SAN_SKIPPED;
       m->sanitizer_skip = TMT_SAN_SKIP_MULTILINE;
+      continue;
+    }
+    if (source_rewrite_refused(abs_proj, m, m->rule == TMT_RULE_CMP_MARGIN ? forms[n] : NULL)) {
+      forms[n][0] = '\0';
+      m->sanitizer_result = TMT_SAN_SKIPPED;
+      m->sanitizer_skip = TMT_SAN_SKIP_REWRITE;
       continue;
     }
     todo[n++] = i;
@@ -818,6 +826,25 @@ static void run_sanitizer_replays(const tmt_config *scfg, const char *abs_proj, 
   free(forms);
 }
 
+/* Whether the source rewrite of m (in its margin form, form, when given) is refused: nothing a
+   rebuild of it would show */
+static bool source_rewrite_refused(const char *abs_proj, const tmt_mutant *m, const char *form) {
+  char path[PATH_MAX];
+  int pn = snprintf(path, sizeof(path), "%s/%s", abs_proj, m->file);
+  if (pn <= 0 || (size_t)pn >= sizeof(path)) return true;
+  size_t len = 0;
+  char *src = tmt_read_file(path, &len);
+  if (!src) return false; /* the rebuild reports what is wrong with the file */
+  tmt_mutant tried = *m;
+  if (form) snprintf(tried.replacement, sizeof(tried.replacement), "%s", form);
+  char *out = NULL;
+  size_t out_len = 0;
+  bool refused = tmt_apply_single_source_mutant(src, len, &tried, &out, &out_len) != 0;
+  free(out);
+  free(src);
+  return refused;
+}
+
 /* A mutant the sanitizer build may re-run (see run_sanitizer_replays): a survivor, or a pending
    mutant that may become one, of a source the copy holds */
 static bool sanitizer_may_rerun(const tmt_config *scfg, const char *abs_proj, const char *workdir,
@@ -829,6 +856,7 @@ static bool sanitizer_may_rerun(const tmt_config *scfg, const char *abs_proj, co
   if (m->rule == TMT_RULE_CMP_MARGIN && tmt_margin_source_form(m, form, sizeof(form)) != 0) return false;
   /* as run_sanitizer_replays skips it */
   if (m->rule == TMT_RULE_CMP_MARGIN && source_span_has_break(abs_proj, m)) return false;
+  if (source_rewrite_refused(abs_proj, m, m->rule == TMT_RULE_CMP_MARGIN ? form : NULL)) return false;
   return !tmt_source_replay_excluded(scfg, abs_proj, workdir, m->file);
 }
 
@@ -844,6 +872,7 @@ static bool audit_may_rebuild(const tmt_config *cfg, const char *abs_proj, const
       (tmt_margin_source_form(m, form, sizeof(form)) != 0 || source_span_has_break(abs_proj, m))) {
     return false;
   }
+  if (source_rewrite_refused(abs_proj, m, m->rule == TMT_RULE_CMP_MARGIN ? form : NULL)) return false;
   return m->verdict == 0 || m->verdict == TMT_V_KILLED || m->verdict == TMT_V_INPUT_GAP ||
          m->verdict == TMT_V_ASSERTION_GAP || m->verdict == TMT_V_PROBED_SURVIVOR;
 }
@@ -1509,12 +1538,46 @@ static bool built_instrumented(const tmt_config *cfg, const char *abs_path) {
   return found;
 }
 
-/* Whether bytes are what this run builds into an archive: an instrumented object (the marker) or
-   LLVM bitcode (whose marker is not spelled out) */
+/* The SHA-256 of the objects tmt-cc wrote in this run (the OBJ lines of the sidecars), set while
+   the digest is computed */
+static char *g_digest_built_shas = NULL;
+
+static char *load_built_object_shas(const char *workdir) {
+  tmt_strbuf sb;
+  sb_init(&sb);
+  char objs_dir[PATH_MAX];
+  snprintf(objs_dir, sizeof(objs_dir), "%s/objs", workdir);
+  DIR *dir = opendir(objs_dir);
+  if (dir) {
+    struct dirent *de;
+    while ((de = readdir(dir)) != NULL) {
+      size_t nl = strlen(de->d_name);
+      if (nl < 4 || strcmp(de->d_name + nl - 4, ".tsv") != 0) continue;
+      char sc_path[PATH_MAX];
+      snprintf(sc_path, sizeof(sc_path), "%s/%s", objs_dir, de->d_name);
+      size_t sl = 0;
+      char *sc = tmt_read_file(sc_path, &sl);
+      char *t1 = sc && strncmp(sc, "OBJ\t", 4) == 0 ? strchr(sc + 4, '\t') : NULL;
+      if (t1 && strlen(t1 + 1) >= 64) {
+        sb_append(&sb, t1 + 1, 64);
+        sb_append(&sb, "\n", 1);
+      }
+      free(sc);
+    }
+    closedir(dir);
+  }
+  return sb.data;
+}
+
+/* Whether bytes are what this run builds into an archive: an instrumented object (the marker), or
+   LLVM bitcode tmt-cc wrote in this run (its marker is not spelled out; a vendored LTO member is
+   an input) */
 static bool built_member(const char *data, size_t len) {
   if (len >= 4 && ((data[0] == 'B' && data[1] == 'C' && (unsigned char)data[2] == 0xC0 && (unsigned char)data[3] == 0xDE) ||
                    ((unsigned char)data[0] == 0xDE && (unsigned char)data[1] == 0xC0 && data[2] == 0x17 && data[3] == 0x0B))) {
-    return true;
+    char sha[65];
+    tmt_sha256_hex((const uint8_t *)data, len, sha);
+    return g_digest_built_shas && strstr(g_digest_built_shas, sha) != NULL;
   }
   static const char part1[] = "tmt-c-", part2[] = "instrumented-tu";
   char mark[32];
@@ -1774,9 +1837,10 @@ static void append_thin_archive_members(const char *abs_path, tmt_strbuf *sb) {
     free(ar);
     return;
   }
-  /* the names are relative to where the archive really is (a link to it may be elsewhere) */
+  /* the names are relative to the directory of the archive's path as the linker opens it (GNU ld
+     does not follow a link to it first) */
   char dir[PATH_MAX];
-  if (!realpath(abs_path, dir)) snprintf(dir, sizeof(dir), "%s", abs_path);
+  snprintf(dir, sizeof(dir), "%s", abs_path);
   char *slash = strrchr(dir, '/');
   if (slash) *slash = '\0';
   const char *names = NULL;
@@ -1844,6 +1908,8 @@ static void compute_project_content_digest(const tmt_config *cfg, const char *ab
   target_file_list files = {0};
   visited_dirs vd = {0};
   walk_checkpoint_inputs(cfg, workdir, abs_proj, "", 0, &vd, &files);
+  free(g_digest_built_shas);
+  g_digest_built_shas = load_built_object_shas(workdir);
   free(vd.dirs);
   if (files.count > 1) {
     qsort(files.items, files.count, sizeof(target_file), cmp_target_file);
@@ -1896,6 +1962,8 @@ static void compute_project_content_digest(const tmt_config *cfg, const char *ab
   tmt_sha256_hex((const uint8_t *)(sb.data ? sb.data : ""), sb.len, out_hex);
   sb_free(&sb);
   tfl_free(&files);
+  free(g_digest_built_shas);
+  g_digest_built_shas = NULL;
 }
 
 typedef struct worker_pool_s {
@@ -3852,7 +3920,11 @@ static int run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_s
       stats->interrupted_code = sig_code;
       for (size_t j = 0; j < mutants->count; j++) {
         /* also what was read off the interrupted baseline (a margin collapsed over its copies) */
-        if (mutants->items[j].verdict != TMT_V_IGNORED) mutants->items[j].verdict = TMT_V_UNEVALUATED;
+        if (mutants->items[j].verdict != TMT_V_IGNORED) {
+          mutants->items[j].verdict = TMT_V_UNEVALUATED;
+          mutants->items[j].evidence[0] = '\0';
+          mutants->items[j].detail[0] = '\0';
+        }
       }
       compute_stats(mutants, stats);
       trace_summary_free(&base_ts);

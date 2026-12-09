@@ -613,7 +613,8 @@ static void scan_stderr_rt_err(const char *buf, size_t n, size_t *pos, bool *saw
    so that these are what is printed */
 static bool says_stopped_by_signal(const char *text) {
   static const char *const k_marks[] = { "] Killed", "Killed: ", "Killed signal", "due to signal",
-                                         "] Terminated", "Terminated: ", "Segmentation fault", "Error 139", "Error 134", "] Aborted", "Error 137", "Error 143",
+                                         "] Terminated", "Terminated: ", "Segmentation fault", "Error 139", "Error 134", "] Aborted", "Abort trap",
+                                         "Bus error", "Illegal instruction", "Error 137", "Error 143",
                                          "terminated by signal", "execute command: Killed" };
   for (size_t i = 0; i < sizeof(k_marks) / sizeof(k_marks[0]); i++) {
     if (strstr(text, k_marks[i])) return true;
@@ -651,11 +652,28 @@ static void scan_stderr_signal(const char *buf, size_t n, char *carry, size_t *c
    messages */
 static __thread bool t_capture_stdout = false;
 
-/* A file for a child's output, already removed: nothing is left behind (-1 when none) */
+/* A file for a child's output, already removed: nothing is left behind (-1 when none). Under a
+   TMPDIR inside the project it goes to this run's directory in .tmt-c-work, which no build copy
+   takes (a copy made meanwhile would meet the name and lose the file) */
 static int open_scratch_file(void) {
-  const char *dir = getenv("TMPDIR");
+  if (g_private_parent_fd >= 0) {
+    for (unsigned k = 0; k < 64; k++) {
+      char name[64];
+      unsigned r = (unsigned)getpid() * 2654435761u ^ (unsigned)((uint64_t)(tmt_now_sec() * 1e6) & 0xffffffffu) ^
+                   (k * 40503u) ^ (unsigned)(uintptr_t)&name;
+      snprintf(name, sizeof(name), "out.%08x", r);
+      int fd = openat(g_private_parent_fd, name, O_RDWR | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+      if (fd >= 0) {
+        (void)unlinkat(g_private_parent_fd, name, 0);
+        return fd;
+      }
+      if (errno != EEXIST) break;
+    }
+  }
+  const char *dir = tmt_runner_tmp_base();
+  if (!dir || !dir[0]) dir = "/tmp";
   char path[PATH_MAX];
-  int n = snprintf(path, sizeof(path), "%s/tmt-c-out-XXXXXX", dir && dir[0] ? dir : "/tmp");
+  int n = snprintf(path, sizeof(path), "%s/tmt-c-out-XXXXXX", dir);
   if (n <= 0 || (size_t)n >= sizeof(path)) return -1;
   int fd = mkstemp(path);
   if (fd < 0) return -1;
@@ -1004,6 +1022,9 @@ static int runner_exec(const char *cmd, const char *cwd, const char *const *extr
   }
   if (out_fd >= 0) {
     scan_file_for_signals(out_fd, &out->saw_signal_msg);
+    /* emptied: a program the build left running writes on at its own offset, but what came
+       before is not kept */
+    if (ftruncate(out_fd, 0) != 0) { /* nothing more to do */ }
     close(out_fd);
   }
   if (kq >= 0) close(kq);
