@@ -186,6 +186,23 @@ int main(int argc, char **argv) {
           (unsigned)TMT_V_SOURCE_SURVIVOR, (unsigned)TMT_V_KILLED);
   fclose(cf);
   assert(tmt_checkpoint_load(fresh, "fp2", &ml, false) == -1);
+  /* ... and reset drops it before any of its records is applied */
+  ml.items[0].verdict = 0;
+  ml.items[0].evidence[0] = '\0';
+  assert(tmt_checkpoint_load(fresh, "fp2", &ml, true) == 0 && access(fresh, F_OK) != 0);
+  assert(ml.items[0].verdict == 0 && ml.items[0].evidence[0] == '\0');
+  /* An append under another fingerprint (a run that started on the same empty file) changes nothing */
+  assert(tmt_checkpoint_append(fresh, "fp2", &again) == 0);
+  size_t blen = 0;
+  char *before = tmt_read_file(fresh, &blen);
+  assert(before);
+  assert(tmt_checkpoint_append(fresh, "fp", &again) != 0);   /* a prefix of this one */
+  assert(tmt_checkpoint_append(fresh, "fp22", &again) != 0); /* this one as a prefix */
+  size_t alen = 0;
+  char *after = tmt_read_file(fresh, &alen);
+  assert(after && alen == blen && memcmp(before, after, blen) == 0);
+  free(before);
+  free(after);
   /* The same header again (rewritten after a cut) is no mismatch */
   cf = fopen(fresh, "w");
   assert(cf);

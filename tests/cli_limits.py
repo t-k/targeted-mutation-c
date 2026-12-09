@@ -76,6 +76,16 @@ x_lines = {ln for (fl, ln) in got if fl == "x.c"}
 assert x_lines == set(picked), f"instrumented: {len(x_lines & set(picked))} of {len(picked)} ranges, {len(x_lines - set(picked))} outside"
 assert not any(fl == "z.c" for (fl, _) in got), f"instrumented: an exclude past 4 KB was dropped: {sorted(got)[:5]}"
 assert not any(fl == "w.c" for (fl, _) in got), f"instrumented: a source that is no target was mutated: {sorted(got)[:5]}"
+# A range path is passed to tmt-cc as written (a leading blank was lost)
+with open(os.path.join(proj, " lead.c"), "w") as f:
+    f.write("int l1(int a) {\n  return a < 3;\n}\nint l2(int a) {\n  return a > 4;\n}\n")
+res = run([tmtc, "analyze", "--dir", proj, "--no-config", "--format", "json", "--timeout-as-killed",
+           "--build-cmd", "$CC -c ' lead.c' -o lead.o && $CC -c main.c -o main.o && $CC lead.o main.o -o app",
+           "--test-cmd", "./app", "--lines", " lead.c:2", " lead.c"])
+rep_lead = json.loads(res.stdout) if res.stdout.startswith("{") else None
+assert rep_lead is not None and {fd["line"] for fd in rep_lead["findings"]} == {2}, \
+    f"leading blank: rc={res.returncode} {res.stdout[:600]} {res.stderr[-600:]}"
+os.remove(os.path.join(proj, " lead.c"))
 for name in ("z.c", "w.c", "main.c"):
     os.remove(os.path.join(proj, name))
 print("[cli] S25 --lines takes up to 1024 ranges and --exclude 64 patterns; more is an error.")
@@ -136,6 +146,19 @@ for odd in ("two words.c", 'q"uote.c'):
     assert res.returncode == 0 and {(fd["file"], fd["line"]) for fd in json.loads(res.stdout)["findings"]} == {(odd, 2)}, \
         f"{odd}: {res.stdout[:600]} {res.stderr[-400:]}"
 subprocess.run(git + ["commit", "-qam", "odd names changed"], cwd=proj, check=True, capture_output=True)
+# ... also untracked (git ls-files quotes such a name unless asked not to)
+with open(os.path.join(proj, 'u"ntracked.c'), "w") as f:
+    f.write("int un(int a) {\n  return a < 5;\n}\n")
+res = run([tmtc, "list", "--dir", proj, "--no-config", "--format", "json", "--since", "HEAD", 'u"ntracked.c'])
+assert res.returncode == 0 and {fd["file"] for fd in json.loads(res.stdout)["findings"]} == {'u"ntracked.c'}, \
+    f"untracked quoted: {res.stdout[:600]} {res.stderr[-400:]}"
+os.remove(os.path.join(proj, 'u"ntracked.c'))
+# A name with a newline cannot reach tmt-cc's line-based target list: an error, not a dropped file
+with open(os.path.join(proj, "new\nline.c"), "w") as f:
+    f.write("int nl(int a) {\n  return a < 5;\n}\n")
+res = run([tmtc, "list", "--dir", proj, "--no-config", "--format", "json", "--since", "HEAD"])
+assert res.returncode == 1 and "cannot take the untracked file" in res.stderr, f"newline: {res.stdout[:300]} {res.stderr[-400:]}"
+os.remove(os.path.join(proj, "new\nline.c"))
 # analyze with a target path on a clean tree, when the build has nothing to recompile: no mutant, no error
 with open(os.path.join(proj, "main.c"), "w") as f:
     f.write("int main(void) { return 0; }\n")
@@ -176,6 +199,12 @@ if os.path.exists("/dev/full"):
         res = subprocess.run([tmtc, "list", "--dir", big, "--no-config", "--format", "json", "w.c"],
                              stdout=full, stderr=subprocess.PIPE, text=True, timeout=600)
     assert res.returncode == 1 and "cannot write the report to standard output" in res.stderr, res.stderr[-400:]
+# ... and to a reader that went away
+pr = subprocess.Popen([tmtc, "list", "--dir", big, "--no-config", "--format", "json", "w.c"],
+                      stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+pr.stdout.close()
+_, err_txt = pr.communicate(timeout=600)
+assert pr.returncode == 1 and "cannot write the report to standard output" in err_txt, f"closed pipe: rc={pr.returncode} {err_txt[-400:]}"
 res = run([tmtc, "list", "--dir", big, "--no-config", "--format", "json", "--out", os.path.join(big, "missing", "r.json"), "w.c"])
 assert res.returncode == 1 and "cannot write the report to" in res.stderr, res.stderr[-400:]
 print("[cli] S25 --since takes every changed hunk up to the limit, and refuses a larger diff.")

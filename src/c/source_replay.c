@@ -315,6 +315,12 @@ static int diff_header_path(const char *s, char *out, size_t cap) {
   return o > 0 ? 1 : -1;
 }
 
+/* A changed file's name must reach the scan and tmt-cc unchanged: no newline (the target list is
+   line-based) and short enough for a target pattern */
+static bool since_name_ok(const char *name) {
+  return !strchr(name, '\n') && strlen(name) < 256;
+}
+
 /* With target paths given, only the changes under them count toward --since */
 static bool since_file_selected(const tmt_config *cfg, const char *abs_proj, const char *rel, bool explicit_includes) {
   if (!explicit_includes) return true;
@@ -382,8 +388,8 @@ int tmt_git_apply_since(tmt_config *cfg, const char *abs_proj,
       cur_file[0] = '\0';
     } else if (in_header && strncmp(line, "+++ ", 4) == 0) {
       int pr = diff_header_path(line + 4, new_file, sizeof(new_file));
-      if (pr < 0) {
-        overflow = "names a file this parser cannot read";
+      if (pr < 0 || (pr > 0 && !since_name_ok(new_file))) {
+        overflow = "names a file this tool cannot take (a newline, or a path of 256 bytes or more)";
       } else if (pr > 0) {
         names_file = true; /* else "/dev/null": a deleted file */
       }
@@ -451,8 +457,10 @@ int tmt_git_apply_since(tmt_config *cfg, const char *abs_proj,
   }
 
   /* Also include untracked .c and .h files with full-file line range */
-  char *untracked_argv[] = { "git", "-C", (char *)abs_proj, "-c", "core.quotepath=false", "ls-files", "--others", "--exclude-standard", "--", "*.c", "*.h", NULL };
-  char *ut_out = exec_capture_argv(untracked_argv, NULL, &ec);
+  /* -z: names as they are, NUL-separated (otherwise git quotes some) */
+  char *untracked_argv[] = { "git", "-C", (char *)abs_proj, "-c", "core.quotepath=false", "ls-files", "-z", "--others", "--exclude-standard", "--", "*.c", "*.h", NULL };
+  size_t ut_len = 0;
+  char *ut_out = exec_capture_argv(untracked_argv, &ut_len, &ec);
   if (!ut_out || ec != 0) {
     free(ut_out);
     snprintf(err, err_cap, "git ls-files failed for --since (listing untracked C files)");
@@ -460,9 +468,16 @@ int tmt_git_apply_since(tmt_config *cfg, const char *abs_proj,
   }
   {
     char *ul = ut_out;
-    while (ul && *ul) {
-      char *eol = strchr(ul, '\n');
-      if (eol) *eol = '\0';
+    char *ut_end = ut_out + ut_len;
+    while (ul < ut_end) {
+      char *eol = memchr(ul, '\0', (size_t)(ut_end - ul));
+      if (!eol) eol = ut_end; /* exec_capture_argv ends the buffer with a NUL past ut_len */
+      if (ul[0] && !since_name_ok(ul)) {
+        snprintf(err, err_cap, "--since: cannot take the untracked file '%.120s' (a newline or a path of 256 bytes or "
+                 "more); rename it or pass target paths", ul);
+        free(ut_out);
+        return -1;
+      }
       if (ul[0] && since_file_selected(cfg, abs_proj, ul, had_explicit_includes)) {
         total_matched_files++;
         if (total_matched_files > TMT_INCLUDE_MAX || (!had_explicit_includes && cfg->include_count >= TMT_INCLUDE_MAX) ||
@@ -482,7 +497,7 @@ int tmt_git_apply_since(tmt_config *cfg, const char *abs_proj,
           r->last = UINT32_MAX;
         }
       }
-      ul = eol ? eol + 1 : NULL;
+      ul = eol + 1;
     }
   }
   free(ut_out);

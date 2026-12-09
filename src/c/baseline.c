@@ -135,17 +135,23 @@ int tmt_checkpoint_load(const char *path, const char *expected_fp,
     if (reset_on_mismatch) { unlink(path); return 0; }
     return -1;
   }
-  char *line = nl0 + 1;
-  while (line && *line) {
-    char *nl = strchr(line, '\n');
-    if (nl) *nl = '\0';
-    if (nl && strncmp(line, "FP", 2) == 0 && (strncmp(line, "FP2\t", 4) != 0 || strcmp(line + 4, expected_fp) != 0)) {
-      /* Another run's header further down (two runs started on one empty checkpoint): its records
-         are another campaign's */
+  /* Every header first: another run's header further down (two runs started on one empty
+     checkpoint) makes the whole file another campaign's too, before any record is applied */
+  size_t fpl = strlen(expected_fp);
+  for (char *h = nl0 + 1; h && *h;) {
+    char *nl = strchr(h, '\n');
+    if (nl && strncmp(h, "FP", 2) == 0 &&
+        (strncmp(h, "FP2\t", 4) != 0 || (size_t)(nl - h - 4) != fpl || memcmp(h + 4, expected_fp, fpl) != 0)) {
       free(buf);
       if (reset_on_mismatch) { unlink(path); return 0; }
       return -1;
     }
+    h = nl ? nl + 1 : NULL;
+  }
+  char *line = nl0 + 1;
+  while (line && *line) {
+    char *nl = strchr(line, '\n');
+    if (nl) *nl = '\0';
     if (strncmp(line, "RES\t", 4) == 0) {
       /* A record counts once its mark is written, whatever follows */
       size_t ll = strlen(line);
@@ -180,22 +186,35 @@ int tmt_checkpoint_load(const char *path, const char *expected_fp,
    it from one cut short by a failed write. */
 int tmt_checkpoint_append(const char *path, const char *fp, const tmt_mutant *m) {
   if (!path || !path[0]) return 0;
-  int fd = open(path, O_CREAT | O_RDWR | O_APPEND, 0644);
+  int fd = open(path, O_CREAT | O_RDWR | O_APPEND | O_CLOEXEC, 0644);
   if (fd < 0) return -1;
+  /* One appender at a time, across processes: checking the header and writing it, or a record
+     under it, is one step, so two runs started on one empty checkpoint cannot both write */
+  bool ok = true;
+  struct flock fl;
+  memset(&fl, 0, sizeof(fl));
+  fl.l_type = F_WRLCK;
+  fl.l_whence = SEEK_SET; /* the whole file; released when fd is closed */
+  while (fcntl(fd, F_SETLKW, &fl) != 0) {
+    if (errno != EINTR) { ok = false; break; }
+  }
   struct stat st;
-  bool ok = fstat(fd, &st) == 0;
+  ok = ok && fstat(fd, &st) == 0;
   bool need_hdr = ok && st.st_size == 0;
+  size_t fpl = strlen(fp);
   if (ok && st.st_size > 0) {
-    /* A header cut short holds no record yet: write it again */
-    char head[160];
+    /* A header cut short holds no record yet: write it again. Any other header must be this run's
+       (the run loads the file first and stops on a mismatch; this covers a run that wrote since) */
+    char head[200];
     size_t want = st.st_size < (off_t)sizeof(head) ? (size_t)st.st_size : sizeof(head);
     ssize_t got = pread(fd, head, want, 0);
     if (got != (ssize_t)want) ok = false;
     else if (want < sizeof(head) && cut_header(head, want)) {
       ok = ftruncate(fd, 0) == 0;
       need_hdr = true;
-    } else if (want < 4 || memcmp(head, "FP2\t", 4) != 0) {
-      ok = false; /* not a checkpoint of this format (the run loads it first and stops on a mismatch) */
+      st.st_size = 0;
+    } else if (want < 5 + fpl || memcmp(head, "FP2\t", 4) != 0 || memcmp(head + 4, fp, fpl) != 0 || head[4 + fpl] != '\n') {
+      ok = false;
     }
   }
   /* After a record cut short, start on a line of its own */

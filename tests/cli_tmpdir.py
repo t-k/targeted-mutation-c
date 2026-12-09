@@ -329,7 +329,10 @@ for pr in procs:
     out, err = pr.communicate(timeout=600)
     rep = json.loads(out)
     assert pr.returncode == 0 and rep["summary"]["killed"] == rep["summary"]["mutants_total"] > 0, f"twice: {out[:600]} {err[-600:]}"
-assert not os.path.exists(os.path.join(root, ".tmt-c-work")), os.listdir(os.path.join(root, ".tmt-c-work"))
+# what is left is at most the empty directories the run that ended first could not remove
+left = [os.path.join(d, f) for d, _, fs in os.walk(os.path.join(root, ".tmt-c-work")) for f in fs] + \
+    [d for d, ds, _ in os.walk(os.path.join(root, ".tmt-c-work")) if os.path.basename(d).startswith("run.")]
+assert left == [], left
 print("[cli] S24 each command gets a TMPDIR of its own, and what a failing test leaves elsewhere is named.")
 
 # A run that stops before judging mutants says why on stderr, with --quiet and a JSON report too

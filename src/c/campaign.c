@@ -2422,6 +2422,10 @@ int tmt_run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_stat
     tmt_strbuf tb;
     sb_init(&tb);
     bool written = true;
+    /* The list is line-based: a pattern holding a newline cannot be passed */
+    for (int i = 0; i < cfg->include_count && written; i++) written = !strchr(cfg->include_globs[i], '\n');
+    for (int i = 0; i < cfg->exclude_count && written; i++) written = !strchr(cfg->exclude_globs[i], '\n');
+    for (int i = 0; i < cfg->line_range_count && written; i++) written = !strchr(cfg->line_ranges[i].path, '\n');
     for (int i = 0; i < cfg->include_count && written; i++) written = sb_appendf(&tb, "I\t%s\n", cfg->include_globs[i]) == 0;
     for (int i = 0; i < cfg->exclude_count && written; i++) written = sb_appendf(&tb, "E\t%s\n", cfg->exclude_globs[i]) == 0;
     for (int i = 0; i < cfg->line_range_count && written; i++) {
@@ -2435,7 +2439,8 @@ int tmt_run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_stat
     sb_free(&tb);
     if (!written) {
       stats->baseline_failed = true;
-      snprintf(stats->baseline_error, sizeof(stats->baseline_error), "failed to write the target list for tmt-cc");
+      snprintf(stats->baseline_error, sizeof(stats->baseline_error),
+               "failed to write the target list for tmt-cc (out of memory, or a target path holding a newline)");
       tmt_mutant_list_free(&undo_mutants);
       if (temp_workdir) rm_rf_dir(workdir);
       return 1;
@@ -2467,6 +2472,8 @@ int tmt_run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_stat
   int brc = tmt_runner_exec(cfg->build_cmd, abs_proj, is_source_only ? build_env_plain : build_env_inst,
                             cfg->build_timeout_sec, cfg->kill_grace_sec, false, &bres);
   stats->baseline_build_sec = bres.elapsed_sec;
+  /* Only this build reads the target list: a kept --work-dir does not collect one per run */
+  if (env_targets[0]) (void)unlink(env_targets + strlen("TMT_TARGETS_FILE="));
   if (brc != 0 || bres.spawn_failed || bres.exit_code != 0 || bres.timed_out) {
     stats->baseline_failed = true;
     snprintf(stats->baseline_error, sizeof(stats->baseline_error),

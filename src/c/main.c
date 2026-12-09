@@ -5,6 +5,7 @@
 #include <libgen.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <signal.h>
 #include <string.h>
 
 static void print_help(void) {
@@ -127,6 +128,9 @@ int main(int argc, char **argv) {
   int rc = 0;
 
   if (strcmp(cfg.subcommand, "list") == 0) {
+    /* A reader that went away is a write error to report, not a silent end (analyze sets this in
+       its signal setup) */
+    signal(SIGPIPE, SIG_IGN);
     rc = tmt_run_list(&cfg, &mutants, &stats);
     if (tmt_report_write_all(&cfg, &mutants, &stats) != 0 && rc == 0) rc = 1;
   } else {
@@ -153,8 +157,10 @@ int main(int argc, char **argv) {
          (not the reason a mutant was ignored) */
       const char *why = stats.incomplete_reason;
       for (size_t i = 0; i < mutants.count && !why[0]; i++) {
-        /* any undecided verdict (error, unstable, timeout, build error, ...), not an ignored one */
-        if (mutants.items[i].verdict != TMT_V_IGNORED) why = mutants.items[i].detail;
+        /* a verdict counted as incomplete (error, unstable, timeout, build error, unevaluated), not an
+           ignored, unreached or non-viable one */
+        uint32_t v = mutants.items[i].verdict;
+        if (v != TMT_V_IGNORED && v != TMT_V_UNREACHED && v != TMT_V_NON_VIABLE) why = mutants.items[i].detail;
       }
       char clean[300];
       tmt_sanitize_terminal(why, clean, sizeof(clean));
