@@ -947,11 +947,11 @@ int tmt_cc_main(int argc, char **argv, bool is_cxx) {
             if (!v || !*v || *v == ',') break;
             const char *ve = strchr(v, ',');
             size_t vl = ve ? (size_t)(ve - v) : strlen(v);
-            char *name = (char *)malloc(vl + 1); /* lives as long as the process */
-            if (name) {
-              memcpy(name, v, vl);
-              name[vl] = '\0';
-              out_path = name;
+            static char linker_out[PATH_MAX]; /* one link per process */
+            if (vl > 0 && vl < sizeof(linker_out)) {
+              memcpy(linker_out, v, vl);
+              linker_out[vl] = '\0';
+              out_path = linker_out;
             }
             break;
           }
