@@ -74,14 +74,17 @@ test: build $(BUILD)/test_core $(BUILD)/test_scan_diag
 # ---- Dynamic analysis (see README "Development") ----
 # ASan + UBSan over the whole test suite. UBSan aborts on the first finding.
 # Sanitizer runtimes are the compiler's own, so these targets pin clang (GCC on macOS has none)
+# LeakSanitizer runs on Linux; Apple clang ships none, so macOS leaves leak detection off
 ifeq ($(shell uname),Darwin)
 SAN_CC ?= /usr/bin/clang
+SAN_DETECT_LEAKS ?= 0
 else
 SAN_CC ?= clang
+SAN_DETECT_LEAKS ?= 1
 endif
 SANITIZE_FLAGS = -g -O1 -fno-omit-frame-pointer -fsanitize=address,undefined -fno-sanitize-recover=undefined
 sanitize:
-	ASAN_OPTIONS=$${ASAN_OPTIONS:-detect_leaks=0:abort_on_error=1} \
+	ASAN_OPTIONS=$${ASAN_OPTIONS:-detect_leaks=$(SAN_DETECT_LEAKS):abort_on_error=1} \
 	UBSAN_OPTIONS=$${UBSAN_OPTIONS:-print_stacktrace=1:halt_on_error=1} \
 	$(MAKE) CC=$(SAN_CC) BUILD=build-asan SAN_FLAGS="$(SANITIZE_FLAGS)" test
 
@@ -142,7 +145,7 @@ fuzz-smoke: fuzz-build
 	@set -e; for t in $(FUZZ_TARGETS); do \
 	  mkdir -p build-fuzz/corpus/$$t build-fuzz/artifacts/$$t; \
 	  echo "[fuzz] $$t ($(FUZZ_TIME)s)"; \
-	  ASAN_OPTIONS=detect_leaks=0 ./build-fuzz/fuzz_$$t -max_total_time=$(FUZZ_TIME) -max_len=4096 \
+	  ASAN_OPTIONS=$${ASAN_OPTIONS:-detect_leaks=$(SAN_DETECT_LEAKS)} ./build-fuzz/fuzz_$$t -max_total_time=$(FUZZ_TIME) -max_len=4096 \
 	    -rss_limit_mb=2048 -timeout=10 -print_final_stats=0 -verbosity=0 \
 	    -artifact_prefix=build-fuzz/artifacts/$$t/ build-fuzz/corpus/$$t fuzz/corpus/$$t \
 	    > build-fuzz/$$t.log 2>&1 || { cat build-fuzz/$$t.log; exit 1; }; \
