@@ -189,3 +189,82 @@ assert "may be missing" in res.stderr and "--parse-arg -I" in res.stderr, res.st
 res = run([tmtc, "list", "--dir", root, "--no-config", "--format", "json", "--quiet", "h.c"])
 assert "may be missing" not in res.stderr, res.stderr[-300:]
 print("[cli] S26 up to 256 --parse-arg reach list and tmt-cc; parse errors end with a warning.")
+
+# --- D5: instrumented outputs in the project are removed at the end (verification/pict/instrumented_outputs) ---
+out_rows = rows("instrumented_outputs.tsv")
+groups = {}
+for i, r in enumerate(out_rows):
+    groups.setdefault((r["Keep"], r["Outcome"]), []).append((i, r))
+for (keep, outcome), items in sorted(groups.items()):
+    tag = f"outs-{keep}-{outcome}"
+    root = project(tag, lib_files)
+    outside = os.path.join(scratch, tag + "-outside")
+    os.makedirs(outside, exist_ok=True)
+    os.makedirs(os.path.join(root, "out"), exist_ok=True)
+    paths, steps, change = {}, [], []
+    for i, r in items:
+        base = (os.path.join(root, "out") if r["Where"] == "project" else outside)
+        p = os.path.join(base, f"r{i}" + (".o" if r["Kind"] == "object" else ""))
+        paths[i] = p
+        steps.append(f'$CC -std=c11 -c lib.c -o "{p}"' if r["Kind"] == "object" else f'$CC -std=c11 main.c lib.c -o "{p}"')
+        if r["State"] == "rewritten":
+            change.append(f'printf x >> "{p}"')
+        elif r["State"] == "removed":
+            change.append(f'rm -f "{p}"')
+        elif r["State"] == "symlink":
+            change.append(f'mv "{p}" "{p}.real" && ln -s "{p}.real" "{p}"')
+    build = " && ".join(["$CC -std=c11 main.c lib.c -o app"] + steps)
+    marker = os.path.join(scratch, tag + ".started")
+    first = "if [ ! -f .changed ]; then touch .changed; " + "; ".join(change + ["true"]) + "; fi"
+    tail = {"complete": "./app", "baseline-failed": "exit 1", "interrupted": f'touch "{marker}"; sleep 60'}[outcome]
+    args = [tmtc, "analyze", "--dir", root, "--no-config", "--format", "json", "--timeout-as-killed",
+            "--build-cmd", build, "--test-cmd", f"{first}; {tail}", "lib.c"]
+    if keep == "yes":
+        args.append("--keep-instrumented-outputs")
+    pr = subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    if outcome == "interrupted":
+        deadline = time.time() + 120
+        while not os.path.exists(marker) and time.time() < deadline and pr.poll() is None:
+            time.sleep(0.1)
+        assert os.path.exists(marker), f"{tag}: never started: {pr.communicate()}"
+        pr.send_signal(signal.SIGTERM)
+    out_txt, err_txt = pr.communicate(timeout=300)
+    want_rc = {"complete": 0, "baseline-failed": 1, "interrupted": 143}[outcome]
+    assert pr.returncode == want_rc, f"{tag}: rc={pr.returncode} {err_txt[-600:]}"
+    gone = 0 if keep == "yes" else 1  # ./app itself
+    for i, r in items:
+        p = paths[i]
+        if r["Where"] == "project" and r["State"] == "unchanged" and keep == "no":
+            assert not os.path.lexists(p), f"{tag} {r}: still there"
+            gone += 1
+        elif r["State"] == "removed":
+            assert not os.path.lexists(p), f"{tag} {r}"
+        elif r["State"] == "symlink":
+            assert os.path.islink(p) and os.path.isfile(p + ".real"), f"{tag} {r}"
+        else:
+            assert os.path.isfile(p) and not os.path.islink(p), f"{tag} {r}: removed {err_txt[-400:]}"
+    app = os.path.join(root, "app")
+    if keep == "no":
+        assert not os.path.exists(app), f"{tag}: app still there"
+        assert f"removed {gone} instrumented build output" in err_txt, f"{tag}: {err_txt[-600:]}"
+        assert "still instrumented" not in err_txt, err_txt[-400:]
+    else:
+        assert os.path.isfile(app)
+        assert "still instrumented" in err_txt and "app" in err_txt, f"{tag}: {err_txt[-600:]}"
+        assert "removed" not in err_txt.split("still instrumented")[0][-200:], err_txt[-400:]
+    # Outputs outside the project are never touched
+    for i, r in items:
+        if r["Where"] == "outside" and r["State"] in ("unchanged", "rewritten"):
+            assert os.path.isfile(paths[i])
+# The toml key keeps them too, and the removal says nothing under --quiet
+root = project("outs-toml", lib_files)
+with open(os.path.join(root, "tmt.toml"), "w") as f:
+    f.write('keep_instrumented_outputs = true\n')
+res = run([tmtc, "analyze", "--dir", root, "--format", "json", "--quiet", "--timeout-as-killed",
+           "--build-cmd", "$CC -std=c11 main.c lib.c -o app", "--test-cmd", "./app", "lib.c"])
+assert res.returncode == 0 and os.path.isfile(os.path.join(root, "app")) and "still instrumented" in res.stderr, res.stderr[-400:]
+os.remove(os.path.join(root, "tmt.toml"))
+res = run([tmtc, "analyze", "--dir", root, "--format", "json", "--quiet", "--timeout-as-killed",
+           "--build-cmd", "$CC -std=c11 main.c lib.c -o app", "--test-cmd", "./app", "lib.c"])
+assert res.returncode == 0 and not os.path.exists(os.path.join(root, "app")) and "removed" not in res.stderr, res.stderr[-400:]
+print("[cli] S26 instrumented outputs in the project are removed at the end unless kept; others are left alone.")

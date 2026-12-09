@@ -2301,8 +2301,118 @@ static uint32_t count_unique_sites(const tmt_site_list *sites) {
 
 static int run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_stats *stats);
 
+typedef struct {
+  unsigned long long dev, ino;
+  long long size, sec;
+  long nsec;
+  const char *path;
+} out_entry;
+
+/* Up to five names of a list, relative to the project, for a message */
+static void name_some(const char *abs_proj, const out_entry *const *items, size_t n, char *out, size_t cap) {
+  size_t plen = strlen(abs_proj);
+  out[0] = '\0';
+  for (size_t i = 0; i < n && i < 5; i++) {
+    size_t used = strlen(out);
+    snprintf(out + used, cap - used, "%s%s", i ? ", " : "", items[i]->path + plen + 1);
+  }
+  if (n > 5) {
+    size_t used = strlen(out);
+    snprintf(out + used, cap - used, ", ...");
+  }
+}
+
+/* The outputs tmt-cc wrote into the project (TMT_OUTPUTS_LOG) are instrumented: a later plain build
+   would not remake them (they are newer than their sources) and a test run on them measures the
+   instrumented code. Each one nothing has rewritten since (same file, size and time) is removed,
+   unless the run keeps them; either way the user is told. */
+static void settle_instrumented_outputs(const tmt_config *cfg, const char *log_path) {
+  size_t len = 0;
+  char *buf = tmt_read_file(log_path, &len);
+  char abs_proj[PATH_MAX];
+  if (!buf || !realpath(cfg->project_dir, abs_proj)) {
+    free(buf);
+    return;
+  }
+  size_t plen = strlen(abs_proj);
+  size_t n = 0, cap = 0;
+  out_entry *entries = NULL;
+  for (char *line = buf, *nl; line && *line; line = nl ? nl + 1 : NULL) {
+    nl = strchr(line, '\n');
+    if (!nl) break; /* a line still being written */
+    *nl = '\0';
+    out_entry e;
+    int off = 0;
+    if (sscanf(line, "%llu\t%llu\t%lld\t%lld\t%ld\t%n", &e.dev, &e.ino, &e.size, &e.sec, &e.nsec, &off) != 5 ||
+        off <= 0 || line[off] != '/') {
+      continue;
+    }
+    e.path = line + off;
+    if (n == cap) {
+      size_t ncap = cap ? cap * 2 : 32;
+      out_entry *grown = (out_entry *)realloc(entries, ncap * sizeof(*grown));
+      if (!grown) break;
+      entries = grown;
+      cap = ncap;
+    }
+    entries[n++] = e;
+  }
+  const out_entry **removed = (const out_entry **)calloc(n ? n : 1, sizeof(*removed));
+  const out_entry **kept = (const out_entry **)calloc(n ? n : 1, sizeof(*kept));
+  size_t nremoved = 0, nkept = 0;
+  for (size_t i = 0; removed && kept && i < n; i++) {
+    const out_entry *e = &entries[i];
+    bool later = false; /* the last record of a path is the one that counts */
+    for (size_t j = i + 1; j < n && !later; j++) later = strcmp(entries[j].path, e->path) == 0;
+    if (later || strncmp(e->path, abs_proj, plen) != 0 || e->path[plen] != '/') continue;
+    struct stat st;
+    if (lstat(e->path, &st) != 0 || !S_ISREG(st.st_mode) || (unsigned long long)st.st_dev != e->dev ||
+        (unsigned long long)st.st_ino != e->ino || (long long)st.st_size != e->size ||
+        (long long)TMT_STAT_MTIME(st).tv_sec != e->sec || (long)TMT_STAT_MTIME(st).tv_nsec != e->nsec) {
+      continue; /* gone, or rewritten since: not an instrumented output any more */
+    }
+    if (!cfg->keep_instrumented_outputs && unlink(e->path) == 0) removed[nremoved++] = e;
+    else kept[nkept++] = e;
+  }
+  char names[1024];
+  if (nremoved > 0 && !cfg->quiet) {
+    name_some(abs_proj, removed, nremoved, names, sizeof(names));
+    fprintf(stderr,
+            "targeted-mutation-c: removed %zu instrumented build output%s from the project (%s); the next build "
+            "makes %s again from the sources. --keep-instrumented-outputs keeps them\n",
+            nremoved, nremoved == 1 ? "" : "s", names, nremoved == 1 ? "it" : "them");
+  }
+  if (nkept > 0) {
+    name_some(abs_proj, kept, nkept, names, sizeof(names));
+    fprintf(stderr,
+            "targeted-mutation-c: note: %zu build output%s in the project %s still instrumented (%s); rebuild "
+            "before using %s for anything else\n",
+            nkept, nkept == 1 ? "" : "s", nkept == 1 ? "is" : "are", names, nkept == 1 ? "it" : "them");
+  }
+  free(removed);
+  free(kept);
+  free(entries);
+  free(buf);
+}
+
 int tmt_run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_stats *stats) {
-  int rc = run_analyze(cfg_in, mutants, stats);
+  /* Large: kept off the stack; one run at a time */
+  static tmt_config run_cfg;
+  run_cfg = *cfg_in;
+  run_cfg.outputs_log[0] = '\0';
+  {
+    const char *tmp_base = tmt_runner_tmp_base();
+    if (!tmp_base[0]) tmp_base = "/tmp";
+    int ln = snprintf(run_cfg.outputs_log, sizeof(run_cfg.outputs_log), "%s/tmt-c-outputs-XXXXXX", tmp_base);
+    int fd = ln > 0 && (size_t)ln < sizeof(run_cfg.outputs_log) ? mkstemp(run_cfg.outputs_log) : -1;
+    if (fd >= 0) close(fd);
+    else run_cfg.outputs_log[0] = '\0';
+  }
+  int rc = run_analyze(&run_cfg, mutants, stats);
+  if (run_cfg.outputs_log[0]) {
+    settle_instrumented_outputs(&run_cfg, run_cfg.outputs_log);
+    unlink(run_cfg.outputs_log);
+  }
   uint32_t sig_code = 0;
   if (stats->baseline_failed && tmt_runner_interrupted(&sig_code)) {
     /* A signal stops the command running in the baseline (build, test, copy check), which then
@@ -2490,8 +2600,11 @@ static int run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_s
     }
   }
 
+  char env_outlog[1200];
+  snprintf(env_outlog, sizeof(env_outlog), "TMT_OUTPUTS_LOG=%s", cfg->outputs_log);
   const char *build_env_inst[] = {
-    env_cc, env_cxx, env_wd, env_pr, env_rt, env_bid, env_prof, env_targets, NULL
+    env_cc, env_cxx, env_wd, env_pr, env_rt, env_bid, env_prof, env_targets,
+    cfg->outputs_log[0] ? env_outlog : NULL, NULL
   };
   const char *build_env_plain[] = {
     env_cc, env_cxx, NULL

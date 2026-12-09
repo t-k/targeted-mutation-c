@@ -44,6 +44,8 @@ static void print_help(void) {
     "  --network <inherit|none>      Loopback-only network isolation (macOS/Linux)\n"
     "  --shared-tmpdir               Run builds and tests with the inherited TMPDIR instead of one\n"
     "                                of their own per run, removed when it ends\n"
+    "  --keep-instrumented-outputs   Leave the instrumented objects and programs the baseline build\n"
+    "                                wrote in the project (removed at the end by default)\n"
     "  --baseline <FILE>             Suppress known gaps from baseline\n"
     "  --write-baseline <FILE>       Write/merge baseline (refused on incomplete runs)\n"
     "  --checkpoint <FILE>           Crash-recoverable JSONL checkpoint\n"

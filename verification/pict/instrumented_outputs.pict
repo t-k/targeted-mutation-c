@@ -1,0 +1,7 @@
+# What happens at the end of an analyze run to a build output tmt-cc wrote (D5)
+# Removed exactly when it is in the project, unchanged since tmt-cc wrote it, and the run does not keep them
+Where:   project, outside
+State:   unchanged, rewritten, removed, symlink
+Kind:    object, executable
+Keep:    no, yes
+Outcome: complete, baseline-failed, interrupted

@@ -186,6 +186,30 @@ static void append_expected_obj(const char *workdir, const char *obj_path) {
   close(fd);
 }
 
+/* An instrumented output written (TMT_OUTPUTS_LOG): "<dev>\t<ino>\t<size>\t<mtime s>\t<mtime ns>\t<abs path>",
+   so that tmtc can remove it at the end of the run if nothing has rewritten it since */
+static void record_output(const char *path) {
+  const char *log = getenv("TMT_OUTPUTS_LOG");
+  if (!log || !log[0] || !path) return;
+  char abs_path[PATH_MAX];
+  if (!realpath(path, abs_path) || strpbrk(abs_path, "\t\n\r")) return;
+  struct stat st;
+  if (lstat(abs_path, &st) != 0 || !S_ISREG(st.st_mode)) return;
+  int fd = open(log, O_WRONLY | O_APPEND | O_NOFOLLOW);
+  if (fd < 0) return;
+  char line[PATH_MAX + 160];
+  int n = snprintf(line, sizeof(line), "%llu\t%llu\t%lld\t%lld\t%ld\t%s\n", (unsigned long long)st.st_dev,
+                   (unsigned long long)st.st_ino, (long long)st.st_size, (long long)TMT_STAT_MTIME(st).tv_sec,
+                   (long)TMT_STAT_MTIME(st).tv_nsec, abs_path);
+  if (n > 0 && (size_t)n < sizeof(line)) {
+    lock_fd(fd, true);
+    ssize_t w = write(fd, line, (size_t)n);
+    (void)w;
+    lock_fd(fd, false);
+  }
+  close(fd);
+}
+
 static void record_inst_failure(const char *workdir, const char *src_path, const char *reason) {
   char path[1024];
   snprintf(path, sizeof(path), "%s/inst-failures.log", workdir);
@@ -853,6 +877,7 @@ int tmt_cc_main(int argc, char **argv, bool is_cxx) {
 
           if (rc == 0) {
             write_obj_sidecar(workdir, obj_path, &sites, base_id);
+            record_output(obj_path);
             if (has_dep_gen) {
               char dep_path[1024];
               if (explicit_mf) snprintf(dep_path, sizeof(dep_path), "%s", explicit_mf);
@@ -1005,6 +1030,8 @@ int tmt_cc_main(int argc, char **argv, bool is_cxx) {
   int rc = run_argv_sync(final_cmd.items);
   if (rc == 0) {
     finalize_link_manifest(workdir, build_id, &linked_objs, out_path);
+    /* A link carries the runtime archive whether or not an object of it is instrumented */
+    if (!compile_only) record_output(out_path ? out_path : "a.out");
   }
 
   targets_free(&targets); av_free(&final_cmd); av_free(&linked_objs); av_free(&args);

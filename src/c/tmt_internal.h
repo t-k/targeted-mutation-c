@@ -11,6 +11,13 @@
 
 #define TMT_VERSION "0.4.0"
 
+/* A struct stat's modification time as a struct timespec */
+#ifdef __APPLE__
+#define TMT_STAT_MTIME(st) ((st).st_mtimespec)
+#else
+#define TMT_STAT_MTIME(st) ((st).st_mtim)
+#endif
+
 /* Verdict codes (mirror TmtCTypes.fst) */
 #define TMT_V_KILLED             1u
 #define TMT_V_INPUT_GAP          2u
@@ -244,6 +251,8 @@ typedef struct tmt_config_s {
   bool report_only;
   bool network_none;
   bool shared_tmpdir; /* run commands with the inherited TMPDIR, not one of their own */
+  bool keep_instrumented_outputs; /* leave the build outputs tmt-cc wrote in the project */
+  char outputs_log[1100]; /* set by tmt_run_analyze: where tmt-cc records its outputs (TMT_OUTPUTS_LOG) */
   bool markdown_summary;
   bool show_unreached;
   bool show_killed;

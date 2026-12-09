@@ -1,0 +1,7 @@
+Where	State	Kind	Keep	Outcome
+project	unchanged	executable	no	complete
+project	unchanged	object	no	complete
+project	rewritten	object	no	complete
+project	unchanged	executable	no	interrupted
+project	unchanged	object	yes	complete
+project	symlink	executable	no	baseline-failed
