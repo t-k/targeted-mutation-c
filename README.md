@@ -157,11 +157,11 @@ Every build and test command tmtc runs gets `TMPDIR=<TMPDIR>/tmt.XXXXXX` (an abs
 
 - `--shared-tmpdir` (`isolate_tmpdir = false` in `tmt.toml`) keeps the inherited `TMPDIR`, for a build and tests that share files through it, or tests that bind Unix sockets under a long `TMPDIR` (the suffix adds 11 bytes to a socket path's 104-byte limit). The mode is part of the checkpoint fingerprint.
 - A command that moves its `TMPDIR` away and puts another directory at that name keeps the new one: only the directory tmtc made is removed. The check and the removal are separate steps, so a directory swapped in by a background process at that very moment is not protected.
-- A test that writes to a fixed path such as `/tmp/name-XXXXXX` is not covered. After the run, entries the user owns that appeared in `TMPDIR` or `/tmp` and are still there are named on stderr (not with `--quiet`).
+- A test that writes to a fixed path such as `/tmp/name-XXXXXX` is not covered. After the run, entries the user owns that appeared in `TMPDIR` or `/tmp` and are still there are named on stderr (not with `--quiet`). Any program running at the same time may have made them (tmtc cannot tell which); tmtc's own files, such as its project lock, are left out.
 
 ### One Run per Project at a Time
 
-Two `analyze` runs in one tree rebuild the same outputs and run the same programs, so each spoils the other's traces and nearly every mutant ends incomplete. A run therefore takes a lock on the project (a file `/tmp/tmt-c-lock-<uid>-<hash>` named by the project's real path; it stays there), and a second run in the same project stops at once with exit 1, naming the first one's pid. Run them one after the other, or each in a worktree of its own. `--allow-concurrent-runs` takes no lock, for runs whose builds write different outputs and whose tests do not share files (`--report-only` builds and tests too, so it takes the lock like any run). Builds or tests started outside tmtc are not covered: a baseline whose trace is incomplete says to check for them. Nor is the removal of instrumented outputs: a plain build (an IDE, `make` in another terminal) that rewrites an output in the moment between tmtc checking it and removing it loses that output.
+Two `analyze` runs in one tree rebuild the same outputs and run the same programs, so each spoils the other's traces and nearly every mutant ends incomplete. A run therefore takes a lock on the project (a file `/tmp/tmt-c-lock-<uid>-<hash>` named by the project's real path, removed when the run ends), and a second run in the same project stops at once with exit 1, naming the first one's pid. Run them one after the other, or each in a worktree of its own. `--allow-concurrent-runs` takes no lock, for runs whose builds write different outputs and whose tests do not share files (`--report-only` builds and tests too, so it takes the lock like any run). Builds or tests started outside tmtc are not covered: a baseline whose trace is incomplete says to check for them. Nor is the removal of instrumented outputs: a plain build (an IDE, `make` in another terminal) that rewrites an output in the moment between tmtc checking it and removing it loses that output.
 
 ### Report, Profile and Timeout Options
 
@@ -174,6 +174,19 @@ Two `analyze` runs in one tree rebuild the same outputs and run the same program
 - `--verify-survivors` replays every survivor through its probe, also those `--deterministic` would report from the baseline's values without running them.
 - `--list-rules` prints the mutation rules; `explain <ID|FILE:LINE> --from <REPORT>` explains one finding of a saved JSON report.
 - `--parse-arg` takes up to 256 values of up to 255 bytes each. When libclang could not parse some target files cleanly, `analyze` and `list` end with a warning on stderr suggesting `--parse-arg -I<dir>` / `-D<name>`.
+
+### Other Options
+
+- `--config <FILE>` reads that file instead of looking for `tmt.toml`, `.tmt.toml` or `.config/tmt.toml` in `--dir`; `--no-config` reads none. Command-line options override the file.
+- `--work-dir <DIR>` keeps the work directory (traces, instrumented sources, copies) there instead of a temporary one that is removed. `-j` / `--jobs <N|auto>` judges N mutants at once (`auto`: one per CPU, up to 32).
+- `--since <REV>` mutates only lines changed since that git revision; with `--undo-changes`, each changed C file also gets a mutant that reverts it, reported as `untested-change` when no test fails.
+- `--test-files <GLOB>` names the test files `--test-file-cmd` runs one at a time; a mutant runs only the files whose baseline reached it.
+- `--candidate <ID-PREFIX>` judges only the mutants whose ID starts so. `--include-headers` also collects headers for source mutants when no `--include` or `--lines` names them.
+- `--verify-unreached` rebuilds from source every mutant of a source compiled into several programs; `--audit <N>` rebuilds up to N probe-judged mutants from source and reports a disagreement (exit 3) when the verdicts differ. `--report-only` builds and runs the baseline and judges no mutant.
+- `--baseline-timeout <SEC>` (default 120, 0 for none, `baseline_timeout` in `tmt.toml`) limits each baseline test run, `--build-timeout <SEC>` (default 300, `build_timeout`) the baseline build and each source rebuild, and `--kill-grace <SEC>` (default 2, `kill_grace`) is how long a command has after `SIGTERM` before `SIGKILL`. A baseline that runs past its limit says which limit and how to raise it; on a loaded machine the tests take longer than they do alone.
+- `--replace-baseline` makes `--write-baseline` replace the file instead of merging into it. `--fail-on-empty` exits 1 when there is no mutant, `--require-reached` when none was reached.
+- `--show-killed`, `--show-unreached` and `--show-non-viable` list those mutants in the text report too, and `-v` / `--verbose` the survivors `--baseline` hides. `--list` is the `list` subcommand.
+- `--no-weakened-tests`, `--audit-ignores`, `--timeout-recheck`, `--after-abnormal-exit`, `--after-failed-trial`, `--skip-killed-from`, `--sample-prior-killed` and `--ignore-likely-equivalent` come from the other TMT tools. tmtc accepts them and changes nothing, and says so on stderr.
 
 ### Limits
 
@@ -200,7 +213,7 @@ Checkpoints are written in a format whose records carry an end mark, so a record
 ```sh
 make verify-fstar   # F* + Pulse proofs (--report_assumes error) & KaRaMeL diff reproducibility
 make verify-pal     # C-with-PAL proofs for all 9 runtime kernels
-make verify-tla     # TLA+ TLC model checking (campaign state, runtime publish, runner lifecycle, fork traces)
+make verify-tla     # TLA+ TLC model checking (campaign state, runtime publish, runner lifecycle, fork traces, run outcome, project lock)
 ```
 
 ## Dynamic Analysis (Maintainers)

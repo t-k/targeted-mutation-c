@@ -312,6 +312,7 @@ int tmt_config_load_file(tmt_config *cfg, const char *path, char *err, size_t er
     else if (strcmp(k, "jobs") == 0) cfg->jobs = atoi(v);
     else if (strcmp(k, "timeout") == 0) cfg->timeout_sec = atof(v);
     else if (strcmp(k, "baseline_timeout") == 0) cfg->baseline_timeout_sec = atof(v);
+    else if (strcmp(k, "build_timeout") == 0) cfg->build_timeout_sec = atof(v);
     else if (strcmp(k, "kill_grace") == 0) cfg->kill_grace_sec = atof(v);
     else if (strcmp(k, "min_score") == 0) cfg->min_score = atof(v);
     else if (strcmp(k, "deterministic") == 0) cfg->deterministic = (strcmp(v, "true") == 0);
@@ -371,6 +372,13 @@ static int parse_format(const char *s) {
   if (strcmp(s, "markdown") == 0) return TMT_FMT_MARKDOWN;
   if (strcmp(s, "html") == 0) return TMT_FMT_HTML;
   return -1;
+}
+
+/* An option the other TMT tools have that tmtc accepts but does nothing with: main says so */
+static void note_noop_option(tmt_config *cfg, const char *opt) {
+  size_t len = strlen(cfg->noop_options);
+  if (strstr(cfg->noop_options, opt)) return;
+  snprintf(cfg->noop_options + len, sizeof(cfg->noop_options) - len, "%s%s", len ? ", " : "", opt);
 }
 
 int tmt_cli_parse(int argc, char **argv, tmt_config *cfg, char *err, size_t err_cap) {
@@ -502,6 +510,7 @@ int tmt_cli_parse(int argc, char **argv, tmt_config *cfg, char *err, size_t err_
     } else if (strcmp(a, "--undo-changes") == 0) {
       cfg->undo_changes = true;
     } else if (strcmp(a, "--no-weakened-tests") == 0) {
+      note_noop_option(cfg, a);
       cfg->no_weakened_tests = true;
     } else if (strcmp(a, "--include-headers") == 0) {
       cfg->include_headers = true;
@@ -545,6 +554,7 @@ int tmt_cli_parse(int argc, char **argv, tmt_config *cfg, char *err, size_t err_
     } else if (strcmp(a, "--audit") == 0 && i + 1 < argc) {
       cfg->audit_count = atoi(argv[++i]);
     } else if (strcmp(a, "--audit-ignores") == 0) {
+      note_noop_option(cfg, a);
       cfg->audit_ignores = true;
     } else if ((strcmp(a, "-j") == 0 || strcmp(a, "--jobs") == 0) && i + 1 < argc) {
       const char *jv = argv[++i];
@@ -567,13 +577,16 @@ int tmt_cli_parse(int argc, char **argv, tmt_config *cfg, char *err, size_t err_
     } else if (strcmp(a, "--timeout-as-killed") == 0) {
       cfg->timeout_as_killed = true;
     } else if (strcmp(a, "--timeout-recheck") == 0 && i + 1 < argc) {
+      note_noop_option(cfg, a);
       const char *v = argv[++i];
       if (strcmp(v, "serial") == 0) cfg->timeout_recheck_serial = true;
       else if (strcmp(v, "none") == 0) cfg->timeout_recheck_serial = false;
       else { snprintf(err, err_cap, "invalid --timeout-recheck '%s'", v); return -1; }
     } else if (strcmp(a, "--after-abnormal-exit") == 0 && i + 1 < argc) {
+      note_noop_option(cfg, a);
       snprintf(cfg->after_abnormal_exit, sizeof(cfg->after_abnormal_exit), "%s", argv[++i]);
     } else if (strcmp(a, "--after-failed-trial") == 0 && i + 1 < argc) {
+      note_noop_option(cfg, a);
       snprintf(cfg->after_failed_trial, sizeof(cfg->after_failed_trial), "%s", argv[++i]);
     } else if (strcmp(a, "--network") == 0 && i + 1 < argc) {
       const char *v = argv[++i];
@@ -605,8 +618,10 @@ int tmt_cli_parse(int argc, char **argv, tmt_config *cfg, char *err, size_t err_
     } else if (strcmp(a, "--replace-baseline") == 0) {
       cfg->replace_baseline = true;
     } else if (strcmp(a, "--skip-killed-from") == 0 && i + 1 < argc) {
+      note_noop_option(cfg, a);
       snprintf(cfg->skip_killed_from, sizeof(cfg->skip_killed_from), "%s", argv[++i]);
     } else if (strcmp(a, "--sample-prior-killed") == 0 && i + 1 < argc) {
+      note_noop_option(cfg, a);
       cfg->sample_prior_killed = atoi(argv[++i]);
     } else if (strcmp(a, "--format") == 0 && i + 1 < argc) {
       int f = parse_format(argv[++i]);
@@ -637,6 +652,7 @@ int tmt_cli_parse(int argc, char **argv, tmt_config *cfg, char *err, size_t err_
     } else if (strcmp(a, "--show-non-viable") == 0) {
       cfg->show_non_viable = true;
     } else if (strcmp(a, "--ignore-likely-equivalent") == 0) {
+      note_noop_option(cfg, a);
       cfg->ignore_likely_equivalent = true;
     } else if (strcmp(a, "--min-score") == 0 && i + 1 < argc) {
       cfg->min_score = atof(argv[++i]);

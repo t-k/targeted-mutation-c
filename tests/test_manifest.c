@@ -170,6 +170,13 @@ static void test_multiline_source_mutant(void) {
   apply_refused(src21, "(s[1] == \"a\\\\\nn\"[1]) && c", "(s[1] == \"a\\\\ n\"[1]) && c", "!!((s[1] == \"a\\\\ n\"[1]))");
   static const char src22[] = "int g(const char *s, int c) {\r\n  return (s[1] == \"a\\\\\r\nn\"[1]) && c;\r\n}\r\n";
   apply_refused(src22, "(s[1] == \"a\\\\\r\nn\"[1]) && c", "(s[1] == \"a\\\\  n\"[1]) && c", "!!((s[1] == \"a\\\\  n\"[1]))");
+  /* Spaces between the splicing backslash and the line break (compilers allow them): still a splice */
+  static const char src23[] = "int g(const char *s, int c) {\n  return (s[1] == \"a\\\\  \nn\"[1]) && c;\n}\n";
+  apply_refused(src23, "(s[1] == \"a\\\\  \nn\"[1]) && c", "(s[1] == \"a\\\\   n\"[1]) && c", "!!((s[1] == \"a\\\\   n\"[1]))");
+  /* A C23 digit separator is no quote: the comment after it is found */
+  static const char src24[] = "int g(int n, int extra, int flag) {\n  return (n < 1'000 // guard\n+ extra) && flag;\n}\n";
+  apply_one(src24, "(n < 1'000 // guard\n+ extra) && flag", "(n < 1'000 // guard + extra) && flag", "!!((n < 1'000 // guard + extra))",
+            "int g(int n, int extra, int flag) {\n  return !!((n < 1'000 /* guard*/ + extra))\n;\n}\n");
   /* A line comment that mentions the block opener: split, so -Wcomment has nothing to say */
   static const char src19[] = "int g(int a, int b, int c) {\n  return (a // see /* here\n + b) && c;\n}\n";
   apply_one(src19, "(a // see /* here\n + b) && c", "(a // see /* here  + b) && c", "!!((a // see /* here  + b))",

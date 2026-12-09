@@ -931,9 +931,10 @@ int tmt_cc_main(int argc, char **argv, bool is_cxx) {
 
   /* A link may name its output to the linker alone: the manifest and the output record go by that
      name, not a.out. The linker's arguments are those of every -Wl, (split at commas) and
-     -Xlinker, in order; "-o X", "--output=X" and "--output X" name it ("-oX" is not read: ld64 has
-     options that start so, -order_file) */
-  if (!compile_only && !out_path) {
+     -Xlinker, in order; "-o X", "--output=X" and "--output X" name it, and "-oX" off Apple (ld64
+     has options that start so, -order_file). The driver passes its own -o first, so one given to
+     the linker wins (-o tmp -Wl,-o,app writes app) */
+  if (!compile_only) {
     static char linker_out[PATH_MAX]; /* one link per process */
     const char *tok[512];
     size_t tlen[512];
@@ -966,6 +967,12 @@ int tmt_cc_main(int argc, char **argv, bool is_cxx) {
         v = tok[t] + 9;
         vl = tlen[t] - 9;
       }
+#ifndef __APPLE__
+      else if (tlen[t] > 2 && tok[t][0] == '-' && tok[t][1] == 'o' && tok[t][2] != '-') {
+        v = tok[t] + 2;
+        vl = tlen[t] - 2;
+      }
+#endif
       if (v && vl > 0 && vl < sizeof(linker_out)) {
         memcpy(linker_out, v, vl); /* the last one counts, as for the linker */
         linker_out[vl] = '\0';

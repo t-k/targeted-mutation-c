@@ -1976,7 +1976,7 @@ python3 tests/cli_limits.py "$TMTC" "$TMPDIR_TEST/s25_limits"
 python3 tests/cli_remaining.py "$TMTC" "$TMPDIR_TEST/s26_remaining" "$(pwd)/verification/pict"
 
 # S27: every option --help lists is documented in README.md
-python3 tests/readme_options.py "$TMTC" README.md
+python3 tests/readme_options.py "$TMTC" README.md src/c/config.c
 
 # S23: the build's -resource-dir names the builtin headers; libclang does not put its own first
 S23="$TMPDIR_TEST/s23_resource_dir"

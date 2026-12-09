@@ -2,6 +2,7 @@
 
 #include "tmt_internal.h"
 
+#include <ctype.h>
 #include <inttypes.h>
 #include <limits.h>
 #include <stdlib.h>
@@ -253,18 +254,37 @@ static char flat_char(char c) {
 
 /* Skips a string or character literal, or a block comment, starting at text[k] (within n bytes):
    returns the index just after it, or k when none starts there */
+/* The length of a line splice at text[j]: a backslash, any spaces or tabs (compilers allow them),
+   then LF or CR LF; 0 when there is none */
+static size_t splice_len(const char *text, size_t j, size_t n) {
+  if (j >= n || text[j] != '\\') return 0;
+  size_t q = j + 1;
+  while (q < n && (text[q] == ' ' || text[q] == '\t' || text[q] == '\f' || text[q] == '\v')) q++;
+  if (q < n && text[q] == '\n') return q + 1 - j;
+  if (q + 1 < n && text[q] == '\r' && text[q + 1] == '\n') return q + 2 - j;
+  return 0;
+}
+
 static size_t skip_literal(const char *text, size_t k, size_t n) {
   char c = text[k];
+  if (c == '\'' && k > 0) {
+    /* A C23 digit separator (1'000, 0xffff'ffff) is no quote: the number it is in starts with a
+       digit */
+    size_t b = k;
+    while (b > 0 && (isalnum((unsigned char)text[b - 1]) || text[b - 1] == '_' || text[b - 1] == '\'' ||
+                     text[b - 1] == '.')) {
+      b--;
+    }
+    if (b < k && isdigit((unsigned char)text[b])) return k;
+  }
   if (c == '"' || c == '\'') {
     size_t j = k + 1;
     while (j < n && text[j] != c && text[j] != '\n') {
-      /* A backslash before a line break (LF or CR LF) splices the next line on before anything
-         else is read, also after the backslash of an escape ("a\\<CR LF>n" is "a\n") */
-      size_t q = j;
-      while (q + 1 < n && text[q] == '\\' && (text[q + 1] == '\n' || (text[q + 1] == '\r' && q + 2 < n && text[q + 2] == '\n')))
-        q += text[q + 1] == '\n' ? 2 : 3;
-      if (q != j) {
-        j = q;
+      /* A line splice is taken out before anything else is read, also after the backslash of an
+         escape ("a\\<line break>n" is "a\n") */
+      size_t sl = splice_len(text, j, n);
+      if (sl) {
+        j += sl;
         continue;
       }
       if (text[j] != '\\') {
@@ -272,8 +292,7 @@ static size_t skip_literal(const char *text, size_t k, size_t n) {
         continue;
       }
       j++; /* an escape: the next character after any splices */
-      while (j + 1 < n && text[j] == '\\' && (text[j + 1] == '\n' || (text[j + 1] == '\r' && j + 2 < n && text[j + 2] == '\n')))
-        j += text[j + 1] == '\n' ? 2 : 3;
+      while ((sl = splice_len(text, j, n)) != 0) j += sl;
       if (j < n) j++;
     }
     return j < n ? j + 1 : n;
@@ -677,6 +696,12 @@ void tmt_expand_site_mutants(const tmt_site *s, uint64_t build_id, int profile,
   } else if (s->rule == TMT_RULE_LOGICAL_OP) {
     const char *flip = (s->op == 1u) ? "||" : "&&";
     replace_op_in_expr(s, flip, repl, sizeof(repl));
+    if (s->op == 1u) {
+      /* "a && b" of "a && b && c" written as "a || b" would read a || (b && c): as the probe
+         flips this operator alone, the source gets (a || b) */
+      char wrapped[sizeof(repl)];
+      if (snprintf(wrapped, sizeof(wrapped), "(%s)", repl) < (int)sizeof(wrapped)) snprintf(repl, sizeof(repl), "%s", wrapped);
+    }
     snprintf(desc, sizeof(desc), "replace %s with %s", s->op == 1u ? "&&" : "||", flip);
     push_mutant(out, s, build_id, TMT_RULE_LOGICAL_OP, 1u, 0, repl, desc, probe);
 

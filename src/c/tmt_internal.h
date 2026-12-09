@@ -224,6 +224,8 @@ typedef struct tmt_config_s {
   int exclude_rule_count;
   char only_rules[16][64];
   int only_rule_count;
+  /* options accepted for parity with the other TMT tools that change nothing here, as given */
+  char noop_options[256];
   tmt_line_range line_ranges[TMT_LINE_RANGE_MAX];
   int line_range_count;
   char parse_args[TMT_PARSE_ARG_MAX][TMT_PARSE_ARG_LEN]; /* extra libclang-only arguments */

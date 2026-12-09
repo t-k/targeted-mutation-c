@@ -58,7 +58,35 @@ static void print_help(void) {
     "  --out <FILE> / --json-out <F> Write report to file\n"
     "  --emit-todos <FILE>           Emit markdown TODO checklist (no overwrite)\n"
     "  --min-score <PCT>             Fail with exit 2 if score < PCT\n"
-    "  --progress / --quiet          Periodic stderr progress (5s vs default 15s; TMT_PROGRESS_INTERVAL_SEC) / quiet\n",
+    "  --progress / --quiet          Periodic stderr progress (5s vs default 15s; TMT_PROGRESS_INTERVAL_SEC) / quiet\n\n"
+    "More options:\n"
+    "  --config <FILE> / --no-config Read this tmt.toml / none (default: tmt.toml, .tmt.toml or .config/tmt.toml in --dir)\n"
+    "  --work-dir <DIR>              Keep the work directory here (default: a temporary one, removed)\n"
+    "  -j, --jobs <N|auto>           Mutants judged at once (auto: one per CPU, up to 32)\n"
+    "  --since <REV>                 Only lines changed since the git revision (with --undo-changes: one mutant per\n"
+    "                                changed file that reverts it)\n"
+    "  --undo-changes                With --since: check that reverting each changed C file fails a test\n"
+    "  --test-files <GLOB>           Test files for --test-file-cmd (selective per-file replay)\n"
+    "  --candidate <ID-PREFIX>       Only mutants whose ID starts so (analyze)\n"
+    "  --include-headers             Also scan headers for source mutants without --include / --lines\n"
+    "  --conventional                Profile shorthand (--mutators conventional)\n"
+    "  --verify-unreached            Rebuild from source every mutant of a source in several programs\n"
+    "  --audit <N>                   Rebuild up to N probe-judged mutants from source and check the verdict\n"
+    "  --report-only                 Build and run the baseline, judge no mutant (what the baseline shows)\n"
+    "  --baseline-timeout <SEC>      Time limit of each baseline test run (default 120; 0: none; tmt.toml:\n"
+    "                                baseline_timeout)\n"
+    "  --build-timeout <SEC>         Time limit of the baseline build and each source rebuild (default 300;\n"
+    "                                tmt.toml: build_timeout)\n"
+    "  --kill-grace <SEC>            Wait after SIGTERM before SIGKILL (default 2; tmt.toml: kill_grace)\n"
+    "  --checkpoint-reset-on-mismatch  Start a checkpoint of another run again instead of failing\n"
+    "  --replace-baseline            With --write-baseline: replace the file instead of merging into it\n"
+    "  --fail-on-empty               Exit 1 when there is no mutant\n"
+    "  --require-reached             Exit 1 when no mutant was reached\n"
+    "  --show-killed / --show-unreached / --show-non-viable  List those in the text report too\n"
+    "  -v, --verbose                 List survivors --baseline hides in the text report too\n"
+    "  --markdown-summary            Markdown with the gaps folded in <details> (stdout default: markdown)\n"
+    "  --jsonl-out / --sarif-out / --markdown-out / --html-out <FILE>  Write that report to a file too\n"
+    "  --list                        Same as the list subcommand\n",
     TMT_VERSION);
 }
 
@@ -128,6 +156,11 @@ int main(int argc, char **argv) {
     return 1;
   }
   cfg = base_cfg;
+  if (cfg.noop_options[0] && !cfg.quiet) {
+    fprintf(stderr, "targeted-mutation-c: note: %s %s accepted for parity with the other TMT tools and %s nothing "
+                    "in tmtc\n", cfg.noop_options, strchr(cfg.noop_options, ',') ? "are" : "is",
+            strchr(cfg.noop_options, ',') ? "change" : "changes");
+  }
 
   tmt_mutant_list mutants = {0};
   tmt_stats stats;

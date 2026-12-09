@@ -17,4 +17,13 @@ doc = open(readme, encoding="utf-8").read()
 code = "\n".join(re.findall(r"```.*?```|`[^`\n]+`", doc, re.S))
 missing = [o for o in options if not re.search(r"(?<![\w-])" + re.escape(o) + r"(?![a-z0-9-])", code)]
 assert not missing, f"options in --help but not in README.md: {', '.join(missing)}"
+# Every option the parser takes is in --help, or among those that change nothing (named in README)
+if len(sys.argv) > 3:
+    parsed = sorted(set(re.findall(r'strcmp\(a, "(--[a-z][a-z0-9-]*)"\)', open(sys.argv[3], encoding="utf-8").read())))
+    noop = {"--no-weakened-tests", "--audit-ignores", "--timeout-recheck", "--after-abnormal-exit", "--after-failed-trial",
+            "--skip-killed-from", "--sample-prior-killed", "--ignore-likely-equivalent"}
+    hidden = [o for o in parsed if o not in options and o not in noop]
+    assert not hidden, f"options the parser takes but --help does not name: {', '.join(hidden)}"
+    undocumented = [o for o in sorted(noop) if not re.search(r"(?<![\w-])" + re.escape(o) + r"(?![a-z0-9-])", code)]
+    assert not undocumented, f"options with no effect missing from README.md: {', '.join(undocumented)}"
 print(f"[cli] README documents all {len(options)} options of --help.")

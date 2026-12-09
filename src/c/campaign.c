@@ -1362,7 +1362,8 @@ int tmt_run_list(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_stats *
     tmt_site_list_free(&sites);
   }
   tfl_free(&files);
-  /* --rule / --exclude-rule as analyze takes them */
+  /* --rule / --exclude-rule as analyze takes them; whether the source parsed is judged before */
+  size_t scanned_mutants = mutants->count;
   size_t kept = 0;
   for (size_t i = 0; i < mutants->count; i++) {
     if (rule_filtered(cfg, mutants->items[i].rule)) {
@@ -1375,7 +1376,7 @@ int tmt_run_list(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_stats *
   mutants->count = kept;
   stats->total_mutants = (uint32_t)mutants->count;
   /* Zero mutants because the source did not parse is a failure, not an empty result */
-  if (mutants->count == 0 && stats->scan.parse_error_files > 0) {
+  if (scanned_mutants == 0 && stats->scan.parse_error_files > 0) {
     stats->baseline_failed = true;
     format_unparsed_zero_sites(stats->baseline_error, sizeof(stats->baseline_error), &stats->scan,
                                "list parses with only -iquote <file dir> -I <project root>; add --parse-arg -I<dir>");
@@ -2590,10 +2591,14 @@ static void settle_instrumented_outputs(const tmt_config *cfg, const char *log_p
 
 /* One analyze at a time in a project: two runs in one tree rebuild the same outputs and run the
    same programs, so each spoils the other's traces (every mutant incomplete). The lock is a file
-   in /tmp named by the user and the project's real path, so runs with other TMPDIRs meet too. It
-   is kept, not removed: a removed lock file lets a run that opened it before and one that makes
-   it again both hold "the" lock. Returns the descriptor to close at the end, -1 when another run
-   holds it (*holder: its pid, 0 when unknown), or -2 when no lock could be made (the run goes on). */
+   in /tmp named by the user and the project's real path, so runs with other TMPDIRs meet too. The
+   run that holds it removes it at the end, still holding it; a run that opened the file before
+   that and gets the lock afterwards finds the path no longer names its file and opens it again,
+   so two runs never both hold "the" lock. Returns the descriptor for release_tree_lock, -1 when
+   another run holds it (*holder: its pid, 0 when unknown), or -2 when no lock could be made (the
+   run goes on). */
+static char g_tree_lock_path[128];
+
 static int take_tree_lock(const char *project_dir, long *holder) {
   *holder = 0;
   char real[PATH_MAX];
@@ -2602,29 +2607,51 @@ static int take_tree_lock(const char *project_dir, long *holder) {
   tmt_sha256_hex((const uint8_t *)real, strlen(real), hex);
   char path[128];
   snprintf(path, sizeof(path), "/tmp/tmt-c-lock-%lu-%.16s", (unsigned long)getuid(), hex);
-  /* Close-on-exec: a build's daemon that outlives the run must not keep holding it */
-  int fd = open(path, O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0600);
-  if (fd < 0) return -2;
-  struct stat st;
-  if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_uid != getuid()) {
-    close(fd);
-    return -2;
-  }
-  if (flock(fd, LOCK_EX | LOCK_NB) != 0) {
-    int err = errno;
-    char buf[32] = "";
-    ssize_t n = pread(fd, buf, sizeof(buf) - 1, 0);
-    if (n > 0) {
-      buf[n] = '\0';
-      *holder = strtol(buf, NULL, 10);
+  for (int attempt = 0; attempt < 8; attempt++) {
+    /* Close-on-exec: a build's daemon that outlives the run must not keep holding it */
+    int fd = open(path, O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0600);
+    if (fd < 0) return -2;
+    struct stat st;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_uid != getuid()) {
+      close(fd);
+      return -2;
     }
-    close(fd);
-    return err == EWOULDBLOCK || err == EAGAIN ? -1 : -2;
+    if (flock(fd, LOCK_EX | LOCK_NB) != 0) {
+      int err = errno;
+      char buf[32] = "";
+      ssize_t n = pread(fd, buf, sizeof(buf) - 1, 0);
+      if (n > 0) {
+        buf[n] = '\0';
+        *holder = strtol(buf, NULL, 10);
+      }
+      close(fd);
+      return err == EWOULDBLOCK || err == EAGAIN ? -1 : -2;
+    }
+    /* The run before removed it between our open and our lock: take the new one */
+    struct stat now;
+    if (stat(path, &now) != 0 || now.st_dev != st.st_dev || now.st_ino != st.st_ino) {
+      close(fd);
+      continue;
+    }
+    char pid[32];
+    int pl = snprintf(pid, sizeof(pid), "%ld\n", (long)getpid());
+    if (ftruncate(fd, 0) == 0 && pl > 0) (void)!pwrite(fd, pid, (size_t)pl, 0);
+    snprintf(g_tree_lock_path, sizeof(g_tree_lock_path), "%s", path);
+    return fd;
   }
-  char pid[32];
-  int pl = snprintf(pid, sizeof(pid), "%ld\n", (long)getpid());
-  if (ftruncate(fd, 0) == 0 && pl > 0) (void)!pwrite(fd, pid, (size_t)pl, 0);
-  return fd;
+  return -2;
+}
+
+/* Removes the lock file (only if the path still names it) while holding it, then lets it go */
+static void release_tree_lock(int fd) {
+  if (fd < 0) return;
+  struct stat held, now;
+  if (g_tree_lock_path[0] && fstat(fd, &held) == 0 && lstat(g_tree_lock_path, &now) == 0 &&
+      held.st_dev == now.st_dev && held.st_ino == now.st_ino) {
+    (void)unlink(g_tree_lock_path);
+  }
+  g_tree_lock_path[0] = '\0';
+  close(fd);
 }
 
 int tmt_run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_stats *stats) {
@@ -2658,7 +2685,7 @@ int tmt_run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_stat
     }
   }
   int rc = run_analyze_locked(cfg_in, mutants, stats);
-  if (lock_fd >= 0) close(lock_fd);
+  release_tree_lock(lock_fd);
   return rc;
 }
 
@@ -2702,6 +2729,18 @@ static int run_analyze_locked(const tmt_config *cfg_in, tmt_mutant_list *mutants
     rc = (int)TmtCTypes_compute_exit_code(sig_code, false, stats->incomplete, 0, false, false);
   }
   return rc;
+}
+
+/* What a step that ran out of time says: the limit and how to raise it (a loaded machine makes
+   builds and tests slower than they are alone); empty when it did not time out */
+static void time_limit_note(bool timed_out, double limit_sec, const char *option, const char *key, char *out,
+                            size_t cap) {
+  if (!timed_out) {
+    out[0] = '\0';
+    return;
+  }
+  snprintf(out, cap, "; it ran past its time limit of %g s (raise it with %s <SEC> or %s in tmt.toml; a loaded "
+                     "machine runs it slower)", limit_sec, option, key);
 }
 
 static int run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_stats *stats) {
@@ -2927,9 +2966,11 @@ static int run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_s
   }
   if (brc != 0 || bres.spawn_failed || bres.exit_code != 0 || bres.timed_out) {
     stats->baseline_failed = true;
+    char limit[200];
+    time_limit_note(bres.timed_out, cfg->build_timeout_sec, "--build-timeout", "build_timeout", limit, sizeof(limit));
     snprintf(stats->baseline_error, sizeof(stats->baseline_error),
-             "%s build failed (exit=%d): %s",
-             is_source_only ? "baseline" : "instrumented", bres.exit_code, bres.stderr_tail);
+             "%s build failed (exit=%d%s): %s",
+             is_source_only ? "baseline" : "instrumented", bres.exit_code, limit, bres.stderr_tail);
     tmt_mutant_list_free(&undo_mutants);
     if (temp_workdir) rm_rf_dir(workdir);
     return 1;
@@ -3338,9 +3379,12 @@ static int run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_s
       if (trc != 0 || tres.spawn_failed || tres.exit_code != 0 || tres.timed_out) {
         sb_free(&formatted_tf_cmd);
         stats->baseline_failed = true;
+        char limit[200];
+        time_limit_note(tres.timed_out, cfg->baseline_timeout_sec, "--baseline-timeout", "baseline_timeout", limit,
+                        sizeof(limit));
         snprintf(stats->baseline_error, sizeof(stats->baseline_error),
-                 "baseline test file '%s' failed (exit=%d, timed_out=%d): %s",
-                 tf_cov[ti].rel_path, tres.exit_code, tres.timed_out ? 1 : 0, tres.stderr_tail);
+                 "baseline test file '%s' failed (exit=%d, timed_out=%d%s): %s",
+                 tf_cov[ti].rel_path, tres.exit_code, tres.timed_out ? 1 : 0, limit, tres.stderr_tail);
         free(tf_cov);
         trace_summary_free(&base_ts);
         tmt_site_list_free(&sites);
@@ -3405,9 +3449,12 @@ static int run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_s
       if (ftrc != 0 || full_tres.spawn_failed || full_tres.exit_code != 0 || full_tres.timed_out) {
         sb_free(&formatted_tf_cmd);
         stats->baseline_failed = true;
+        char limit[200];
+        time_limit_note(full_tres.timed_out, cfg->baseline_timeout_sec, "--baseline-timeout", "baseline_timeout", limit,
+                        sizeof(limit));
         snprintf(stats->baseline_error, sizeof(stats->baseline_error),
-                 "baseline --test-cmd failed (exit=%d, timed_out=%d): %s",
-                 full_tres.exit_code, full_tres.timed_out ? 1 : 0, full_tres.stderr_tail);
+                 "baseline --test-cmd failed (exit=%d, timed_out=%d%s): %s",
+                 full_tres.exit_code, full_tres.timed_out ? 1 : 0, limit, full_tres.stderr_tail);
         free(tf_cov);
         trace_summary_free(&base_ts);
         tmt_site_list_free(&sites);
@@ -3429,9 +3476,12 @@ static int run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_s
 
     if (trc != 0 || tres.spawn_failed || tres.exit_code != 0 || tres.timed_out) {
       stats->baseline_failed = true;
+      char limit[200];
+      time_limit_note(tres.timed_out, cfg->baseline_timeout_sec, "--baseline-timeout", "baseline_timeout", limit,
+                      sizeof(limit));
       snprintf(stats->baseline_error, sizeof(stats->baseline_error),
-               "baseline test suite failed (exit=%d, timed_out=%d): %s",
-               tres.exit_code, tres.timed_out ? 1 : 0, tres.stderr_tail);
+               "baseline test suite failed (exit=%d, timed_out=%d%s): %s",
+               tres.exit_code, tres.timed_out ? 1 : 0, limit, tres.stderr_tail);
       free(tf_cov);
       trace_summary_free(&base_ts);
       if (temp_workdir) rm_rf_dir(workdir);
@@ -3453,7 +3503,12 @@ static int run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_s
       base_ts.any_error_marker, base_ts.any_overflow_or_reentrant);
 
   if (baseline_trace_incomplete) {
-    for (size_t i = 0; i < mutants->count; i++) {
+    /* A signal during the baseline (its shell trapped it and exited 0, a traced child died
+       without .done): the mutants were not judged, not judged wrong; the caller reports the run
+       interrupted and them unevaluated */
+    uint32_t base_sig = 0;
+    bool base_interrupted = tmt_runner_interrupted(&base_sig);
+    for (size_t i = 0; i < mutants->count && !base_interrupted; i++) {
       if (mutants->items[i].verdict == TMT_V_IGNORED) continue;
       mutants->items[i].verdict = TMT_V_ERROR;
       snprintf(mutants->items[i].evidence, sizeof(mutants->items[i].evidence), "static");

@@ -7,6 +7,7 @@ Usage: cli_remaining.py <tmtc> <scratch dir> <verification/pict dir>
 S26_ONLY=D1,D5 (a comma-separated list of section tags) runs only those sections.
 """
 import csv
+import hashlib
 import json
 import re
 import os
@@ -166,6 +167,27 @@ def section_d2():
         assert f"<strong>Interrupted by signal {int(sig)} (exit {code})</strong>" in open(outs["html"]).read()
         assert "the run stopped before judging mutants" not in err_txt, err_txt[-300:]
         assert not os.path.exists(test_marker), f"{stage}: a command started after the signal"
+    # The outer test shell traps the signal and exits 0 while a traced child dies without .done:
+    # the run is interrupted and its mutants unevaluated, not trace errors
+    files = dict(lib_files)
+    files["waiter.c"] = ("#define _POSIX_C_SOURCE 200809L\n#include <unistd.h>\nint lib_ge(int x);\n"
+                         "int main(void) { if (lib_ge(5) != 1) return 1; for (;;) pause(); }\n")
+    root = project("sig-trap-child", files)
+    marker = os.path.join(scratch, "sig-trap-child.started")
+    pr = subprocess.Popen([tmtc, "analyze", "--dir", root, "--no-config", "--quiet", "--format", "json",
+                           "--build-cmd", "$CC -std=c11 main.c lib.c -o app && $CC -std=c11 waiter.c lib.c -o waiter",
+                           "--test-cmd", f"trap 'exit 0' TERM; ./waiter & sleep 0.5; touch \"{marker}\"; wait; ./app",
+                           "lib.c"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    deadline = time.time() + 120
+    while not os.path.exists(marker) and time.time() < deadline and pr.poll() is None:
+        time.sleep(0.1)
+    assert os.path.exists(marker), pr.communicate()
+    pr.send_signal(signal.SIGTERM)
+    out_txt, err_txt = pr.communicate(timeout=120)
+    rep = json.loads(out_txt)
+    assert pr.returncode == 143 and rep["evaluation"] == "interrupted", (pr.returncode, out_txt[:400], err_txt[-400:])
+    verdicts = {f["verdict"] for f in rep["findings"]}
+    assert verdicts == {"unevaluated"}, (verdicts, err_txt[-400:])
     print("[cli] S26 a signal during the baseline build or test ends the run as interrupted (128+N) in every report,"
           " also when the command traps it and exits 0.")
 
@@ -187,9 +209,19 @@ def section_d3():
     verdicts = {(f["rule"], f["replacement"]): (f["verdict"], f.get("evidence")) for f in rep["findings"]}
     # Each by name: a rebuild that breaks the comment would make it non-viable, not killed
     for key in (("comparison-boundary", "x <= // why          10"), ("integer-threshold", "x < 11"),
-                ("logical-operand", "(!!((a // why  + b)))"), ("logical-op", "(a // why  + b) || c")):
+                ("logical-operand", "(!!((a // why  + b)))"), ("logical-op", "((a // why  + b) || c)")):
         assert verdicts.get(key) == ("killed", "source-replay"), (key, verdicts)
     assert all(v == "killed" for v, _ in verdicts.values()), verdicts
+    # Flipping the inner && of a && b && c: the source rebuild reads (a || b) && c, as the probe does
+    root = project("chain", {"c.c": "int all3(int a, int b, int c) {\n  return a && b && c;\n}\n",
+                             "t.c": "int all3(int a, int b, int c);\n"
+                                    "int main(void) { return all3(1, 0, 0) == 0 && all3(1, 1, 1) == 1 ? 0 : 1; }\n"})
+    for prof in ("--full", "--source-only"):
+        res = run([tmtc, "analyze", "--dir", root, "--no-config", "--format", "json", prof, "--rule", "logical-op",
+                   "--build-cmd", "$CC -std=c11 c.c t.c -o app", "--test-cmd", "./app", "c.c"])
+        rep = json.loads(res.stdout)
+        inner = [f for f in rep["findings"] if f["original"].replace(" ", "") == "a&&b"]
+        assert len(inner) == 1 and inner[0]["replacement"] == "(a || b)" and inner[0]["verdict"] != "killed", (prof, inner, res.stderr[-400:])
     print("[cli] S26 a source rebuild keeps the line comment and the line break of a multi-line expression.")
 
 
@@ -277,6 +309,13 @@ def section_d4():
     assert res.returncode == 1 and "too many --exclude-rule values (maximum 16)" in res.stderr, res.stderr[-300:]
     res = run([tmtc, "list", "--dir", root, "--no-config", "--format", "json", "--rule", "comparison-negation", "p.c"])
     assert res.returncode == 0 and {f["rule"] for f in json.loads(res.stdout)["findings"]} == {"comparison-negation"}, res.stdout[:400]
+    # A file with a parse diagnostic but sites, and a rule that selects none: an empty result
+    with open(os.path.join(root, "diag.c"), "w") as f:
+        f.write('#include "not/there.h"\nint d(int a) {\n  return a < 3;\n}\n')
+    res = run([tmtc, "list", "--dir", root, "--no-config", "--format", "json", "--rule", "return-value", "diag.c"])
+    rep = json.loads(res.stdout)
+    assert res.returncode == 0 and rep["findings"] == [] and rep["summary"]["sites"] >= 1, (res.returncode, res.stdout[:400])
+    os.remove(os.path.join(root, "diag.c"))
     # A file with a header libclang cannot find: the run ends with a warning saying how to fix it
     with open(os.path.join(root, "h.c"), "w") as f:
         f.write('#include "missing/thing.h"\nint h(int a) {\n  return a < 3;\n}\n')
@@ -432,14 +471,18 @@ def section_d5():
                                   "$CC -std=c11 m2.c two.c -Xlinker -o -Xlinker two && "
                                   "$CC -std=c11 m2.c two.c -Wl,-o -Wl,three && "
                                   "$CC -std=c11 m2.c two.c -Wl,-o -Xlinker four" +
-                                  ("" if sys.platform == "darwin" else " && $CC -std=c11 m2.c two.c -Wl,--output=five"),
+                                  ("" if sys.platform == "darwin" else " && $CC -std=c11 m2.c two.c -Wl,--output=five"
+                                                                     " && $CC -std=c11 m2.c two.c -Wl,-osix") +
+                                  # the linker's -o wins over the driver's: one driver name, two programs
+                                  " && $CC -std=c11 m1.c one.c -o tmp.out -Wl,-o,seven"
+                                  " && $CC -std=c11 m2.c two.c -o tmp.out -Wl,-o,eight",
                    "--test-cmd", "./one && ./two", "one.c", "two.c"] + (["--keep-instrumented-outputs"] if keep else []))
         assert res.returncode in (0, 2), res.stderr[-600:]
         rep = json.loads(res.stdout)
         assert rep["evaluation"] == "complete", (rep.get("error"), res.stderr[-600:])
         files = {f["file"] for f in rep["findings"] if f["verdict"] == "killed"}
         assert files == {"one.c", "two.c"}, (rep["findings"], res.stderr[-600:])
-        for prog in ("one", "two", "three", "four") + (() if sys.platform == "darwin" else ("five",)):
+        for prog in ("one", "two", "three", "four", "seven", "eight") + (() if sys.platform == "darwin" else ("five", "six")):
             assert os.path.exists(os.path.join(root, prog)) == keep, (prog, keep, res.stderr[-600:])
     # A build that moves the directory it wrote into: noted as well
     root = project("outs-mvdir", lib_files)
@@ -529,7 +572,7 @@ def section_d6():
     w = warn[0]
     assert "3 entries appeared in" in w and "femu-exec-* (2)" in w and "plain.txt" in w, w
     assert "tmt." not in w.split("(", 1)[1].split(")")[0] and "tmt-c-" not in w, w
-    assert "other processes" in w, w
+    assert "Any program running at the same time may have made them" in w and "cannot tell which" in w, w
 
     def leftover(tag, names, extra_tmp=None):
         """The warning lines for a run whose test leaves names in a TMPDIR of its own (and extra_tmp)."""
@@ -632,6 +675,12 @@ def section_d13():
                 os.kill(int(open(daemon_pid).read()), signal.SIGTERM)
             except ProcessLookupError:
                 pass
+    # The lock file is removed when the run ends (one per project path would pile up in /tmp)
+    lock_path = "/tmp/tmt-c-lock-%d-%s" % (os.getuid(), hashlib.sha256(os.path.realpath(root).encode()).hexdigest()[:16])
+    assert not os.path.exists(lock_path), lock_path
+    res = run([tmtc, "analyze", "--dir", root, "--no-config", "--format", "json", "--quiet", "--timeout-as-killed",
+               "--build-cmd", "$CC -std=c11 main.c lib.c -o app", "--test-cmd", "./app", "lib.c"])
+    assert res.returncode in (0, 2) and not os.path.exists(lock_path), (res.returncode, res.stderr[-400:])
     print("[cli] S26 a second analyze in the same project stops with the first one's pid; a daemon a test left does not hold the lock.")
 
 
@@ -729,7 +778,35 @@ def section_d15():
     print("[cli] S26 a project header named tmt_c_rt.h is its own; a failed instrumented compile quotes the compiler.")
 
 
+
+# --- D17: a baseline step that runs out of time names its limit and how to raise it -------------
+def section_d17():
+    root = project("time-limits", lib_files)
+    res = run([tmtc, "analyze", "--dir", root, "--no-config", "--format", "json", "--baseline-timeout", "1",
+               "--build-cmd", "$CC -std=c11 main.c lib.c -o app", "--test-cmd", "sleep 5; ./app", "lib.c"])
+    err = json.loads(res.stdout).get("error", "")
+    assert res.returncode == 1 and "time limit of 1 s (raise it with --baseline-timeout <SEC> or baseline_timeout" in err, \
+        (res.returncode, err)
+    # The build's limit, from tmt.toml
+    with open(os.path.join(root, "tmt.toml"), "w") as f:
+        f.write('build_cmd = "sleep 5; $CC -std=c11 main.c lib.c -o app"\ntest_cmd = "./app"\nbuild_timeout = 1\n')
+    res = run([tmtc, "analyze", "--dir", root, "--format", "json", "lib.c"])
+    err = json.loads(res.stdout).get("error", "")
+    assert res.returncode == 1 and "time limit of 1 s (raise it with --build-timeout <SEC> or build_timeout" in err, \
+        (res.returncode, err)
+    # A test that fails in time says nothing about limits
+    os.remove(os.path.join(root, "tmt.toml"))
+    res = run([tmtc, "analyze", "--dir", root, "--no-config", "--format", "json",
+               "--build-cmd", "$CC -std=c11 main.c lib.c -o app", "--test-cmd", "false", "lib.c"])
+    err = json.loads(res.stdout).get("error", "")
+    assert res.returncode == 1 and "time limit" not in err, err
+    # An option of the other TMT tools that changes nothing here is accepted with a note
+    res = run([tmtc, "list", "--dir", root, "--no-config", "--no-weakened-tests", "--timeout-recheck", "none", "lib.c"])
+    assert res.returncode == 0 and "--no-weakened-tests, --timeout-recheck are accepted for parity" in res.stderr, res.stderr[-300:]
+    print("[cli] S26 a baseline build or test that runs out of time names its limit and how to raise it.")
+
+
 only = {t for t in os.environ.get("S26_ONLY", "").split(",") if t}
-for tag, fn in (("D1", section_d1), ("D2", section_d2), ("D3", section_d3), ("D8/D9", section_d8_d9), ("D4", section_d4), ("D5", section_d5), ("D6", section_d6), ("D13", section_d13), ("D14", section_d14), ("D15", section_d15)):
+for tag, fn in (("D1", section_d1), ("D2", section_d2), ("D3", section_d3), ("D8/D9", section_d8_d9), ("D4", section_d4), ("D5", section_d5), ("D6", section_d6), ("D13", section_d13), ("D14", section_d14), ("D15", section_d15), ("D17", section_d17)):
     if not only or any(t in only for t in tag.split("/")):
         fn()

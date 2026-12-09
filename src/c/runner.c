@@ -321,10 +321,11 @@ size_t tmt_tmp_snapshot_report(tmt_tmp_snapshot snaps[2], FILE *fp) {
         char clean[400];
         tmt_sanitize_terminal(shown, clean, sizeof(clean));
         fprintf(fp,
-                "targeted-mutation-c: warning: %zu entr%s appeared in %s during the run and %s still there (%s%s). "
-                "A test that creates them under a fixed path instead of $TMPDIR leaves them behind when a "
-                "mutant makes it fail or crash; other processes running at the same time also create entries "
-                "there. Builds and tests get a TMPDIR of their own that is removed.\n",
+                "targeted-mutation-c: note: %zu entr%s appeared in %s during the run and %s still there (%s%s). "
+                "Any program running at the same time may have made them, not only this run's builds and tests "
+                "(tmtc cannot tell which). If the names are your tests', they create them under a fixed path "
+                "instead of $TMPDIR, and a mutant that makes them fail or crash leaves them behind; builds and "
+                "tests get a TMPDIR of their own that is removed.\n",
                 fresh, fresh == 1 ? "y" : "ies", snaps[k].dir, fresh == 1 ? "is" : "are", clean,
                 ngroups > 5 ? ", ..." : "");
       }
