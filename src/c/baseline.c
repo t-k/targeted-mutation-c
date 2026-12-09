@@ -120,10 +120,19 @@ int tmt_baseline_write(const char *path, const tmt_mutant_list *mutants,
 
 /* A file of at most a header cut short by the first write (no newline yet, and a prefix of "FP2\t"
    or longer): it holds no record, and the next append writes the header again */
+static bool fp_char(char c) {
+  return isalnum((unsigned char)c) || c == '-' || c == '_';
+}
+
 static bool cut_header(const char *head, size_t len) {
   if (memchr(head, '\n', len)) return false;
   size_t n = len < 4 ? len : 4;
-  return memcmp(head, "FP2\t", n) == 0;
+  if (memcmp(head, "FP2\t", n) != 0) return false;
+  /* ... and fingerprint characters after it: a one-line report such as "FP2\t16.6 ms" is not one */
+  for (size_t i = 4; i < len; i++) {
+    if (!fp_char(head[i])) return false;
+  }
+  return true;
 }
 
 /* Whether every header in a checkpoint's text is this run's: the first line, and any other "FP"
@@ -190,22 +199,28 @@ static char *read_fd_all(int fd, size_t *out_len) {
 /* Whether text reads as a checkpoint of some version: a header line "FP2\t<fp>" or "FP\t<fp>"
    (letters, digits, '-' and '_'), and every other whole line a header or a record */
 static bool looks_like_checkpoint(const char *buf) {
+  if (!buf[0]) return false;
   for (const char *l = buf; *l;) {
     const char *nl = strchr(l, '\n');
-    if (!nl) break; /* a last line cut short */
+    const char *end = nl ? nl : l + strlen(l);
     bool head = strncmp(l, "FP2\t", 4) == 0 || strncmp(l, "FP\t", 3) == 0;
     if (head) {
       const char *f = l + (l[2] == '2' ? 4 : 3);
-      if (f == nl || nl - f > 128) return false;
-      for (const char *c = f; c < nl; c++) {
-        if (!isalnum((unsigned char)*c) && *c != '-' && *c != '_') return false;
+      if ((nl && f == end) || end - f > 128) return false;
+      for (const char *c = f; c < end; c++) {
+        if (!fp_char(*c)) return false;
       }
-    } else if (l == buf || strncmp(l, "RES\t", 4) != 0) {
+    } else if (l == buf) {
+      return false;
+    } else if (nl ? strncmp(l, "RES\t", 4) != 0 : (strncmp(l, "RES\t", (size_t)(end - l) < 4 ? (size_t)(end - l) : 4) != 0 &&
+                                                   strncmp(l, "FP2\t", (size_t)(end - l) < 4 ? (size_t)(end - l) : 4) != 0)) {
+      /* a whole line must be a record; a last line cut short, the start of a record or header */
       return false;
     }
+    if (!nl) break;
     l = nl + 1;
   }
-  return strncmp(buf, "FP", 2) == 0;
+  return true;
 }
 
 /* A file tmtc may write as a checkpoint: a regular file with no other name (a checkpoint path that
@@ -229,14 +244,14 @@ static bool reset_checkpoint(const char *path, const char *expected_fp) {
     /* Checked again under the lock, through fd: the file read before may have been rewritten */
     size_t len = 0;
     char *buf = read_fd_all(fd, &len);
-    struct stat now;
-    /* ... and no name added meanwhile (a snapshot by hard link would lose its bytes) */
-    bool same = lstat(path, &now) == 0 && now.st_dev == st.st_dev && now.st_ino == st.st_ino && now.st_nlink == 1 &&
-                own_checkpoint_file(fd);
-    if (!buf || !same) ok = false;
+    if (!buf) ok = false;
     else if (!(len == 0 || cut_header(buf, len)) && !headers_match(buf, expected_fp)) {
-      /* Only what reads as a checkpoint (of any version): another file put at its name stays */
-      ok = looks_like_checkpoint(buf) && ftruncate(fd, 0) == 0;
+      /* Only what reads as a checkpoint (of any version): another file put at its name stays.
+         Right before emptying it: still at its name, and no name added meanwhile (a snapshot by
+         hard link would lose its bytes) */
+      struct stat now;
+      ok = looks_like_checkpoint(buf) && lstat(path, &now) == 0 && now.st_dev == st.st_dev && now.st_ino == st.st_ino &&
+           now.st_nlink == 1 && own_checkpoint_file(fd) && ftruncate(fd, 0) == 0;
     }
     free(buf);
   }

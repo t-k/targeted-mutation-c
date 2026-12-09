@@ -259,6 +259,24 @@ int main(int argc, char **argv) {
     fclose(tf);
     assert(tmt_checkpoint_load(link_path, "fp2", &ml, true) == -1);
     assert(file_size(link_path) == (long)strlen("FPS\tframe_time_ms\n60\t16.6\n"));
+    /* ... nor one line without a newline: "FPS\t60" on reset, "FP2\t16.6 ms" on append */
+    static const char *const one_line[] = { "FPS\t60", "FP2\t16.6 ms" };
+    for (int k = 0; k < 2; k++) {
+      tf = fopen(link_path, "w");
+      assert(tf);
+      fputs(one_line[k], tf);
+      fclose(tf);
+      assert(tmt_checkpoint_load(link_path, "fp2", &ml, true) == -1);
+      tmt_mutant rec;
+      memset(&rec, 0, sizeof(rec));
+      snprintf(rec.id, sizeof(rec.id), "m-one");
+      rec.verdict = 1;
+      assert(tmt_checkpoint_append(link_path, "fp2", &rec) != 0);
+      size_t olen = 0;
+      char *ob = tmt_read_file(link_path, &olen);
+      assert(ob && strcmp(ob, one_line[k]) == 0);
+      free(ob);
+    }
     unlink(link_path);
     unlink(user_file);
   }
