@@ -106,6 +106,10 @@ The baseline runs in the project itself, so when paths are excluded the unmutate
 
 Probes and the baseline run in the project itself, so do not rebuild or change the project's build outputs while a run is in progress: a binary replaced mid-run is detected as a trace integrity failure and those mutants are reported incomplete.
 
+The objects and programs the baseline build writes through `tmt-cc` are instrumented. At the end of `analyze` (also when it fails or is interrupted), those in the project that nothing has rewritten since (same file, size and modification time) are removed, and stderr names them: a later plain `make` would otherwise not remake them, since they are newer than their sources. `--keep-instrumented-outputs` (`keep_instrumented_outputs = true`) leaves them, with a note that they are still instrumented. Outputs outside the project are never touched.
+
+On macOS the copy is an APFS clone, which gives each directory it creates the time of the copy (files keep theirs). A make rule with a directory as an ordinary prerequisite therefore rebuilds in the copy; the verdicts do not change. Restoring the times took 0.2 to 0.8 s per copy on a tree of 1,400 directories, so tmtc leaves them; make such a prerequisite order-only (`| dir`).
+
 ### Survivors That Read Out of Bounds (`sanitizer_build_cmd`)
 
 A mutant that moves a bound on an index (`i < n` to `i <= n`) often survives because the extra element it reads goes unnoticed. Set a sanitizer build to re-run every survivor in it:
@@ -120,7 +124,8 @@ sanitizer_test_cmd = "./test_bin"   # default: test_cmd
 - Before any mutant (also when resuming from a checkpoint), the unmutated project is built and tested the same way. If that fails, the run stops with exit 1, since a failure would not be the mutant's.
 - The copy starts from the project's own build outputs, so the command has to rebuild what the sanitizer must instrument (`make -B`, or a separate build directory).
 - The sanitizer tests get three times the per-mutant timeout. A timeout, or a build that fails, keeps the mutant a survivor (counted in `sanitizer_inconclusive`).
-- `comparison-margin` survivors are not re-run: the rebuilt source adds 1 to the bound without the overflow guard the probe has, so the sanitizer could kill them on that overflow alone.
+- `comparison-margin` survivors (`i < n + 1`) are rebuilt in a form that does what their probe does: a GNU statement expression (under `__extension__`) that keeps the original result where `n + 1` or `n - 1` would leave the type, so the sanitizer never kills them on an overflow the probe avoids.
+- A survivor that is not re-run carries `"sanitizer": "skipped"` and `sanitizer_skip_reason` in JSON, and a note in the text report: its source is left out of the copy, or it is a margin mutant whose expression holds a comment or is too long for that form.
 - Sanitizer kills are written to the checkpoint. A checkpoint is only reused with the same sanitizer commands.
 
 Survivors that move a bound on something named like an index or a length (`i`, `idx`, `len`, `n_items`, `buf->size`, `sizeof ...`) are flagged as out-of-bounds suspects (`out_of_bounds_suspect` in JSON, a note in the text and Markdown reports). Without a sanitizer run, the note suggests one.
@@ -151,6 +156,17 @@ Every build and test command tmtc runs gets `TMPDIR=<TMPDIR>/tmt.XXXXXX` (an abs
 - `--shared-tmpdir` (`isolate_tmpdir = false` in `tmt.toml`) keeps the inherited `TMPDIR`, for a build and tests that share files through it, or tests that bind Unix sockets under a long `TMPDIR` (the suffix adds 11 bytes to a socket path's 104-byte limit). The mode is part of the checkpoint fingerprint.
 - A command that moves its `TMPDIR` away and puts another directory at that name keeps the new one: only the directory tmtc made is removed. The check and the removal are separate steps, so a directory swapped in by a background process at that very moment is not protected.
 - A test that writes to a fixed path such as `/tmp/name-XXXXXX` is not covered. After the run, entries the user owns that appeared in `TMPDIR` or `/tmp` and are still there are named on stderr (not with `--quiet`).
+
+### Report, Profile and Timeout Options
+
+- `--format text|json|jsonl|sarif|markdown|html` chooses the report on stdout. Without it, a terminal gets text and a pipe gets JSON; with `--markdown-summary` it is Markdown either way. `--out` (or `--json-out`, `--jsonl-out`, `--sarif-out`, `--markdown-out`, `--html-out`) writes a report to a file as well.
+- `--progress` prints progress to stderr every 5 seconds instead of 15 (`TMT_PROGRESS_INTERVAL_SEC` sets the interval); `--quiet` prints none.
+- `--mutators targeted|logic|full|conventional|source-only` (`profile = "..."` in `tmt.toml`) chooses the mutants. `targeted` (the default) mutates comparisons: boundaries, negations, literal thresholds and margins on a variable bound. `logic` is `targeted` without the literal threshold and margin rules (`integer-threshold`, `comparison-margin`), for code full of size and overflow guards whose thresholds no test reaches. `full` (`--full`) and `conventional` (`--conventional`) add the other rules `--list-rules` shows (logical, arithmetic and bitwise operators, conditions, return values, loop control, statement removal and more); `source-only` (`--source-only`) takes the same rules and judges every mutant by rebuilding its source instead of probing.
+- A survivor that guards against a limit near a type's maximum (an uppercase name holding `MAX`, such as `SIZE_MAX` or `ARENA_MAX_BYTES`, or an integer literal of 2^31 or more) is flagged `limit_guard_suspect` in JSON, with a note in the text and Markdown reports: only an input at that limit tells it apart. Leave such lines out with `tmt:ignore[rule]`, or run with `--mutators logic`.
+- `--timeout <SEC>` sets the per-mutant timeout (default: 5 s plus five times the baseline test time). `--timeout-as-killed` counts a mutant that timed out after its run diverged from the baseline or reached the mutated code as killed.
+- `--verify-survivors` replays every survivor through its probe, also those `--deterministic` would report from the baseline's values without running them.
+- `--list-rules` prints the mutation rules; `explain <ID|FILE:LINE> --from <REPORT>` explains one finding of a saved JSON report.
+- `--parse-arg` takes up to 256 values of up to 255 bytes each. When libclang could not parse some target files cleanly, `analyze` and `list` end with a warning on stderr suggesting `--parse-arg -I<dir>` / `-D<name>`.
 
 ### Limits
 
