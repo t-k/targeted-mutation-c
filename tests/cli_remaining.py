@@ -1080,6 +1080,9 @@ def section_d25():
                    "--build-cmd", "$CC c.c t.c -o app", "--test-cmd", "./app", "c.c"])
         rp = json.loads(res.stdout)
         assert rp["evaluation"] == "complete", (prof, rp["evaluation"], rp.get("error"))
+        if prof:
+            outer = [f for f in rp["findings"] if f["original"].startswith("a && b &&") and f["rule"] == "logical-op"]
+            assert len(outer) == 1 and outer[0]["evidence"] != "source-replay", (prof, outer)
     # A build that adds its own object to a shipped archive: the archive is kept (its other members
     # come from nowhere else), and a plain build afterwards still links
     root = project("vendor-shim", {"glue.c": "int lt(int a, int b) { return a < b; }\n",
@@ -1160,7 +1163,7 @@ def section_d25():
             "--build-cmd", "$CC main.c foo.c bar.c -o app"]
     # the same command in both runs (it is in the fingerprint); a file outside the project arms the trap
     arm = os.path.join(scratch, "interrupted.arm")
-    test = f"./app && if [ -e {arm} ]; then rm {arm}; touch {flag}; trap 'exit 0' TERM; sleep 20 & wait; fi"
+    test = f"./app && if [ -e {arm} ]; then rm {arm}; trap 'touch {flag}.trapped; exit 0' TERM; touch {flag}; sleep 20 & wait; fi"
     first = run(base + ["--test-cmd", test, "foo.c"])
     assert first.returncode in (0, 2) and json.loads(first.stdout)["summary"]["killed"] >= 1, first.stderr[-400:]
     open(arm, "w").close()
@@ -1174,10 +1177,134 @@ def section_d25():
     rp = json.loads(out)
     assert proc.returncode == 143 and not any(f["verdict"] in ("killed", "survived", "input-gap", "assertion-gap")
                                               for f in rp["findings"]), (proc.returncode, rp["summary"], err[-400:])
+    assert os.path.exists(flag + ".trapped") and rp["summary"]["unevaluated"] >= 1, (rp["summary"], err[-400:])
     print("[cli] S26 __LINE__ under the probe, shipped and linker-given archives, thin archives, stopped builds, an interrupted baseline.")
 
 
+
+# --- D26: Codex review round 15 -------------------------------------------------------------------
+def section_d26():
+    linux = sys.platform.startswith("linux")
+    lib = {"foo.c": "int lt(int a, int b) { return a < b; }\n",
+           "bar.c": "int gt(int a, int b) { return a > b; }\n",
+           "main.c": "int lt(int, int);\nint gt(int, int);\nint main(void) { return lt(1, 2) && !lt(2, 2) && gt(2, 1) ? 0 : 1; }\n"}
+
+    def analyze(root, build, test, *extra, paths=("foo.c",)):
+        res = run([tmtc, "analyze", "--dir", root, "--no-config", "--format", "json", *extra,
+                   "--build-cmd", build, "--test-cmd", test, *paths])
+        return res, json.loads(res.stdout) if res.stdout.strip() else None
+
+    # -L given to the driver comes before -L given to the linker: the instrumented build/libfoo.a is
+    # the one linked, not a plain vendor/libfoo.a
+    root = project("l-order", lib)
+    os.makedirs(os.path.join(root, "vendor"))
+    subprocess.run("cc -c ../foo.c -o foo.o && ar rcs libfoo.a foo.o && rm foo.o", shell=True,
+                   cwd=os.path.join(root, "vendor"), check=True)
+    res, rp = analyze(root, "mkdir -p build && $CC -c foo.c -o build/foo.o && ar rcs build/libfoo.a build/foo.o && "
+                            "$CC main.c bar.c -Wl,-Lvendor -Lbuild -lfoo -o app", "./app")
+    killed = {f["file"] for f in rp["findings"] if f["verdict"] == "killed"}
+    assert "foo.c" in killed and rp["evaluation"] == "complete", (killed, rp["evaluation"], res.stderr[-400:])
+    assert not os.path.exists(os.path.join(root, "build", "libfoo.a")) and os.path.exists(os.path.join(root, "vendor", "libfoo.a"))
+    # A universal archive (macOS) a build adds its own object to: judged, and kept
+    if sys.platform == "darwin":
+        root = project("universal", {"glue.c": "int lt(int a, int b) { return a < b; }\n",
+                                     "main.c": "int lt(int, int);\nint vend(void);\n"
+                                               "int main(void) { return lt(1, 2) && !lt(2, 2) && vend() == 7 ? 0 : 1; }\n"})
+        vsrc = os.path.join(scratch, "uvend.c")
+        with open(vsrc, "w") as f:
+            f.write("int vend(void) { return 7; }\n")
+        subprocess.run(f"/usr/bin/clang -arch arm64 -arch x86_64 -c {vsrc} -o vend.o && /usr/bin/libtool -static -o libvendor.a vend.o && rm vend.o",
+                       shell=True, cwd=root, check=True)
+        res, rp = analyze(root, "$CC -c glue.c -o glue.o && /usr/bin/libtool -static -o libvendor.a libvendor.a glue.o && "
+                                "$CC main.c -L. -lvendor -o app", "./app", paths=("glue.c",))
+        assert rp["summary"]["killed"] >= 1 and rp["evaluation"] == "complete", (rp["summary"], res.stderr[-400:])
+        assert os.path.exists(os.path.join(root, "libvendor.a")), os.listdir(root)
+    # The vendor member of a kept mixed archive is in the checkpoint: replacing it is a mismatch
+    root = project("mixed-ckpt", {"glue.c": "int lt(int a, int b) { return a < b; }\n",
+                                  "main.c": "int lt(int, int);\nint vend(void);\n"
+                                            "int main(void) { return lt(1, 2) && !lt(2, 2) && vend() > 0 ? 0 : 1; }\n"})
+    vsrc = os.path.join(scratch, "mvend.c")
+    with open(vsrc, "w") as f:
+        f.write("int vend(void) { return 7; }\n")
+    subprocess.run(f"cc -c {vsrc} -o vend.o && ar rcs libvendor.a vend.o && rm vend.o", shell=True, cwd=root, check=True)
+    ckpt = os.path.join(scratch, "mixed.ckpt")
+    build = "$CC -c glue.c -o glue.o && ar rcs libvendor.a glue.o && $CC main.c -L. -lvendor -o app"
+    for _ in range(2):
+        res, _rp = analyze(root, build, "./app", "--checkpoint", ckpt, paths=("glue.c",))
+        assert res.returncode in (0, 2), ("resumes", res.returncode, res.stderr[-400:])
+    with open(vsrc, "w") as f:
+        f.write("int vend(void) { return 8; }\n")
+    subprocess.run(f"cc -c {vsrc} -o vend.o && ar rcs libvendor.a vend.o && rm vend.o", shell=True, cwd=root, check=True)
+    res, _rp = analyze(root, build, "./app", "--checkpoint", ckpt, paths=("glue.c",))
+    assert res.returncode == 1 and "fingerprint mismatch" in res.stderr, (res.returncode, res.stderr[-400:])
+    # A link in the project to a thin archive outside it (GNU ar T): its member is an input
+    if linux:
+        ext = os.path.join(scratch, "thin-ext")
+        os.makedirs(ext)
+        with open(os.path.join(ext, "fix.c"), "w") as f:
+            f.write("int fixture_value(void) { return 1; }\n")
+        subprocess.run("cc -c fix.c -o fix.o && ar crsT libfixture.a fix.o", shell=True, cwd=ext, check=True)
+        root = project("thin-link", {"c.c": "int lt3(int a) { return a < 3; }\n",
+                                     "t.c": "int lt3(int);\nint fixture_value(void);\n"
+                                            "int main(void) { return lt3(fixture_value()) && !lt3(3) ? 0 : 1; }\n"})
+        os.makedirs(os.path.join(root, "vendor"))
+        os.symlink(os.path.join(ext, "libfixture.a"), os.path.join(root, "vendor", "libfixture.a"))
+        ckpt = os.path.join(scratch, "thin-link.ckpt")
+        build = "$CC c.c t.c -Lvendor -lfixture -o app"
+        res, _rp = analyze(root, build, "./app", "--checkpoint", ckpt, paths=("c.c",))
+        assert res.returncode in (0, 2), res.stderr[-400:]
+        with open(os.path.join(ext, "fix.c"), "w") as f:
+            f.write("int fixture_value(void) { return 2; }\n")
+        subprocess.run("cc -c fix.c -o fix.o", shell=True, cwd=ext, check=True)
+        res, _rp = analyze(root, build, "./app", "--checkpoint", ckpt, paths=("c.c",))
+        assert res.returncode == 1 and "fingerprint mismatch" in res.stderr, (res.returncode, res.stderr[-400:])
+    # A logical chain with a preprocessor branch inside: the baseline still builds and passes
+    root = project("pp-chain", {"c.c": "int f(int a, int b, int c) {\n  return a && b &&\n#if FEATURE\n    c\n#else\n    !c\n#endif\n    ;\n}\n",
+                                "t.c": "int f(int, int, int);\nint main(void) { return f(1, 1, 0) == 1 ? 0 : 1; }\n"})
+    res, rp = analyze(root, "$CC c.c t.c -o app", "./app", "--full", paths=("c.c",))
+    assert rp and rp["evaluation"] == "complete", (rp and rp["evaluation"], res.stderr[-400:])
+    # <iso646.h>: the outer || of "a or b || c" flipped is (a or b) && c in the source, as the probe
+    root = project("iso646", {"c.c": "#include <iso646.h>\nint any3(int a, int b, int c) {\n  return a or b || c;\n}\n",
+                              "t.c": "int any3(int, int, int);\nint main(void) { return any3(1, 0, 0) == 1 ? 0 : 1; }\n"})
+    for prof in ("--full", "--source-only"):
+        res, rp = analyze(root, "$CC c.c t.c -o app", "./app", prof, "--rule", "logical-op", paths=("c.c",))
+        outer = [f for f in rp["findings"] if f["original"] == "a or b || c"]
+        assert len(outer) == 1 and outer[0]["verdict"] == "killed", (prof, [(f["original"], f["replacement"], f["verdict"]) for f in rp["findings"]])
+    # A fixture the source rebuild starts writes to its stdout later: it keeps running
+    root = project("late-writer", lib)
+    alive = os.path.join(scratch, "late-writer.alive")
+    # each build's fixture is named after the build's directory; the tests check that one is alive
+    key = "$(echo \"$PWD\" | cksum | cut -d' ' -f1)"
+    res, rp = analyze(root, f"$CC main.c foo.c bar.c -o app && {{ (sleep 1; echo late || exit 1; touch {alive}.{key}) & }}",
+                      f"sleep 3; test -f {alive}.{key}", "--source-only")
+    assert rp and rp["evaluation"] == "complete" and rp["summary"]["survived"] >= 1 and \
+        not any(f["verdict"] == "killed" for f in rp["findings"]), \
+        ([(f["replacement"], f["verdict"]) for f in rp["findings"]], res.stderr[-400:])
+    # A compiler that crashes in a compound make recipe is no mutant that fails to compile
+    root = project("make-segv", dict(lib, Makefile=(
+        "app: main.c foo.c\n\t@case \"$$PWD\" in */iso-*) sh -c 'kill -SEGV $$$$';; esac && "
+        "$(CC) main.c foo.c bar.c -o app.tmp && mv app.tmp app\n")))
+    res, rp = analyze(root, 'make CC="$CC"', "./app", "--source-only")
+    verdicts = {f["verdict"] for f in rp["findings"]}
+    assert "non-viable" not in verdicts and "error" in verdicts, (verdicts, res.stderr[-400:])
+    # A backslash in a line comment inside the expression: the rewrite goes through
+    root = project("comment-backslash", {"c.c": "int both(int a, int b) {\n  return a // C:\\src\n         && b;\n}\n",
+                                         "t.c": "int both(int, int);\nint main(void) { return both(1, 0) == 0 ? 0 : 1; }\n"})
+    res, rp = analyze(root, "$CC c.c t.c -o app", "./app", "--source-only", "--rule", "logical-op", paths=("c.c",))
+    flip = [f for f in rp["findings"] if f["rule"] == "logical-op" and "||" in f["replacement"]]
+    assert len(flip) == 1 and flip[0]["verdict"] == "killed", [(f["replacement"], f["verdict"], f.get("detail")) for f in rp["findings"]]
+    # --audit with only margins it would skip (over several lines) needs no copy check, so a fixture
+    # left out of the copy does not fail the run
+    root = project("audit-skip", {"c.c": "int lt(int a, int n) {\n  return a <\n         n;\n}\n",
+                                  "t.c": "int lt(int, int);\nint main(void) { return lt(1, 2) && !lt(2, 2) ? 0 : 1; }\n",
+                                  "fixtures/data": "x\n"})
+    res, rp = analyze(root, "$CC c.c t.c -o app", "test -f fixtures/data && ./app", "--audit", "1",
+                      "--rule", "comparison-margin", "--clone-exclude", "fixtures", paths=("c.c",))
+    assert res.returncode in (0, 2) and rp["evaluation"] == "complete", (res.returncode, rp and rp["evaluation"], res.stderr[-400:])
+    print("[cli] S26 -L order, universal and mixed archives, thin links, #if in a chain, iso646, late writers, crashed compilers, audit precheck.")
+
+
 only = {t for t in os.environ.get("S26_ONLY", "").split(",") if t}
-for tag, fn in (("D1", section_d1), ("D2", section_d2), ("D3", section_d3), ("D8/D9", section_d8_d9), ("D4", section_d4), ("D5", section_d5), ("D6", section_d6), ("D13", section_d13), ("D14", section_d14), ("D15", section_d15), ("D17", section_d17), ("D19", section_d19), ("D20", section_d20), ("D21", section_d21), ("D22", section_d22), ("D23", section_d23), ("D24", section_d24), ("D25", section_d25)):
+for tag, fn in (("D1", section_d1), ("D2", section_d2), ("D3", section_d3), ("D8/D9", section_d8_d9), ("D4", section_d4), ("D5", section_d5), ("D6", section_d6), ("D13", section_d13), ("D14", section_d14), ("D15", section_d15), ("D17", section_d17), ("D19", section_d19), ("D20", section_d20), ("D21", section_d21), ("D22", section_d22), ("D23", section_d23), ("D24", section_d24), ("D25", section_d25), ("D26", section_d26)):
     if not only or any(t in only for t in tag.split("/")):
         fn()

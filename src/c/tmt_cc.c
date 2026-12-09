@@ -385,18 +385,23 @@ static void collect_link_archives(const arg_vec *args, arg_vec *out) {
   bool *linker = (bool *)calloc(CAP, sizeof(bool));
   if (!linker) return;
   flatten_link_args(args, &seq, linker, CAP);
+  /* The search order the linker sees: the driver puts its own -L directories before the
+     arguments it passes through (-Wl, -Xlinker), which keep their order */
   const char *dirs[64];
   int nd = 0;
   bool all_static = false;
-  for (int i = 0; i < seq.count; i++) {
-    const char *a = seq.items[i];
-    if (strcmp(a, "-L") == 0 && i + 1 < seq.count) {
-      if (nd < 63) dirs[nd++] = seq.items[i + 1];
-      i++;
-    } else if (strncmp(a, "-L", 2) == 0 && a[2]) {
-      if (nd < 63) dirs[nd++] = a + 2;
-    } else if (!linker[i] && strcmp(a, "-static") == 0) {
-      all_static = true;
+  for (int pass = 0; pass < 2; pass++) {
+    for (int i = 0; i < seq.count; i++) {
+      const char *a = seq.items[i];
+      bool mine = linker[i] == (pass == 1);
+      if (strcmp(a, "-L") == 0 && i + 1 < seq.count) {
+        if (mine && nd < 63) dirs[nd++] = seq.items[i + 1];
+        i++;
+      } else if (strncmp(a, "-L", 2) == 0 && a[2]) {
+        if (mine && nd < 63) dirs[nd++] = a + 2;
+      } else if (pass == 0 && !linker[i] && strcmp(a, "-static") == 0) {
+        all_static = true;
+      }
     }
   }
   dirs[nd++] = ".";
@@ -751,6 +756,32 @@ static bool member_has_marker(const char *data, size_t len) {
    ar was given, so the sidecar whose OBJ line has the member's SHA-256 is that object's. Reads the
    common ar format (BSD "#1/N" and GNU long names); a thin archive holds no member bytes and is
    left out. Appends each matched sidecar once (added: the sidecar paths already in the manifest) */
+static uint32_t be32_at(const char *p) {
+  const unsigned char *u = (const unsigned char *)p;
+  return ((uint32_t)u[0] << 24) | ((uint32_t)u[1] << 16) | ((uint32_t)u[2] << 8) | (uint32_t)u[3];
+}
+
+/* The slices of a universal file whose slices are archives (false when it is not one) */
+static bool universal_slices(const char *buf, size_t len, size_t *offs, size_t *sizes, size_t *count) {
+  if (len < 8) return false;
+  uint32_t magic = be32_at(buf);
+  bool is64 = magic == 0xcafebabfu;
+  if (magic != 0xcafebabeu && !is64) return false;
+  uint32_t n = be32_at(buf + 4);
+  size_t entry = is64 ? 32 : 20;
+  if (n == 0 || n > 16 || 8 + (size_t)n * entry > len) return false; /* (a Java class has this magic too) */
+  for (uint32_t i = 0; i < n; i++) {
+    const char *e = buf + 8 + (size_t)i * entry;
+    uint64_t off = is64 ? ((uint64_t)be32_at(e + 8) << 32 | be32_at(e + 12)) : be32_at(e + 8);
+    uint64_t sz = is64 ? ((uint64_t)be32_at(e + 16) << 32 | be32_at(e + 20)) : be32_at(e + 12);
+    if (off > len || sz > len - off || sz < 8 || memcmp(buf + off, "!<arch>\n", 8) != 0) return false;
+    offs[i] = (size_t)off;
+    sizes[i] = (size_t)sz;
+  }
+  *count = n;
+  return true;
+}
+
 /* Whether an archive member is the index the archiver writes (symbol table, long names) */
 static bool archive_index_member(const char *hdr, const char *data, size_t clen) {
   if (memcmp(hdr, "#1/", 3) == 0) {
@@ -771,7 +802,16 @@ static int add_archive_members(const char *workdir, const char *archive, tmt_str
   size_t alen = 0;
   char *ar = tmt_read_file(archive, &alen);
   if (!ar) return 0;
-  if (alen < 8 || memcmp(ar, "!<arch>\n", 8) != 0) {
+  /* The archives inside: the file itself, or the slices of a universal one (lipo / libtool) */
+  size_t slice_off[16], slice_len[16], nslices = 0;
+  if (alen >= 8 && memcmp(ar, "!<arch>\n", 8) == 0) {
+    slice_off[0] = 0;
+    slice_len[0] = alen;
+    nslices = 1;
+  } else if (!universal_slices(ar, alen, slice_off, slice_len, &nslices)) {
+    /* members not read here: what else it holds is not known, so it is taken to hold objects the
+       build did not compile */
+    if (foreign) *foreign = 1;
     free(ar);
     return 0;
   }
@@ -780,6 +820,7 @@ static int add_archive_members(const char *workdir, const char *archive, tmt_str
   snprintf(objs_dir, sizeof(objs_dir), "%s/objs", workdir);
   DIR *dir = opendir(objs_dir);
   if (!dir) {
+    if (foreign) *foreign = 1; /* no member can be told to be the build's */
     free(ar);
     return 0;
   }
@@ -805,15 +846,18 @@ static int add_archive_members(const char *workdir, const char *archive, tmt_str
   }
   closedir(dir);
   int found = 0;
+  for (size_t sl_i = 0; sl_i < nslices; sl_i++) {
+  const char *base = ar + slice_off[sl_i];
+  size_t blen = slice_len[sl_i];
   size_t off = 8;
-  while (off + 60 <= alen) {
-    const char *hdr = ar + off;
+  while (off + 60 <= blen) {
+    const char *hdr = base + off;
     char size_txt[11];
     memcpy(size_txt, hdr + 48, 10);
     size_txt[10] = '\0';
     char *end = NULL;
     unsigned long long size = strtoull(size_txt, &end, 10);
-    if (end == size_txt || size > alen - off - 60) break;
+    if (end == size_txt || size > blen - off - 60) break;
     const char *data = hdr + 60;
     size_t clen = (size_t)size;
     if (memcmp(hdr, "#1/", 3) == 0) {
@@ -851,11 +895,12 @@ static int add_archive_members(const char *workdir, const char *archive, tmt_str
     if (marked && manifest) {
       /* Instrumented, but not the bytes tmt-cc wrote (strip --strip-debug, objcopy): its sites
          cannot be known, so the run is incomplete rather than missing them */
-      sb_appendf(manifest, "MISMATCH\t%s (member at %zu)\n", archive, off);
+      sb_appendf(manifest, "MISMATCH\t%s (member at %zu)\n", archive, slice_off[sl_i] + off);
       fprintf(stderr, "[tmt-cc] WARNING: %s holds an instrumented object changed after it was compiled "
                       "(stripped?); its mutants cannot be judged\n", archive);
     }
     off += 60 + (size_t)size + ((size_t)size & 1u);
+  }
   }
   av_free(&sc_paths);
   av_free(&sc_shas);

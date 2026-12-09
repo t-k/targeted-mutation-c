@@ -390,8 +390,9 @@ static char *restore_splices(const char *src, size_t s0, size_t s1, const char *
       if (same) pick = i;
     }
     if (pick == n) {
-      free(out);
-      return NULL;
+      /* not one of the source's splices: a backslash of a comment (// C:\src), kept as it is */
+      j++;
+      continue;
     }
     used[pick] = true;
     memcpy(out + j, src + at[pick], len[pick]);
@@ -859,7 +860,7 @@ void tmt_expand_site_mutants(const tmt_site *s, uint64_t build_id, int profile,
       snprintf(repl, sizeof(repl), "%s", wrapped);
     } else {
       /* The outer || of a || b || c written as "a || b && c" would read a || (b && c): the left
-         operand that holds a || is parenthesized, (a || b) && c, as the probe evaluates it.
+         operand is parenthesized, (a || b) && c, as the probe evaluates it.
          "||" and "&&" have one length, so the left operand stands where it did */
       size_t lo = s->lhs_start_off - s->start_off;
       size_t ll = (s->lhs_end_off > s->lhs_start_off) ? (size_t)(s->lhs_end_off - s->lhs_start_off) : 0;
@@ -867,7 +868,11 @@ void tmt_expand_site_mutants(const tmt_site *s, uint64_t build_id, int profile,
       if (s->lhs_start_off >= s->start_off && ll > 0 && lo + ll <= rl) {
         char lhs_text[sizeof(repl)];
         snprintf(lhs_text, sizeof(lhs_text), "%.*s", (int)ll, repl + lo);
-        if (strstr(lhs_text, "||")) {
+        /* Any left operand but one name or number: a || may hide in it as "or" (<iso646.h>) or in a
+           macro, where a search for the text does not see it */
+        bool plain = true;
+        for (size_t k = 0; lhs_text[k] && plain; k++) plain = isalnum((unsigned char)lhs_text[k]) || lhs_text[k] == '_';
+        if (!plain) {
           /* cut off when it does not fit: the source rewrite then refuses it (as above) */
           char wrapped[sizeof(repl) + 2];
           snprintf(wrapped, sizeof(wrapped), "%.*s(%s)%s", (int)lo, repl, lhs_text, repl + lo + ll);

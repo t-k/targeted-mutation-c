@@ -386,6 +386,17 @@ static bool loc_in_file_offset(CXSourceLocation loc, CXFile expect_file, unsigne
 /* Verify operator token exists literally in source at expansion range and range does not straddle macro boundary.
    The operator is the first top-level expected_op token that starts at or after op_min_off: the end of the
    left operand, so that in a && b && c the outer node finds its own && and not the one inside a && b */
+/* Whether src[a, b) holds a line that starts (after blanks) with '#' */
+static bool span_has_directive(const char *src, unsigned a, unsigned b) {
+  for (unsigned i = a; i < b; i++) {
+    if (src[i] != '\n') continue;
+    unsigned j = i + 1;
+    while (j < b && (src[j] == ' ' || src[j] == '\t')) j++;
+    if (j < b && src[j] == '#') return true;
+  }
+  return false;
+}
+
 static bool verify_tokens_non_macro(scan_ctx *ctx, CXSourceRange range, const char *expected_op, uint32_t op_min_off,
                                     uint32_t *op_start, uint32_t *op_end) {
   CXSourceLocation rstart = g_lc.getRangeStart(range);
@@ -570,7 +581,9 @@ static enum CXChildVisitResult ast_visit(CXCursor cursor, CXCursor parent, CXCli
               loc_in_file_offset(g_lc.getRangeStart(rr), exp_file, &rs, NULL, NULL) &&
               loc_in_file_offset(g_lc.getRangeEnd(rr), exp_file, &re, NULL, NULL) &&
               s_off <= ls && ls < le && le <= op_s && op_s < op_e && op_e <= rs && rs < re && re <= e_off;
-            if (!bounds_ok) {
+            if (!bounds_ok || span_has_directive(ctx->src, s_off, e_off)) {
+              /* A preprocessor line inside the expression (a && b &&\n#if X ...): neither the probe
+                 nor a rewrite keeps the directives of both branches in their places */
               if (in_scope) ctx->out->skipped_macro++;
               return CXChildVisit_Recurse;
             }

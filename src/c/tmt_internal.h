@@ -514,6 +514,9 @@ bool tmt_runner_interrupted(uint32_t *out_code);
 int tmt_runner_exec(const char *cmd, const char *cwd, const char *const *extra_env,
                     double timeout_sec, double kill_grace_sec, bool network_none,
                     tmt_proc_result *out);
+/* tmt_runner_exec for a source rebuild: its stdout is also read for the signal messages */
+int tmt_runner_exec_build(const char *cmd, const char *cwd, const char *const *extra_env, double timeout_sec,
+                          double kill_grace_sec, bool network_none, tmt_proc_result *out);
 
 /* baseline.c */
 int tmt_baseline_apply(const char *path, tmt_mutant_list *mutants, char *err, size_t err_cap);

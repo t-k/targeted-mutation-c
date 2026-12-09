@@ -834,10 +834,16 @@ static bool sanitizer_may_rerun(const tmt_config *scfg, const char *abs_proj, co
 
 /* A mutant --audit may rebuild from source (step 5b): a probed one, killed or survived, or one
    still to be probed; not a pr-revert mutant or a sanitizer kill */
-static bool audit_may_rebuild(const tmt_config *cfg, const tmt_mutant *m) {
+static bool audit_may_rebuild(const tmt_config *cfg, const char *abs_proj, const tmt_mutant *m) {
   if (cfg->audit_count <= 0 || !cfg->test_cmd[0] || !m->probe_eligible || m->rule == TMT_RULE_PR_REVERT) return false;
   if (strcmp(m->evidence, "sanitizer") == 0) return false;
   if (!tmt_mutant_texts_whole(m)) return false; /* the rewrite would be refused */
+  /* a comparison-margin mutant is rebuilt in its guarded form, on one line (as the audit loop) */
+  char form[256];
+  if (m->rule == TMT_RULE_CMP_MARGIN &&
+      (tmt_margin_source_form(m, form, sizeof(form)) != 0 || source_span_has_break(abs_proj, m))) {
+    return false;
+  }
   return m->verdict == 0 || m->verdict == TMT_V_KILLED || m->verdict == TMT_V_INPUT_GAP ||
          m->verdict == TMT_V_ASSERTION_GAP || m->verdict == TMT_V_PROBED_SURVIVOR;
 }
@@ -846,7 +852,7 @@ static bool audit_may_rebuild(const tmt_config *cfg, const tmt_mutant *m) {
    rebuild */
 static bool copy_may_rewrite(const tmt_config *cfg, const char *abs_proj, const char *workdir, bool source_only,
                              const tmt_mutant *m) {
-  bool audited = audit_may_rebuild(cfg, m);
+  bool audited = audit_may_rebuild(cfg, abs_proj, m);
   bool replayed = m->verdict == 0 && (!m->probe_eligible || source_only || m->rule == TMT_RULE_PR_REVERT);
   return (audited || replayed) && !tmt_source_replay_excluded(cfg, abs_proj, workdir, m->file);
 }
@@ -1503,6 +1509,132 @@ static bool built_instrumented(const tmt_config *cfg, const char *abs_path) {
   return found;
 }
 
+/* Whether bytes are what this run builds into an archive: an instrumented object (the marker) or
+   LLVM bitcode (whose marker is not spelled out) */
+static bool built_member(const char *data, size_t len) {
+  if (len >= 4 && ((data[0] == 'B' && data[1] == 'C' && (unsigned char)data[2] == 0xC0 && (unsigned char)data[3] == 0xDE) ||
+                   ((unsigned char)data[0] == 0xDE && (unsigned char)data[1] == 0xC0 && data[2] == 0x17 && data[3] == 0x0B))) {
+    return true;
+  }
+  static const char part1[] = "tmt-c-", part2[] = "instrumented-tu";
+  char mark[32];
+  volatile size_t l1 = sizeof(part1) - 1, l2 = sizeof(part2) - 1;
+  memcpy(mark, part1, l1);
+  memcpy(mark + l1, part2, l2);
+  size_t ml = l1 + l2;
+  for (size_t i = 0; i + ml <= len; i++) {
+    if (data[i] == 't' && memcmp(data + i, mark, ml) == 0) return true;
+  }
+  return false;
+}
+
+static uint32_t be32(const unsigned char *p) {
+  return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | (uint32_t)p[3];
+}
+
+/* The slices of a universal (fat) file: false when it is not one whose slices are archives */
+static bool fat_archive_slices(const char *buf, size_t len, size_t *offs, size_t *sizes, size_t *count) {
+  const unsigned char *u = (const unsigned char *)buf;
+  if (len < 8) return false;
+  uint32_t magic = be32(u);
+  bool is64 = magic == 0xcafebabfu;
+  if (magic != 0xcafebabeu && !is64) return false;
+  uint32_t n = be32(u + 4);
+  size_t entry = is64 ? 32 : 20;
+  if (n == 0 || n > 16 || 8 + (size_t)n * entry > len) return false; /* (a Java class has this magic too) */
+  for (uint32_t i = 0; i < n; i++) {
+    const unsigned char *e = u + 8 + (size_t)i * entry;
+    uint64_t off = is64 ? ((uint64_t)be32(e + 8) << 32 | be32(e + 12)) : be32(e + 8);
+    uint64_t sz = is64 ? ((uint64_t)be32(e + 16) << 32 | be32(e + 20)) : be32(e + 12);
+    if (off > len || sz > len - off || sz < 8 || memcmp(buf + off, "!<arch>\n", 8) != 0) return false;
+    offs[i] = (size_t)off;
+    sizes[i] = (size_t)sz;
+  }
+  *count = n;
+  return true;
+}
+
+static bool is_archive_file(const char *abs_path) {
+  int fd = open(abs_path, O_RDONLY);
+  if (fd < 0) return false;
+  unsigned char hdr[8] = {0};
+  ssize_t n = read(fd, hdr, sizeof(hdr));
+  close(fd);
+  if (n == 8 && (memcmp(hdr, "!<arch>\n", 8) == 0 || memcmp(hdr, "!<thin>\n", 8) == 0)) return true;
+  if (n == 8 && (be32(hdr) == 0xcafebabeu || be32(hdr) == 0xcafebabfu)) {
+    size_t len = 0;
+    char *buf = tmt_read_file(abs_path, &len);
+    size_t offs[16], sizes[16], count = 0;
+    bool fat = buf && fat_archive_slices(buf, len, offs, sizes, &count);
+    free(buf);
+    return fat;
+  }
+  return false;
+}
+
+/* The members of an archive (ar) in buf that this run did not build, into the digest */
+static void digest_ar_members(const char *buf, size_t len, const char *label, tmt_strbuf *sb) {
+  size_t off = 8, k = 0;
+  while (off + 60 <= len) {
+    const char *hdr = buf + off;
+    char size_txt[11];
+    memcpy(size_txt, hdr + 48, 10);
+    size_txt[10] = '\0';
+    char *end = NULL;
+    unsigned long long size = strtoull(size_txt, &end, 10);
+    if (end == size_txt || size > len - off - 60) {
+      sb_appendf(sb, "A:%s:cut\n", label);
+      return;
+    }
+    const char *data = hdr + 60;
+    size_t clen = (size_t)size;
+    bool index = memcmp(hdr, "/ ", 2) == 0 || memcmp(hdr, "// ", 3) == 0 || memcmp(hdr, "/SYM64/", 7) == 0 ||
+                 memcmp(hdr, "__.SYMDEF", 9) == 0;
+    if (memcmp(hdr, "#1/", 3) == 0) {
+      unsigned long nl = strtoul(hdr + 3, NULL, 10);
+      if (nl > clen) break;
+      index = nl >= 9 && memcmp(data, "__.SYMDEF", 9) == 0;
+      data += nl;
+      clen -= nl;
+    }
+    if (!index && !built_member(data, clen)) {
+      char mhex[65];
+      tmt_sha256_hex((const uint8_t *)data, clen, mhex);
+      sb_appendf(sb, "A:%s#%zu=%s\n", label, k, mhex);
+      k++;
+    }
+    off += 60 + (size_t)size + ((size_t)size & 1u);
+  }
+}
+
+static void append_thin_archive_members(const char *abs_path, tmt_strbuf *sb);
+
+/* An archive's part of the digest: the members this run did not build (one it built adds nothing,
+   so that its build id does not change the digest); false when abs_path is no archive */
+static bool digest_archive(const char *abs_path, const char *label, tmt_strbuf *sb) {
+  if (!is_archive_file(abs_path)) return false;
+  size_t len = 0;
+  char *buf = tmt_read_file(abs_path, &len);
+  if (!buf) {
+    sb_appendf(sb, "A:%s=unreadable\n", label);
+    return true;
+  }
+  size_t offs[16], sizes[16], count = 0;
+  if (len >= 8 && memcmp(buf, "!<arch>\n", 8) == 0) {
+    digest_ar_members(buf, len, label, sb);
+  } else if (len >= 8 && memcmp(buf, "!<thin>\n", 8) == 0) {
+    append_thin_archive_members(abs_path, sb);
+  } else if (fat_archive_slices(buf, len, offs, sizes, &count)) {
+    for (size_t i = 0; i < count; i++) {
+      char sl[PATH_MAX + 16];
+      snprintf(sl, sizeof(sl), "%s@%zu", label, i);
+      digest_ar_members(buf + offs[i], sizes[i], sl, sb);
+    }
+  }
+  free(buf);
+  return true;
+}
+
 static bool is_build_artifact_file(const tmt_config *cfg, const char *abs_path) {
   int fd = open(abs_path, O_RDONLY);
   if (fd < 0) return false;
@@ -1510,12 +1642,13 @@ static bool is_build_artifact_file(const tmt_config *cfg, const char *abs_path) 
   ssize_t n = read(fd, hdr, sizeof(hdr));
   close(fd);
   if (n < 4) return false;
-  /* Static archives and LLVM bitcode (-flto objects) this run built: the instrumented objects in
-     them carry the build id. A prebuilt one (a vendored library) is an input like a source */
-  bool archive = n == 8 && (memcmp(hdr, "!<arch>\n", 8) == 0 || memcmp(hdr, "!<thin>\n", 8) == 0);
+  /* Static archives are read member by member (digest_archive): a member this run built is left
+     out, a prebuilt one is an input. LLVM bitcode (-flto objects) this run built carries the build
+     id; a prebuilt one is an input like a source */
+  if (is_archive_file(abs_path)) return false;
   bool bitcode = (hdr[0] == 'B' && hdr[1] == 'C' && hdr[2] == 0xC0 && hdr[3] == 0xDE) ||
                  (hdr[0] == 0xDE && hdr[1] == 0xC0 && hdr[2] == 0x17 && hdr[3] == 0x0B);
-  if (archive || bitcode) return built_instrumented(cfg, abs_path);
+  if (bitcode) return built_instrumented(cfg, abs_path);
   /* ELF magic (instrumented binaries embed per-build random build_id) */
   if (hdr[0] == 0x7f && hdr[1] == 'E' && hdr[2] == 'L' && hdr[3] == 'F') return true;
   /* Mach-O / Fat Mach-O magic (non-deterministic UUID/codesign + build_id) */
@@ -1641,8 +1774,9 @@ static void append_thin_archive_members(const char *abs_path, tmt_strbuf *sb) {
     free(ar);
     return;
   }
+  /* the names are relative to where the archive really is (a link to it may be elsewhere) */
   char dir[PATH_MAX];
-  snprintf(dir, sizeof(dir), "%s", abs_path);
+  if (!realpath(abs_path, dir)) snprintf(dir, sizeof(dir), "%s", abs_path);
   char *slash = strrchr(dir, '/');
   if (slash) *slash = '\0';
   const char *names = NULL;
@@ -1689,10 +1823,11 @@ static void append_thin_archive_members(const char *abs_path, tmt_strbuf *sb) {
       char mhex[65] = "unreadable";
       int mn = name[0] == '/' ? snprintf(member, sizeof(member), "%s", name)
                               : snprintf(member, sizeof(member), "%s/%s", dir, name);
-      if (mn > 0 && (size_t)mn < sizeof(member) && tmt_sha256_file_hex(member, mhex) != 0) {
-        snprintf(mhex, sizeof(mhex), "unreadable");
-      }
-      sb_appendf(sb, "T:%s=%s\n", name, mhex);
+      size_t mlen = 0;
+      char *mdata = mn > 0 && (size_t)mn < sizeof(member) ? tmt_read_file(member, &mlen) : NULL;
+      if (mdata) tmt_sha256_hex((const uint8_t *)mdata, mlen, mhex);
+      if (!mdata || !built_member(mdata, mlen)) sb_appendf(sb, "T:%s=%s\n", name, mhex);
+      free(mdata);
     }
     if (!inline_data) {
       off += 60; /* a thin archive keeps no member data */
@@ -1736,6 +1871,8 @@ static void compute_project_content_digest(const tmt_config *cfg, const char *ab
         if (S_ISREG(tst.st_mode) && realpath(files.items[i].abs_path, real_target) &&
             is_build_artifact_file(cfg, real_target)) {
           snprintf(fhex, sizeof(fhex), "built"); /* a link to this run's output: its name is what counts */
+        } else if (S_ISREG(tst.st_mode) && digest_archive(files.items[i].abs_path, files.items[i].rel_path, &sb)) {
+          snprintf(fhex, sizeof(fhex), "archive"); /* its members are above */
         } else if (S_ISREG(tst.st_mode)) {
           if (tmt_sha256_file_hex(files.items[i].abs_path, fhex) != 0) {
             snprintf(fhex, sizeof(fhex), "unreadable");
@@ -1749,9 +1886,10 @@ static void compute_project_content_digest(const tmt_config *cfg, const char *ab
       sb_appendf(&sb, "L:%s->%s=%s\n", files.items[i].rel_path, link_target, fhex);
     } else {
       char fhex[65];
-      if (tmt_sha256_file_hex(files.items[i].abs_path, fhex) == 0) {
+      if (digest_archive(files.items[i].abs_path, files.items[i].rel_path, &sb)) {
+        /* its members, without the ones this run built */
+      } else if (tmt_sha256_file_hex(files.items[i].abs_path, fhex) == 0) {
         sb_appendf(&sb, "F:%s=%s\n", files.items[i].rel_path, fhex);
-        append_thin_archive_members(files.items[i].abs_path, &sb);
       }
     }
   }
@@ -3706,14 +3844,15 @@ static int run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_s
   /* 4. Apply checkpoint with full fingerprint (only when --checkpoint is configured) */
   char ckpt_fp[65] = {0};
   /* A signal during the baseline that its tests trapped (exit 0): the baseline is not known good,
-     so no saved verdict is applied to it */
+     so no saved verdict is applied to it, nor one read off it */
   {
     uint32_t sig_code = 0;
     if (tmt_runner_interrupted(&sig_code)) {
       stats->interrupted = true;
       stats->interrupted_code = sig_code;
       for (size_t j = 0; j < mutants->count; j++) {
-        if (mutants->items[j].verdict == 0) mutants->items[j].verdict = TMT_V_UNEVALUATED;
+        /* also what was read off the interrupted baseline (a margin collapsed over its copies) */
+        if (mutants->items[j].verdict != TMT_V_IGNORED) mutants->items[j].verdict = TMT_V_UNEVALUATED;
       }
       compute_stats(mutants, stats);
       trace_summary_free(&base_ts);
@@ -4113,7 +4252,7 @@ static int run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_s
       }
       tmt_mutant *m = &mutants->items[i];
       /* A sanitizer kill (restored from a checkpoint) has no probe verdict to cross-check */
-      if (!audit_may_rebuild(cfg, m) || m->verdict == 0) continue;
+      if (!audit_may_rebuild(cfg, abs_proj, m) || m->verdict == 0) continue;
       bool probe_killed = (m->verdict == TMT_V_KILLED);
       bool probe_survived = !probe_killed;
       /* A comparison-margin mutant is rebuilt in the form that does what the probe does (a raw

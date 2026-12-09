@@ -771,7 +771,7 @@ int tmt_source_replay_mutant(const tmt_config *cfg, const char *abs_proj, const 
   benv[nb] = NULL;
 
   tmt_proc_result bres;
-  if (tmt_runner_exec(cfg->build_cmd, iso_dir, benv, cfg->build_timeout_sec, cfg->kill_grace_sec, false, &bres) != 0 || bres.spawn_failed) {
+  if (tmt_runner_exec_build(cfg->build_cmd, iso_dir, benv, cfg->build_timeout_sec, cfg->kill_grace_sec, false, &bres) != 0 || bres.spawn_failed) {
     iso_rm_rf(iso_dir);
     *out_verdict = TMT_V_ERROR;
     snprintf(out_evidence, 32, "source-replay");
@@ -805,9 +805,11 @@ int tmt_source_replay_mutant(const tmt_config *cfg, const char *abs_proj, const 
     snprintf(out_detail, 256, "isolated build command failed to execute (exit=%d)", bres.exit_code);
     return -1;
   }
-  /* A shell step killed by a stop signal leaves its status: dash prints nothing for it */
+  /* A shell step killed by a signal (stopped from outside, or a crashed compiler) leaves its status:
+     dash prints nothing for it */
   bool stop_status = bres.exit_code == 128 + SIGHUP || bres.exit_code == 128 + SIGINT ||
-                     bres.exit_code == 128 + SIGKILL || bres.exit_code == 128 + SIGTERM;
+                     bres.exit_code == 128 + SIGKILL || bres.exit_code == 128 + SIGTERM ||
+                     bres.exit_code == 128 + SIGSEGV || bres.exit_code == 128 + SIGABRT;
   if (bres.exit_code != 0 && (bres.saw_signal_msg || stop_status)) {
     /* A compiler killed under make (out of memory, a stop from outside): make exits 2 and only its
        message tells; that is no compiler that rejected the mutant */

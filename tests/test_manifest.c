@@ -311,6 +311,7 @@ static void test_margin_source_form(void) {
      until the raw +1 replacement itself fills its record */
   {
     int made = 0, refused_after = 0;
+    size_t longest = 0;
     for (int k = 1; k <= 220; k++) {
       /* the right operand grows one byte at a time, so every length of the form comes up */
       char lhs[] = "l", rhs[240];
@@ -331,6 +332,7 @@ static void test_margin_source_form(void) {
       char form[256];
       if (tmt_margin_source_form(&m, form, sizeof(form)) == 0) {
         assert(strlen(form) < sizeof(m.replacement) - 1);
+        if (strlen(form) > longest) longest = strlen(form);
         tmt_mutant formed = m;
         memcpy(formed.replacement, form, sizeof(formed.replacement));
         char *out_src = NULL;
@@ -351,6 +353,8 @@ static void test_margin_source_form(void) {
       free(out_src);
     }
     assert(made > 0 && refused_after > 0);
+    /* every length comes up, so the longest form made is the one just short of filling the record */
+    assert(longest == sizeof(((tmt_mutant *)0)->replacement) - 2);
   }
 }
 
