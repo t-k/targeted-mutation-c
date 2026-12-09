@@ -667,8 +667,9 @@ def section_d15():
                "--build-cmd", "$CC -std=c11 -Dtmt_rt_register_build=+ main.c lib.c -o app", "--test-cmd", "./app",
                "lib.c"])
     assert res.returncode == 3, res.stderr[-800:]
-    # the compiler's own line, on the line of the reason (not a later line of tmtc's)
-    assert re.search(r"first: lib\.c\s+instrumented-compile-failed: [^\n]*\.[ch]:\d+:\d+: error:", res.stderr), \
+    # the compiler's own line, on the line of the reason (not a later line of tmtc's; GCC names
+    # <command-line> for a -D macro)
+    assert re.search(r"first: lib\.c\s+instrumented-compile-failed: [^\n]*error:", res.stderr), \
         res.stderr[-800:]
     print("[cli] S26 a project header named tmt_c_rt.h is its own; a failed instrumented compile quotes the compiler.")
 
