@@ -19,10 +19,10 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
   int rc = tmt_config_load_file(&cfg, path, err, sizeof(err));
   if (rc == 0) {
     /* Bounded counts are what the rest of the tool indexes with */
-    if (cfg.include_count < 0 || cfg.include_count > 16) abort();
-    if (cfg.exclude_count < 0 || cfg.exclude_count > 16) abort();
+    if (cfg.include_count < 0 || cfg.include_count > TMT_INCLUDE_MAX) abort();
+    if (cfg.exclude_count < 0 || cfg.exclude_count > TMT_EXCLUDE_MAX) abort();
     if (cfg.parse_arg_count < 0 || cfg.parse_arg_count > TMT_PARSE_ARG_MAX) abort();
-    if (cfg.line_range_count < 0 || cfg.line_range_count > 32) abort();
+    if (cfg.line_range_count < 0 || cfg.line_range_count > TMT_LINE_RANGE_MAX) abort();
     if (strlen(cfg.build_cmd) >= TMT_CMD_MAX || strlen(cfg.test_cmd) >= TMT_CMD_MAX) abort();
   }
   return 0;

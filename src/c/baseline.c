@@ -109,56 +109,52 @@ int tmt_baseline_write(const char *path, const tmt_mutant_list *mutants,
   return 0;
 }
 
+/* A file of at most a header cut short by the first write (no newline yet, and a prefix of "FP2\t"
+   or longer): it holds no record, and the next append writes the header again */
+static bool cut_header(const char *head, size_t len) {
+  if (memchr(head, '\n', len)) return false;
+  size_t n = len < 4 ? len : 4;
+  return memcmp(head, "FP2\t", n) == 0;
+}
+
 int tmt_checkpoint_load(const char *path, const char *expected_fp,
                         tmt_mutant_list *mutants, bool reset_on_mismatch) {
   size_t len = 0;
   char *buf = tmt_read_file(path, &len);
   if (!buf) return 0;
-
-  bool matched_fp = false;
-  bool marked = false; /* records end with "\t." */
-  tmt_strbuf upgraded; /* an FP checkpoint rewritten as FP2, so later appends follow its rule */
-  sb_init(&upgraded);
-  bool upgrade_ok = true;
-  char *line = buf;
+  if (len == 0 || cut_header(buf, len)) {
+    free(buf);
+    return 0;
+  }
+  /* The header must be this run's. A checkpoint of an earlier version ("FP\t", records without the
+     end mark) has another fingerprint too, so it is a mismatch like any other. */
+  char *nl0 = strchr(buf, '\n');
+  if (strncmp(buf, "FP2\t", 4) != 0 || !nl0 || (size_t)(nl0 - buf - 4) != strlen(expected_fp) ||
+      memcmp(buf + 4, expected_fp, strlen(expected_fp)) != 0) {
+    free(buf);
+    if (reset_on_mismatch) { unlink(path); return 0; }
+    return -1;
+  }
+  char *line = nl0 + 1;
   while (line && *line) {
     char *nl = strchr(line, '\n');
     if (nl) *nl = '\0';
-    bool fp2 = strncmp(line, "FP2\t", 4) == 0;
-    if (!nl && !matched_fp && (fp2 || strncmp(line, "FP\t", 3) == 0)) {
-      /* A header cut short by the first write: no record follows; the next append writes it again */
-      break;
-    }
-    if (fp2 || strncmp(line, "FP\t", 3) == 0) {
-      if (strcmp(line + (fp2 ? 4 : 3), expected_fp) != 0) {
-        sb_free(&upgraded);
-        free(buf);
-        if (reset_on_mismatch) { unlink(path); return 0; }
-        return -1;
-      }
-      matched_fp = true;
-      marked = fp2;
-      if (!marked) upgrade_ok &= sb_appendf(&upgraded, "FP2\t%s\n", expected_fp) == 0;
-    } else if (matched_fp && strncmp(line, "RES\t", 4) == 0) {
+    if (strncmp(line, "RES\t", 4) == 0) {
       /* A record counts once its mark is written, whatever follows */
       size_t ll = strlen(line);
-      bool whole = !marked || (ll >= 2 && strcmp(line + ll - 2, "\t.") == 0);
-      if (marked && whole) line[ll - 2] = '\0';
+      bool whole = ll >= 2 && strcmp(line + ll - 2, "\t.") == 0;
+      if (whole) line[ll - 2] = '\0';
       char id[32] = {0}, ev[32] = {0}, wit[128] = {0}, to_ev[16] = {0};
       unsigned v = 0;
       int nf = whole ? sscanf(line + 4, "%31[^\t]\t%u\t%31[^\t]\t%127[^\t\n]\t%15[^\t\n]", id, &v, ev, wit, to_ev) : 0;
-      if (marked ? nf == 5 : nf >= 3) {
-        if (!marked) {
-          upgrade_ok &= sb_appendf(&upgraded, "RES\t%s\t%u\t%s\t%s\t%s\t.\n", id, v, ev, nf >= 4 && wit[0] ? wit : "-",
-                                   nf >= 5 && to_ev[0] ? to_ev : "-") == 0;
-        }
+      if (nf == 5) {
         for (size_t i = 0; i < mutants->count; i++) {
           if (strcmp(mutants->items[i].id, id) == 0) {
             mutants->items[i].verdict = (uint32_t)v;
             snprintf(mutants->items[i].evidence, sizeof(mutants->items[i].evidence), "%s", ev);
             /* A later record replaces an earlier one whole (a sanitizer kill after its survivor) */
-            bool has_wit = nf >= 4 && wit[0] && strcmp(wit, "-") != 0;
-            bool has_to = nf >= 5 && to_ev[0] && strcmp(to_ev, "-") != 0;
+            bool has_wit = strcmp(wit, "-") != 0;
+            bool has_to = strcmp(to_ev, "-") != 0;
             snprintf(mutants->items[i].witness, sizeof(mutants->items[i].witness), "%s", has_wit ? wit : "");
             snprintf(mutants->items[i].timeout_evidence, sizeof(mutants->items[i].timeout_evidence), "%s",
                      has_to ? to_ev : "");
@@ -170,15 +166,11 @@ int tmt_checkpoint_load(const char *path, const char *expected_fp,
     line = nl ? nl + 1 : NULL;
   }
   free(buf);
-  /* An FP checkpoint left as it is takes no appends (see tmt_checkpoint_append) */
-  if (matched_fp && !marked && upgrade_ok && upgraded.data) (void)tmt_write_file_atomic(path, upgraded.data, upgraded.len);
-  sb_free(&upgraded);
   return 0;
 }
 
 /* A checkpoint starts with "FP2\t<fingerprint>"; each record ends with "\t.", so the loader can tell
-   it from one cut short by a failed write. (Checkpoints that start with "FP\t" have records
-   without the mark.) */
+   it from one cut short by a failed write. */
 int tmt_checkpoint_append(const char *path, const char *fp, const tmt_mutant *m) {
   if (!path || !path[0]) return 0;
   int fd = open(path, O_CREAT | O_RDWR | O_APPEND, 0644);
@@ -192,11 +184,11 @@ int tmt_checkpoint_append(const char *path, const char *fp, const tmt_mutant *m)
     size_t want = st.st_size < (off_t)sizeof(head) ? (size_t)st.st_size : sizeof(head);
     ssize_t got = pread(fd, head, want, 0);
     if (got != (ssize_t)want) ok = false;
-    else if (!memchr(head, '\n', want) && want < sizeof(head)) {
+    else if (want < sizeof(head) && cut_header(head, want)) {
       ok = ftruncate(fd, 0) == 0;
       need_hdr = true;
-    } else if (want >= 3 && memcmp(head, "FP\t", 3) == 0) {
-      ok = false; /* the earlier format, which a cut record would pass for whole: loading upgrades it */
+    } else if (want < 4 || memcmp(head, "FP2\t", 4) != 0) {
+      ok = false; /* not a checkpoint of this format (the run loads it first and stops on a mismatch) */
     }
   }
   /* After a record cut short, start on a line of its own */

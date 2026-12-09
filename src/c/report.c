@@ -65,8 +65,14 @@ static void emit_text(const tmt_config *cfg, const tmt_mutant_list *mutants,
     }
     if (m->ignore_unmatched && is_gap_verdict(m->verdict)) {
       /* A directive is matched per mutant: say what this one would need */
-      fprintf(fp, "  note: the tmt:ignore here does not cover this mutant; it would need tmt:ignore[%s], [%s@%u] or [%s:%s]\n",
-              tmt_rule_name(m->rule), tmt_rule_name(m->rule), m->col, tmt_rule_name(m->rule), r_c);
+      /* A replacement holding ']' cannot be written in a directive, which ends at the first one */
+      if (strchr(m->replacement, ']')) {
+        fprintf(fp, "  note: the tmt:ignore here does not cover this mutant; it would need tmt:ignore[%s] or [%s@%u]\n",
+                tmt_rule_name(m->rule), tmt_rule_name(m->rule), m->col);
+      } else {
+        fprintf(fp, "  note: the tmt:ignore here does not cover this mutant; it would need tmt:ignore[%s], [%s@%u] or [%s:%s]\n",
+                tmt_rule_name(m->rule), tmt_rule_name(m->rule), m->col, tmt_rule_name(m->rule), r_c);
+      }
     }
     if (m->oob_suspect) {
       fprintf(fp, "  note: out-of-bounds suspect: a bound on an index or length; %s\n",
@@ -142,7 +148,7 @@ static void append_mutant_json(tmt_strbuf *sb, const tmt_mutant *m) {
   }
   if (m->build_copies > 1) sb_appendf(sb, ",\"build_copies\":%u", m->build_copies);
   if (m->oob_suspect) sb_append_str(sb, ",\"out_of_bounds_suspect\":true");
-  if (m->ignore_unmatched) sb_append_str(sb, ",\"ignore_unmatched\":true");
+  if (m->ignore_unmatched && is_gap_verdict(m->verdict)) sb_append_str(sb, ",\"ignore_unmatched\":true");
   if (m->sanitizer_result) {
     sb_appendf(sb, ",\"sanitizer\":\"%s\"", m->sanitizer_result == TMT_SAN_SURVIVED ? "survived" : "inconclusive");
   }
@@ -346,9 +352,23 @@ static int write_format_file(const tmt_config *cfg, const tmt_mutant_list *mutan
                              const tmt_stats *stats, const char *path, int fmt) {
   if (!path || !path[0]) return 0;
   FILE *fp = fopen(path, "w");
-  if (!fp) return -1;
-  tmt_report_emit(cfg, mutants, stats, fp, fmt);
-  fclose(fp);
+  int saved = errno;
+  bool ok = fp != NULL;
+  if (ok) {
+    tmt_report_emit(cfg, mutants, stats, fp, fmt);
+    ok = !ferror(fp);
+    saved = errno;
+    if (fclose(fp) != 0 && ok) {
+      ok = false;
+      saved = errno;
+    }
+  }
+  if (!ok) {
+    char clean[600];
+    tmt_sanitize_terminal(path, clean, sizeof(clean));
+    fprintf(stderr, "targeted-mutation-c: error: cannot write the report to %s: %s\n", clean, strerror(saved));
+    return -1;
+  }
   return 0;
 }
 

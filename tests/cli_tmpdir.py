@@ -77,7 +77,7 @@ def pict_row(idx, row):
     os.makedirs(outside)
     write(os.path.join(outside, "sentinel"), "keep\n")
     os.chmod(outside, 0o750)
-    tag = f"tmt-s24-p{idx}-{os.getpid()}-"
+    tag = f"0tmt-s24-p{idx}-{os.getpid()}-"  # sorts first among the names the warning shows
     t = '"${TMPDIR:-/tmp}"'
     parts = [f'printf "%s\\n" "${{TMPDIR:-}}" >> {log}']
     if leaves == "link_and_locked":
@@ -252,6 +252,22 @@ assert run(ck_args, base).returncode == 0
 res = run(ck_args + ["--shared-tmpdir"], base)
 assert res.returncode == 1 and "fingerprint mismatch" in res.stdout + res.stderr, res.stderr[-800:]
 
+# A TMPDIR the user may write and search but not list (mode 0300): the commands' own are still removed
+if os.getuid() != 0:
+    root = project("wonly")
+    wonly = os.path.join(scratch, "wonly-tmp")
+    os.makedirs(wonly)
+    os.chmod(wonly, 0o300)
+    try:
+        res = run([tmtc, "analyze", "--dir", root, "--no-config", "--format", "json", "--quiet",
+                   "--build-cmd", "$CC -std=c11 main.c lib.c -o app",
+                   "--test-cmd", 'mkdir "$TMPDIR/d" && touch "$TMPDIR/d/f" && ./app', "lib.c"], wonly)
+    finally:
+        os.chmod(wonly, 0o700)
+    rep = json.loads(res.stdout)
+    assert res.returncode == 0 and rep["summary"]["incomplete"] == 0, f"wonly: {res.stdout[:800]} {res.stderr[-600:]}"
+    assert os.listdir(wonly) == [], f"wonly: left behind: {os.listdir(wonly)}"
+
 # With TMPDIR inside the project, the commands' own TMPDIRs go to .tmt-c-work/tmp, which no build copy
 # takes, and what the project keeps under TMPDIR is copied: a fixture there is no reason to kill a
 # mutant (every mutant was killed when the copies left TMPDIR out)
@@ -303,10 +319,13 @@ assert res.returncode == 1 and "in the build copy (the build failed)" in res.std
     "Last output: cfg.h is missing" in res.stderr, f"copy fails: rc={res.returncode} {res.stderr[-800:]}"
 # ... when every mutant is left undecided (the baseline left no trace: the tests ran no target code)
 root = project("no-trace")
+# an ignored mutant comes first: its reason is not the run's
+write(os.path.join(root, "lib.c"), "int lib_lt(int x) {\n  return x < 3; // tmt:ignore probed elsewhere\n}\n" + LIB)
 base = os.path.join(scratch, "tmp-no-trace")
 os.makedirs(base)
 res = run([tmtc, "analyze", "--dir", root, "--no-config", "--format", "json", "--quiet",
            "--build-cmd", "$CC -std=c11 main.c lib.c -o app", "--test-cmd", "true", "lib.c"], base)
+assert "probed elsewhere" not in res.stderr, f"no-trace: the ignore reason was given as the run's: {res.stderr[-600:]}"
 assert res.returncode == 3 and "error: no mutant could be judged (" in res.stderr and "baseline trace incomplete" in res.stderr, \
     f"no trace: rc={res.returncode} {res.stderr[-800:]}"
 # ... and for list

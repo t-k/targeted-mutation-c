@@ -147,12 +147,15 @@ int main(int argc, char **argv) {
               "a process the command started may still be writing there\n",
               nleft, nleft == 1 ? "" : "s", clean);
     }
-    if (!stats.baseline_failed && !stats.interrupted && stats.total_mutants > 0 &&
-        stats.killed + stats.survived == 0 && stats.incomplete > 0) {
+    if (!stats.baseline_failed && !stats.interrupted && stats.killed + stats.survived == 0 && stats.incomplete > 0) {
       /* An early stop that leaves every mutant undecided (no trace from the baseline, an
-         instrumented build that failed): the reason is in the findings */
-      const char *why = "";
-      for (size_t i = 0; i < mutants.count && !why[0]; i++) why = mutants.items[i].detail;
+         instrumented build that failed): the reason is the run's, or that of an undecided mutant
+         (not the reason a mutant was ignored) */
+      const char *why = stats.incomplete_reason;
+      for (size_t i = 0; i < mutants.count && !why[0]; i++) {
+        uint32_t v = mutants.items[i].verdict;
+        if (v == TMT_V_ERROR || v == TMT_V_UNEVALUATED || v == TMT_V_AUDIT_DISAGREEMENT) why = mutants.items[i].detail;
+      }
       char clean[300];
       tmt_sanitize_terminal(why, clean, sizeof(clean));
       fprintf(stderr, "targeted-mutation-c: error: no mutant could be judged (%u incomplete)%s%s\n", stats.incomplete,

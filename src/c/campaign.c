@@ -2657,11 +2657,16 @@ int tmt_run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_stat
   }
 
   if (obj_mismatch || has_inst_failures) {
-    if (has_inst_failures && !cfg->quiet) {
-      char first_failure[600];
+    if (has_inst_failures) {
+      char first_failure[500];
       read_first_inst_failure(workdir, first_failure, sizeof(first_failure));
-      fprintf(stderr, "[tmtc] error: tmt-cc could not instrument a target source (first: %s); "
-                      "results would be partial, reporting incomplete\n", first_failure);
+      snprintf(stats->incomplete_reason, sizeof(stats->incomplete_reason),
+               "tmt-cc could not instrument a target source (first: %s)", first_failure);
+      if (!cfg->quiet) {
+        fprintf(stderr, "[tmtc] error: %s; results would be partial, reporting incomplete\n", stats->incomplete_reason);
+      }
+    } else {
+      snprintf(stats->incomplete_reason, sizeof(stats->incomplete_reason), "linked object SHA-256 mismatch with sidecar");
     }
     if (mutants->count == 0) {
       stats->incomplete = 1;

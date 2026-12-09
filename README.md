@@ -144,16 +144,18 @@ Ignored mutants are reported as `ignored` with the reason of the directive that 
 
 ### Temporary Files (`TMPDIR`)
 
-Every build and test command tmtc runs gets `TMPDIR=<TMPDIR>/tmt.XXXXXX` (an absolute path under the inherited `TMPDIR`, or `/tmp`), removed with all it holds when the command ends. A test that a mutant makes fail or crash before its own cleanup no longer leaves files behind. Removal does not follow links or enter other file systems; when something still writes there after the command ended, the run ends with a warning naming the directory. When the inherited `TMPDIR` lies inside the project, the build copies leave it out.
+Every build and test command tmtc runs gets `TMPDIR=<TMPDIR>/tmt.XXXXXX` (an absolute path under the inherited `TMPDIR`, or `/tmp`), removed with all it holds when the command ends. A test that a mutant makes fail or crash before its own cleanup no longer leaves files behind. Removal does not follow links or enter other file systems or mounts; when something still writes there after the command ended, the run ends with a warning naming the directory. When the inherited `TMPDIR` is the project or lies inside it, the commands' own directories go to `<project>/.tmt-c-work/tmp` instead (removed after the run), which build copies leave out; whatever the project keeps under its `TMPDIR` is copied as usual. A relative `TMPDIR` is passed on as the absolute path it names, since commands run in other directories than tmtc.
 
 - `--shared-tmpdir` (`isolate_tmpdir = false` in `tmt.toml`) keeps the inherited `TMPDIR`, for a build and tests that share files through it, or tests that bind Unix sockets under a long `TMPDIR` (the suffix adds 11 bytes to a socket path's 104-byte limit). The mode is part of the checkpoint fingerprint.
 - A test that writes to a fixed path such as `/tmp/name-XXXXXX` is not covered. After the run, entries the user owns that appeared in `TMPDIR` or `/tmp` and are still there are named on stderr (not with `--quiet`).
 
 ### Limits
 
-`--include` and target paths take up to 256 patterns, `--exclude` 64 and `--lines` 1024 ranges; more is an error. `--since` stops with an error when the diff changes more than 256 C files or 1024 ranges, rather than leaving the rest out. `list` honours `--since` as `analyze` does.
+`--include` and target paths take up to 256 patterns, `--exclude` 64 and `--lines` 1024 ranges; more is an error. All of them reach `tmt-cc` in an instrumented build. `--since` stops with an error when the diff changes more than 256 C files or 1024 ranges, rather than leaving the rest out; with target paths, only changes under them count. A diff that adds no line (only deletions, or a clean tree with target paths) has nothing to mutate. `list` honours `--since` as `analyze` does.
 
-A run that stops before it can judge any mutant (a failing baseline, a failing copy check, a baseline that left no trace) says why on stderr, also with `--quiet` and a JSON report.
+A run that stops before it can judge any mutant (a failing baseline, a failing copy check, a baseline that left no trace, a source `tmt-cc` could not instrument) says why on stderr, also with `--quiet` and a JSON report. So does a report that cannot be written (`--out` and the other report paths).
+
+Checkpoints are written in a format whose records carry an end mark, so a record cut short by a crash is skipped. A checkpoint written by 0.3.0 or earlier does not match (exit 1 with a fingerprint mismatch); `--checkpoint-reset-on-mismatch` starts it again.
 
 ## Exit Codes
 

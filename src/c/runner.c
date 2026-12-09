@@ -227,7 +227,51 @@ unsigned tmt_runner_tmp_leftovers(char *first, size_t cap) {
    descriptor of the directory checked before it, so a directory swapped for a link meanwhile is
    never followed; a directory of another file system (a mount point) is left alone. Returns
    whether the entry is gone. */
-static bool remove_entry(int parent, const char *name, dev_t dev, int depth) {
+#ifdef __linux__
+#ifndef O_PATH
+#define O_PATH 010000000
+#endif
+/* The mount a descriptor lies on (-1: unknown). A bind mount shares its device number with the
+   file system it is mounted on, so st_dev alone does not show the boundary. */
+static long mount_id(int fd) {
+  char path[64];
+  snprintf(path, sizeof(path), "/proc/self/fdinfo/%d", fd);
+  FILE *f = fopen(path, "r");
+  if (!f) return -1;
+  char line[256];
+  long id = -1;
+  while (fgets(line, sizeof(line), f)) {
+    if (sscanf(line, "mnt_id: %ld", &id) == 1) break;
+  }
+  fclose(f);
+  return id;
+}
+#endif
+
+/* Make a directory the test cannot list (mode 000) listable, changing the mode of no other entry
+   that took its name since it was checked */
+static bool make_listable(int parent, const char *name, const struct stat *st) {
+#ifdef __linux__
+  /* By descriptor: a path-only descriptor needs no permission on the directory itself */
+  int pfd = openat(parent, name, O_PATH | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+  if (pfd >= 0) {
+    struct stat pst;
+    bool same = fstat(pfd, &pst) == 0 && pst.st_dev == st->st_dev && pst.st_ino == st->st_ino;
+    char proc[64];
+    snprintf(proc, sizeof(proc), "/proc/self/fd/%d", pfd);
+    bool ok = same && chmod(proc, 0700) == 0;
+    close(pfd);
+    if (ok || !same) return ok;
+  }
+#endif
+  /* By name (macOS has no path-only descriptor), then the identity is checked again on open */
+#ifndef __linux__
+  (void)st;
+#endif
+  return fchmodat(parent, name, 0700, AT_SYMLINK_NOFOLLOW) == 0;
+}
+
+static bool remove_entry(int parent, const char *name, dev_t dev, long mnt, int depth) {
   struct stat st;
   if (fstatat(parent, name, &st, AT_SYMLINK_NOFOLLOW) != 0) return errno == ENOENT;
   if (!S_ISDIR(st.st_mode)) return unlinkat(parent, name, 0) == 0 || errno == ENOENT;
@@ -235,8 +279,8 @@ static bool remove_entry(int parent, const char *name, dev_t dev, int depth) {
   if (unlinkat(parent, name, AT_REMOVEDIR) == 0) return true;
   int fd = openat(parent, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
   if (fd < 0 && errno == EACCES) {
-    /* A test may leave a directory it cannot list: make it listable, without following a link */
-    if (fchmodat(parent, name, 0700, AT_SYMLINK_NOFOLLOW) != 0) return false;
+    /* A test may leave a directory it cannot list */
+    if (!make_listable(parent, name, &st)) return false;
     fd = openat(parent, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
   }
   if (fd < 0) return false;
@@ -245,6 +289,14 @@ static bool remove_entry(int parent, const char *name, dev_t dev, int depth) {
     close(fd); /* replaced since it was checked */
     return false;
   }
+#ifdef __linux__
+  if (mnt >= 0 && mount_id(fd) != mnt) {
+    close(fd); /* a mount (a bind mount keeps the device number): not ours to empty */
+    return false;
+  }
+#else
+  (void)mnt;
+#endif
   if ((fst.st_mode & 0700) != 0700) fchmod(fd, fst.st_mode | 0700);
   DIR *d = fdopendir(fd);
   if (!d) {
@@ -252,8 +304,10 @@ static bool remove_entry(int parent, const char *name, dev_t dev, int depth) {
     return false;
   }
   bool all = true;
-  /* Names first, then removal: removing while reading a directory may skip entries */
+  /* Names first, then removal: removing while reading a directory may skip entries. The second
+     pass retries what the first could not remove (an entry gone by then is no failure). */
   for (int pass = 0; pass < 2; pass++) {
+    all = true;
     rewinddir(d);
     char **names = NULL;
     size_t n = 0, cap = 0;
@@ -270,7 +324,7 @@ static bool remove_entry(int parent, const char *name, dev_t dev, int depth) {
       if ((names[n] = strdup(de->d_name)) != NULL) n++;
     }
     for (size_t k = 0; k < n; k++) {
-      if (!remove_entry(dirfd(d), names[k], dev, depth + 1)) all = false;
+      if (!remove_entry(dirfd(d), names[k], dev, mnt, depth + 1)) all = false;
       free(names[k]);
     }
     free(names);
@@ -286,13 +340,27 @@ static void remove_private_tmpdir(const char *dir) {
   char parent[1100];
   snprintf(parent, sizeof(parent), "%.*s", (int)(slash - dir), dir);
   int pfd = open(parent[0] ? parent : "/", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
-  if (pfd < 0) return;
+  /* A base the user may search and write but not list (mode 0300) */
+#if defined(__linux__)
+  if (pfd < 0) pfd = open(parent[0] ? parent : "/", O_PATH | O_DIRECTORY | O_CLOEXEC);
+#elif defined(O_SEARCH)
+  if (pfd < 0) pfd = open(parent[0] ? parent : "/", O_SEARCH | O_DIRECTORY | O_CLOEXEC);
+#endif
   struct stat st;
-  bool gone = true;
-  if (fstatat(pfd, slash + 1, &st, AT_SYMLINK_NOFOLLOW) == 0) {
-    gone = S_ISDIR(st.st_mode) && remove_entry(pfd, slash + 1, st.st_dev, 0);
+  bool gone = false;
+  if (pfd >= 0) {
+    long mnt = -1;
+#ifdef __linux__
+    mnt = mount_id(pfd);
+#endif
+    gone = true;
+    if (fstatat(pfd, slash + 1, &st, AT_SYMLINK_NOFOLLOW) == 0) {
+      gone = S_ISDIR(st.st_mode) && remove_entry(pfd, slash + 1, st.st_dev, mnt, 0);
+    } else if (errno != ENOENT) {
+      gone = false;
+    }
+    close(pfd);
   }
-  close(pfd);
   if (!gone && atomic_fetch_add(&g_tmp_leftovers, 1) == 0) {
     pthread_mutex_lock(&g_tmp_leftover_mu);
     snprintf(g_tmp_leftover_path, sizeof(g_tmp_leftover_path), "%s", dir);
