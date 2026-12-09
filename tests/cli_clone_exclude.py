@@ -277,6 +277,35 @@ rep = json.loads(res.stdout)
 assert res.returncode == 1 and rep["evaluation"] == "baseline-failed" and "build failed" in rep["error"], ctx
 print("[cli] S19 the copy check rebuilds the sources mutants touch, so an incremental build is checked too.")
 
+# ... and only those: a probed source is not rewritten in a copy, so the check leaves its object
+# alone. Here oth.c needs the left-out inc/ to compile, but its object from a plain build is reused;
+# lib.c goes into two programs, so its mutants are rebuilt from source.
+only = os.path.join(scratch, "touch-only-replayed")
+write(os.path.join(only, "lib.c"), LIB)
+write(os.path.join(only, "oth.c"), "#ifndef CFG\n#error needs inc/cfg.h\n#endif\nint oth_lt(int x) {\n  return x < 3;\n}\n")
+write(os.path.join(only, "inc/cfg.h"), "#define CFG 1\n")
+write(os.path.join(only, "main.c"), "int lib_ge(int x);\nint oth_lt(int x);\n"
+      "int main(void) { return (lib_ge(4) == 0 && lib_ge(5) == 1 && oth_lt(2) == 1 && oth_lt(3) == 0) ? 0 : 1; }\n")
+write(os.path.join(only, "main2.c"), MAIN)
+rules = [("lib_a.o", "lib.c", ""), ("lib_b.o", "lib.c", ""), ("oth.o", "oth.c", "-include inc/cfg.h "),
+         ("main.o", "main.c", ""), ("main2.o", "main2.c", "")]
+mk = "O := obj/$(notdir $(CC))\nall: app app2\n"
+for obj, src_c, extra in rules:
+    mk += f"$(O)/{obj}: {src_c}\n\t@mkdir -p $(O)\n\t$(CC) {extra}-c {src_c} -o $@\n"
+mk += "app: $(O)/main.o $(O)/lib_a.o $(O)/oth.o\n\t$(CC) $^ -o app\napp2: $(O)/main2.o $(O)/lib_b.o\n\t$(CC) $^ -o app2\n"
+write(os.path.join(only, "Makefile"), mk)
+pre = run(["make", "-s", "CC=/usr/bin/clang"], cwd=only)
+assert pre.returncode == 0, pre.stderr
+res = run([tmtc, "analyze", "--dir", only, "--no-config", "--format", "json", "--quiet",
+           "--build-cmd", 'case "$CC" in *tmt-cc*) make -s -B;; *) make -s;; esac', "--test-cmd", "./app && ./app2",
+           "--clone-exclude", "inc", "lib.c", "oth.c"])
+ctx = f"touch only replayed: rc={res.returncode} {res.stderr[-800:]} {res.stdout[:1500]}"
+rep = json.loads(res.stdout)
+assert res.returncode == 0 and rep["evaluation"] == "complete", ctx
+ev = {(fd["file"], fd["evidence"]) for fd in rep["findings"]}
+assert ("lib.c", "source-replay") in ev and ("oth.c", "replayed") in ev, ctx
+print("[cli] S19 the copy check touches only the sources rebuilt there.")
+
 # A signal while the copy is checked is an interrupted run (128+N), not a failed baseline
 import signal
 import time

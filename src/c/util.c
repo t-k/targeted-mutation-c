@@ -678,37 +678,45 @@ static uint32_t map_line_of(const tmt_ignore_map *map, size_t off) {
   return (uint32_t)lo + 1;
 }
 
-static void map_mark_code(tmt_ignore_map *map, size_t off) {
-  map->code[map_line_of(map, off) - 1] = 1;
-}
-
-/* The first tmt:ignore of the comment text src[start, end) becomes a directive on the lines the
-   comment spans */
-static void map_add_comment(tmt_ignore_map *map, const char *src, size_t start, size_t end, size_t cstart,
-                            size_t cend) {
+/* The first tmt:ignore of a comment becomes a directive on the physical lines first..last the
+   comment spans. text[0, len) is the comment's text with line splices removed. */
+static int map_add_comment(tmt_ignore_map *map, const char *text, size_t len, uint32_t first, uint32_t last) {
+  static const char tag[] = "tmt:ignore";
+  const size_t tag_len = sizeof(tag) - 1;
+  size_t at = 0;
+  while (at + tag_len <= len && memcmp(text + at, tag, tag_len) != 0) at++;
+  if (at + tag_len > len) return 0;
   char buf[1024];
-  size_t len = end - start;
-  if (len >= sizeof(buf)) len = sizeof(buf) - 1;
-  memcpy(buf, src + start, len);
-  buf[len] = '\0';
-  const char *tag = strstr(buf, "tmt:ignore");
-  if (!tag) return;
+  size_t rest = len - (at + tag_len);
+  if (rest >= sizeof(buf)) rest = sizeof(buf) - 1;
+  memcpy(buf, text + at + tag_len, rest);
+  buf[rest] = '\0';
   char item[TMT_IGNORE_SPEC_LEN] = "";
-  if (!tmt_ignore_spec_append(item, sizeof(item), tag + 10)) return;
+  if (!tmt_ignore_spec_append(item, sizeof(item), buf)) return 0; /* malformed: ignores nothing */
   tmt_ignore_directive *grown =
       (tmt_ignore_directive *)realloc(map->dirs, (map->ndir + 1) * sizeof(*map->dirs));
-  if (!grown) return;
+  if (!grown) return -1;
   map->dirs = grown;
   tmt_ignore_directive *d = &map->dirs[map->ndir];
   d->item = strdup(item);
-  if (!d->item) return;
-  d->first_line = map_line_of(map, cstart);
-  d->last_line = map_line_of(map, cend - 1); /* a comment has at least its two marker characters */
+  if (!d->item) return -1;
+  d->first_line = first;
+  d->last_line = last;
   map->ndir++;
+  return 0;
 }
 
 static bool is_ident_char(char c) {
   return isalnum((unsigned char)c) || c == '_';
+}
+
+/* A backslash, optional blanks (a clang extension) and a newline: a line splice, removed before
+   anything else is read. Returns its length at src[i], or 0. */
+static size_t splice_len(const char *src, size_t len, size_t i) {
+  if (src[i] != '\\') return 0;
+  size_t j = i + 1;
+  while (j < len && (src[j] == ' ' || src[j] == '\t' || src[j] == '\r')) j++;
+  return j < len && src[j] == '\n' ? j + 1 - i : 0;
 }
 
 int tmt_ignore_map_build(const char *src, size_t len, tmt_ignore_map *map) {
@@ -717,42 +725,57 @@ int tmt_ignore_map_build(const char *src, size_t len, tmt_ignore_map *map) {
   for (size_t i = 0; i < len; i++) nlines += src[i] == '\n';
   map->line_start = (size_t *)calloc(nlines, sizeof(size_t));
   map->code = (uint8_t *)calloc(nlines, 1);
-  if (!map->line_start || !map->code) {
+  /* The text with line splices removed, and the physical line of each of its characters */
+  char *lg = (char *)malloc(len + 1);
+  uint32_t *ln = (uint32_t *)malloc((len + 1) * sizeof(uint32_t));
+  if (!map->line_start || !map->code || !lg || !ln) {
+    free(lg);
+    free(ln);
     tmt_ignore_map_free(map);
     return -1;
   }
   map->nlines = nlines;
-  for (size_t i = 0, l = 1; i < len; i++) {
-    if (src[i] == '\n') map->line_start[l++] = i + 1;
+  size_t n = 0;
+  uint32_t line = 1;
+  for (size_t i = 0; i < len;) {
+    size_t sp = splice_len(src, len, i);
+    if (sp) {
+      i += sp;
+      map->line_start[line++] = i;
+      continue;
+    }
+    lg[n] = src[i];
+    ln[n++] = line;
+    if (src[i] == '\n') map->line_start[line++] = i + 1;
+    i++;
   }
 
+  int rc = 0;
   size_t i = 0;
-  while (i < len) {
-    char c = src[i];
-    if (c == '/' && i + 1 < len && src[i + 1] == '/') {
+  while (i < n && rc == 0) {
+    char c = lg[i];
+    if (c == '/' && i + 1 < n && lg[i + 1] == '/') {
       size_t e = i + 2;
-      while (e < len && !(src[e] == '\n' && src[e - 1] != '\\')) e++;
-      map_add_comment(map, src, i + 2, e, i, e);
+      while (e < n && lg[e] != '\n') e++;
+      /* it ends with the newline (on its last line), or with the file */
+      rc = map_add_comment(map, lg + i + 2, e - (i + 2), ln[i], ln[e < n ? e : n - 1]);
       i = e;
       continue;
     }
-    if (c == '/' && i + 1 < len && src[i + 1] == '*') {
+    if (c == '/' && i + 1 < n && lg[i + 1] == '*') {
       size_t e = i + 2;
-      while (e + 1 < len && !(src[e] == '*' && src[e + 1] == '/')) e++;
-      size_t body_end = e + 1 < len ? e : len; /* unterminated: to the end of the file */
-      size_t cend = e + 1 < len ? e + 2 : len;
-      map_add_comment(map, src, i + 2, body_end, i, cend);
-      i = cend;
+      while (e + 1 < n && !(lg[e] == '*' && lg[e + 1] == '/')) e++;
+      bool closed = e + 1 < n;
+      rc = map_add_comment(map, lg + i + 2, (closed ? e : n) - (i + 2), ln[i], ln[closed ? e + 1 : n - 1]);
+      i = closed ? e + 2 : n;
       continue;
     }
     if (c == '"' || c == '\'') { /* a literal, up to its closing quote or the end of its line */
-      map_mark_code(map, i);
       size_t e = i + 1;
-      while (e < len && src[e] != c && src[e] != '\n') e += (src[e] == '\\' && e + 1 < len) ? 2 : 1;
-      for (size_t k = i; k < e && k < len; k++) {
-        if (src[k] == '\n') map_mark_code(map, k + 1);
-      }
-      i = e < len && src[e] == c ? e + 1 : e;
+      while (e < n && lg[e] != c && lg[e] != '\n') e += (lg[e] == '\\' && e + 1 < n) ? 2 : 1;
+      size_t stop = e < n && lg[e] == c ? e + 1 : e;
+      for (size_t k = i; k < stop; k++) map->code[ln[k] - 1] = 1;
+      i = stop;
       continue;
     }
     if (is_ident_char(c)) {
@@ -760,15 +783,19 @@ int tmt_ignore_map_build(const char *src, size_t len, tmt_ignore_map *map) {
          identifier followed by ' is a prefix of a character literal (u8'a'). The rest of a number
          (., exponent signs) cannot start a literal or a comment and needs no care. */
       bool number = isdigit((unsigned char)c) != 0;
-      map_mark_code(map, i);
-      for (i++; i < len && (is_ident_char(src[i]) || (number && src[i] == '\'')); i++) {
-      }
+      size_t e = i + 1;
+      while (e < n && (is_ident_char(lg[e]) || (number && lg[e] == '\''))) e++;
+      for (size_t k = i; k < e; k++) map->code[ln[k] - 1] = 1;
+      i = e;
       continue;
     }
-    if (c != ' ' && c != '\t' && c != '\r' && c != '\n' && c != '\f' && c != '\v') map_mark_code(map, i);
+    if (c != ' ' && c != '\t' && c != '\r' && c != '\n' && c != '\f' && c != '\v') map->code[ln[i] - 1] = 1;
     i++;
   }
-  return 0;
+  free(lg);
+  free(ln);
+  if (rc != 0) tmt_ignore_map_free(map);
+  return rc;
 }
 
 void tmt_ignore_map_free(tmt_ignore_map *map) {

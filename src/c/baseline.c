@@ -127,11 +127,15 @@ int tmt_checkpoint_load(const char *path, const char *expected_fp,
         return -1;
       }
       matched_fp = true;
-    } else if (matched_fp && strncmp(line, "RES\t", 4) == 0) {
+    } else if (matched_fp && nl && strncmp(line, "RES\t", 4) == 0) {
+      /* Only a whole record: ended by its "\t." mark and by a newline */
+      size_t ll = strlen(line);
+      bool whole = ll >= 2 && strcmp(line + ll - 2, "\t.") == 0;
+      if (whole) line[ll - 2] = '\0';
       char id[32] = {0}, ev[32] = {0}, wit[128] = {0}, to_ev[16] = {0};
       unsigned v = 0;
-      int nf = sscanf(line + 4, "%31[^\t]\t%u\t%31[^\t]\t%127[^\t\n]\t%15[^\t\n]", id, &v, ev, wit, to_ev);
-      if (nf >= 3) {
+      int nf = whole ? sscanf(line + 4, "%31[^\t]\t%u\t%31[^\t]\t%127[^\t\n]\t%15[^\t\n]", id, &v, ev, wit, to_ev) : 0;
+      if (nf == 5) {
         for (size_t i = 0; i < mutants->count; i++) {
           if (strcmp(mutants->items[i].id, id) == 0) {
             mutants->items[i].verdict = (uint32_t)v;
@@ -153,23 +157,31 @@ int tmt_checkpoint_load(const char *path, const char *expected_fp,
   return 0;
 }
 
+/* A record ends with "\t." so the loader can tell it from one cut short by a failed write */
 int tmt_checkpoint_append(const char *path, const char *fp, const tmt_mutant *m) {
   if (!path || !path[0]) return 0;
-  struct stat st;
-  bool need_hdr = (stat(path, &st) != 0 || st.st_size == 0);
-  int fd = open(path, O_CREAT | O_WRONLY | O_APPEND, 0644);
+  int fd = open(path, O_CREAT | O_RDWR | O_APPEND, 0644);
   if (fd < 0) return -1;
+  struct stat st;
+  bool ok = fstat(fd, &st) == 0;
+  bool need_hdr = ok && st.st_size == 0;
+  /* After a record cut short, start on a line of its own */
+  char last = '\n';
+  if (ok && st.st_size > 0 && pread(fd, &last, 1, st.st_size - 1) != 1) ok = false;
   tmt_strbuf sb;
   sb_init(&sb);
-  if (need_hdr) sb_appendf(&sb, "FP\t%s\n", fp);
-  sb_appendf(&sb, "RES\t%s\t%u\t%s\t%s\t%s\n",
-             m->id, m->verdict,
-             m->evidence[0] ? m->evidence : "replayed",
-             m->witness[0] ? m->witness : "-",
-             m->timeout_evidence[0] ? m->timeout_evidence : "-");
-  ssize_t w = write(fd, sb.data, sb.len);
-  bool complete = w >= 0 && (size_t)w == sb.len;
+  if (ok && last != '\n') ok = sb_appendf(&sb, "\n") == 0;
+  if (ok && need_hdr) ok = sb_appendf(&sb, "FP\t%s\n", fp) == 0;
+  if (ok) {
+    ok = sb_appendf(&sb, "RES\t%s\t%u\t%s\t%s\t%s\t.\n", m->id, m->verdict,
+                    m->evidence[0] ? m->evidence : "replayed", m->witness[0] ? m->witness : "-",
+                    m->timeout_evidence[0] ? m->timeout_evidence : "-") == 0;
+  }
+  if (ok) {
+    ssize_t w = write(fd, sb.data, sb.len);
+    ok = w >= 0 && (size_t)w == sb.len;
+  }
   sb_free(&sb);
-  if (close(fd) != 0) complete = false;
-  return complete ? 0 : -1;
+  if (close(fd) != 0) ok = false;
+  return ok ? 0 : -1;
 }

@@ -388,7 +388,30 @@ static void test_ignore_map(void) {
   expect_map("x = a < 1e+5'0; // tmt:ignore r\n", "a < 1e", "*\x1er");
   expect_map("x = a < .5'0; // tmt:ignore r\n", "a < .5", "*\x1er");
   /* a line comment continued by a backslash covers the next line too */
-  expect_map("// tmt:ignore r \\\nstill comment\nx = a < 1;\n", "a < 1", "*\x1er \\ still comment");
+  /* line splices are removed before anything else, as the compiler does */
+  expect_map("// tmt:ignore r \\\nstill comment\nx = a < 1;\n", "a < 1", "*\x1er still comment");
+  /* a splice in a string keeps the next line in the string, also with CRLF and with a blank
+     before the newline (a clang extension) */
+  expect_map("s = \"a\\\r\n// tmt:ignore r\"; x = a < 1;\n", "a < 1", "");
+  expect_map("s = \"a\\ \n// tmt:ignore r\"; x = a < 1;\n", "a < 1", "");
+  /* two backslashes before a newline: the second one splices */
+  expect_map("s = \"a\\\\\n// tmt:ignore r\"; x = a < 1;\n", "a < 1", "");
+  /* a splice inside the comment markers */
+  expect_map("x = a < 1; /\\\n/ tmt:ignore r\n", "a < 1", "*\x1er");
+  expect_map("x = a < 1; /\\\n* tmt:ignore r *\\\n/ y = 0;\nz = b < 2;\n", "b < 2", "");
+  expect_map("x = a < 1; /\\\n* tmt:ignore r *\\\n/ y = 0;\nz = b < 2;\n", "a < 1", "*\x1er");
+  /* an empty continuation line: the comment ends on line 2, which has no code */
+  expect_map("// tmt:ignore r\\\n\nx = a < 1;\n", "a < 1", "*\x1er");
+  /* the tag may come after a long comment text */
+  {
+    char text[2200];
+    memcpy(text, "/* ", 3);
+    memset(text + 3, 'd', 2000);
+    snprintf(text + 2003, sizeof(text) - 2003, " tmt:ignore r */\nx = a < 1;\n");
+    char got[TMT_IGNORE_SPEC_LEN];
+    map_spec(text, "a < 1", got);
+    assert(strcmp(got, "*\x1er") == 0);
+  }
   /* a full spec drops the directives that do not fit, and keeps later ones that do: items of
      2 + 127 and 2 + 124 bytes with a separator need 256 bytes, one more than fits */
   {

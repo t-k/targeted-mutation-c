@@ -17,6 +17,7 @@
 #include <libgen.h>
 #include <limits.h>
 #include <pthread.h>
+#include <stdatomic.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/file.h>
@@ -557,6 +558,18 @@ static void find_self_dirs(char bin_dir[1024], char rt_dir[1024]) {
   }
 }
 
+/* Append a verdict to the checkpoint. A failure is reported once, even with --quiet: a resumed run
+   would redo the mutants it lost. */
+static void record_checkpoint(const char *path, const char *fp, const tmt_mutant *m) {
+  static atomic_bool warned = false;
+  if (tmt_checkpoint_append(path, fp, m) != 0 && !atomic_exchange(&warned, true)) {
+    fprintf(stderr,
+            "targeted-mutation-c: warning: could not write to the checkpoint '%s'; a resumed run will re-run "
+            "the mutants it misses\n",
+            path);
+  }
+}
+
 /* Sanitizer builds run the tests several times slower */
 static double sanitizer_timeout(double mutant_timeout) {
   return mutant_timeout * 3.0;
@@ -669,10 +682,7 @@ static void run_sanitizer_replays(const tmt_config *scfg, const char *abs_proj, 
       m->interval_str[0] = '\0';
       m->timeout_evidence[0] = '\0';
       /* A later line for the same mutant wins when the checkpoint is read back */
-      if (tmt_checkpoint_append(scfg->checkpoint_path, ckpt_fp, m) != 0 && !scfg->quiet) {
-        fprintf(stderr, "targeted-mutation-c: warning: could not record a sanitizer kill in the checkpoint '%s'\n",
-                scfg->checkpoint_path);
-      }
+      record_checkpoint(scfg->checkpoint_path, ckpt_fp, m);
     }
   }
   uint32_t sig = 0;
@@ -687,9 +697,55 @@ static void run_sanitizer_replays(const tmt_config *scfg, const char *abs_proj, 
 }
 
 /* A mutant the sanitizer build may re-run (see run_sanitizer_replays): a survivor, or a pending
-   mutant that may become one */
-static bool sanitizer_may_rerun(const tmt_mutant *m) {
-  return m->rule != TMT_RULE_CMP_MARGIN && (m->verdict == 0 || is_code_survivor(m));
+   mutant that may become one, of a source the copy holds */
+static bool sanitizer_may_rerun(const tmt_config *scfg, const char *abs_proj, const char *workdir,
+                                const tmt_mutant *m) {
+  if (m->rule == TMT_RULE_CMP_MARGIN || m->rule == TMT_RULE_PR_REVERT) return false;
+  if (m->verdict != 0 && !is_code_survivor(m)) return false;
+  return !tmt_source_replay_excluded(scfg, abs_proj, workdir, m->file);
+}
+
+/* A mutant whose source a build copy may rewrite: one replayed from source, or one --audit may
+   rebuild once killed (sanitizer kills are not audited) */
+static bool copy_may_rewrite(const tmt_config *cfg, const char *abs_proj, const char *workdir, bool source_only,
+                             const tmt_mutant *m) {
+  bool audited = cfg->audit_count > 0 && cfg->test_cmd[0] &&
+                 (m->verdict == 0 || (m->verdict == TMT_V_KILLED && strcmp(m->evidence, "sanitizer") != 0));
+  bool replayed = m->verdict == 0 && (!m->probe_eligible || source_only || m->rule == TMT_RULE_PR_REVERT);
+  return (audited || replayed) && !tmt_source_replay_excluded(cfg, abs_proj, workdir, m->file);
+}
+
+/* The distinct sources of the mutants keep() accepts, for an incremental build to recompile */
+static const char **touch_list(const tmt_mutant_list *mutants, size_t *count,
+                               bool (*keep)(const void *ctx, const tmt_mutant *m), const void *ctx) {
+  const char **touch = (const char **)calloc(mutants->count + 1, sizeof(char *));
+  size_t n = 0;
+  for (size_t j = 0; touch && j < mutants->count; j++) {
+    const tmt_mutant *m = &mutants->items[j];
+    if (!keep(ctx, m)) continue;
+    bool seen = false;
+    for (size_t k = 0; k < n && !seen; k++) seen = strcmp(touch[k], m->file) == 0;
+    if (!seen) touch[n++] = m->file;
+  }
+  *count = n;
+  return touch;
+}
+
+typedef struct {
+  const tmt_config *cfg;
+  const char *abs_proj;
+  const char *workdir;
+  bool source_only;
+} copy_ctx;
+
+static bool keep_copy(const void *ctx, const tmt_mutant *m) {
+  const copy_ctx *c = (const copy_ctx *)ctx;
+  return copy_may_rewrite(c->cfg, c->abs_proj, c->workdir, c->source_only, m);
+}
+
+static bool keep_sanitizer(const void *ctx, const tmt_mutant *m) {
+  const copy_ctx *c = (const copy_ctx *)ctx;
+  return sanitizer_may_rerun(c->cfg, c->abs_proj, c->workdir, m);
 }
 
 /* A surviving bound on an index or a length: worth a sanitizer run when there was none */
@@ -1584,7 +1640,7 @@ static void *eval_worker_fn(void *arg) {
       if (sdet[0]) snprintf(m->detail, sizeof(m->detail), "%s", sdet);
       pthread_mutex_lock(&wp->mu);
       wp->stats->source_replays++;
-      tmt_checkpoint_append(wp->cfg->checkpoint_path, wp->ckpt_fp, m);
+      record_checkpoint(wp->cfg->checkpoint_path, wp->ckpt_fp, m);
       wp_record_progress_locked(wp, m->verdict);
       pthread_mutex_unlock(&wp->mu);
       continue;
@@ -1598,7 +1654,7 @@ static void *eval_worker_fn(void *arg) {
         m->verdict = TMT_V_UNREACHED;
         snprintf(m->evidence, sizeof(m->evidence), "observed");
         pthread_mutex_lock(&wp->mu);
-        tmt_checkpoint_append(wp->cfg->checkpoint_path, wp->ckpt_fp, m);
+        record_checkpoint(wp->cfg->checkpoint_path, wp->ckpt_fp, m);
         wp_record_progress_locked(wp, m->verdict);
         pthread_mutex_unlock(&wp->mu);
         continue;
@@ -1659,7 +1715,7 @@ static void *eval_worker_fn(void *arg) {
       snprintf(m->evidence, sizeof(m->evidence), "observed");
       pthread_mutex_lock(&wp->mu);
       wp->stats->avoided_replays++;
-      tmt_checkpoint_append(wp->cfg->checkpoint_path, wp->ckpt_fp, m);
+      record_checkpoint(wp->cfg->checkpoint_path, wp->ckpt_fp, m);
       wp_record_progress_locked(wp, m->verdict);
       pthread_mutex_unlock(&wp->mu);
       continue;
@@ -1697,7 +1753,7 @@ static void *eval_worker_fn(void *arg) {
           m->verdict = TMT_V_UNREACHED;
           snprintf(m->evidence, sizeof(m->evidence), "observed");
           pthread_mutex_lock(&wp->mu);
-          tmt_checkpoint_append(wp->cfg->checkpoint_path, wp->ckpt_fp, m);
+          record_checkpoint(wp->cfg->checkpoint_path, wp->ckpt_fp, m);
           wp_record_progress_locked(wp, m->verdict);
           pthread_mutex_unlock(&wp->mu);
           continue;
@@ -1929,7 +1985,7 @@ static void *eval_worker_fn(void *arg) {
     if (inc_to) wp->stats->timed_out++;
     if (inc_grace) wp->stats->grace_exited++;
     if (inc_force) wp->stats->forced_kills++;
-    tmt_checkpoint_append(wp->cfg->checkpoint_path, wp->ckpt_fp, m);
+    record_checkpoint(wp->cfg->checkpoint_path, wp->ckpt_fp, m);
     wp_record_progress_locked(wp, m->verdict);
     pthread_mutex_unlock(&wp->mu);
   }
@@ -3030,42 +3086,30 @@ int tmt_run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_stat
      sanitizer build, check that the unmutated project passes in it before survivors are re-run
      there, so a failure in it can only come from the mutant. That holds on a resumed run too, whose
      survivors come from the checkpoint. */
-  bool check_copy = false;
-  if (!cfg->report_only && cfg->clone_exclude_count > 0) {
-    /* --audit rebuilds probed mutants in such copies too */
-    check_copy = cfg->audit_count > 0 && cfg->test_cmd[0];
-    for (size_t j = 0; j < mutants->count && !check_copy; j++) {
-      const tmt_mutant *m = &mutants->items[j];
-      check_copy = m->verdict == 0 && (!m->probe_eligible || is_source_only || m->rule == TMT_RULE_PR_REVERT) &&
-                   !tmt_source_replay_excluded(cfg, abs_proj, workdir, m->file);
-    }
-  }
-  bool check_sanitizer = false;
-  for (size_t j = 0; sanitizer_cfg && j < mutants->count && !check_sanitizer; j++) {
-    check_sanitizer = sanitizer_may_rerun(&mutants->items[j]);
-  }
-  if (check_copy || check_sanitizer) {
-    /* Every source a mutant may rewrite (pending ones, survivors re-run in the sanitizer build,
-       killed ones --audit may pick), so an incremental build recompiles them in the check too */
-    const char **touch = (const char **)calloc(mutants->count + 1, sizeof(char *));
-    size_t ntouch = 0;
-    for (size_t j = 0; touch && j < mutants->count; j++) {
-      const tmt_mutant *m = &mutants->items[j];
-      bool audited = cfg->audit_count > 0 && m->verdict == TMT_V_KILLED;
-      if (m->verdict != 0 && !is_code_survivor(m) && !audited) continue;
-      bool seen = false;
-      for (size_t k = 0; k < ntouch && !seen; k++) seen = strcmp(touch[k], m->file) == 0;
-      if (!seen) touch[ntouch++] = m->file;
-    }
-    int copy_rc = check_copy ? tmt_source_replay_check_copy(cfg, abs_proj, workdir, mutant_timeout, touch, ntouch,
+  /* Each check touches the sources its own replays rewrite, so an incremental build recompiles
+     them in the check too, and no other source */
+  copy_ctx cctx = {cfg, abs_proj, workdir, is_source_only};
+  copy_ctx sctx = {sanitizer_cfg, abs_proj, workdir, is_source_only};
+  size_t ncopy = 0, nsan = 0;
+  const char **copy_touch = NULL, **san_touch = NULL;
+  if (!cfg->report_only && cfg->clone_exclude_count > 0) copy_touch = touch_list(mutants, &ncopy, keep_copy, &cctx);
+  if (sanitizer_cfg) san_touch = touch_list(mutants, &nsan, keep_sanitizer, &sctx);
+  bool check_copy = ncopy > 0;
+  bool check_sanitizer = nsan > 0;
+  if (!check_copy && !check_sanitizer) {
+    free(copy_touch);
+    free(san_touch);
+  } else {
+    int copy_rc = check_copy ? tmt_source_replay_check_copy(cfg, abs_proj, workdir, mutant_timeout, copy_touch, ncopy,
                                                             false, stats->baseline_error, sizeof(stats->baseline_error))
                              : 0;
     if (copy_rc == 0 && check_sanitizer) {
       copy_rc = tmt_source_replay_check_copy(sanitizer_cfg, abs_proj, workdir, sanitizer_timeout(mutant_timeout),
-                                             touch, ntouch, true, stats->baseline_error,
+                                             san_touch, nsan, true, stats->baseline_error,
                                              sizeof(stats->baseline_error));
     }
-    free(touch);
+    free(copy_touch);
+    free(san_touch);
     if (copy_rc != 0) {
       uint32_t sig_code = 0;
       int exit_code = 1;
@@ -3248,7 +3292,7 @@ int tmt_run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_stat
           if (rep->killed_by[0]) memcpy(m->killed_by, rep->killed_by, sizeof(m->killed_by));
           if (rep->witness[0] && !m->witness[0]) memcpy(m->witness, rep->witness, sizeof(m->witness));
           stats->avoided_replays++;
-          tmt_checkpoint_append(cfg->checkpoint_path, ckpt_fp, m);
+          record_checkpoint(cfg->checkpoint_path, ckpt_fp, m);
         } else {
           need_fallback_pass = true;
         }

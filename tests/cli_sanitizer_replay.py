@@ -264,6 +264,39 @@ rep = json.loads(res.stdout)
 assert res.returncode == 0 and rep["summary"]["ignored"] > 0 and rep["summary"]["ignored"] == rep["summary"]["mutants_total"], \
     f"all ignored: rc={res.returncode} {res.stdout[:1500]} {res.stderr[-800:]}"
 
+# Nor when every candidate is in a source left out of the copy, or is a pr-revert mutant (which
+# ends as untested-change, never as a survivor)
+excl = os.path.join(scratch, "excluded-source")
+os.makedirs(excl)
+with open(os.path.join(excl, "f.c"), "w") as f:
+    f.write(SRC)
+with open(os.path.join(excl, "t.c"), "w") as f:
+    f.write(TEST)
+res = subprocess.run([tmtc, "analyze", "--dir", excl, "--no-config", "--format", "json", "--quiet",
+                      "--build-cmd", PLAIN_BUILD, "--test-cmd", "./app", "--clone-exclude", "f.c",
+                      "--sanitizer-build-cmd", "false", "f.c"], capture_output=True, text=True, timeout=600)
+rep = json.loads(res.stdout)
+assert res.returncode == 2 and rep["evaluation"] == "complete" and rep["summary"]["sanitizer_replays"] == 0, \
+    f"excluded source: rc={res.returncode} {res.stdout[:1500]} {res.stderr[-800:]}"
+prr = os.path.join(scratch, "pr-revert-only")
+os.makedirs(prr)
+with open(os.path.join(prr, "f.c"), "w") as f:
+    f.write("/* one */\nint f(int x) {\n  return x >= 5;\n}\n")
+with open(os.path.join(prr, "t.c"), "w") as f:
+    f.write("int f(int);\nint main(void) { return f(5) == 1 && f(4) == 0 ? 0 : 1; }\n")
+git = ["git", "-c", "user.email=t@example.invalid", "-c", "user.name=t"]
+for cmd in (["init", "-q"], ["add", "."], ["commit", "-qm", "init"]):
+    subprocess.run(git + cmd, cwd=prr, check=True, capture_output=True)
+with open(os.path.join(prr, "f.c"), "w") as f:
+    f.write("/* two */\nint f(int x) {\n  return x >= 5;\n}\n")
+res = subprocess.run([tmtc, "analyze", "--dir", prr, "--no-config", "--format", "json", "--quiet",
+                      "--build-cmd", "$CC -std=c11 f.c t.c -o app", "--test-cmd", "./app",
+                      "--since", "HEAD", "--undo-changes", "--sanitizer-build-cmd", "false", "f.c"],
+                     capture_output=True, text=True, timeout=600)
+rep = json.loads(res.stdout)
+assert res.returncode == 2 and [fd["verdict"] for fd in rep["findings"]] == ["untested-change"], \
+    f"pr-revert only: rc={res.returncode} {res.stdout[:1500]} {res.stderr[-800:]}"
+
 # The text and markdown reports name the suspects and suggest the sanitizer run
 proj = os.path.join(scratch, "row0")
 for fmt, want in (("text", "out-of-bounds suspect: a bound on an index or length; set sanitizer_build_cmd"),

@@ -69,7 +69,7 @@ int main(int argc, char **argv) {
   snprintf(ck, sizeof(ck), "%s/ck.jsonl", dir);
   FILE *cf = fopen(ck, "w");
   assert(cf);
-  fprintf(cf, "FP\tfp1\nRES\tabc\t%u\treplayed\tadd input where lhs == 5\tdiverged\nRES\tabc\t%u\tsanitizer\t-\t-\n",
+  fprintf(cf, "FP\tfp1\nRES\tabc\t%u\treplayed\tadd input where lhs == 5\tdiverged\t.\nRES\tabc\t%u\tsanitizer\t-\t-\t.\n",
           (unsigned)TMT_V_INPUT_GAP, (unsigned)TMT_V_KILLED);
   fclose(cf);
   tmt_mutant_list ml = {0};
@@ -85,6 +85,43 @@ int main(int argc, char **argv) {
   snprintf(ro, sizeof(ro), "%s/missing-dir/ck.jsonl", dir);
   assert(tmt_checkpoint_append(ro, "fp1", &ml.items[0]) != 0);
   assert(tmt_checkpoint_append(ck, "fp1", &ml.items[0]) == 0);
+  /* A record cut short by a failed write counts for nothing, and the next record starts on a line
+     of its own: here the cut one would have made the mutant a survivor again */
+  cf = fopen(ck, "w");
+  assert(cf);
+  fprintf(cf, "FP\tfp1\nRES\tabc\t%u\treplayed\t-\t-\t.\nRES\tabc\t%u\treplayed\t-\t-", (unsigned)TMT_V_KILLED,
+          (unsigned)TMT_V_INPUT_GAP);
+  fclose(cf);
+  ml.items[0].verdict = 0;
+  assert(tmt_checkpoint_load(ck, "fp1", &ml, false) == 0);
+  assert(ml.items[0].verdict == TMT_V_KILLED);
+  /* a record without its end mark (cut before it, then ended by a later newline) neither */
+  cf = fopen(ck, "a");
+  assert(cf);
+  fprintf(cf, "\nRES\tabc\t%u\treplayed\t-\t-\n", (unsigned)TMT_V_INPUT_GAP);
+  fclose(cf);
+  assert(tmt_checkpoint_load(ck, "fp1", &ml, false) == 0);
+  assert(ml.items[0].verdict == TMT_V_KILLED);
+  /* After a cut record, an append is read back */
+  cf = fopen(ck, "a");
+  assert(cf);
+  fprintf(cf, "RES\tabc\t%u\trepl", (unsigned)TMT_V_INPUT_GAP);
+  fclose(cf);
+  tmt_mutant again = ml.items[0];
+  again.verdict = TMT_V_ASSERTION_GAP;
+  snprintf(again.evidence, sizeof(again.evidence), "observed");
+  assert(tmt_checkpoint_append(ck, "fp1", &again) == 0);
+  assert(tmt_checkpoint_load(ck, "fp1", &ml, false) == 0);
+  assert(ml.items[0].verdict == TMT_V_ASSERTION_GAP && strcmp(ml.items[0].evidence, "observed") == 0);
+  /* A fresh checkpoint gets its header */
+  char fresh[700];
+  snprintf(fresh, sizeof(fresh), "%s/fresh.ck", dir);
+  assert(tmt_checkpoint_append(fresh, "fp2", &again) == 0);
+  size_t flen = 0;
+  char *fbody = tmt_read_file(fresh, &flen);
+  assert(fbody && strncmp(fbody, "FP\tfp2\nRES\tabc\t", 13) == 0 && fbody[flen - 1] == '\n');
+  assert(strstr(fbody, "\t.\n") == fbody + flen - 3);
+  free(fbody);
   tmt_mutant_list_free(&ml);
   printf("test_manifest: ALL PASSED\n");
   return 0;
