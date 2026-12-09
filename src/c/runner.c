@@ -53,17 +53,38 @@ void tmt_runner_set_private_tmpdir(bool on) {
   g_private_tmpdir = on;
 }
 
-/* Where the commands' own TMPDIRs go when not under the inherited TMPDIR (empty: under it) */
+/* Where the commands' own TMPDIRs go when not under the inherited TMPDIR (empty: under it): a
+   directory of this run's own, <project>/.tmt-c-work/tmp/run.XXXXXX, held open so that neither
+   creation nor removal goes through a path a command may have changed */
 static char g_private_parent[1100];
-static bool g_private_parent_made[2]; /* tmtc created <project>/.tmt-c-work, .../tmp */
+static int g_private_parent_fd = -1;
+static int g_private_dirs_fd[2] = {-1, -1}; /* <project>, <project>/.tmt-c-work */
+static char g_private_run_name[32];
+static atomic_uint g_private_seq;
 
 static const char *private_parent(void) {
   return g_private_parent[0] ? g_private_parent : tmt_runner_tmp_base();
 }
 
-int tmt_runner_place_private_tmpdirs(const char *abs_proj) {
+/* Create (or open the existing) real directory `name` under `dirfd`, never through a link */
+static int open_real_dir(int dirfd, const char *name) {
+  if (mkdirat(dirfd, name, 0700) != 0 && errno != EEXIST) return -1;
+  return openat(dirfd, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+}
+
+static void close_private(void) {
+  if (g_private_parent_fd >= 0) close(g_private_parent_fd);
+  for (int k = 0; k < 2; k++) {
+    if (g_private_dirs_fd[k] >= 0) close(g_private_dirs_fd[k]);
+    g_private_dirs_fd[k] = -1;
+  }
+  g_private_parent_fd = -1;
   g_private_parent[0] = '\0';
-  g_private_parent_made[0] = g_private_parent_made[1] = false;
+  g_private_run_name[0] = '\0';
+}
+
+int tmt_runner_place_private_tmpdirs(const char *abs_proj) {
+  close_private();
   const char *base = tmt_runner_tmp_base();
   size_t pl = strlen(abs_proj);
   if (!g_private_tmpdir || !base[0] || strncmp(base, abs_proj, pl) != 0 || (base[pl] != '/' && base[pl] != '\0')) {
@@ -71,33 +92,56 @@ int tmt_runner_place_private_tmpdirs(const char *abs_proj) {
   }
   /* Under a TMPDIR inside the project, another command's live TMPDIR would be copied into the build
      copies, and leaving TMPDIR out of them would drop whatever the project keeps there. They go to
-     .tmt-c-work instead, which no copy takes. */
-  char work[1100], tmp[1100];
-  if (snprintf(work, sizeof(work), "%s/.tmt-c-work", abs_proj) >= (int)sizeof(work) ||
-      snprintf(tmp, sizeof(tmp), "%s/tmp", work) >= (int)sizeof(tmp)) {
+     .tmt-c-work instead, which no copy takes, in a directory of this run's own (another run on the
+     same project has its own). */
+  int proj = open(abs_proj, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+  if (proj < 0) return -1;
+  g_private_dirs_fd[0] = proj;
+  int work = open_real_dir(proj, ".tmt-c-work");
+  if (work < 0) { close_private(); return -1; }
+  g_private_dirs_fd[1] = work;
+  /* Another run may remove an empty .tmt-c-work/tmp between our mkdir and mkdir of the run directory */
+  for (int attempt = 0; attempt < 8 && g_private_parent_fd < 0; attempt++) {
+    int tmp = open_real_dir(work, "tmp");
+    if (tmp < 0) { close_private(); return -1; }
+    for (unsigned k = 0; k < 64 && g_private_parent_fd < 0; k++) {
+      unsigned r = (unsigned)getpid() * 2654435761u ^ (unsigned)(tmt_now_sec() * 1e6) ^ (k * 40503u);
+      snprintf(g_private_run_name, sizeof(g_private_run_name), "run.%08x", r);
+      if (mkdirat(tmp, g_private_run_name, 0700) == 0) {
+        g_private_parent_fd = openat(tmp, g_private_run_name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+        if (g_private_parent_fd < 0) (void)unlinkat(tmp, g_private_run_name, AT_REMOVEDIR);
+      } else if (errno != EEXIST) {
+        break;
+      }
+    }
+    close(tmp);
+  }
+  if (g_private_parent_fd < 0 ||
+      snprintf(g_private_parent, sizeof(g_private_parent), "%s/.tmt-c-work/tmp/%s", abs_proj, g_private_run_name) >=
+          (int)sizeof(g_private_parent)) {
+    close_private();
     return -1;
   }
-  if (mkdir(work, 0700) == 0) g_private_parent_made[0] = true;
-  else if (errno != EEXIST) return -1;
-  if (mkdir(tmp, 0700) == 0) g_private_parent_made[1] = true;
-  else if (errno != EEXIST) return -1;
-  struct stat st;
-  if (lstat(tmp, &st) != 0 || !S_ISDIR(st.st_mode)) return -1;
-  snprintf(g_private_parent, sizeof(g_private_parent), "%s", tmp);
   return 0;
 }
 
 void tmt_runner_unplace_private_tmpdirs(void) {
-  if (g_private_parent[0]) {
-    if (g_private_parent_made[1]) (void)rmdir(g_private_parent);
-    char *slash = strrchr(g_private_parent, '/');
-    if (slash && g_private_parent_made[0]) {
-      *slash = '\0';
-      (void)rmdir(g_private_parent);
+  if (g_private_parent_fd >= 0 && g_private_dirs_fd[1] >= 0) {
+    /* This run's directory, then .tmt-c-work/tmp and .tmt-c-work when nothing else is left in them
+       (another run's directory keeps them) */
+    int tmp = openat(g_private_dirs_fd[1], "tmp", O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (tmp >= 0) {
+      struct stat a, b;
+      if (fstat(g_private_parent_fd, &a) == 0 && fstatat(tmp, g_private_run_name, &b, AT_SYMLINK_NOFOLLOW) == 0 &&
+          a.st_dev == b.st_dev && a.st_ino == b.st_ino) {
+        (void)unlinkat(tmp, g_private_run_name, AT_REMOVEDIR);
+      }
+      close(tmp);
     }
+    (void)unlinkat(g_private_dirs_fd[1], "tmp", AT_REMOVEDIR);
+    (void)unlinkat(g_private_dirs_fd[0], ".tmt-c-work", AT_REMOVEDIR);
   }
-  g_private_parent[0] = '\0';
-  g_private_parent_made[0] = g_private_parent_made[1] = false;
+  close_private();
 }
 
 bool tmt_runner_private_tmpdir(void) {
@@ -236,8 +280,13 @@ unsigned tmt_runner_tmp_leftovers(char *first, size_t cap) {
 static long mount_id(int fd) {
   char path[64];
   snprintf(path, sizeof(path), "/proc/self/fdinfo/%d", fd);
-  FILE *f = fopen(path, "r");
-  if (!f) return -1;
+  int fd2 = open(path, O_RDONLY | O_CLOEXEC); /* a command started meanwhile must not inherit it */
+  if (fd2 < 0) return -1;
+  FILE *f = fdopen(fd2, "r");
+  if (!f) {
+    close(fd2);
+    return -1;
+  }
   char line[256];
   long id = -1;
   while (fgets(line, sizeof(line), f)) {
@@ -250,25 +299,27 @@ static long mount_id(int fd) {
 
 /* Make a directory the test cannot list (mode 000) listable, changing the mode of no other entry
    that took its name since it was checked */
-static bool make_listable(int parent, const char *name, const struct stat *st) {
+static bool make_listable(int parent, const char *name, const struct stat *st, long mnt) {
 #ifdef __linux__
-  /* By descriptor: a path-only descriptor needs no permission on the directory itself */
+  /* By descriptor, once it is known to be the directory checked and on the same mount (a bind
+     mount is not ours to change): a path-only descriptor needs no permission on the directory */
   int pfd = openat(parent, name, O_PATH | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
-  if (pfd >= 0) {
-    struct stat pst;
-    bool same = fstat(pfd, &pst) == 0 && pst.st_dev == st->st_dev && pst.st_ino == st->st_ino;
-    char proc[64];
-    snprintf(proc, sizeof(proc), "/proc/self/fd/%d", pfd);
-    bool ok = same && chmod(proc, 0700) == 0;
-    close(pfd);
-    if (ok || !same) return ok;
-  }
-#endif
-  /* By name (macOS has no path-only descriptor), then the identity is checked again on open */
-#ifndef __linux__
+  if (pfd < 0) return false;
+  struct stat pst;
+  bool ours = mnt >= 0 && fstat(pfd, &pst) == 0 && pst.st_dev == st->st_dev && pst.st_ino == st->st_ino &&
+              mount_id(pfd) == mnt;
+  char proc[64];
+  snprintf(proc, sizeof(proc), "/proc/self/fd/%d", pfd);
+  bool ok = ours && chmod(proc, 0700) == 0;
+  close(pfd);
+  return ok;
+#else
+  /* By name (macOS has no path-only descriptor and no bind mounts); the identity is checked again
+     on open */
   (void)st;
-#endif
+  (void)mnt;
   return fchmodat(parent, name, 0700, AT_SYMLINK_NOFOLLOW) == 0;
+#endif
 }
 
 static bool remove_entry(int parent, const char *name, dev_t dev, long mnt, int depth) {
@@ -280,7 +331,7 @@ static bool remove_entry(int parent, const char *name, dev_t dev, long mnt, int 
   int fd = openat(parent, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
   if (fd < 0 && errno == EACCES) {
     /* A test may leave a directory it cannot list */
-    if (!make_listable(parent, name, &st)) return false;
+    if (!make_listable(parent, name, &st, mnt)) return false;
     fd = openat(parent, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
   }
   if (fd < 0) return false;
@@ -339,7 +390,9 @@ static void remove_private_tmpdir(const char *dir) {
   if (!slash) return;
   char parent[1100];
   snprintf(parent, sizeof(parent), "%.*s", (int)(slash - dir), dir);
-  int pfd = open(parent[0] ? parent : "/", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+  int pfd = g_private_parent_fd >= 0 && strcmp(parent, g_private_parent) == 0
+                ? fcntl(g_private_parent_fd, F_DUPFD_CLOEXEC, 0)
+                : open(parent[0] ? parent : "/", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
   /* A base the user may search and write but not list (mode 0300) */
 #if defined(__linux__)
   if (pfd < 0) pfd = open(parent[0] ? parent : "/", O_PATH | O_DIRECTORY | O_CLOEXEC);
@@ -468,8 +521,22 @@ int tmt_runner_exec(const char *cmd, const char *cwd, const char *const *extra_e
   for (; extra_env && extra_env[nextra]; nextra++) caller_tmp |= strncmp(extra_env[nextra], "TMPDIR=", 7) == 0;
   if (g_private_tmpdir && !caller_tmp && private_parent()[0] &&
       nextra + 2 <= sizeof(with_tmp) / sizeof(with_tmp[0])) {
-    snprintf(tmpdir, sizeof(tmpdir), "%s/tmt.XXXXXX", private_parent());
-    if (mkdtemp(tmpdir)) {
+    bool made;
+    if (g_private_parent_fd >= 0) {
+      /* In this run's own directory, by descriptor */
+      made = false;
+      for (int k = 0; k < 64 && !made; k++) {
+        char name[32];
+        snprintf(name, sizeof(name), "tmt.%u", atomic_fetch_add(&g_private_seq, 1));
+        made = mkdirat(g_private_parent_fd, name, 0700) == 0;
+        if (made) snprintf(tmpdir, sizeof(tmpdir), "%s/%s", g_private_parent, name);
+        else if (errno != EEXIST) break;
+      }
+    } else {
+      snprintf(tmpdir, sizeof(tmpdir), "%s/tmt.XXXXXX", private_parent());
+      made = mkdtemp(tmpdir) != NULL;
+    }
+    if (made) {
       snprintf(tmpdir_env, sizeof(tmpdir_env), "TMPDIR=%s", tmpdir);
       for (size_t k = 0; k < nextra; k++) with_tmp[k] = extra_env[k];
       with_tmp[nextra] = tmpdir_env;

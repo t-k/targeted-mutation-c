@@ -81,15 +81,16 @@ def pict_row(idx, row):
     t = '"${TMPDIR:-/tmp}"'
     parts = [f'printf "%s\\n" "${{TMPDIR:-}}" >> {log}']
     if leaves == "link_and_locked":
-        parts.append(f'ln -s {outside} {t}/{tag}link-$$ && mkdir {t}/{tag}locked-$$ && touch {t}/{tag}locked-$$/f && '
-                     f'chmod 000 {t}/{tag}locked-$$')
+        parts.append(f'{{ ln -s {outside} {t}/{tag}link-$$ && mkdir {t}/{tag}locked-$$ && touch {t}/{tag}locked-$$/f && '
+                     f'chmod 000 {t}/{tag}locked-$$; }} || exit 97')
     # a build copy holds another command's TMPDIR (under tmp/ or .tmt-c-work/)
     parts.append(f'if [ "$(pwd -P)" != "{root}" ] && {{ [ -e .tmt-c-work ] || /bin/ls tmp 2>/dev/null | grep -q "^tmt[.]"; }}; '
                  f'then touch {copied}; fi')
     on_fail = f"mkdir -p {real_base}/{tag}left-$$; " if leaves == "fixed_path" else ""
     parts.append(f"./app || {{ {on_fail}exit 1; }}")
     test_cmd = "; ".join(parts)
-    build_cmd = "$CC -std=c11 main.c lib.c -o app"
+    # the build records its TMPDIR too: each build and test has one of its own
+    build_cmd = f'printf "%s\\n" "${{TMPDIR:-}}" >> {log}; $CC -std=c11 main.c lib.c -o app'
     args = [tmtc, "analyze", "--dir", root, "--format", "json", "-j", jobs]
     if mode == "shared_toml":
         write(os.path.join(root, "tmt.toml"), "isolate_tmpdir = false\n")
@@ -111,9 +112,15 @@ def pict_row(idx, row):
         if mode == "private":
             # each command had its own, under the inherited one made absolute (under .tmt-c-work/tmp
             # when that lies in the project), and none is left
-            parent = os.path.join(root, ".tmt-c-work", "tmp") if base_kind == "inside_project" else real_base
-            assert all(os.path.dirname(p) == parent and os.path.basename(p).startswith("tmt.") for p in seen), (seen, ctx)
-            assert len(set(seen)) == len(seen) and not any(os.path.exists(p) for p in seen), ctx
+            # (under .tmt-c-work/tmp/run.XXXXXXXX, this run's own, when the base lies in the project)
+            def under(p):
+                if base_kind == "inside_project":
+                    run_dir = os.path.dirname(p)
+                    return os.path.dirname(run_dir) == os.path.join(root, ".tmt-c-work", "tmp") and \
+                        os.path.basename(run_dir).startswith("run.")
+                return os.path.dirname(p) == real_base
+            assert all(under(p) and os.path.basename(p).startswith("tmt.") for p in seen), (seen, ctx)
+            assert len(seen) >= 2 and len(set(seen)) == len(seen) and not any(os.path.exists(p) for p in seen), ctx
             assert not os.path.exists(os.path.join(root, ".tmt-c-work")), f"{ctx}: .tmt-c-work was left"
             assert not os.path.exists(copied), f"{ctx}: a build copy holds another command's TMPDIR"
         else:
@@ -296,6 +303,33 @@ res = run([tmtc, "analyze", "--dir", root, "--no-config", "--format", "json", "-
 rep = json.loads(res.stdout)
 assert res.returncode == 0 and rep["summary"]["incomplete"] == 0, f"isroot: {res.stdout[:1200]} {res.stderr[-800:]}"
 assert not os.path.exists(marker + "-root") and not any(e.startswith("tmt.") for e in os.listdir(root)), os.listdir(root)
+# A .tmt-c-work that is a link to another directory is not used: nothing is made there
+root = project("worklink")
+os.makedirs(os.path.join(root, "tmp"))
+elsewhere = os.path.join(scratch, "worklink-elsewhere")
+os.makedirs(elsewhere)
+os.symlink(elsewhere, os.path.join(root, ".tmt-c-work"))
+res = run([tmtc, "analyze", "--dir", root, "--no-config", "--format", "json", "--quiet", "--work-dir",
+           os.path.join(scratch, "worklink-wd"), "--build-cmd", "$CC -std=c11 main.c lib.c -o app", "--test-cmd", "./app",
+           "lib.c"], os.path.join(root, "tmp"))
+assert res.returncode == 1 and ".tmt-c-work/tmp" in res.stderr and os.listdir(elsewhere) == [], \
+    f"worklink: rc={res.returncode} {res.stderr[-600:]} {os.listdir(elsewhere)}"
+# Two runs on one project at once: each has its own directory, neither removes the other's
+root = project("twice")
+os.makedirs(os.path.join(root, "tmp"))
+procs = []
+for k in range(2):
+    procs.append(subprocess.Popen(
+        [tmtc, "analyze", "--dir", root, "--no-config", "--format", "json", "--quiet", "--source-only", "-j", "2",
+         "--work-dir", os.path.join(scratch, f"twice-wd{k}"),
+         "--build-cmd", "$CC -std=c11 main.c lib.c -o app",
+         "--test-cmd", 'case "$TMPDIR" in */.tmt-c-work/tmp/run.*/tmt.*) ;; *) exit 1;; esac; sleep 0.2; ./app', "lib.c"],
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=dict(os.environ, TMPDIR=os.path.join(root, "tmp"))))
+for pr in procs:
+    out, err = pr.communicate(timeout=600)
+    rep = json.loads(out)
+    assert pr.returncode == 0 and rep["summary"]["killed"] == rep["summary"]["mutants_total"] > 0, f"twice: {out[:600]} {err[-600:]}"
+assert not os.path.exists(os.path.join(root, ".tmt-c-work")), os.listdir(os.path.join(root, ".tmt-c-work"))
 print("[cli] S24 each command gets a TMPDIR of its own, and what a failing test leaves elsewhere is named.")
 
 # A run that stops before judging mutants says why on stderr, with --quiet and a JSON report too

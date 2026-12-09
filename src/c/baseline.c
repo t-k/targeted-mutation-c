@@ -139,6 +139,13 @@ int tmt_checkpoint_load(const char *path, const char *expected_fp,
   while (line && *line) {
     char *nl = strchr(line, '\n');
     if (nl) *nl = '\0';
+    if (nl && strncmp(line, "FP", 2) == 0 && (strncmp(line, "FP2\t", 4) != 0 || strcmp(line + 4, expected_fp) != 0)) {
+      /* Another run's header further down (two runs started on one empty checkpoint): its records
+         are another campaign's */
+      free(buf);
+      if (reset_on_mismatch) { unlink(path); return 0; }
+      return -1;
+    }
     if (strncmp(line, "RES\t", 4) == 0) {
       /* A record counts once its mark is written, whatever follows */
       size_t ll = strlen(line);

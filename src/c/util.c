@@ -69,11 +69,42 @@ int sb_appendf(tmt_strbuf *sb, const char *fmt, ...) {
   return 0;
 }
 
+/* Length of the well-formed UTF-8 sequence at p (1-4), or 0 when it is not one (a cut sequence, an
+   overlong form, a surrogate, beyond U+10FFFF) */
+size_t tmt_utf8_seq_len(const unsigned char *p) {
+  unsigned char c = p[0];
+  if (c < 0x80) return 1;
+  size_t n;
+  uint32_t cp;
+  if (c >= 0xC2 && c <= 0xDF) { n = 2; cp = c & 0x1F; }
+  else if (c >= 0xE0 && c <= 0xEF) { n = 3; cp = c & 0x0F; }
+  else if (c >= 0xF0 && c <= 0xF4) { n = 4; cp = c & 0x07; }
+  else return 0;
+  for (size_t k = 1; k < n; k++) {
+    if ((p[k] & 0xC0) != 0x80) return 0;
+    cp = (cp << 6) | (p[k] & 0x3F);
+  }
+  if ((n == 3 && cp < 0x800) || (n == 4 && (cp < 0x10000 || cp > 0x10FFFF)) || (cp >= 0xD800 && cp <= 0xDFFF)) return 0;
+  return n;
+}
+
 void sb_append_json_escaped(tmt_strbuf *sb, const char *s) {
   sb_append(sb, "\"", 1);
   if (s) {
     for (const unsigned char *p = (const unsigned char *)s; *p; p++) {
       unsigned char c = *p;
+      if (c >= 0x80) {
+        /* JSON is UTF-8: a byte that is not part of a whole character (command output cut in the
+           middle of one, another encoding) becomes U+FFFD */
+        size_t n = tmt_utf8_seq_len(p);
+        if (n == 0) {
+          sb_append(sb, "\\ufffd", 6);
+        } else {
+          sb_append(sb, (const char *)p, n);
+          p += n - 1;
+        }
+        continue;
+      }
       if (c == '"') sb_append(sb, "\\\"", 2);
       else if (c == '\\') sb_append(sb, "\\\\", 2);
       else if (c == '\b') sb_append(sb, "\\b", 2);
@@ -373,6 +404,26 @@ void tmt_sanitize_terminal(const char *in, char *out, size_t out_cap) {
     }
     if (*p < 0x20 || *p == 0x7f) { p++; continue; }
     if (p[0] == 0xc2 && p[1] >= 0x80 && p[1] <= 0x9f) { p += 2; continue; } /* C1 */
+    if (*p >= 0x80) {
+      /* Whole characters only: a byte of a cut or foreign sequence becomes '?', and a character
+         that does not fit is not cut either */
+      size_t n = tmt_utf8_seq_len(p);
+      if (n == 0) {
+        /* A character cut by an earlier limit at the very end (fewer than 4 bytes, none ASCII) is
+           dropped */
+        size_t k = 0;
+        while (k < 4 && p[k] >= 0x80) k++;
+        if (k < 4 && p[k] == '\0') break;
+        out[j++] = '?';
+        p++;
+        continue;
+      }
+      if (j + n >= out_cap) break;
+      memcpy(out + j, p, n);
+      j += n;
+      p += n;
+      continue;
+    }
     out[j++] = (char)*p++;
   }
   out[j] = '\0';

@@ -636,9 +636,15 @@ static int load_targets(cc_targets *t) {
       tmt_strbuf *sb = line[0] == 'I' ? &inc : &exc;
       if ((sb->len && sb_appendf(sb, ":") != 0) || sb_appendf(sb, "%s", line + 2) != 0) rc = -1;
     } else if (line[0] == 'L' && line[1] == '\t') {
-      unsigned first = 0, last = 0;
-      int off = 0;
-      if (sscanf(line + 2, "%u\t%u\t%n", &first, &last, &off) != 2 || off == 0) continue;
+      /* "<first>\t<last>\t<path>", the path taken as written (sscanf's "\t" would eat its
+         leading blanks) */
+      char *end = NULL;
+      unsigned long first = strtoul(line + 2, &end, 10);
+      if (end == line + 2 || *end != '\t') { rc = -1; break; }
+      char *p2 = end + 1;
+      unsigned long last = strtoul(p2, &end, 10);
+      if (end == p2 || *end != '\t' || first > UINT32_MAX || last > UINT32_MAX) { rc = -1; break; }
+      int off = (int)(end + 1 - (line + 2));
       if (t->nlr == cap) {
         int ncap = cap ? cap * 2 : 32;
         tmt_line_range *grown = (tmt_line_range *)realloc(t->lrs, (size_t)ncap * sizeof(*grown));
@@ -648,8 +654,8 @@ static int load_targets(cc_targets *t) {
       }
       tmt_line_range *r = &t->lrs[t->nlr++];
       snprintf(r->path, sizeof(r->path), "%s", line + 2 + off);
-      r->first = first;
-      r->last = last;
+      r->first = (uint32_t)first;
+      r->last = (uint32_t)last;
     }
   }
   free(buf);

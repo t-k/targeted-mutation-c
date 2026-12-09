@@ -326,6 +326,7 @@ int sb_append(tmt_strbuf *sb, const char *s, size_t n);
 int sb_append_str(tmt_strbuf *sb, const char *s);
 int sb_appendf(tmt_strbuf *sb, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
 void sb_append_json_escaped(tmt_strbuf *sb, const char *s);
+size_t tmt_utf8_seq_len(const unsigned char *p);
 char *tmt_read_file(const char *path, size_t *out_len);
 int tmt_write_file_atomic(const char *path, const void *data, size_t len);
 int tmt_mkdir_p(const char *path);

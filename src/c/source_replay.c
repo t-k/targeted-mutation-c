@@ -65,7 +65,8 @@ static char *exec_capture_argv(char *const *argv, size_t *out_len, int *out_exit
   for (;;) {
     n = read(pfd[0], buf, sizeof(buf));
     if (n < 0 && errno == EINTR) continue;
-    if (n <= 0) { short_read = n < 0; break; }
+    if (n < 0) short_read = true;
+    if (n <= 0) break;
     if (!short_read && sb_append(&sb, buf, (size_t)n) != 0) short_read = true;
   }
   close(pfd[0]);
@@ -269,6 +270,51 @@ static int clone_dir_filtered(int fd, const char *src_dir, const char *dst_dir, 
   return rc;
 }
 
+/* The path after "+++ " in a diff header (fixed "b/" prefix): 1 with the path, 0 for /dev/null,
+   -1 for what cannot be read. Git quotes a name with special characters C-style and ends a name
+   holding a space with a tab. */
+static int diff_header_path(const char *s, char *out, size_t cap) {
+  if (strcmp(s, "/dev/null") == 0) return 0;
+  size_t o = 0;
+  if (s[0] == '"') {
+    const char *p = s + 1;
+    if (strncmp(p, "b/", 2) != 0) return -1;
+    p += 2;
+    for (; *p && *p != '"'; p++) {
+      char c = *p;
+      if (c == '\\') {
+        p++;
+        if (*p >= '0' && *p <= '7') {
+          int v = 0;
+          for (int k = 0; k < 3 && *p >= '0' && *p <= '7'; k++, p++) v = v * 8 + (*p - '0');
+          p--;
+          c = (char)v;
+        } else if (*p == 'n') c = '\n';
+        else if (*p == 't') c = '\t';
+        else if (*p == '"' || *p == '\\') c = *p;
+        else if (*p == 'a') c = '\a';
+        else if (*p == 'b') c = '\b';
+        else if (*p == 'f') c = '\f';
+        else if (*p == 'r') c = '\r';
+        else if (*p == 'v') c = '\v';
+        else return -1;
+      }
+      if (o + 1 >= cap) return -1;
+      out[o++] = c;
+    }
+    if (*p != '"') return -1;
+  } else {
+    if (strncmp(s, "b/", 2) != 0) return -1;
+    size_t n = strlen(s + 2);
+    if (n > 0 && s[2 + n - 1] == '\t') n--;
+    if (n + 1 > cap) return -1;
+    memcpy(out, s + 2, n);
+    o = n;
+  }
+  out[o] = '\0';
+  return o > 0 ? 1 : -1;
+}
+
 /* With target paths given, only the changes under them count toward --since */
 static bool since_file_selected(const tmt_config *cfg, const char *abs_proj, const char *rel, bool explicit_includes) {
   if (!explicit_includes) return true;
@@ -324,14 +370,30 @@ int tmt_git_apply_since(tmt_config *cfg, const char *abs_proj,
   int total_matched_files = 0;
 
   char *line = diff_out;
+  bool in_header = false; /* between "diff --git" and the first "@@": "+++ " names the file there,
+                             and is an added line starting with "++" in a hunk */
+  char new_file[512];
   while (line && *line && !overflow) {
     char *eol = strchr(line, '\n');
     if (eol) *eol = '\0';
-    if (strncmp(line, "+++ ", 4) == 0) cur_file[0] = '\0'; /* "+++ /dev/null": a deleted file */
-    if (strncmp(line, "+++ b/", 6) == 0 && !since_file_selected(cfg, abs_proj, line + 6, had_explicit_includes)) {
+    bool names_file = false;
+    if (strncmp(line, "diff --git ", 11) == 0) {
+      in_header = true;
+      cur_file[0] = '\0';
+    } else if (in_header && strncmp(line, "+++ ", 4) == 0) {
+      int pr = diff_header_path(line + 4, new_file, sizeof(new_file));
+      if (pr < 0) {
+        overflow = "names a file this parser cannot read";
+      } else if (pr > 0) {
+        names_file = true; /* else "/dev/null": a deleted file */
+      }
+    } else if (strncmp(line, "@@ ", 3) == 0) {
+      in_header = false;
+    }
+    if (names_file && !since_file_selected(cfg, abs_proj, new_file, had_explicit_includes)) {
       /* not among the paths given: neither its file nor its hunks count */
-    } else if (strncmp(line, "+++ b/", 6) == 0) {
-      snprintf(cur_file, sizeof(cur_file), "%s", line + 6);
+    } else if (names_file) {
+      snprintf(cur_file, sizeof(cur_file), "%s", new_file);
       bool dup = false;
       for (int i = 0; i < seen_count; i++) {
         if (strcmp(seen_files[i], cur_file) == 0) { dup = true; break; }
@@ -391,14 +453,19 @@ int tmt_git_apply_since(tmt_config *cfg, const char *abs_proj,
   /* Also include untracked .c and .h files with full-file line range */
   char *untracked_argv[] = { "git", "-C", (char *)abs_proj, "-c", "core.quotepath=false", "ls-files", "--others", "--exclude-standard", "--", "*.c", "*.h", NULL };
   char *ut_out = exec_capture_argv(untracked_argv, NULL, &ec);
-  if (ut_out && ec == 0) {
+  if (!ut_out || ec != 0) {
+    free(ut_out);
+    snprintf(err, err_cap, "git ls-files failed for --since (listing untracked C files)");
+    return -1;
+  }
+  {
     char *ul = ut_out;
     while (ul && *ul) {
       char *eol = strchr(ul, '\n');
       if (eol) *eol = '\0';
       if (ul[0] && since_file_selected(cfg, abs_proj, ul, had_explicit_includes)) {
         total_matched_files++;
-        if ((!had_explicit_includes && cfg->include_count >= TMT_INCLUDE_MAX) ||
+        if (total_matched_files > TMT_INCLUDE_MAX || (!had_explicit_includes && cfg->include_count >= TMT_INCLUDE_MAX) ||
             cfg->line_range_count >= TMT_LINE_RANGE_MAX) {
           free(ut_out);
           snprintf(err, err_cap, "--since: too many changed and untracked C files (maximum %d files, %d ranges); "
@@ -556,6 +623,7 @@ static void keep_check_tail(const tmt_mutant *m, const tmt_proc_result *r) {
   size_t n = strlen(t);
   while (n > 0 && (t[n - 1] == '\n' || t[n - 1] == ' ')) n--;
   size_t from = n > sizeof(g_check_tail) - 1 ? n - (sizeof(g_check_tail) - 1) : 0;
+  while (from < n && ((unsigned char)t[from] & 0xC0) == 0x80) from++; /* start on a whole character */
   snprintf(g_check_tail, sizeof(g_check_tail), "%.*s", (int)(n - from), t + from);
 }
 

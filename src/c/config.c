@@ -663,5 +663,10 @@ int tmt_cli_parse(int argc, char **argv, tmt_config *cfg, char *err, size_t err_
     snprintf(err, err_cap, "--undo-changes requires --since <REV>");
     return -1;
   }
+  if (cfg->since_rev[0] && cfg->line_range_count > 0) {
+    /* Their ranges used to be added together, so --lines brought back unchanged lines */
+    snprintf(err, err_cap, "--lines cannot be combined with --since, which selects the changed lines itself");
+    return -1;
+  }
   return 0;
 }

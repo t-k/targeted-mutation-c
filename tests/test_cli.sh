@@ -1,6 +1,9 @@
 #!/bin/sh
 set -eu
 cd "$(dirname "$0")/.."
+# Run from make (make test, make sanitize CC=...), the variables given to it reach every make the
+# fixtures run through MAKEFLAGS, and a CC there overrides the CC tmtc sets for an instrumented build
+unset MAKEFLAGS MFLAGS MAKELEVEL MAKEOVERRIDES 2>/dev/null || true
 
 TMTC="$(pwd)/${TMT_BUILD_DIR:-build}/tmtc"
 TMPDIR_TEST=$(mktemp -d)

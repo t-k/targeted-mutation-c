@@ -179,6 +179,20 @@ int main(int argc, char **argv) {
   fprintf(cf, "FP2\tfp22\nRES\tabc\t%u\treplayed\t-\t-\t.\n", (unsigned)TMT_V_KILLED);
   fclose(cf);
   assert(tmt_checkpoint_load(fresh, "fp2", &ml, false) == -1 && ml.items[0].verdict == 0);
+  /* ... nor a file where another run's header follows this run's records */
+  cf = fopen(fresh, "w");
+  assert(cf);
+  fprintf(cf, "FP2\tfp2\nRES\tabc\t%u\treplayed\t-\t-\t.\nFP2\tother\nRES\tabc\t%u\treplayed\t-\t-\t.\n",
+          (unsigned)TMT_V_SOURCE_SURVIVOR, (unsigned)TMT_V_KILLED);
+  fclose(cf);
+  assert(tmt_checkpoint_load(fresh, "fp2", &ml, false) == -1);
+  /* The same header again (rewritten after a cut) is no mismatch */
+  cf = fopen(fresh, "w");
+  assert(cf);
+  fprintf(cf, "FP2\tfp2\nRES\tabc\t%u\treplayed\t-\t-\t.\nFP2\tfp2\n", (unsigned)TMT_V_KILLED);
+  fclose(cf);
+  ml.items[0].verdict = 0;
+  assert(tmt_checkpoint_load(fresh, "fp2", &ml, false) == 0 && ml.items[0].verdict == TMT_V_KILLED);
   tmt_mutant_list_free(&ml);
   printf("test_manifest: ALL PASSED\n");
   return 0;

@@ -904,8 +904,12 @@ static bool is_glob_pattern(const char *p) {
   return strchr(p, '*') != NULL || strchr(p, '?') != NULL || strchr(p, '[') != NULL;
 }
 
+/* --since found no added line: nothing to mutate (with no target path, the include sentinel; with
+   target paths, the one range that holds no line) */
 static bool is_empty_since_sentinel(const tmt_config *cfg) {
-  return cfg->include_count == 1 && strcmp(cfg->include_globs[0], "__tmt_empty_since_diff__") == 0;
+  if (cfg->include_count == 1 && strcmp(cfg->include_globs[0], "__tmt_empty_since_diff__") == 0) return true;
+  return cfg->since_rev[0] && cfg->line_range_count == 1 &&
+         strcmp(cfg->line_ranges[0].path, "__tmt_empty_since_diff__") == 0;
 }
 
 static bool should_skip_dir_at(const char *cur_dir, const char *name, int depth) {
@@ -2411,22 +2415,25 @@ int tmt_run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_stat
   snprintf(env_bid, sizeof(env_bid), "TMT_BUILD_ID=%016" PRIx64, build_id);
   snprintf(env_prof, sizeof(env_prof), "TMT_PROFILE=%d", cfg->profile);
 
-  /* Targets go to tmt-cc in a file: every pattern and range, whatever their number and length */
-  {
+  /* Targets go to tmt-cc in a file: every pattern and range, whatever their number and length. Its
+     name is this build's, so another run sharing --work-dir does not replace it. */
+  env_targets[0] = '\0';
+  if (!is_source_only) {
     tmt_strbuf tb;
     sb_init(&tb);
-    for (int i = 0; i < cfg->include_count; i++) sb_appendf(&tb, "I\t%s\n", cfg->include_globs[i]);
-    for (int i = 0; i < cfg->exclude_count; i++) sb_appendf(&tb, "E\t%s\n", cfg->exclude_globs[i]);
-    for (int i = 0; i < cfg->line_range_count; i++) {
-      sb_appendf(&tb, "L\t%u\t%u\t%s\n", cfg->line_ranges[i].first, cfg->line_ranges[i].last,
-                 cfg->line_ranges[i].path);
+    bool written = true;
+    for (int i = 0; i < cfg->include_count && written; i++) written = sb_appendf(&tb, "I\t%s\n", cfg->include_globs[i]) == 0;
+    for (int i = 0; i < cfg->exclude_count && written; i++) written = sb_appendf(&tb, "E\t%s\n", cfg->exclude_globs[i]) == 0;
+    for (int i = 0; i < cfg->line_range_count && written; i++) {
+      written = sb_appendf(&tb, "L\t%u\t%u\t%s\n", cfg->line_ranges[i].first, cfg->line_ranges[i].last,
+                           cfg->line_ranges[i].path) == 0;
     }
     char targets_path[1100];
-    snprintf(targets_path, sizeof(targets_path), "%s/targets.tsv", workdir);
+    snprintf(targets_path, sizeof(targets_path), "%s/targets-%016" PRIx64 ".tsv", workdir, build_id);
     snprintf(env_targets, sizeof(env_targets), "TMT_TARGETS_FILE=%s", targets_path);
-    bool written = tmt_write_file_atomic(targets_path, tb.data ? tb.data : "", tb.len) == 0;
+    written = written && tmt_write_file_atomic(targets_path, tb.data ? tb.data : "", tb.len) == 0;
     sb_free(&tb);
-    if (!written && !is_source_only) {
+    if (!written) {
       stats->baseline_failed = true;
       snprintf(stats->baseline_error, sizeof(stats->baseline_error), "failed to write the target list for tmt-cc");
       tmt_mutant_list_free(&undo_mutants);

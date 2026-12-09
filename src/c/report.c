@@ -379,6 +379,10 @@ int tmt_report_write_all(const tmt_config *cfg, const tmt_mutant_list *mutants,
     if (write_format_file(cfg, mutants, stats, cfg->out_path, cfg->format == TMT_FMT_AUTO ? TMT_FMT_TEXT : cfg->format) != 0) rc = -1;
   } else {
     tmt_report_emit(cfg, mutants, stats, stdout, cfg->format);
+    if (fflush(stdout) != 0 || ferror(stdout)) {
+      fprintf(stderr, "targeted-mutation-c: error: cannot write the report to standard output: %s\n", strerror(errno));
+      rc = -1;
+    }
   }
   if (write_format_file(cfg, mutants, stats, cfg->json_out, TMT_FMT_JSON) != 0) rc = -1;
   if (write_format_file(cfg, mutants, stats, cfg->jsonl_out, TMT_FMT_JSONL) != 0) rc = -1;

@@ -53,13 +53,16 @@ os.remove(os.path.join(proj, "tmt.toml"))
 # 4 KB of text, reach the compiler wrapper (it read 32 ranges and a 4 KB pattern list before)
 with open(os.path.join(proj, "z.c"), "w") as f:
     f.write("int z(int a) {\n  return a > 7;\n}\n")
+with open(os.path.join(proj, "w.c"), "w") as f:  # compiled, but no target
+    f.write("int w(int a) {\n  return a > 9;\n}\n")
 with open(os.path.join(proj, "main.c"), "w") as f:
     f.write("int main(void) { return 0; }\n")
 pad = "d" * 200
 args = [tmtc, "analyze", "--dir", proj, "--no-config", "--format", "json", "--timeout-as-killed",
-        "--build-cmd", "$CC -c x.c -o x.o && $CC -c z.c -o z.o && $CC -c main.c -o main.o && $CC x.o z.o main.o -o app",
+        "--build-cmd", "for f in x z w main; do $CC -c $f.c -o $f.o || exit 1; done; $CC x.o z.o w.o main.o -o app",
         "--test-cmd", "./app"]
-for ln in lines:
+picked = lines[::2]  # 150 ranges: the lines between them stay out
+for ln in picked:
     args += ["--lines", f"x.c:{ln}-{ln}"]
 args += ["--lines", "z.c:1-3"]
 for k in range(25):
@@ -69,9 +72,11 @@ res = run(args + [f"{pad}{k}/a.c" for k in range(25)] + ["x.c", "z.c"])
 rep = json.loads(res.stdout) if res.stdout.startswith("{") else None
 assert rep is not None and rep["summary"]["incomplete"] == 0, f"rc={res.returncode} {res.stderr[-800:]} {res.stdout[:400]}"
 got = {(fd["file"], fd["line"]) for fd in rep["findings"]}
-assert {ln for (fl, ln) in got if fl == "x.c"} == set(lines), f"instrumented: {len({1 for (fl, _) in got if fl == 'x.c'})} of {N} ranges"
+x_lines = {ln for (fl, ln) in got if fl == "x.c"}
+assert x_lines == set(picked), f"instrumented: {len(x_lines & set(picked))} of {len(picked)} ranges, {len(x_lines - set(picked))} outside"
 assert not any(fl == "z.c" for (fl, _) in got), f"instrumented: an exclude past 4 KB was dropped: {sorted(got)[:5]}"
-for name in ("z.c", "main.c"):
+assert not any(fl == "w.c" for (fl, _) in got), f"instrumented: a source that is no target was mutated: {sorted(got)[:5]}"
+for name in ("z.c", "w.c", "main.c"):
     os.remove(os.path.join(proj, name))
 print("[cli] S25 --lines takes up to 1024 ranges and --exclude 64 patterns; more is an error.")
 
@@ -108,6 +113,42 @@ res = run([tmtc, "list", "--dir", proj, "--no-config", "--format", "json", "--si
 assert res.returncode == 0 and {fd["line"] for fd in json.loads(res.stdout)["findings"]} == {2}, \
     f"noprefix: {res.stdout[:600]} {res.stderr[-400:]}"
 subprocess.run(["git", "checkout", "-q", "--", "x.c"], cwd=proj, check=True)
+# An added line that starts with "++" is no file header: the hunks after it in that file count
+with open(os.path.join(proj, "x.c"), "w") as f:
+    f.write("int counter;\nvoid bump(void) {\n++ counter;\n}\n" + body.replace("return a < 300;", "return a <= 300;"))
+res = run([tmtc, "list", "--dir", proj, "--no-config", "--format", "json", "--since", "HEAD"])
+assert res.returncode == 0 and 3 * 298 + 2 + 4 in {fd["line"] for fd in json.loads(res.stdout)["findings"]}, \
+    f"'++' line: {res.stdout[:600]} {res.stderr[-400:]}"
+subprocess.run(["git", "checkout", "-q", "--", "x.c"], cwd=proj, check=True)
+# --lines with --since is an error (their ranges were added together, bringing back unchanged lines)
+res = run([tmtc, "list", "--dir", proj, "--no-config", "--format", "json", "--since", "HEAD", "--lines", "x.c:2", "x.c"])
+assert res.returncode == 1 and "--lines cannot be combined with --since" in res.stderr, res.stderr[-400:]
+# File names with a space (git ends the header with a tab) and with a quote (git quotes the name)
+for odd in ("two words.c", 'q"uote.c'):
+    with open(os.path.join(proj, odd), "w") as f:
+        f.write("int odd(int a) {\n  return a < 5;\n}\n")
+subprocess.run(git + ["add", "--", "two words.c", 'q"uote.c'], cwd=proj, check=True)
+subprocess.run(git + ["commit", "-qm", "odd names"], cwd=proj, check=True, capture_output=True)
+for odd in ("two words.c", 'q"uote.c'):
+    with open(os.path.join(proj, odd), "w") as f:
+        f.write("int odd(int a) {\n  return a <= 5;\n}\n")
+    res = run([tmtc, "list", "--dir", proj, "--no-config", "--format", "json", "--since", "HEAD", odd])
+    assert res.returncode == 0 and {(fd["file"], fd["line"]) for fd in json.loads(res.stdout)["findings"]} == {(odd, 2)}, \
+        f"{odd}: {res.stdout[:600]} {res.stderr[-400:]}"
+subprocess.run(git + ["commit", "-qam", "odd names changed"], cwd=proj, check=True, capture_output=True)
+# analyze with a target path on a clean tree, when the build has nothing to recompile: no mutant, no error
+with open(os.path.join(proj, "main.c"), "w") as f:
+    f.write("int main(void) { return 0; }\n")
+mk = "app: x.o main.o\n\t$(CC) x.o main.o -o app\nx.o: x.c\n\t$(CC) -c x.c -o x.o\nmain.o: main.c\n\t$(CC) -c main.c -o main.o\n"
+with open(os.path.join(proj, "Makefile"), "w") as f:
+    f.write(mk)
+subprocess.run(["make", "-s"], cwd=proj, check=True, capture_output=True, env={k: v for k, v in os.environ.items() if not k.startswith("MAKE")})
+res = run([tmtc, "analyze", "--dir", proj, "--no-config", "--format", "json", "--since", "HEAD",
+           "--build-cmd", "make -s", "--test-cmd", "./app", "x.c"])
+assert res.returncode == 0 and json.loads(res.stdout)["summary"]["mutants_total"] == 0, \
+    f"clean analyze: rc={res.returncode} {res.stdout[:600]} {res.stderr[-600:]}"
+for name in ("main.c", "Makefile", "app", "x.o", "main.o"):
+    os.remove(os.path.join(proj, name))
 big = os.path.join(scratch, "big")
 os.makedirs(big)
 with open(os.path.join(big, "y.c"), "w") as f:
@@ -129,4 +170,12 @@ with open(os.path.join(big, "w.c"), "w") as f:
 res = run([tmtc, "list", "--dir", big, "--no-config", "--format", "json", "--since", "HEAD", "w.c"])
 assert res.returncode == 0 and {(fd["file"], fd["line"]) for fd in json.loads(res.stdout)["findings"]} == {("w.c", 2)}, \
     f"since with a target: rc={res.returncode} {res.stdout[:600]} {res.stderr[-600:]}"
+# A report that cannot be written is an error, on standard output too
+if os.path.exists("/dev/full"):
+    with open("/dev/full", "w") as full:
+        res = subprocess.run([tmtc, "list", "--dir", big, "--no-config", "--format", "json", "w.c"],
+                             stdout=full, stderr=subprocess.PIPE, text=True, timeout=600)
+    assert res.returncode == 1 and "cannot write the report to standard output" in res.stderr, res.stderr[-400:]
+res = run([tmtc, "list", "--dir", big, "--no-config", "--format", "json", "--out", os.path.join(big, "missing", "r.json"), "w.c"])
+assert res.returncode == 1 and "cannot write the report to" in res.stderr, res.stderr[-400:]
 print("[cli] S25 --since takes every changed hunk up to the limit, and refuses a larger diff.")

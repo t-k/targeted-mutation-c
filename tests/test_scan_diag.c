@@ -1201,11 +1201,63 @@ static void test_json(void) {
   sb_free(&sb);
 }
 
+/* JSON strings are always UTF-8: whole characters pass, anything else becomes U+FFFD */
+static void test_json_utf8(void) {
+  static const struct { const char *in, *out; } cases[] = {
+    {"plain", "\"plain\""},
+    {"\xe3\x81\x82\xe3\x81\x84", "\"\xe3\x81\x82\xe3\x81\x84\""},           /* whole characters */
+    {"\x81\x82\xe3\x81\x84", "\"\\ufffd\\ufffd\xe3\x81\x84\""},             /* a tail cut from the start */
+    {"ab\xe3\x81", "\"ab\\ufffd\\ufffd\""},                                    /* cut at the end */
+    {"\xc0\xaf", "\"\\ufffd\\ufffd\""},                                        /* overlong */
+    {"\xed\xa0\x80", "\"\\ufffd\\ufffd\\ufffd\""},                            /* surrogate */
+    {"\xf4\x90\x80\x80", "\"\\ufffd\\ufffd\\ufffd\\ufffd\""},                /* beyond U+10FFFF */
+    {"\xf0\x9f\x98\x80!", "\"\xf0\x9f\x98\x80!\""},                          /* 4 bytes */
+    {"\xc2\xa9\x7f", "\"\xc2\xa9\x7f\""},
+    {"\xe0\xa0\x80\xef\xbf\xbf", "\"\xe0\xa0\x80\xef\xbf\xbf\""},          /* the 3-byte bounds */
+    {"\xe0\x9f\xbf", "\"\\ufffd\\ufffd\\ufffd\""},
+    {"\xf0\x90\x80\x80\xf4\x8f\xbf\xbf", "\"\xf0\x90\x80\x80\xf4\x8f\xbf\xbf\""},
+    {"\xf0\x8f\xbf\xbf", "\"\\ufffd\\ufffd\\ufffd\\ufffd\""},
+    {"\xc1\xbf\xc2\x80", "\"\\ufffd\\ufffd\xc2\x80\""},
+    {"\xf5\x80", "\"\\ufffd\\ufffd\""},
+    {"\xed\x9f\xbf\xee\x80\x80", "\"\xed\x9f\xbf\xee\x80\x80\""},            /* around the surrogates */
+  };
+  for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+    tmt_strbuf sb;
+    sb_init(&sb);
+    sb_append_json_escaped(&sb, cases[i].in);
+    if (strcmp(sb.data, cases[i].out) != 0) {
+      fprintf(stderr, "json utf8 case %zu: got %s\n", i, sb.data);
+      assert(0);
+    }
+    sb_free(&sb);
+  }
+}
+
+/* Terminal text keeps whole characters only */
+static void test_terminal_utf8(void) {
+  char out[16];
+  tmt_sanitize_terminal("\x81\x82\xe3\x81\x84x", out, sizeof(out));
+  assert(strcmp(out, "??\xe3\x81\x84x") == 0);
+  tmt_sanitize_terminal("ab\xe3\x81", out, sizeof(out)); /* cut at the end: dropped */
+  assert(strcmp(out, "ab") == 0);
+  tmt_sanitize_terminal("ab\xe3\x81z", out, sizeof(out)); /* cut in the middle */
+  assert(strcmp(out, "ab??z") == 0);
+  tmt_sanitize_terminal("\xc2\x9b[31m\xc2\xa9", out, sizeof(out));
+  assert(strcmp(out, "[31m\xc2\xa9") == 0);
+  char small[6];
+  tmt_sanitize_terminal("abc\xe3\x81\x82\xe3\x81\x84", small, sizeof(small)); /* 5 bytes fit: not a cut character */
+  assert(strcmp(small, "abc") == 0);
+  tmt_sanitize_terminal("ab\xe3\x81\x82", small, sizeof(small));
+  assert(strcmp(small, "ab\xe3\x81\x82") == 0);
+}
+
 int main(int argc, char **argv) {
   assert(argc == 2);
   test_parse_arg_resolution();
   test_glob();
   test_clone_excludes();
+  test_json_utf8();
+  test_terminal_utf8();
   test_ignore_directives();
   test_expr_mentions_bound();
   test_ignore_map();

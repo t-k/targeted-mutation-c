@@ -153,8 +153,8 @@ int main(int argc, char **argv) {
          (not the reason a mutant was ignored) */
       const char *why = stats.incomplete_reason;
       for (size_t i = 0; i < mutants.count && !why[0]; i++) {
-        uint32_t v = mutants.items[i].verdict;
-        if (v == TMT_V_ERROR || v == TMT_V_UNEVALUATED || v == TMT_V_AUDIT_DISAGREEMENT) why = mutants.items[i].detail;
+        /* any undecided verdict (error, unstable, timeout, build error, ...), not an ignored one */
+        if (mutants.items[i].verdict != TMT_V_IGNORED) why = mutants.items[i].detail;
       }
       char clean[300];
       tmt_sanitize_terminal(why, clean, sizeof(clean));
