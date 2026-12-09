@@ -489,7 +489,6 @@ static bool cursor_expands_in_main_file(const scan_ctx *ctx, CXSourceLocation lo
 }
 
 static enum CXChildVisitResult ast_visit(CXCursor cursor, CXCursor parent, CXClientData data) {
-  (void)parent;
   scan_ctx *ctx = (scan_ctx *)data;
   enum CXCursorKind kind = g_lc.getCursorKind(cursor);
   CXSourceRange range = g_lc.getCursorExtent(cursor);
@@ -596,7 +595,20 @@ static enum CXChildVisitResult ast_visit(CXCursor cursor, CXCursor parent, CXCli
               loc_in_file_offset(g_lc.getRangeStart(rr), exp_file, &rs, NULL, NULL) &&
               loc_in_file_offset(g_lc.getRangeEnd(rr), exp_file, &re, NULL, NULL) &&
               s_off <= ls && ls < le && le <= op_s && op_s < op_e && op_e <= rs && rs < re && re <= e_off;
-            if (!bounds_ok || span_has_directive(ctx->src, s_off, e_off)) {
+            /* An operator around this one that covers the same text: a macro holds part of the
+               expression (#define EITHER b || c; a || EITHER is (a || b) || c), and the text
+               written there is not this expression */
+            bool shares_text = false;
+            enum CXCursorKind pk = g_lc.getCursorKind(parent);
+            if (pk == CXCursor_BinaryOperator || pk == CXCursor_ConditionalOperator ||
+                pk == CXCursor_CompoundAssignOperator) {
+              unsigned ps = 0, pe = 0;
+              CXSourceRange pr = g_lc.getCursorExtent(parent);
+              g_lc.getExpansionLocation(g_lc.getRangeStart(pr), NULL, NULL, NULL, &ps);
+              g_lc.getExpansionLocation(g_lc.getRangeEnd(pr), NULL, NULL, NULL, &pe);
+              shares_text = ps == s_off && pe == e_off;
+            }
+            if (!bounds_ok || shares_text || span_has_directive(ctx->src, s_off, e_off)) {
               /* A preprocessor line inside the expression (a && b &&\n#if X ...): neither the probe
                  nor a rewrite keeps the directives of both branches in their places */
               if (in_scope) ctx->out->skipped_macro++;

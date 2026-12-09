@@ -1464,8 +1464,7 @@ def section_d28():
         not any(f["verdict"] == "audit-disagreement" for f in rp["findings"]), \
         ([(f["replacement"], f["verdict"]) for f in rp["findings"]], rp["summary"])
     # GCC slim LTO objects in an archive: an unchanged project resumes from its checkpoint
-    cc_ver = subprocess.run(os.environ.get("CC", "cc") + " --version", shell=True, capture_output=True, text=True).stdout
-    if sys.platform.startswith("linux") and "gcc" in cc_ver.lower() and "clang" not in cc_ver.lower():
+    if sys.platform.startswith("linux") and cc_is_gcc():
         root = project("slim-lto", lib)
         ckpt = os.path.join(scratch, "slim-lto.ckpt")
         for _ in range(2):
@@ -1475,7 +1474,66 @@ def section_d28():
     print("[cli] S26 reused work dirs, C and assembly archives, audit of an excluded source, slim LTO.")
 
 
+
+def cc_is_gcc():
+    """Whether $CC is GCC (Ubuntu runs it as cc, whose banner does not say gcc)."""
+    out = subprocess.run(os.environ.get("CC", "cc") + " -dM -E -x c /dev/null", shell=True, capture_output=True, text=True).stdout
+    return "__GNUC__" in out and "__clang__" not in out
+
+
+# --- D29: Codex review round 18 -------------------------------------------------------------------
+def section_d29():
+    lib = {"foo.c": "int lt(int a, int b) { return a < b; }\n",
+           "bar.c": "int gt(int a, int b) { return a > b; }\n",
+           "main.c": "int lt(int, int);\nint gt(int, int);\nint main(void) { return lt(1, 2) && !lt(2, 2) && gt(2, 1) ? 0 : 1; }\n"}
+
+    def analyze(root, build, test, *extra, paths=("foo.c",), env=None):
+        res = run([tmtc, "analyze", "--dir", root, "--no-config", "--format", "json", *extra,
+                   "--build-cmd", build, "--test-cmd", test, *paths], env=env)
+        return res, json.loads(res.stdout) if res.stdout.strip() else None
+
+    # A macro on the right of ||: a || EITHER is (a || b) || c, so the written || is not the inner
+    # operator; no mutant may claim it is (a test that tells the two apart decides)
+    root = project("macro-right", {"c.c": "#define EITHER b || c\nint f(int a, int b, int c) {\n  return a || EITHER;\n}\n",
+                                   "t.c": "int f(int, int, int);\nint main(void) { return f(0, 0, 1) == 1 && f(1, 0, 0) == 1 ? 0 : 1; }\n"})
+    res, rp = analyze(root, "$CC c.c t.c -o app", "./app", "--full", "--rule", "logical-op", paths=("c.c",))
+    wrong = [f for f in rp["findings"] if f["original"] == "a || EITHER"]
+    assert not wrong, [(f["original"], f["replacement"], f["verdict"]) for f in rp["findings"]]
+    # An archive found through LIBRARY_PATH: its mutants are judged and it is removed at the end
+    root = project("library-path", lib)
+    res, rp = analyze(root, "mkdir -p build && $CC -c foo.c -o build/foo.o && ar rcs build/libfoo.a build/foo.o && "
+                            "LIBRARY_PATH=build $CC main.c bar.c -lfoo -o app", "./app")
+    assert rp["evaluation"] == "complete" and rp["summary"]["killed"] >= 1, (rp["summary"], res.stderr[-400:])
+    assert not os.path.exists(os.path.join(root, "build", "libfoo.a")), os.listdir(os.path.join(root, "build"))
+    # An archive with a preprocessed source (.i) compiled through: removed, and the next plain make links
+    root = project("archive-dot-i", {"foo.c": lib["foo.c"], "main.c": lib["main.c"], "bar.c": lib["bar.c"],
+                                     "Makefile": "app: main.c libfoo.a\n\t$(CC) main.c -L. -lfoo -o app\n"
+                                                 "libfoo.a: foo.c bar.c\n\t$(CC) -E bar.c -o gen.i && $(CC) -c foo.c -o foo.o && "
+                                                 "$(CC) -c gen.i -o gen.o && ar rcs libfoo.a foo.o gen.o\n"})
+    res, rp = analyze(root, 'make CC="$CC"', "./app")
+    assert rp["summary"]["killed"] >= 1, (rp["summary"], res.stderr[-400:])
+    assert not os.path.exists(os.path.join(root, "libfoo.a")), os.listdir(root)
+    plain = subprocess.run("make && ./app", shell=True, cwd=root, capture_output=True, text=True)
+    assert plain.returncode == 0, plain.stdout + plain.stderr
+    # A universal object packed by libtool (macOS): each slice is its own member
+    if sys.platform == "darwin":
+        root = project("universal-libtool", lib)
+        res, rp = analyze(root, "$CC -arch arm64 -arch x86_64 -c foo.c -o foo.o && libtool -static -o libfoo.a foo.o && "
+                                "$CC main.c bar.c -L. -lfoo -o app", "./app")
+        assert rp["evaluation"] == "complete" and rp["summary"]["killed"] >= 1, (rp["summary"], res.stderr[-600:])
+    # A plain archive member with a build stamp: an unchanged project resumes from its checkpoint
+    root = project("stamp-member", dict(lib, **{"bar.c": lib["bar.c"] + "const char *bar_stamp = __TIME__;\n"}))
+    ckpt = os.path.join(scratch, "stamp-member.ckpt")
+    for k in range(2):
+        if k:
+            time.sleep(1.2)
+        res, rp = analyze(root, "$CC -c bar.c -o bar.o && ar rcs libbar.a bar.o && $CC main.c foo.c -L. -lbar -o app",
+                          "./app", "--checkpoint", ckpt)
+        assert res.returncode in (0, 2), (k, res.returncode, res.stderr[-400:])
+    print("[cli] S26 macros right of ||, LIBRARY_PATH, .i compiles, universal objects, stamped members.")
+
+
 only = {t for t in os.environ.get("S26_ONLY", "").split(",") if t}
-for tag, fn in (("D1", section_d1), ("D2", section_d2), ("D3", section_d3), ("D8/D9", section_d8_d9), ("D4", section_d4), ("D5", section_d5), ("D6", section_d6), ("D13", section_d13), ("D14", section_d14), ("D15", section_d15), ("D17", section_d17), ("D19", section_d19), ("D20", section_d20), ("D21", section_d21), ("D22", section_d22), ("D23", section_d23), ("D24", section_d24), ("D25", section_d25), ("D26", section_d26), ("D27", section_d27), ("D28", section_d28)):
+for tag, fn in (("D1", section_d1), ("D2", section_d2), ("D3", section_d3), ("D8/D9", section_d8_d9), ("D4", section_d4), ("D5", section_d5), ("D6", section_d6), ("D13", section_d13), ("D14", section_d14), ("D15", section_d15), ("D17", section_d17), ("D19", section_d19), ("D20", section_d20), ("D21", section_d21), ("D22", section_d22), ("D23", section_d23), ("D24", section_d24), ("D25", section_d25), ("D26", section_d26), ("D27", section_d27), ("D28", section_d28), ("D29", section_d29)):
     if not only or any(t in only for t in tag.split("/")):
         fn()

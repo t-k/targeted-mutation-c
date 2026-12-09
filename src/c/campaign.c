@@ -1540,13 +1540,30 @@ static bool built_instrumented(const tmt_config *cfg, const char *abs_path) {
   return found;
 }
 
-/* The SHA-256 of the objects tmt-cc wrote in this run (the OBJ lines of the sidecars), set while
-   the digest is computed */
+/* The SHA-256 of the objects tmt-cc wrote in this run (the OBJ and SLICE lines of the sidecars,
+   and plain-objs.log), set while the digest is computed */
 static char *g_digest_built_shas = NULL;
 
-static char *load_built_object_shas(const char *workdir) {
+static char *load_built_object_shas(const char *workdir, uint64_t build_id) {
   tmt_strbuf sb;
   sb_init(&sb);
+  /* the objects the build compiled in this run without instrumenting them (tmt-cc records them
+     with the run's build id; earlier runs in a work directory used again are not counted) */
+  char plain_path[PATH_MAX];
+  snprintf(plain_path, sizeof(plain_path), "%s/plain-objs.log", workdir);
+  size_t pl = 0;
+  char *plain = tmt_read_file(plain_path, &pl);
+  char bid[17];
+  snprintf(bid, sizeof(bid), "%016" PRIx64, build_id);
+  for (char *line = plain; line && *line;) {
+    char *eol = strchr(line, '\n');
+    if (eol && eol - line == 16 + 1 + 64 && memcmp(line, bid, 16) == 0) {
+      sb_append(&sb, line + 17, 64);
+      sb_append(&sb, "\n", 1);
+    }
+    line = eol ? eol + 1 : NULL;
+  }
+  free(plain);
   char objs_dir[PATH_MAX];
   snprintf(objs_dir, sizeof(objs_dir), "%s/objs", workdir);
   DIR *dir = opendir(objs_dir);
@@ -1563,6 +1580,11 @@ static char *load_built_object_shas(const char *workdir) {
       if (t1 && strlen(t1 + 1) >= 64) {
         sb_append(&sb, t1 + 1, 64);
         sb_append(&sb, "\n", 1);
+        for (char *sl_line = strstr(sc, "\nSLICE\t"); sl_line; sl_line = strstr(sl_line + 1, "\nSLICE\t")) {
+          if (strlen(sl_line + 7) < 64) break;
+          sb_append(&sb, sl_line + 7, 64);
+          sb_append(&sb, "\n", 1);
+        }
       }
       free(sc);
     }
@@ -1907,12 +1929,12 @@ static void append_thin_archive_members(const char *abs_path, tmt_strbuf *sb) {
 }
 
 static void compute_project_content_digest(const tmt_config *cfg, const char *abs_proj,
-                                           const char *workdir, char out_hex[65]) {
+                                           const char *workdir, uint64_t build_id, char out_hex[65]) {
   target_file_list files = {0};
   visited_dirs vd = {0};
   walk_checkpoint_inputs(cfg, workdir, abs_proj, "", 0, &vd, &files);
   free(g_digest_built_shas);
-  g_digest_built_shas = load_built_object_shas(workdir);
+  g_digest_built_shas = load_built_object_shas(workdir, build_id);
   free(vd.dirs);
   if (files.count > 1) {
     qsort(files.items, files.count, sizeof(target_file), cmp_target_file);
@@ -3940,7 +3962,7 @@ static int run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_s
   }
   if (cfg->checkpoint_path[0]) {
     char proj_digest[65];
-    compute_project_content_digest(cfg, abs_proj, workdir, proj_digest);
+    compute_project_content_digest(cfg, abs_proj, workdir, build_id, proj_digest);
     tmt_strbuf fp_in;
     sb_init(&fp_in);
     sb_appendf(&fp_in, "v=%s|abi=%u|proj=%s|%s|%s|%s|%s|%d|%d|%d|%d|%d|%d|%d|%d|to=%.6g|bto=%.6g|blto=%.6g|kg=%.6g|%s",

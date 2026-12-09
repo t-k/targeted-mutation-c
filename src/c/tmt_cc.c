@@ -420,6 +420,13 @@ static void collect_link_archives(const arg_vec *args, arg_vec *out) {
       }
     }
   }
+  /* The compiler driver passes LIBRARY_PATH on as -L directories after those of the command */
+  const char *lp_env = getenv("LIBRARY_PATH");
+  char *lib_path = lp_env && lp_env[0] ? strdup(lp_env) : NULL;
+  for (char *save = NULL, *d = lib_path ? strtok_r(lib_path, ":", &save) : NULL; d && nd < 63;
+       d = strtok_r(NULL, ":", &save)) {
+    dirs[nd++] = d;
+  }
   dirs[nd++] = ".";
   bool bstatic = false;
   bool dylibs_first = false;
@@ -449,6 +456,7 @@ static void collect_link_archives(const arg_vec *args, arg_vec *out) {
       if (path[0]) av_push(out, path);
     }
   }
+  free(lib_path);
   free(linker);
   av_free(&seq);
 }
@@ -534,16 +542,62 @@ static void plain_object_path(const char *out_path, const char *src, char *obj, 
    own objects (and is removed at the end, to be made again) */
 static void record_plain_object(const char *workdir, const char *obj);
 
+/* The flags with only the first -arch pair (libclang parses for one target) */
+static void one_arch_flags(const arg_vec *in, arg_vec *out) {
+  bool seen = false;
+  for (int i = 0; i < in->count; i++) {
+    if (strcmp(in->items[i], "-arch") == 0 && i + 1 < in->count) {
+      if (!seen) {
+        av_push(out, in->items[i]);
+        av_push(out, in->items[i + 1]);
+      }
+      seen = true;
+      i++;
+      continue;
+    }
+    av_push(out, in->items[i]);
+  }
+}
+
+static uint32_t be32_raw(const char *p) {
+  const unsigned char *u = (const unsigned char *)p;
+  return (uint32_t)u[0] << 24 | (uint32_t)u[1] << 16 | (uint32_t)u[2] << 8 | (uint32_t)u[3];
+}
+
+/* The SHA-256 of each slice of a universal Mach-O object (cc -arch arm64 -arch x86_64 -c): an
+   archiver (libtool -static, lipo) puts each slice into its own archive, so the members are the
+   slices, not the file. Returns the number of slices (0 when it is not one) */
+static int object_slice_shas(const char *buf, size_t len, char shas[][65], int cap) {
+  if (len < 8) return 0;
+  uint32_t magic = be32_raw(buf);
+  bool is64 = magic == 0xcafebabfu;
+  if (magic != 0xcafebabeu && !is64) return 0;
+  uint32_t n = be32_raw(buf + 4);
+  size_t entry = is64 ? 32 : 20;
+  if (n == 0 || n > (uint32_t)cap || 8 + (size_t)n * entry > len) return 0;
+  for (uint32_t i = 0; i < n; i++) {
+    const char *e = buf + 8 + (size_t)i * entry;
+    uint64_t off = is64 ? ((uint64_t)be32_raw(e + 8) << 32 | be32_raw(e + 12)) : be32_raw(e + 8);
+    uint64_t sz = is64 ? ((uint64_t)be32_raw(e + 16) << 32 | be32_raw(e + 20)) : be32_raw(e + 12);
+    if (off > len || sz > len - off || sz < 4) return 0;
+    uint32_t m = be32_raw(buf + off);
+    if (m != 0xcffaedfeu && m != 0xcefaedfeu && m != 0xfeedfacfu && m != 0xfeedfaceu) return 0; /* not Mach-O */
+    tmt_sha256_hex((const uint8_t *)buf + off, (size_t)sz, shas[i]);
+  }
+  return (int)n;
+}
+
 static uint64_t current_build_id(const char *workdir) {
   const char *bid_env = getenv("TMT_BUILD_ID");
   uint64_t build_id = bid_env ? strtoull(bid_env, NULL, 16) : tmt_fnv1a64(workdir, strlen(workdir));
   return build_id == 0 ? 1ULL : build_id;
 }
 
-/* Whether an argument names a source a -c compile turns into an object: C, assembly, C++,
-   Objective-C */
+/* Whether an argument names a source a -c compile turns into an object: C, preprocessed C,
+   assembly, C++, Objective-C */
 static bool compile_source_arg(const char *a) {
-  static const char *const exts[] = { ".c", ".s", ".S", ".sx", ".cc", ".cpp", ".cxx", ".c++", ".C", ".m", ".mm" };
+  static const char *const exts[] = { ".c", ".i", ".s", ".S", ".sx", ".cc", ".cpp", ".cxx", ".c++", ".C", ".ii",
+                                      ".m", ".mi", ".mm", ".mii" };
   if (a[0] == '-') return false;
   for (size_t e = 0; e < sizeof(exts) / sizeof(exts[0]); e++) {
     if (has_ext(a, exts[e])) return true;
@@ -551,24 +605,34 @@ static bool compile_source_arg(const char *a) {
   return false;
 }
 
-/* For a -c compile passed through as it is: the objects it wrote are recorded as the build's own */
+/* For a -c compile passed through as it is: the objects it wrote are recorded as the build's own.
+   With -o that is the one output whatever the input; otherwise one object per source in the
+   working directory (a source after -x <language> whatever its name) */
 static void record_plain_compile(const char *workdir, const arg_vec *args, const char *out_path, char *const *argv,
                                  int *rc) {
   arg_vec srcs = {0};
+  bool forced_lang = false;
   for (int i = 0; i < args->count; i++) {
     const char *a = args->items[i];
-    if (strcmp(a, "-o") == 0 || strcmp(a, "-MF") == 0 || strcmp(a, "-MT") == 0 || strcmp(a, "-MQ") == 0 ||
-        strcmp(a, "-include") == 0 || strcmp(a, "-x") == 0 || strcmp(a, "-I") == 0 || strcmp(a, "-D") == 0) {
+    if (strcmp(a, "-x") == 0 && i + 1 < args->count) {
+      forced_lang = strcmp(args->items[i + 1], "none") != 0;
       i++;
       continue;
     }
-    if (compile_source_arg(a)) av_push(&srcs, a);
+    if (strcmp(a, "-o") == 0 || strcmp(a, "-MF") == 0 || strcmp(a, "-MT") == 0 || strcmp(a, "-MQ") == 0 ||
+        strcmp(a, "-include") == 0 || strcmp(a, "-I") == 0 || strcmp(a, "-D") == 0) {
+      i++;
+      continue;
+    }
+    if (compile_source_arg(a) || (forced_lang && a[0] != '-')) av_push(&srcs, a);
   }
-  int n = srcs.count < 16 ? srcs.count : 16;
+  bool one_output = out_path && out_path[0];
+  int n = one_output ? 1 : (srcs.count < 16 ? srcs.count : 16);
   out_state before[16];
   char objs[16][1024];
   for (int i = 0; i < n; i++) {
-    plain_object_path(srcs.count == 1 ? out_path : NULL, srcs.items[i], objs[i], sizeof(objs[i]));
+    if (one_output) snprintf(objs[i], sizeof(objs[i]), "%s", out_path);
+    else plain_object_path(NULL, srcs.items[i], objs[i], sizeof(objs[i]));
     before[i] = output_state(objs[i]);
   }
   *rc = run_argv_sync(argv);
@@ -582,21 +646,24 @@ static void record_plain_object(const char *workdir, const char *obj) {
   size_t len = 0;
   char *data = tmt_read_file(obj, &len);
   if (!data) return;
-  char sha[65];
-  tmt_sha256_hex((const uint8_t *)data, len, sha);
+  char shas[17][65];
+  tmt_sha256_hex((const uint8_t *)data, len, shas[0]);
+  int nshas = 1 + object_slice_shas(data, len, shas + 1, 16);
   free(data);
   char path[1024];
   snprintf(path, sizeof(path), "%s/plain-objs.log", workdir);
   int fd = open(path, O_CREAT | O_WRONLY | O_APPEND, 0644);
   if (fd < 0) return;
   /* with the run's build id: a work directory used again keeps the lines of earlier runs */
-  char line[100];
-  int n = snprintf(line, sizeof(line), "%016" PRIx64 " %s\n", current_build_id(workdir), sha);
+  tmt_strbuf lines;
+  sb_init(&lines);
+  for (int i = 0; i < nshas; i++) sb_appendf(&lines, "%016" PRIx64 " %s\n", current_build_id(workdir), shas[i]);
   lock_fd(fd, true);
-  ssize_t w = write(fd, line, (size_t)n);
+  ssize_t w = write(fd, lines.data, lines.len);
   (void)w;
   lock_fd(fd, false);
   close(fd);
+  sb_free(&lines);
 }
 
 static void record_inst_failure(const char *workdir, const char *src_path, const char *reason) {
@@ -624,7 +691,13 @@ static void record_compile_failure(const char *workdir, const char *rel_src, con
 static void write_obj_sidecar(const char *workdir, const char *obj_path,
                               const tmt_site_list *sites, uint32_t base_id) {
   char obj_sha[65];
-  if (tmt_sha256_file_hex(obj_path, obj_sha) != 0) return;
+  size_t obj_len = 0;
+  char *obj_data = tmt_read_file(obj_path, &obj_len);
+  if (!obj_data) return;
+  tmt_sha256_hex((const uint8_t *)obj_data, obj_len, obj_sha);
+  char slice_shas[16][65];
+  int nslices = object_slice_shas(obj_data, obj_len, slice_shas, 16);
+  free(obj_data);
 
   char abs_obj[PATH_MAX];
   const char *key_path = realpath(obj_path, abs_obj) ? abs_obj : obj_path;
@@ -643,6 +716,7 @@ static void write_obj_sidecar(const char *workdir, const char *obj_path,
   sb_appendf(&sb, "OBJ\t%s\t%s\t%u\t%u\t%u\t%u\t%u\n",
              key_path, obj_sha, sites->skipped_macro, sites->skipped_const_ctx,
              sites->skipped_unsupported_type, sites->skipped_side_effect, sites->parse_errors);
+  for (int i = 0; i < nslices; i++) sb_appendf(&sb, "SLICE\t%s\n", slice_shas[i]);
   for (size_t i = 0; i < sites->count; i++) {
     const tmt_site *s = &sites->items[i];
     char expr_clean[256];
@@ -947,6 +1021,13 @@ static int add_archive_members(const char *workdir, const char *archive, tmt_str
       sha[64] = '\0';
       av_push(&sc_paths, sc_path);
       av_push(&sc_shas, sha);
+      /* the slices of a universal object, each a member of its own archive slice */
+      for (char *sl_line = strstr(sc, "\nSLICE\t"); sl_line; sl_line = strstr(sl_line + 1, "\nSLICE\t")) {
+        if (strlen(sl_line + 7) < 64) break;
+        memcpy(sha, sl_line + 7, 64);
+        av_push(&sc_paths, sc_path);
+        av_push(&sc_shas, sha);
+      }
     }
     free(sc);
   }
@@ -1495,8 +1576,15 @@ int tmt_cc_main(int argc, char **argv, bool is_cxx) {
       tmt_scan_opts sopts = { .project_root = proj_root, .profile = profile, .include_headers = false,
                               .line_ranges = targets.lrs, .line_range_count = targets.nlr };
       tmt_site_list sites;
-      int scan_rc = scan_source(workdir, build_id, abs_src, rel_src, orig_dir, &clang_parse_flags,
-                                &narrow_parse_flags, &sopts, &sites);
+      /* libclang parses for one target: a universal compile (-arch arm64 -arch x86_64) is parsed
+         for its first; the instrumented compile still builds every slice from the same text */
+      arg_vec scan_flags = {0}, scan_narrow = {0};
+      one_arch_flags(&clang_parse_flags, &scan_flags);
+      one_arch_flags(&narrow_parse_flags, &scan_narrow);
+      int scan_rc = scan_source(workdir, build_id, abs_src, rel_src, orig_dir, &scan_flags,
+                                &scan_narrow, &sopts, &sites);
+      av_free(&scan_flags);
+      av_free(&scan_narrow);
 
       if (scan_rc == 0 && sites.count > 0) {
         size_t slen = 0;
