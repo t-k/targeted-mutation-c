@@ -762,6 +762,9 @@ static void run_sanitizer_replays(const tmt_config *scfg, const char *abs_proj, 
     }
     todo[n++] = i;
   }
+  for (size_t i = 0; i < mutants->count; i++) {
+    if (mutants->items[i].sanitizer_result == TMT_SAN_SKIPPED) stats->sanitizer_skipped++;
+  }
   sanitizer_pool p;
   memset(&p, 0, sizeof(p));
   p.cfg = scfg;

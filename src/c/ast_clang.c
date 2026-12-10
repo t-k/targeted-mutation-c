@@ -234,6 +234,10 @@ typedef struct scan_ctx_s {
   char current_fn[128];
   int in_const_ctx;
   uint32_t fn_occ_counter;
+  /* Occurrences of the rules judged by rebuilding the source (arithmetic, bitwise, unary, conditions,
+     return values, statements, compound assignments, increments): counted apart, so that the
+     occurrences, and the ids, of the comparison and logical mutants stay what they were */
+  uint32_t fn_occ_src;
   /* The written spans (expansion offsets) of the operators around the cursor being visited */
   unsigned enclosing_s[256], enclosing_e[256];
   int n_enclosing;
@@ -504,6 +508,226 @@ static bool cursor_expands_in_main_file(const scan_ctx *ctx, CXSourceLocation lo
   return expansion_file && g_lc.File_isEqual(expansion_file, ctx->main_file);
 }
 
+/* The spelling of an arithmetic or bitwise operator, or of a compound assignment (NULL: another) */
+static const char *binop_spelling(enum CXBinaryOperatorKind bk) {
+  switch (bk) {
+    case CXBinaryOperator_LAnd: return "&&";
+    case CXBinaryOperator_LOr: return "||";
+    case CXBinaryOperator_Add: return "+";
+    case CXBinaryOperator_Sub: return "-";
+    case CXBinaryOperator_Mul: return "*";
+    case CXBinaryOperator_Div: return "/";
+    case CXBinaryOperator_Rem: return "%";
+    case CXBinaryOperator_And: return "&";
+    case CXBinaryOperator_Or: return "|";
+    case CXBinaryOperator_Xor: return "^";
+    case CXBinaryOperator_Shl: return "<<";
+    case CXBinaryOperator_Shr: return ">>";
+    case CXBinaryOperator_MulAssign: return "*=";
+    case CXBinaryOperator_DivAssign: return "/=";
+    case CXBinaryOperator_RemAssign: return "%=";
+    case CXBinaryOperator_AddAssign: return "+=";
+    case CXBinaryOperator_SubAssign: return "-=";
+    case CXBinaryOperator_ShlAssign: return "<<=";
+    case CXBinaryOperator_ShrAssign: return ">>=";
+    case CXBinaryOperator_AndAssign: return "&=";
+    case CXBinaryOperator_XorAssign: return "^=";
+    case CXBinaryOperator_OrAssign: return "|=";
+    default: return NULL;
+  }
+}
+
+static bool type_is_pointer(CXCursor c) {
+  CXType t = g_lc.getCanonicalType(g_lc.getCursorType(c));
+  return t.kind == CXType_Pointer || t.kind == CXType_BlockPointer || t.kind == CXType_ConstantArray ||
+         t.kind == CXType_IncompleteArray || t.kind == CXType_VariableArray;
+}
+
+static bool type_is_floating(CXCursor c) {
+  CXType t = g_lc.getCanonicalType(g_lc.getCursorType(c));
+  return t.kind == CXType_Float || t.kind == CXType_Double || t.kind == CXType_LongDouble || t.kind == CXType_Half ||
+         t.kind == CXType_Float16 || t.kind == CXType_Float128 || t.kind == CXType_Complex;
+}
+
+/* A scalar that 0 can stand for (an integer, an enum, a pointer, a floating value) */
+static bool type_is_scalar(CXCursor c) {
+  CXType t = g_lc.getCanonicalType(g_lc.getCursorType(c));
+  return (t.kind >= CXType_Bool && t.kind <= CXType_LongDouble) || t.kind == CXType_Enum || type_is_pointer(c) ||
+         type_is_floating(c);
+}
+
+/* tmtc's code of an arithmetic or bitwise operator, or of a compound assignment's operator (0: none) */
+static uint32_t src_op_code(enum CXBinaryOperatorKind bk) {
+  switch (bk) {
+    case CXBinaryOperator_Add: case CXBinaryOperator_AddAssign: return TMT_SRC_ADD;
+    case CXBinaryOperator_Sub: case CXBinaryOperator_SubAssign: return TMT_SRC_SUB;
+    case CXBinaryOperator_Mul: case CXBinaryOperator_MulAssign: return TMT_SRC_MUL;
+    case CXBinaryOperator_Div: case CXBinaryOperator_DivAssign: return TMT_SRC_DIV;
+    case CXBinaryOperator_Rem: case CXBinaryOperator_RemAssign: return TMT_SRC_REM;
+    case CXBinaryOperator_And: case CXBinaryOperator_AndAssign: return TMT_SRC_AND;
+    case CXBinaryOperator_Or: case CXBinaryOperator_OrAssign: return TMT_SRC_OR;
+    case CXBinaryOperator_Xor: case CXBinaryOperator_XorAssign: return TMT_SRC_XOR;
+    case CXBinaryOperator_Shl: case CXBinaryOperator_ShlAssign: return TMT_SRC_SHL;
+    case CXBinaryOperator_Shr: case CXBinaryOperator_ShrAssign: return TMT_SRC_SHR;
+    default: return 0;
+  }
+}
+
+/* The operand flags kept above the operator kind in site.op (TMT_SRC_* in tmt_internal.h) */
+static uint32_t operand_flags(CXCursor lhs, CXCursor rhs) {
+  uint32_t f = 0;
+  if (type_is_pointer(lhs)) f |= TMT_SRC_LHS_PTR;
+  if (type_is_pointer(rhs)) f |= TMT_SRC_RHS_PTR;
+  if (type_is_floating(lhs) || type_is_floating(rhs)) f |= TMT_SRC_FLOAT;
+  return f;
+}
+
+/* Every token of the span written where it stands in the main file: none from a macro's body or a
+   macro argument (what a rewrite of the span would change is then this text) */
+static bool span_is_written(scan_ctx *ctx, CXSourceRange range) {
+  CXToken *tokens = NULL;
+  unsigned ntok = 0;
+  g_lc.tokenize(ctx->tu, range, &tokens, &ntok);
+  if (!tokens || ntok == 0) return false;
+  bool ok = true;
+  for (unsigned i = 0; i < ntok && ok; i++) {
+    CXSourceLocation tloc = g_lc.getTokenLocation(ctx->tu, tokens[i]);
+    CXFile sf = NULL, ef = NULL;
+    unsigned so = 0, eo = 0;
+    g_lc.getSpellingLocation(tloc, &sf, NULL, NULL, &so);
+    g_lc.getExpansionLocation(tloc, &ef, NULL, NULL, &eo);
+    ok = sf && ef && g_lc.File_isEqual(sf, ef) && so == eo &&
+         (!ctx->main_file || g_lc.File_isEqual(ef, ctx->main_file));
+  }
+  g_lc.disposeTokens(ctx->tu, tokens, ntok);
+  return ok;
+}
+
+typedef struct child_list_s {
+  CXCursor c[8];
+  int count;
+} child_list;
+
+static enum CXChildVisitResult collect_children(CXCursor c, CXCursor parent, CXClientData data) {
+  (void)parent;
+  child_list *cl = (child_list *)data;
+  if (cl->count < 8) cl->c[cl->count] = c;
+  cl->count++;
+  return CXChildVisit_Continue;
+}
+
+static bool cursor_span(scan_ctx *ctx, CXCursor c, unsigned *s_off, unsigned *e_off) {
+  CXSourceRange r = g_lc.getCursorExtent(c);
+  CXFile f = NULL;
+  g_lc.getExpansionLocation(g_lc.getRangeStart(r), &f, NULL, NULL, s_off);
+  g_lc.getExpansionLocation(g_lc.getRangeEnd(r), NULL, NULL, NULL, e_off);
+  return f && *s_off < *e_off && *e_off <= ctx->src_len;
+}
+
+/* A site of a rule judged by rebuilding the source: node's written span (operand, op_str's token
+   within it when given), when it lies in the range, holds no preprocessor line and fits the
+   record whole */
+static void push_source_site(scan_ctx *ctx, CXCursor node, uint32_t rule, uint32_t op, const char *op_str,
+                             const CXCursor *operand) {
+  CXSourceRange range = g_lc.getCursorExtent(node);
+  unsigned s_off = 0, e_off = 0, line = 0, col = 0;
+  CXFile f = NULL;
+  g_lc.getExpansionLocation(g_lc.getRangeStart(range), &f, &line, &col, &s_off);
+  g_lc.getExpansionLocation(g_lc.getRangeEnd(range), NULL, NULL, NULL, &e_off);
+  if (!f || (ctx->main_file && !g_lc.File_isEqual(f, ctx->main_file)) || s_off >= e_off || e_off > ctx->src_len) return;
+  uint32_t op_s = 0, op_e = 0;
+  if (!span_is_written(ctx, range) || !verify_tokens_non_macro(ctx, range, op_str, 0, &op_s, &op_e) ||
+      span_has_directive(ctx->src, s_off, e_off)) {
+    if (line_in_ranges(ctx, line)) ctx->out->skipped_macro++;
+    return;
+  }
+  uint32_t occ = ++ctx->fn_occ_src;
+  if (!line_in_ranges(ctx, line)) {
+    ctx->out->skipped_out_of_range++;
+    return;
+  }
+  tmt_site site;
+  memset(&site, 0, sizeof(site));
+  if (e_off - s_off >= sizeof(site.expr_text)) return; /* a rewrite of a cut text would be refused */
+  site.rule = rule;
+  site.op = op;
+  site.start_off = s_off;
+  site.end_off = e_off;
+  site.op_start_off = op_str ? op_s : s_off;
+  site.op_end_off = op_str ? op_e : s_off;
+  unsigned ls = s_off, le = e_off;
+  if (operand && !cursor_span(ctx, *operand, &ls, &le)) return;
+  if (ls < s_off || le > e_off) return;
+  site.lhs_start_off = ls;
+  site.lhs_end_off = le;
+  site.line = line;
+  site.col = col;
+  site.occurrence = occ;
+  site.probe_eligible = 0; /* evaluated via isolated source replay */
+  snprintf(site.file, sizeof(site.file), "%s", ctx->rel_path);
+  snprintf(site.enclosing_fn, sizeof(site.enclosing_fn), "%s", ctx->current_fn);
+  memcpy(site.expr_text, ctx->src + s_off, e_off - s_off);
+  site.expr_text[e_off - s_off] = '\0';
+  apply_inline_ignore(&ctx->ignores, s_off, &site);
+  tmt_site_list_push(ctx->out, &site);
+}
+
+/* The source-rebuilt rules on statements and expressions other than binary operators */
+static void scan_source_rules(scan_ctx *ctx, CXCursor cursor, enum CXCursorKind kind) {
+  child_list cl = { .count = 0 };
+  if (kind == CXCursor_UnaryOperator) {
+    enum CXUnaryOperatorKind uk = g_lc.getCursorUnaryOperatorKind(cursor);
+    g_lc.visitChildren(cursor, collect_children, &cl);
+    if (cl.count != 1) return;
+    if (uk == CXUnaryOperator_Minus) push_source_site(ctx, cursor, TMT_RULE_UNARY_OP, 1u, "-", &cl.c[0]);
+    else if (uk == CXUnaryOperator_Not) push_source_site(ctx, cursor, TMT_RULE_UNARY_OP, 2u, "~", &cl.c[0]);
+    else if (uk == CXUnaryOperator_LNot) push_source_site(ctx, cursor, TMT_RULE_UNARY_OP, 3u, "!", &cl.c[0]);
+    else if (uk == CXUnaryOperator_PostInc || uk == CXUnaryOperator_PreInc) {
+      push_source_site(ctx, cursor, TMT_RULE_INC_DEC, 1u, "++", &cl.c[0]);
+    } else if (uk == CXUnaryOperator_PostDec || uk == CXUnaryOperator_PreDec) {
+      push_source_site(ctx, cursor, TMT_RULE_INC_DEC, 2u, "--", &cl.c[0]);
+    }
+  } else if (kind == CXCursor_CompoundAssignOperator) {
+    enum CXBinaryOperatorKind bk = g_lc.getCursorBinaryOperatorKind(cursor);
+    g_lc.visitChildren(cursor, collect_children, &cl);
+    const char *sp = binop_spelling(bk);
+    if (cl.count == 2 && sp) {
+      push_source_site(ctx, cursor, TMT_RULE_COMPOUND_ASSIGN, src_op_code(bk) | operand_flags(cl.c[0], cl.c[1]), sp, NULL);
+    }
+  } else if (kind == CXCursor_IfStmt || kind == CXCursor_WhileStmt || kind == CXCursor_DoStmt ||
+             kind == CXCursor_ForStmt || kind == CXCursor_ConditionalOperator) {
+    g_lc.visitChildren(cursor, collect_children, &cl);
+    /* the condition: if (c) s [else s], while (c) s, do s while (c), c ? a : b, and the for statement
+       whose three clauses are all written (with one left out, which one it was does not show) */
+    int at = kind == CXCursor_DoStmt ? 1 : kind == CXCursor_ForStmt ? 1 : 0;
+    bool known = kind == CXCursor_ForStmt ? cl.count == 4 : kind == CXCursor_ConditionalOperator ? cl.count == 3 :
+                 kind == CXCursor_IfStmt ? cl.count >= 2 && cl.count <= 3 : cl.count == 2;
+    if (known && at < cl.count && cl.count <= 8) {
+      push_source_site(ctx, cl.c[at], TMT_RULE_COND_CONST, 0u, NULL, NULL);
+    }
+  } else if (kind == CXCursor_ReturnStmt) {
+    g_lc.visitChildren(cursor, collect_children, &cl);
+    if (cl.count == 1 && type_is_scalar(cl.c[0])) {
+      push_source_site(ctx, cl.c[0], TMT_RULE_RETURN_VALUE, type_is_pointer(cl.c[0]) ? 1u : 0u, NULL, NULL);
+    }
+  } else if (kind == CXCursor_CompoundStmt) {
+    /* an expression statement of the block that does something: a call, an assignment, an
+       increment */
+    g_lc.visitChildren(cursor, collect_children, &cl);
+    for (int i = 0; i < cl.count && i < 8; i++) {
+      enum CXCursorKind ck = g_lc.getCursorKind(cl.c[i]);
+      bool acts = ck == CXCursor_CallExpr || ck == CXCursor_CompoundAssignOperator;
+      if (ck == CXCursor_BinaryOperator) acts = g_lc.getCursorBinaryOperatorKind(cl.c[i]) == CXBinaryOperator_Assign;
+      if (ck == CXCursor_UnaryOperator) {
+        enum CXUnaryOperatorKind uk = g_lc.getCursorUnaryOperatorKind(cl.c[i]);
+        acts = uk == CXUnaryOperator_PostInc || uk == CXUnaryOperator_PreInc || uk == CXUnaryOperator_PostDec ||
+               uk == CXUnaryOperator_PreDec;
+      }
+      if (acts) push_source_site(ctx, cl.c[i], TMT_RULE_STMT_REMOVE, 0u, NULL, NULL);
+    }
+  }
+}
+
 static enum CXChildVisitResult ast_visit_node(CXCursor cursor, CXClientData data);
 
 /* Visits a cursor; an operator's children are visited with its written span on the stack of
@@ -560,6 +784,7 @@ static enum CXChildVisitResult ast_visit_node(CXCursor cursor, CXClientData data
     const char *s = g_lc.getCString(name);
     snprintf(ctx->current_fn, sizeof(ctx->current_fn), "%s", s ? s : "");
     ctx->fn_occ_counter = 0;
+    ctx->fn_occ_src = 0;
     g_lc.disposeString(name);
     g_lc.visitChildren(cursor, ast_visit, ctx);
     ctx->current_fn[0] = '\0';
@@ -595,6 +820,11 @@ static enum CXChildVisitResult ast_visit_node(CXCursor cursor, CXClientData data
     return CXChildVisit_Continue;
   }
 
+  if (ctx->current_fn[0] != '\0' && ctx->opts->profile != TMT_PROFILE_TARGETED &&
+      ctx->opts->profile != TMT_PROFILE_LOGIC) {
+    scan_source_rules(ctx, cursor, kind);
+  }
+
   if (kind == CXCursor_BinaryOperator && ctx->current_fn[0] != '\0') {
     enum CXBinaryOperatorKind bk = g_lc.getCursorBinaryOperatorKind(cursor);
     uint32_t cmp_op = binop_to_cmp_op(bk);
@@ -619,9 +849,8 @@ static enum CXChildVisitResult ast_visit_node(CXCursor cursor, CXClientData data
 
       if (exp_file && s_off < e_off && e_off <= ctx->src_len) {
         bool in_scope = line_in_ranges(ctx, line);
-        const char *op_str = cmp_op ? tmt_op_symbol(cmp_op) :
-                             (bk == CXBinaryOperator_LAnd ? "&&" :
-                              bk == CXBinaryOperator_LOr ? "||" : NULL);
+        /* the operator's spelling, to find it between the operands */
+        const char *op_str = cmp_op ? tmt_op_symbol(cmp_op) : binop_spelling(bk);
         uint32_t op_s = 0, op_e = 0;
         child_pair cp = { .count = 0 };
         g_lc.visitChildren(cursor, collect_two_children, &cp);
@@ -677,7 +906,7 @@ static enum CXChildVisitResult ast_visit_node(CXCursor cursor, CXClientData data
               ctx->n_seen++;
             }
 
-            uint32_t occ = ++ctx->fn_occ_counter;
+            uint32_t occ = (is_arith || is_bit) ? ++ctx->fn_occ_src : ++ctx->fn_occ_counter;
             if (!in_scope) {
               ctx->out->skipped_out_of_range++;
               return CXChildVisit_Recurse;
@@ -747,8 +976,14 @@ static enum CXChildVisitResult ast_visit_node(CXCursor cursor, CXClientData data
               apply_inline_ignore(&ctx->ignores, s_off, &site);
               tmt_site_list_push(ctx->out, &site);
             } else if (is_arith || is_bit) {
+              if (!span_is_written(ctx, range)) {
+                /* an operand from a macro argument: the text there is not this expression */
+                ctx->out->skipped_macro++;
+                return CXChildVisit_Recurse;
+              }
               site.rule = is_arith ? TMT_RULE_ARITH_OP : TMT_RULE_BITWISE_OP;
-              site.op = (uint32_t)bk;
+              /* the operator, and what C allows in its place: pointer and floating operands */
+              site.op = src_op_code(bk) | operand_flags(cp.c[0], cp.c[1]);
               site.probe_eligible = 0; /* evaluated via isolated source replay */
               apply_inline_ignore(&ctx->ignores, s_off, &site);
               tmt_site_list_push(ctx->out, &site);

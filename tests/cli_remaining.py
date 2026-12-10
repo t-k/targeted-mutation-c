@@ -202,7 +202,7 @@ def section_d3():
                  "int lib_and(int a, int b, int c) {\n  return (a // why\n + b) && c;\n}\n",
         "main.c": "int lib_lt(int x);\nint lib_and(int a, int b, int c);\n"
                   "int main(void) { return lib_lt(9) == 1 && lib_lt(10) == 0 && lib_and(1, 0, 1) == 1 &&"
-                  " lib_and(0, 0, 1) == 0 && lib_and(1, 0, 0) == 0 ? 0 : 1; }\n"})
+                  " lib_and(0, 0, 1) == 0 && lib_and(1, 0, 0) == 0 && lib_and(-1, 1, 1) == 0 ? 0 : 1; }\n"})
     # Linked into two programs that the test runs both: mutants are judged by rebuilding the source
     res = run([tmtc, "analyze", "--dir", root, "--no-config", "--format", "json", "--quiet", "--timeout-as-killed",
                "--mutators", "full",
@@ -1563,7 +1563,8 @@ def section_d30():
                                   "t.c": "int f(int, int, long);\nint main(void) { return f(2, 3, 1) == 1 && f(3, 2, 1) == 0 ? 0 : 1; }\n"})
     res, rp = analyze(root, "$CC c.c t.c -o app", "./app", "--full", paths=("c.c",))
     assert res.returncode in (0, 2) and rp is not None, res.stderr[-400:]
-    assert not [f for f in rp["findings"] if f["original"] == "a < CHECK"], \
+    # (return-value replaces the whole returned text, which stays sound with the macro in it)
+    assert not [f for f in rp["findings"] if f["original"] == "a < CHECK" and f["rule"] != "return-value"], \
         [(f["original"], f["replacement"], f["verdict"]) for f in rp["findings"]]
     # LIBRARY_PATH comes before the -L directories given to the linker: build/libfoo.a is the one linked
     root = project("library-path-order", lib)
@@ -1655,7 +1656,9 @@ def section_d31():
                                     "int main(void) { return f(0, 0, 7) == 7 && g(1, 2, 9) == 1 && g(2, 1, 9) == 9 ? 0 : 1; }\n"})
     res, rp = analyze(root, "$CC c.c t.c -o app", "./app", "--full", paths=("c.c",))
     assert res.returncode in (0, 2) and rp is not None, res.stderr[-400:]
-    assert rp["summary"]["sites"] == 1 and not [f for f in rp["findings"] if f["original"] == "a || FALLBACK"] and \
+    # (plus the two return values, replaced whole: sound with the macro in one of them)
+    assert rp["summary"]["sites"] == 3 and \
+        not [f for f in rp["findings"] if f["original"] == "a || FALLBACK" and f["rule"] != "return-value"] and \
         rp["summary"]["unreached"] == 0, (rp["summary"], [(f["original"], f["verdict"]) for f in rp["findings"]])
     # An incremental make that reuses an object outside the targets: the checkpoint resumes
     root = project("incremental-archive", dict(lib, **{
@@ -2034,7 +2037,60 @@ def section_d36():
     print("[cli] S26 dependency files as the plain build writes them, archive members left out, many -L directories.")
 
 
+
+# --- D37: the sanitizer build re-runs every survivor or says why not -----------------------------
+def section_d37():
+    san = "-std=c11 -g -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer"
+    probe = project("d37-probe", {"p.c": "int main(void) { return 0; }\n"})
+    if subprocess.run(f"{real_cc()} {san} p.c -o p && ./p", shell=True, cwd=probe, capture_output=True).returncode:
+        print("[cli] S26 D37: SKIPPED (no ASan here)")
+        return
+    root = project("d37", {
+        "f.c": "#include <stdlib.h>\n#include <string.h>\n"
+               "char *dup(const char *s, size_t len) {\n"
+               "  char *b = malloc(len + 1);\n"
+               "  if (!b) return 0;\n"
+               "  memcpy(b, s, len);\n"
+               "  b[len] = 0;\n"
+               "  return b;\n"
+               "}\n"
+               "int at(const int *a, int n, int i) {\n"
+               "  if (i <\n      n) return a[i];\n"
+               "  return -1;\n"
+               "}\n",
+        "t.c": "#include <stdlib.h>\n#include <string.h>\n"
+               "char *dup(const char *s, size_t len);\nint at(const int *a, int n, int i);\n"
+               "int main(void) {\n"
+               "  char *d = dup(\"abc\", 3);\n"
+               "  int ok = d && memcmp(d, \"abc\", 3) == 0;\n"
+               "  free(d);\n"
+               "  int a[4] = {1, 2, 3, 4};\n"
+               "  ok = ok && at(a, 4, 0) == 1 && at(a, 4, 9) == -1;\n"
+               "  return ok ? 0 : 1;\n"
+               "}\n"})
+    res = run([tmtc, "analyze", "--dir", root, "--no-config", "--format", "json", "--full",
+               "--build-cmd", "$CC -std=c11 f.c t.c -o app", "--test-cmd", "./app",
+               "--sanitizer-build-cmd", f"$CC {san} f.c t.c -o app_san", "--sanitizer-test-cmd", "./app_san", "f.c"])
+    rp = json.loads(res.stdout) if res.stdout.strip() else None
+    assert rp and rp["evaluation"] == "complete", (res.returncode, rp and rp.get("error"), res.stderr[-600:])
+    sm = rp["summary"]
+    alloc = [f for f in rp["findings"] if f["line"] == 4 and f["original"] == "len + 1"]
+    # both mutants make the buffer short: killed, in the sanitizer build when the plain one passes
+    assert {f["replacement"] for f in alloc} == {"((len) - (1))", "(len)"} and \
+        all(f["verdict"] == "killed" for f in alloc) and any(f["evidence"] == "sanitizer" for f in alloc), \
+        [(f["line"], f["original"], f["replacement"], f["verdict"], f.get("evidence")) for f in rp["findings"]]
+    survivors = [f for f in rp["findings"] if f.get("sanitizer")]
+    skipped = [f for f in survivors if f["sanitizer"] == "skipped"]
+    assert skipped and all(f.get("sanitizer_skip_reason") for f in skipped), survivors
+    assert sm["sanitizer_skipped"] == len(skipped), (sm, len(skipped))
+    text = run([tmtc, "analyze", "--dir", root, "--no-config", "--format", "text", "--full",
+                "--build-cmd", "$CC -std=c11 f.c t.c -o app", "--test-cmd", "./app",
+                "--sanitizer-build-cmd", f"$CC {san} f.c t.c -o app_san", "--sanitizer-test-cmd", "./app_san", "f.c"])
+    assert f"{len(skipped)} not re-run" in text.stdout, text.stdout[-800:]
+    print("[cli] S26 the sanitizer build re-runs a short allocation; skipped survivors are counted with reasons.")
+
+
 only = {t for t in os.environ.get("S26_ONLY", "").split(",") if t}
-for tag, fn in (("D1", section_d1), ("D2", section_d2), ("D3", section_d3), ("D8/D9", section_d8_d9), ("D4", section_d4), ("D5", section_d5), ("D6", section_d6), ("D13", section_d13), ("D14", section_d14), ("D15", section_d15), ("D17", section_d17), ("D19", section_d19), ("D20", section_d20), ("D21", section_d21), ("D22", section_d22), ("D23", section_d23), ("D24", section_d24), ("D25", section_d25), ("D26", section_d26), ("D27", section_d27), ("D28", section_d28), ("D29", section_d29), ("D30", section_d30), ("D31", section_d31), ("D32", section_d32), ("D33", section_d33), ("D34", section_d34), ("D35", section_d35), ("D36", section_d36)):
+for tag, fn in (("D1", section_d1), ("D2", section_d2), ("D3", section_d3), ("D8/D9", section_d8_d9), ("D4", section_d4), ("D5", section_d5), ("D6", section_d6), ("D13", section_d13), ("D14", section_d14), ("D15", section_d15), ("D17", section_d17), ("D19", section_d19), ("D20", section_d20), ("D21", section_d21), ("D22", section_d22), ("D23", section_d23), ("D24", section_d24), ("D25", section_d25), ("D26", section_d26), ("D27", section_d27), ("D28", section_d28), ("D29", section_d29), ("D30", section_d30), ("D31", section_d31), ("D32", section_d32), ("D33", section_d33), ("D34", section_d34), ("D35", section_d35), ("D36", section_d36), ("D37", section_d37)):
     if not only or any(t in only for t in tag.split("/")):
         fn()

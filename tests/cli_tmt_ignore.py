@@ -107,9 +107,16 @@ for idx, row in enumerate(rows):
     args.append("f.c")
     res = subprocess.run(args, capture_output=True, text=True, timeout=300)
     ctx = f"row {idx} {row}: rc={res.returncode} stderr={res.stderr[-1200:]} stdout={res.stdout[:1500]}"
-    assert res.returncode == 0, ctx
-    rep = json.loads(res.stdout)
-    found = rep["findings"]
+    rep = json.loads(res.stdout) if res.stdout.strip() else {}
+    found = rep.get("findings", [])
+
+    def fixture_stmt(fd):
+        # z*=1 (previous_code_line) is there to carry the directive: its compound-assign and
+        # statement-remove mutants are equivalent, and survive unless the directive names them
+        return place == "previous_code_line" and fd["line"] == 3
+
+    survivors_elsewhere = [fd for fd in found if fd["verdict"] not in ("killed", "ignored") and not fixture_stmt(fd)]
+    assert res.returncode == 0 or (res.returncode == 2 and path == "analyze" and not survivors_elsewhere), ctx
     rules = {(fd["rule"], fd["col"]) for fd in found}
     # Every kind of mutant the directives name is there, at both columns
     for need in (("comparison-boundary", 10), ("comparison-boundary", b_col), ("integer-threshold", b_col),
@@ -117,11 +124,16 @@ for idx, row in enumerate(rows):
         assert need in rules, f"{ctx} missing {need}"
 
     def on_directive_line(fd):
-        if place in ("previous_code_line", "next_line"):
+        if place == "next_line":
             return False
+        if place == "previous_code_line":
+            # not the return below it; the statement z*=1 it follows is on its line (--full makes
+            # compound-assign and statement-remove mutants there)
+            return fd["line"] == 3
         if split:
-            # The && expression starts on line 2 and ends on line 3, where the directive is
-            return fd["rule"].startswith("logical") or fd["line"] == 3
+            # The && expression, and the returned value, start on line 2 and end on line 3, where
+            # the directive is
+            return fd["rule"].startswith("logical") or fd["rule"] == "return-value" or fd["line"] == 3
         return fd["line"] == code_line
 
     expected_ignored = 0
@@ -132,7 +144,7 @@ for idx, row in enumerate(rows):
         assert got == want, f"{ctx} {fd['rule']}@{fd['line']}:{fd['col']} ({fd['replacement']}): ignored={got} want={want}"
         if want:
             assert (fd.get("detail") or "") == "equivalent", f"{ctx} detail {fd.get('detail')!r}"
-        elif path == "analyze":
+        elif path == "analyze" and not fixture_stmt(fd):
             assert fd["verdict"] == "killed", f"{ctx} {fd['rule']}@{fd['col']} verdict {fd['verdict']}"
     if path == "analyze":
         assert rep["summary"]["ignored"] == expected_ignored, ctx
@@ -162,7 +174,7 @@ CASES = [
     # A digit separator is no character literal (C23)
     ("  return a < 1'000 && b <= 7; // tmt:ignore equivalent\n",
      {(r, 2): "equivalent" for r in ("comparison-boundary", "comparison-negation", "integer-threshold",
-                                     "logical-op", "logical-operand")}),
+                                     "logical-op", "logical-operand", "return-value")}),
 ]
 for ci, (body, want) in enumerate(CASES):
     proj = os.path.join(scratch, f"case{ci}")

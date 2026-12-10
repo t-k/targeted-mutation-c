@@ -70,6 +70,24 @@ typedef struct tmt_strbuf_s {
 #define TMT_SAN_SKIP_LONG 4      /* its expression or replacement fills the record (may be cut there) */
 #define TMT_SAN_SKIP_REWRITE 5   /* the source rewrite is refused (it would move a __LINE__, ...) */
 
+/* For arithmetic, bitwise and compound-assignment sites, flags above the operator kind in op: what
+   C allows in place of the operator */
+#define TMT_SRC_OP_MASK 0xffu
+/* the operator in the low byte (a compound assignment by its operator: += is TMT_SRC_ADD) */
+#define TMT_SRC_ADD 1u
+#define TMT_SRC_SUB 2u
+#define TMT_SRC_MUL 3u
+#define TMT_SRC_DIV 4u
+#define TMT_SRC_REM 5u
+#define TMT_SRC_AND 6u
+#define TMT_SRC_OR 7u
+#define TMT_SRC_XOR 8u
+#define TMT_SRC_SHL 9u
+#define TMT_SRC_SHR 10u
+#define TMT_SRC_LHS_PTR 0x100u
+#define TMT_SRC_RHS_PTR 0x200u
+#define TMT_SRC_FLOAT 0x400u
+
 typedef struct tmt_site_s {
   uint32_t site_id;          /* runtime slot index within build */
   uint32_t rule;             /* primary rule (1..17) */
@@ -317,6 +335,7 @@ typedef struct tmt_stats_s {
   uint32_t sanitizer_replays; /* survivors rebuilt with sanitizer_build_cmd */
   uint32_t sanitizer_kills;   /* of those, the ones the sanitizer build killed */
   uint32_t sanitizer_inconclusive; /* of those, the ones it could not judge */
+  uint32_t sanitizer_skipped;      /* survivors not re-run there (each with its reason) */
   uint32_t skipped_prior_killed;
   bool interrupted;
   uint32_t interrupted_code;

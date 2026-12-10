@@ -794,6 +794,105 @@ int tmt_margin_source_form(const tmt_mutant *m, char *out, size_t cap) {
   return n > 0 && (size_t)n < cap && (size_t)n < sizeof(m->replacement) - 1 ? 0 : -1;
 }
 
+/* The text of [a, b) of the site's expression (empty when it does not lie in it) */
+static int site_part(const tmt_site *s, uint32_t a, uint32_t b, const char **text) {
+  size_t olen = strlen(s->expr_text);
+  if (a < s->start_off || b < a || b - s->start_off > olen) return -1;
+  *text = s->expr_text + (a - s->start_off);
+  return (int)(b - a);
+}
+
+/* "((L) op (R))": the operands as they are written, grouped as the original groups them */
+static bool binary_form(const tmt_site *s, const char *op, char *out, size_t cap) {
+  const char *l = NULL, *r = NULL;
+  int ll = site_part(s, s->lhs_start_off, s->lhs_end_off, &l);
+  int rl = site_part(s, s->rhs_start_off, s->rhs_end_off, &r);
+  if (ll <= 0 || rl <= 0) return false;
+  int n = snprintf(out, cap, "((%.*s) %s (%.*s))", ll, l, op, rl, r);
+  return n > 0 && (size_t)n < cap;
+}
+
+/* The rules judged by rebuilding the source (none has a probe) */
+static void expand_source_rule(const tmt_site *s, uint64_t build_id, tmt_mutant_list *out) {
+  char repl[256], desc[128];
+  uint32_t kind = s->op & TMT_SRC_OP_MASK;
+  bool lptr = (s->op & TMT_SRC_LHS_PTR) != 0, rptr = (s->op & TMT_SRC_RHS_PTR) != 0, fl = (s->op & TMT_SRC_FLOAT) != 0;
+  if (s->rule == TMT_RULE_ARITH_OP) {
+    /* + and - swap (a pointer on the right of + or of -, or two pointers, cannot), * and / swap,
+       % becomes *; + and - also lose the right operand (len + 1 -> len) */
+    const char *to = NULL;
+    const char *from = kind == TMT_SRC_ADD ? "+" : kind == TMT_SRC_SUB ? "-" :
+                       kind == TMT_SRC_MUL ? "*" : kind == TMT_SRC_DIV ? "/" : "%";
+    if (kind == TMT_SRC_ADD && !rptr) to = "-";
+    else if (kind == TMT_SRC_SUB && !rptr) to = "+";
+    else if (kind == TMT_SRC_MUL) to = "/";
+    else if (kind == TMT_SRC_DIV) to = "*";
+    else if (kind == TMT_SRC_REM && !fl) to = "*";
+    if (to && binary_form(s, to, repl, sizeof(repl))) {
+      snprintf(desc, sizeof(desc), "replace %s with %s", from, to);
+      push_mutant(out, s, build_id, TMT_RULE_ARITH_OP, 1u, 0, repl, desc, false);
+    }
+    const char *l = NULL;
+    int ll = site_part(s, s->lhs_start_off, s->lhs_end_off, &l);
+    if ((kind == TMT_SRC_ADD || kind == TMT_SRC_SUB) && !rptr && ll > 0) {
+      snprintf(repl, sizeof(repl), "(%.*s)", ll, l);
+      snprintf(desc, sizeof(desc), "drop the right operand of %s", from);
+      push_mutant(out, s, build_id, TMT_RULE_ARITH_OP, 2u, 0, repl, desc, false);
+    }
+    (void)lptr;
+  } else if (s->rule == TMT_RULE_BITWISE_OP) {
+    const char *to = kind == TMT_SRC_AND ? "|" : kind == TMT_SRC_OR ? "&" :
+                     kind == TMT_SRC_XOR ? "|" : kind == TMT_SRC_SHL ? ">>" :
+                     kind == TMT_SRC_SHR ? "<<" : NULL;
+    const char *from = kind == TMT_SRC_AND ? "&" : kind == TMT_SRC_OR ? "|" :
+                       kind == TMT_SRC_XOR ? "^" : kind == TMT_SRC_SHL ? "<<" : ">>";
+    if (to && binary_form(s, to, repl, sizeof(repl))) {
+      snprintf(desc, sizeof(desc), "replace %s with %s", from, to);
+      push_mutant(out, s, build_id, TMT_RULE_BITWISE_OP, 1u, 0, repl, desc, false);
+    }
+  } else if (s->rule == TMT_RULE_UNARY_OP) {
+    /* the operator goes: -x and ~x become x, !x becomes !!x (an int still) */
+    const char *x = NULL;
+    int xl = site_part(s, s->lhs_start_off, s->lhs_end_off, &x);
+    if (xl <= 0) return;
+    if (s->op == 3u) snprintf(repl, sizeof(repl), "(!!(%.*s))", xl, x);
+    else snprintf(repl, sizeof(repl), "(%.*s)", xl, x);
+    snprintf(desc, sizeof(desc), "drop unary %s", s->op == 1u ? "-" : s->op == 2u ? "~" : "!");
+    push_mutant(out, s, build_id, TMT_RULE_UNARY_OP, s->op, 0, repl, desc, false);
+  } else if (s->rule == TMT_RULE_INC_DEC) {
+    replace_op_in_expr(s, s->op == 1u ? "--" : "++", repl, sizeof(repl));
+    push_mutant(out, s, build_id, TMT_RULE_INC_DEC, s->op, 0, repl,
+                s->op == 1u ? "replace ++ with --" : "replace -- with ++", false);
+  } else if (s->rule == TMT_RULE_COMPOUND_ASSIGN) {
+    const char *to = kind == TMT_SRC_ADD ? "-=" : kind == TMT_SRC_SUB ? "+=" :
+                     kind == TMT_SRC_MUL ? "/=" : kind == TMT_SRC_DIV ? "*=" :
+                     kind == TMT_SRC_REM && !fl ? "*=" :
+                     kind == TMT_SRC_AND ? "|=" : kind == TMT_SRC_OR ? "&=" :
+                     kind == TMT_SRC_XOR ? "|=" : kind == TMT_SRC_SHL ? ">>=" :
+                     kind == TMT_SRC_SHR ? "<<=" : NULL;
+    if (!to || s->op_end_off <= s->op_start_off) return;
+    replace_op_in_expr(s, to, repl, sizeof(repl));
+    snprintf(desc, sizeof(desc), "replace %.*s with %s", (int)(s->op_end_off - s->op_start_off),
+             s->expr_text + (s->op_start_off - s->start_off), to);
+    push_mutant(out, s, build_id, TMT_RULE_COMPOUND_ASSIGN, 1u, 0, repl, desc, false);
+  } else if (s->rule == TMT_RULE_COND_CONST) {
+    push_mutant(out, s, build_id, TMT_RULE_COND_CONST, 1u, 0, "1", "replace the condition with 1 (always true)", false);
+    push_mutant(out, s, build_id, TMT_RULE_COND_CONST, 2u, 0, "0", "replace the condition with 0 (always false)", false);
+    snprintf(repl, sizeof(repl), "!(%s)", s->expr_text);
+    if (strlen(repl) == strlen(s->expr_text) + 3) {
+      push_mutant(out, s, build_id, TMT_RULE_COND_NEGATE, 1u, 0, repl, "negate the condition", false);
+    }
+  } else if (s->rule == TMT_RULE_RETURN_VALUE) {
+    /* 0 in place of the value (1 when it is already 0; a null pointer stays as it is) */
+    bool zero = strcmp(s->expr_text, "0") == 0 || strcmp(s->expr_text, "NULL") == 0;
+    if (zero && s->op == 1u) return;
+    push_mutant(out, s, build_id, TMT_RULE_RETURN_VALUE, zero ? 2u : 1u, 0, zero ? "1" : "0",
+                zero ? "return 1 instead of 0" : "return 0 instead of the value", false);
+  } else if (s->rule == TMT_RULE_STMT_REMOVE) {
+    push_mutant(out, s, build_id, TMT_RULE_STMT_REMOVE, 1u, 0, "(void)0", "remove the statement", false);
+  }
+}
+
 void tmt_expand_site_mutants(const tmt_site *s, uint64_t build_id, int profile,
                              tmt_mutant_list *out) {
   bool probe = (s->probe_eligible != 0 && profile != TMT_PROFILE_SOURCE_ONLY);
@@ -928,5 +1027,7 @@ void tmt_expand_site_mutants(const tmt_site *s, uint64_t build_id, int profile,
     const char *flip = (s->op == 1u) ? "continue" : "break";
     push_mutant(out, s, build_id, TMT_RULE_LOOP_CONTROL, s->op, 0, flip,
                 s->op == 1u ? "replace break with continue" : "replace continue with break", false);
+  } else {
+    expand_source_rule(s, build_id, out);
   }
 }

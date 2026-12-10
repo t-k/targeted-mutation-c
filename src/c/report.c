@@ -179,8 +179,8 @@ static void emit_text(const tmt_config *cfg, const tmt_mutant_list *mutants,
   interrupted_line(stats, stopped, sizeof(stopped));
   if (stopped[0]) fprintf(fp, "%s: " TMT_INTERRUPTED_NOTE "\n", stopped);
   if (cfg->sanitizer_build_cmd[0]) {
-    fprintf(fp, "sanitizer build: %u survivors re-run, %u killed there, %u not judged\n", stats->sanitizer_replays,
-            stats->sanitizer_kills, stats->sanitizer_inconclusive);
+    fprintf(fp, "sanitizer build: %u survivors re-run, %u killed there, %u not judged, %u not re-run (reasons above)\n",
+            stats->sanitizer_replays, stats->sanitizer_kills, stats->sanitizer_inconclusive, stats->sanitizer_skipped);
   }
   emit_scan_text(stats, fp);
 }
@@ -259,14 +259,14 @@ static void emit_json(const tmt_mutant_list *mutants, const tmt_stats *stats, FI
     "\"unreached\":%u,\"non_viable\":%u,\"ignored\":%u,\"incomplete\":%u,"
     "\"timed_out\":%u,\"kill_grace_exited\":%u,\"forced_kills\":%u,\"unevaluated\":%u,"
     "\"probe_replays\":%u,\"source_replays\":%u,\"avoided_replays\":%u,"
-    "\"sanitizer_replays\":%u,\"sanitizer_kills\":%u,\"sanitizer_inconclusive\":%u,"
+    "\"sanitizer_replays\":%u,\"sanitizer_kills\":%u,\"sanitizer_inconclusive\":%u,\"sanitizer_skipped\":%u,"
     "\"merged_build_copies\":%u,\"interrupted\":%s,\"score\":",
     stats->total_sites, stats->total_mutants, stats->killed + stats->survived,
     stats->killed, stats->survived, stats->reported_gaps, stats->suppressed_gaps,
     stats->unreached, stats->non_viable, stats->ignored, stats->incomplete,
     stats->timed_out, stats->grace_exited, stats->forced_kills, stats->unevaluated,
     stats->probe_replays, stats->source_replays, stats->avoided_replays,
-    stats->sanitizer_replays, stats->sanitizer_kills, stats->sanitizer_inconclusive,
+    stats->sanitizer_replays, stats->sanitizer_kills, stats->sanitizer_inconclusive, stats->sanitizer_skipped,
     stats->merged_build_copies, stats->interrupted ? "true" : "false");
   if (denom > 0) sb_appendf(&sb, "%.2f", 100.0 * (double)stats->killed / (double)denom);
   else sb_append_str(&sb, "null");

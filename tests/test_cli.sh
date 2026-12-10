@@ -341,6 +341,11 @@ for idx, row in enumerate(rows, 1):
     proc = subprocess.run(cmd, capture_output=True, text=True)
     rep = json.loads(proc.stdout)
     s = rep["summary"]
+    # --source-only also takes the return-value rule: one more site per return (the header's one,
+    # driver.c's two)
+    ret_sites = {"HEADER_ONLY": 1, "C_ONLY": 2, "MIXED_C_AND_H": 3}.get(tk, 0) if prof == "SOURCE_ONLY" else 0
+    if tk == "C_ONLY" and ts in ("LINES_ONLY", "INCLUDE_AND_LINES") and ret_sites:
+        ret_sites = 1  # driver.c:4-6 holds helper_lt's return, not main's
 
     if tk == "NONEXISTENT":
         assert proc.returncode == 1, (idx, row, proc.returncode, rep)
@@ -352,7 +357,7 @@ for idx, row in enumerate(rows, 1):
         assert "tmt-cc" in rep.get("error", ""), (idx, row, rep)
     elif tk == "HEADER_ONLY":
         assert proc.returncode == 2, (idx, row, proc.returncode, rep)
-        assert s["sites"] == 1 and s["source_replays"] >= 3, (idx, row, s)
+        assert s["sites"] == 1 + ret_sites and s["source_replays"] >= 3, (idx, row, s)
         assert s["killed"] >= 1 and s["survived"] >= 1 and s["incomplete"] == 0, (idx, row, s)
         if quiet == "NO":
             assert "est. ~" in proc.stderr and "baseline build=" in proc.stderr, (idx, row, proc.stderr)
@@ -360,7 +365,7 @@ for idx, row in enumerate(rows, 1):
             assert "est. ~" not in proc.stderr, (idx, row, proc.stderr)
     elif tk == "C_ONLY":
         assert proc.returncode == 0, (idx, row, proc.returncode, rep)
-        assert s["sites"] == 1 and s["killed"] >= 3 and s["survived"] == 0 and s["incomplete"] == 0, (idx, row, s)
+        assert s["sites"] == 1 + ret_sites and s["killed"] >= 3 and s["survived"] == 0 and s["incomplete"] == 0, (idx, row, s)
         if prof == "SOURCE_ONLY":
             assert s["source_replays"] >= 3 and s["probe_replays"] == 0, (idx, row, s)
             if quiet == "NO":
@@ -369,7 +374,7 @@ for idx, row in enumerate(rows, 1):
                 assert "est. ~" not in proc.stderr, (idx, row, proc.stderr)
     elif tk == "MIXED_C_AND_H":
         assert proc.returncode == 2, (idx, row, proc.returncode, rep)
-        assert s["sites"] == 2 and s["incomplete"] == 0, (idx, row, s)
+        assert s["sites"] == 2 + ret_sites and s["incomplete"] == 0, (idx, row, s)
         assert s["source_replays"] >= 3, (idx, row, s)
         if prof == "TARGETED" and bcc == "USES_CC":
             assert s["probe_replays"] >= 1, (idx, row, s)
@@ -805,7 +810,7 @@ DIR_H="$TMPDIR_TEST/case_h"
 mkdir -p "$DIR_H"
 cat > "$DIR_H/dead.c" <<'EOF'
 int unused_fn(int x) { return x >= 10; }
-int main(void) { return 0; }
+int main(void) { } /* no return: a return-value mutant there would be reached */
 EOF
 set +e
 "$TMTC" analyze \
@@ -837,7 +842,7 @@ DIR_H_TO="$TMPDIR_TEST/case_h_to"
 mkdir -p "$DIR_H_TO"
 cat > "$DIR_H_TO/dead.c" <<'EOF'
 int unused_fn(int x) { return x >= 10; }
-int main(void) { return 0; }
+int main(void) { } /* no return: a return-value mutant there would be reached */
 EOF
 cat > "$DIR_H_TO/run_to.sh" <<'EOF'
 #!/bin/sh
@@ -1977,6 +1982,10 @@ python3 tests/cli_remaining.py "$TMTC" "$TMPDIR_TEST/s26_remaining" "$(pwd)/veri
 
 # S27: every option --help lists is documented in README.md
 python3 tests/readme_options.py "$TMTC" README.md src/c/config.c
+
+# S28: the --full rules judged by rebuilding the source make the mutants they promise
+mkdir -p "$TMPDIR_TEST/s28_full_rules"
+python3 tests/cli_full_rules.py "$TMTC" "$TMPDIR_TEST/s28_full_rules" "$(pwd)/verification/pict/full_rules.tsv"
 
 # S23: the build's -resource-dir names the builtin headers; libclang does not put its own first
 S23="$TMPDIR_TEST/s23_resource_dir"

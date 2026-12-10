@@ -1,0 +1,15 @@
+# The --full rules that rebuild the source (tests/cli_full_rules.py)
+Rule: arith, bitwise, unary, cond_const, cond_negate, return_value, stmt_remove, compound_assign, inc_dec
+Type: int, unsigned, pointer, float
+Place: plain, macro, const_ctx, out_of_range, nested
+Profile: full, conventional, source_only, targeted
+Ignore: none, rule, other_rule
+
+# no bitwise operator, inc/dec of a bit, or % on floating values; a pointer only in what C allows
+IF [Rule] = "bitwise" THEN [Type] <> "float" AND [Type] <> "pointer";
+IF [Rule] = "unary" THEN [Type] <> "pointer";
+IF [Rule] = "compound_assign" THEN [Type] <> "pointer" OR [Place] <> "const_ctx";
+# a statement, a return or a condition has no constant context of its own here
+IF [Rule] IN {"stmt_remove", "return_value", "cond_const", "cond_negate", "inc_dec", "compound_assign"} THEN [Place] <> "const_ctx";
+# the narrow profile makes none of them: the other columns do not matter there
+IF [Profile] = "targeted" THEN [Place] = "plain" AND [Ignore] = "none";

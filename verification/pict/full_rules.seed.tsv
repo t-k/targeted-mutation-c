@@ -1,0 +1,16 @@
+Rule	Type	Place	Profile	Ignore
+arith	unsigned	plain	full	none
+arith	int	plain	full	none
+arith	pointer	plain	full	none
+bitwise	unsigned	plain	full	none
+compound_assign	int	plain	full	none
+inc_dec	int	plain	full	none
+return_value	pointer	plain	full	none
+stmt_remove	int	plain	full	none
+cond_negate	int	plain	full	none
+cond_const	int	plain	full	none
+unary	int	plain	full	none
+arith	int	plain	targeted	none
+arith	int	macro	full	none
+arith	unsigned	plain	source_only	none
+arith	int	plain	full	rule
