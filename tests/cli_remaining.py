@@ -2076,7 +2076,7 @@ def section_d37():
     sm = rp["summary"]
     alloc = [f for f in rp["findings"] if f["line"] == 4 and f["original"] == "len + 1"]
     # both mutants make the buffer short: killed, in the sanitizer build when the plain one passes
-    assert {f["replacement"] for f in alloc} == {"((len) - (1))", "(len)"} and \
+    assert {f["replacement"] for f in alloc} == {"len - 1", "(len)"} and \
         all(f["verdict"] == "killed" for f in alloc) and any(f["evidence"] == "sanitizer" for f in alloc), \
         [(f["line"], f["original"], f["replacement"], f["verdict"], f.get("evidence")) for f in rp["findings"]]
     survivors = [f for f in rp["findings"] if f.get("sanitizer")]
