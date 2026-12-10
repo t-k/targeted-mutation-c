@@ -1950,7 +1950,91 @@ def section_d35():
     print("[cli] S26 linked and device dependency files, .obj and bitcode links, plain-matching dependency files, big response files.")
 
 
+
+# --- D36: Codex review round 25 -------------------------------------------------------------------
+def section_d36():
+    lib = {"foo.c": "#include <s.h>\nint lt(int a, int b) { return a < b; }\n",
+           "bar.c": "#include <t.h>\nint gt(int a, int b) { return a > b; }\n",
+           "helper.c": "#include <t.h>\nint three(void) { return 3; }\n",
+           "sys/s.h": "\n", "sys/t.h": "\n",
+           "main.c": "int lt(int, int);\nint gt(int, int);\nint three(void);\n"
+                     "int main(void) { return lt(1, 2) && !lt(2, 2) && gt(2, 1) && three() == 3 ? 0 : 1; }\n"}
+
+    def rules(text):
+        """A dependency file as {target: prerequisites}, layout and order aside"""
+        out = {}
+        for line in text.replace("\\\n", " ").splitlines():
+            if ":" not in line or not line.strip():
+                continue
+            target, _, prereqs = line.partition(": ")
+            out.setdefault(target.strip(), set()).update(prereqs.split())
+        return out
+
+    def dep_rules(root, stdout_dep=None):
+        found = {}
+        for dirpath, _dirs, names in os.walk(root):
+            for nm in names:
+                if nm.endswith(".d"):
+                    path = os.path.join(dirpath, nm)
+                    with open(path) as f:
+                        found[os.path.relpath(path, root)] = rules(f.read())
+        return found
+
+    def same_as_plain(name, build, test="./app", paths=("foo.c",)):
+        plain_root = project(name + "-plain", lib)
+        subprocess.run(build.replace("$CC", real_cc()), shell=True, cwd=plain_root, check=True, capture_output=True)
+        root = project(name, lib)
+        res = run([tmtc, "analyze", "--dir", root, "--no-config", "--format", "json",
+                   "--build-cmd", build, "--test-cmd", test, *paths])
+        rp = json.loads(res.stdout) if res.stdout.strip() else None
+        assert rp and rp["evaluation"] == "complete" and rp["summary"]["killed"] >= 1, \
+            (name, rp and rp.get("error"), rp and rp["summary"], res.stderr[-600:])
+        got, want = dep_rules(root), dep_rules(plain_root)
+        assert got == want, (name, got, want)
+
+    # Links that compile sources: a target without sites, a target compiled first or last
+    same_as_plain("link-sitefree", "$CC -isystem sys -MMD main.c bar.c foo.c helper.c -o app", paths=("foo.c", "helper.c"))
+    same_as_plain("link-target-last", "$CC -isystem sys -MMD -MF app.d main.c bar.c helper.c foo.c -o app")
+    same_as_plain("link-target-first", "$CC -isystem sys -MMD -MF app.d foo.c main.c bar.c helper.c -o app")
+    # The output the driver names, not the one the linker is given
+    same_as_plain("link-driver-out", "$CC -isystem sys -MMD main.c bar.c helper.c foo.c -o driver.out -Wl,-o,app", "./app")
+    # Targets named with -MT (several) and -MQ
+    same_as_plain("dep-targets", "$CC -isystem sys -c -MMD -MT 'a b' -MT foo.o -MQ 'build/my app' foo.c bar.c helper.c && "
+                                 "$CC main.c foo.o bar.o helper.o -o app")
+    # Dependencies written to standard output
+    same_as_plain("dep-stdout", "$CC -isystem sys -MMD -MF - -c foo.c -o foo.o > foo.d && "
+                                "$CC -isystem sys -c bar.c helper.c && $CC main.c foo.o bar.o helper.o -o app")
+    # -MMD and -MD in both orders on a split compile
+    same_as_plain("dep-mmd-md", "$CC -c -MMD -MD -isystem sys foo.c bar.c helper.c && $CC main.c foo.o bar.o helper.o -o app")
+    same_as_plain("dep-md-mmd2", "$CC -c -MD -MMD -isystem sys foo.c bar.c helper.c && $CC main.c foo.o bar.o helper.o -o app")
+    # An archive member the link leaves out is not expected to run
+    root = project("ar-unused", {"used.c": "int used(void) { return 1; }\n",
+                                 "unused.c": "int unused_lt(int a, int b) { return a < b; }\n",
+                                 "foo.c": lib["foo.c"], "sys/s.h": "\n",
+                                 "main.c": "int used(void);\nint lt(int, int);\n"
+                                           "int main(void) { return used() && lt(1, 2) && !lt(2, 2) ? 0 : 1; }\n"})
+    res = run([tmtc, "analyze", "--dir", root, "--no-config", "--format", "json",
+               "--build-cmd", "$CC -c used.c unused.c && ar rcs libu.a used.o unused.o && $CC -isystem sys main.c foo.c -L. -lu -o app",
+               "--test-cmd", "./app", "foo.c", "unused.c"])
+    rp = json.loads(res.stdout) if res.stdout.strip() else None
+    assert res.returncode in (0, 2) and rp and rp["evaluation"] == "complete" and rp["summary"]["killed"] >= 1, \
+        (res.returncode, rp and rp.get("error"), rp and rp["summary"], res.stderr[-600:])
+    # An instrumented archive found through the 70th -L directory
+    files = dict(lib)
+    root = project("many-L", files)
+    for k in range(70):
+        os.makedirs(os.path.join(root, f"L{k}"))
+    ldirs = " ".join(f"-LL{k}" for k in range(70))
+    res = run([tmtc, "analyze", "--dir", root, "--no-config", "--format", "json",
+               "--build-cmd", f"$CC -isystem sys -c foo.c bar.c helper.c && ar rcs L69/libf.a foo.o && $CC main.c bar.o helper.o {ldirs} -lf -o app",
+               "--test-cmd", "./app", "foo.c"])
+    rp = json.loads(res.stdout) if res.stdout.strip() else None
+    assert rp and rp["evaluation"] == "complete" and rp["summary"]["killed"] >= 1, \
+        (rp and rp.get("error"), rp and rp["summary"], res.stderr[-600:])
+    print("[cli] S26 dependency files as the plain build writes them, archive members left out, many -L directories.")
+
+
 only = {t for t in os.environ.get("S26_ONLY", "").split(",") if t}
-for tag, fn in (("D1", section_d1), ("D2", section_d2), ("D3", section_d3), ("D8/D9", section_d8_d9), ("D4", section_d4), ("D5", section_d5), ("D6", section_d6), ("D13", section_d13), ("D14", section_d14), ("D15", section_d15), ("D17", section_d17), ("D19", section_d19), ("D20", section_d20), ("D21", section_d21), ("D22", section_d22), ("D23", section_d23), ("D24", section_d24), ("D25", section_d25), ("D26", section_d26), ("D27", section_d27), ("D28", section_d28), ("D29", section_d29), ("D30", section_d30), ("D31", section_d31), ("D32", section_d32), ("D33", section_d33), ("D34", section_d34), ("D35", section_d35)):
+for tag, fn in (("D1", section_d1), ("D2", section_d2), ("D3", section_d3), ("D8/D9", section_d8_d9), ("D4", section_d4), ("D5", section_d5), ("D6", section_d6), ("D13", section_d13), ("D14", section_d14), ("D15", section_d15), ("D17", section_d17), ("D19", section_d19), ("D20", section_d20), ("D21", section_d21), ("D22", section_d22), ("D23", section_d23), ("D24", section_d24), ("D25", section_d25), ("D26", section_d26), ("D27", section_d27), ("D28", section_d28), ("D29", section_d29), ("D30", section_d30), ("D31", section_d31), ("D32", section_d32), ("D33", section_d33), ("D34", section_d34), ("D35", section_d35), ("D36", section_d36)):
     if not only or any(t in only for t in tag.split("/")):
         fn()

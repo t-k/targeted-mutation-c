@@ -263,12 +263,13 @@ int tmt_instrument_source(const char *src, size_t src_len,
   sb_appendf(&final_src,
     /* The marker tmt-cc looks for in a link's output (holds_instrumented_code in tmt_cc.c),
        kept by the constructor's read of it; written as two literals so that tmtc's own binary,
-       which holds this text, does not carry it */
-    "\nstatic const char tmt_rt_tu_mark_%016" PRIx64 "[] = \"tmt-c-\" \"instrumented-tu\";\n"
+       which holds this text, does not carry it. The TU's first site id follows it, so a link's
+       output tells which archive members it took */
+    "\nstatic const char tmt_rt_tu_mark_%016" PRIx64 "[] = \"tmt-c-\" \"instrumented-tu:%08x\";\n"
     "__attribute__((constructor)) static void tmt_rt_tu_reg_%016" PRIx64 "(void) { "
     "(void)*(volatile const char *)tmt_rt_tu_mark_%016" PRIx64 "; "
     "tmt_rt_register_build((tmt_rt_u64)0x%016" PRIx64 "ULL, %uu); }\n",
-    build_id, build_id, build_id, build_id, (uint32_t)sites->count);
+    build_id, base_site_id, build_id, build_id, build_id, (uint32_t)sites->count);
 
   *out_src = final_src.data;
   *out_len = final_src.len;

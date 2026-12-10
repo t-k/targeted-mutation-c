@@ -452,7 +452,7 @@ static void collect_link_archives(const arg_vec *args, arg_vec *out) {
   flatten_link_args(args, &seq, linker, CAP);
   /* The search order the linker sees: the driver puts its own -L directories before the
      arguments it passes through (-Wl, -Xlinker), which keep their order */
-  const char *dirs[64];
+  const char *dirs[1024]; /* -L, LIBRARY_PATH and the linker's -L */
   int nd = 0;
   bool all_static = false;
   /* The compiler driver passes LIBRARY_PATH on as -L directories after its own, before the
@@ -462,7 +462,7 @@ static void collect_link_archives(const arg_vec *args, arg_vec *out) {
   for (int pass = 0; pass < 2; pass++) {
     if (pass == 1 && lib_path) {
       /* an empty entry (:vendor, vendor:, a::b) is the working directory, as for the driver */
-      for (char *d = lib_path; d && nd < 63;) {
+      for (char *d = lib_path; d && nd < 1023;) {
         char *colon = strchr(d, ':');
         if (colon) *colon = '\0';
         dirs[nd++] = d[0] ? d : ".";
@@ -473,10 +473,10 @@ static void collect_link_archives(const arg_vec *args, arg_vec *out) {
       const char *a = seq.items[i];
       bool mine = linker[i] == (pass == 1);
       if (strcmp(a, "-L") == 0 && i + 1 < seq.count) {
-        if (mine && nd < 63) dirs[nd++] = seq.items[i + 1];
+        if (mine && nd < 1023) dirs[nd++] = seq.items[i + 1];
         i++;
       } else if (strncmp(a, "-L", 2) == 0 && a[2]) {
-        if (mine && nd < 63) dirs[nd++] = a + 2;
+        if (mine && nd < 1023) dirs[nd++] = a + 2;
       } else if (pass == 0 && !linker[i] && (strcmp(a, "-static") == 0 || strcmp(a, "-static-pie") == 0)) {
         all_static = true;
       }
@@ -1134,6 +1134,38 @@ static bool archive_index_member(const char *hdr, const char *data, size_t clen)
 
 /* foreign (may be NULL): the number of members that hold no instrumented code (a prebuilt object
    the build added its own to) */
+/* The output of the link being recorded (NULL: not read); an archive member goes into the manifest
+   only when the output holds its marker, so a member the linker left out is not expected to run */
+static const char *g_link_out_data = NULL;
+static size_t g_link_out_len = 0;
+
+static bool bytes_contain(const char *hay, size_t hl, const char *needle, size_t nl) {
+  for (size_t i = 0; nl && i + nl <= hl; i++) {
+    if (hay[i] == needle[0] && memcmp(hay + i, needle, nl) == 0) return true;
+  }
+  return false;
+}
+
+/* Whether the link's output took this member: its marker with the TU's site id is there. A member
+   whose marker is not spelled out (LLVM bitcode) is taken to be linked */
+static bool member_in_link_output(const char *data, size_t len) {
+  if (!g_link_out_data) return true;
+  static const char part1[] = "tmt-c-", part2[] = "instrumented-tu:";
+  char mark[40];
+  volatile size_t l1 = sizeof(part1) - 1, l2 = sizeof(part2) - 1;
+  memcpy(mark, part1, l1);
+  memcpy(mark + l1, part2, l2);
+  size_t ml = l1 + l2;
+  for (size_t i = 0; i + ml + 8 <= len; i++) {
+    if (data[i] == 't' && memcmp(data + i, mark, ml) == 0) {
+      char full[48];
+      memcpy(full, data + i, ml + 8);
+      return bytes_contain(g_link_out_data, g_link_out_len, full, ml + 8);
+    }
+  }
+  return true;
+}
+
 static int add_archive_members(const char *workdir, const char *archive, tmt_strbuf *manifest, arg_vec *added,
                                int *foreign) {
   if (foreign) *foreign = 0;
@@ -1225,6 +1257,7 @@ static int add_archive_members(const char *workdir, const char *archive, tmt_str
     for (int i = 0; i < sc_shas.count; i++) {
       if (strcmp(sc_shas.items[i], sha) != 0) continue;
       matched = true;
+      if (manifest && !member_in_link_output(data, clen)) break; /* left out by the linker */
       if (!manifest) {
         found++;
         break;
@@ -1307,9 +1340,16 @@ static int finalize_link_manifest(const char *workdir, uint64_t build_id,
   if (mismatched > 0) {
     fprintf(stderr, "[tmt-cc] WARNING: %d linked object(s) differed from instrumented sidecar\n", mismatched);
   }
+  size_t out_len = 0;
+  char *out_data = out_bin ? tmt_read_file(out_bin, &out_len) : tmt_read_file("a.out", &out_len);
+  g_link_out_data = out_data;
+  g_link_out_len = out_len;
   for (int i = 0; archives && i < archives->count; i++) {
     instrumented += add_archive_members(workdir, archives->items[i], &manifest, &added, NULL);
   }
+  g_link_out_data = NULL;
+  g_link_out_len = 0;
+  free(out_data);
   av_free(&added);
 
   /* Keyed by where the binary lands: `-o app` run in two directories is two binaries */
@@ -1568,7 +1608,6 @@ int tmt_cc_main(int argc, char **argv, bool is_cxx) {
   bool has_dep_gen = false;
   for (int i = 0; i < args.count; i++) g_emit_llvm |= strcmp(args.items[i], "-emit-llvm") == 0;
   const char *explicit_mf = NULL;
-  const char *explicit_mt = NULL;
   const char *out_path = NULL;
   arg_vec c_inputs = {0};
   arg_vec o_inputs = {0};
@@ -1595,7 +1634,7 @@ int tmt_cc_main(int argc, char **argv, bool is_cxx) {
     } else if (strcmp(a, "-MF") == 0 && i + 1 < args.count) {
       explicit_mf = args.items[++i];
     } else if (strcmp(a, "-MT") == 0 && i + 1 < args.count) {
-      explicit_mt = args.items[++i];
+      i++; /* its value is a target name, not an input (the split compile passes every -MT on) */
     } else if ((strcmp(a, "-o") == 0 || strcmp(a, "--output") == 0) && i + 1 < args.count) {
       out_path = args.items[++i];
     } else if (strncmp(a, "--output=", 9) == 0) {
@@ -1645,6 +1684,7 @@ int tmt_cc_main(int argc, char **argv, bool is_cxx) {
      -Xlinker, in order; "-o X", "--output=X" and "--output X" name it, and "-oX" off Apple (ld64
      has options that start so, -order_file). The driver passes its own -o first, so one given to
      the linker wins (-o tmp -Wl,-o,app writes app) */
+  const char *driver_out = out_path; /* what the driver names (dependency files go by it) */
   if (!compile_only) {
     static char linker_out[PATH_MAX]; /* one link per process */
     enum { CAP = TMT_LINK_ARGS_CAP };
@@ -1775,9 +1815,21 @@ int tmt_cc_main(int argc, char **argv, bool is_cxx) {
           av_push(&cc_cmd, real_cc);
           av_push(&cc_cmd, "-iquote");
           av_push(&cc_cmd, orig_dir);
+          /* -MF - writes to standard output: through a file here, put right, then copied */
+          bool dep_to_stdout = explicit_mf && strcmp(explicit_mf, "-") == 0;
+          char stdout_dep[1024];
+          snprintf(stdout_dep, sizeof(stdout_dep), "%s/dep-%ld.d", workdir, (long)getpid());
           for (int i = 0; i < args.count; i++) {
             if (strcmp(args.items[i], c_inputs.items[0]) == 0) av_push(&cc_cmd, tmp_c);
-            else av_push(&cc_cmd, args.items[i]);
+            else if (dep_to_stdout && strcmp(args.items[i], "-MF") == 0 && i + 1 < args.count &&
+                     strcmp(args.items[i + 1], "-") == 0) {
+              av_push(&cc_cmd, "-MF");
+              av_push(&cc_cmd, stdout_dep);
+              i++;
+            } else if (dep_to_stdout && strcmp(args.items[i], "-MF-") == 0) {
+              av_push(&cc_cmd, "-MF");
+              av_push(&cc_cmd, stdout_dep);
+            } else av_push(&cc_cmd, args.items[i]);
           }
           char obj_path[1024];
           if (out_path) {
@@ -1801,9 +1853,20 @@ int tmt_cc_main(int argc, char **argv, bool is_cxx) {
             }
             if (has_dep_gen) {
               char dep_path[1024];
-              if (explicit_mf) snprintf(dep_path, sizeof(dep_path), "%s", explicit_mf);
+              if (dep_to_stdout) snprintf(dep_path, sizeof(dep_path), "%s", stdout_dep);
+              else if (explicit_mf) snprintf(dep_path, sizeof(dep_path), "%s", explicit_mf);
               else default_dep_path(obj_path, dep_path, sizeof(dep_path));
               fix_depfile(dep_path, tmp_c, c_inputs.items[0], rt_dir);
+              if (dep_to_stdout) {
+                size_t dl = 0;
+                char *dd = tmt_read_file(dep_path, &dl);
+                if (dd) {
+                  fwrite(dd, 1, dl, stdout);
+                  fflush(stdout);
+                  free(dd);
+                }
+                unlink(dep_path);
+              }
             }
             free(inst_src); free(src); tmt_site_list_free(&sites);
             targets_free(&targets); av_free(&final_cmd); av_free(&linked_objs); av_free(&args);
@@ -1833,14 +1896,24 @@ int tmt_cc_main(int argc, char **argv, bool is_cxx) {
 
   /* 3. Link command (possibly with direct .c inputs): split-compile in-scope .c, then link + runtime */
   int n_compiled_here = 0;
-  int n_in_scope_c = 0;
-  for (int i = 0; i < args.count; i++) {
-    char abs_src[PATH_MAX], rel_src[512];
-    if (has_ext(args.items[i], ".c") && realpath(args.items[i], abs_src) &&
-        path_in_scope(abs_src, proj_root, inc_env, exc_env, rel_src)) {
-      n_in_scope_c++;
+  /* A link whose compiles all write one dependency file (-MF, or the output's name) leaves in it
+     those of the source it compiles last; when that is a split one and the link still compiles
+     others after it, its contents are put back after the link */
+  char *last_dep_text = NULL;
+  size_t last_dep_len = 0;
+  char last_dep_path[1024] = {0};
+  char last_source_buf[PATH_MAX] = {0}; /* the vector's strings are its own copies */
+  const char *last_source = NULL;
+  {
+    arg_vec all_srcs = {0};
+    collect_compile_sources(&args, &all_srcs);
+    if (all_srcs.count) {
+      snprintf(last_source_buf, sizeof(last_source_buf), "%s", all_srcs.items[all_srcs.count - 1]);
+      last_source = last_source_buf;
     }
+    av_free(&all_srcs);
   }
+
   for (int i = 0; i < args.count; i++) {
     const char *a = args.items[i];
     if (has_ext(a, ".c")) {
@@ -1887,6 +1960,7 @@ int tmt_cc_main(int argc, char **argv, bool is_cxx) {
             for (int j = 0; j < compile_flags.count; j++) av_push(&cc_cmd, compile_flags.items[j]);
             for (int j = 0; j < abi_flags.count; j++) av_push(&cc_cmd, abi_flags.items[j]);
             char dep_path[1024] = {0};
+            bool dep_to_stdout = false;
             if (has_dep_gen) {
               /* -MD / -MMD as the command gives them, in order: GCC takes -MMD if any, clang the last */
               for (int j = 0; j < args.count; j++) {
@@ -1898,12 +1972,14 @@ int tmt_cc_main(int argc, char **argv, bool is_cxx) {
                   break;
                 }
               }
-              if (explicit_mf) snprintf(dep_path, sizeof(dep_path), "%s", explicit_mf);
-              else if (compile_only) {
-                char obj_name[1024]; /* where this -c puts the object: foo.o, foo.bc */
-                plain_object_path(NULL, a, obj_name, sizeof(obj_name));
-                default_dep_path(obj_name, dep_path, sizeof(dep_path));
-              } else if (out_path) default_dep_path(out_path, dep_path, sizeof(dep_path)); /* build/libfoo.so -> build/libfoo.d */
+              /* -MF - writes to standard output: through a file here, put right, then copied */
+              dep_to_stdout = explicit_mf && strcmp(explicit_mf, "-") == 0;
+              char obj_name[1024]; /* where this compile puts the object: foo.o, foo.bc */
+              plain_object_path(NULL, a, obj_name, sizeof(obj_name));
+              if (dep_to_stdout) snprintf(dep_path, sizeof(dep_path), "%s/dep-%ld.d", workdir, (long)getpid());
+              else if (explicit_mf) snprintf(dep_path, sizeof(dep_path), "%s", explicit_mf);
+              else if (compile_only) default_dep_path(obj_name, dep_path, sizeof(dep_path));
+              else if (driver_out) default_dep_path(driver_out, dep_path, sizeof(dep_path)); /* build/libfoo.so -> build/libfoo.d */
               else {
                 char bc[512];
                 snprintf(bc, sizeof(bc), "%s", a);
@@ -1911,17 +1987,22 @@ int tmt_cc_main(int argc, char **argv, bool is_cxx) {
               }
               av_push(&cc_cmd, "-MF");
               av_push(&cc_cmd, dep_path);
-              av_push(&cc_cmd, "-MT");
-              if (explicit_mt) av_push(&cc_cmd, explicit_mt);
-              else if (out_path) av_push(&cc_cmd, out_path);
-              else {
-                char bc[512];
-                snprintf(bc, sizeof(bc), "%s", a);
-                char *bn = basename(bc);
-                size_t bl = strlen(bn);
-                char mt_buf[512];
-                snprintf(mt_buf, sizeof(mt_buf), "%.*s.o", (int)(bl > 2 ? bl - 2 : bl), bn);
-                av_push(&cc_cmd, mt_buf);
+              /* The targets the command names (-MT, -MQ, each kept, in order), else the object */
+              bool named_target = false;
+              for (int j = 0; j < args.count; j++) {
+                const char *t = args.items[j];
+                if ((strcmp(t, "-MT") == 0 || strcmp(t, "-MQ") == 0) && j + 1 < args.count) {
+                  av_push(&cc_cmd, t);
+                  av_push(&cc_cmd, args.items[++j]);
+                  named_target = true;
+                } else if ((strncmp(t, "-MT", 3) == 0 || strncmp(t, "-MQ", 3) == 0) && t[3]) {
+                  av_push(&cc_cmd, t);
+                  named_target = true;
+                }
+              }
+              if (!named_target) {
+                av_push(&cc_cmd, "-MT");
+                av_push(&cc_cmd, compile_only ? obj_name : (driver_out ? driver_out : obj_name));
               }
             }
             /* -c of several sources: the object goes where the compiler puts it (foo.c -> foo.o) */
@@ -1939,6 +2020,23 @@ int tmt_cc_main(int argc, char **argv, bool is_cxx) {
             if (crc == 0) {
               write_obj_sidecar(workdir, tmp_o, &sites, base_id);
               if (has_dep_gen && dep_path[0]) fix_depfile(dep_path, tmp_c, a, rt_dir);
+              if (has_dep_gen && dep_path[0] && !compile_only && !dep_to_stdout && last_source &&
+                  strcmp(a, last_source) == 0) {
+                free(last_dep_text);
+                last_dep_text = tmt_read_file(dep_path, &last_dep_len);
+                char resolved_dep[PATH_MAX]; /* a link to the file: the file is rewritten */
+                snprintf(last_dep_path, sizeof(last_dep_path), "%s", realpath(dep_path, resolved_dep) ? resolved_dep : dep_path);
+              }
+              if (dep_to_stdout) {
+                size_t dl = 0;
+                char *dd = tmt_read_file(dep_path, &dl);
+                if (dd) {
+                  fwrite(dd, 1, dl, stdout);
+                  fflush(stdout);
+                  free(dd);
+                }
+                unlink(dep_path);
+              }
               if (compile_only) {
                 n_compiled_here++; /* written already; the rest of the command compiles the others */
                 record_output(tmp_o, NULL); /* instrumented: removed at the end */
@@ -1968,13 +2066,33 @@ int tmt_cc_main(int argc, char **argv, bool is_cxx) {
         av_free(&in_parse);
       }
     }
-    /* Skip -MD/-MMD/-MF/-MT on final link when already handled per-TU; a command that still
-       compiles sources of its own (a -c of several, a link of a source outside the targets) keeps
-       them for those */
-    bool final_compiles = compile_only || n_compile_sources > n_in_scope_c;
-    if (!final_compiles && has_dep_gen && (strcmp(a, "-MD") == 0 || strcmp(a, "-MMD") == 0)) continue;
-    if (!final_compiles && has_dep_gen && (strcmp(a, "-MF") == 0 || strcmp(a, "-MT") == 0)) { i++; continue; }
     av_push(&final_cmd, a);
+  }
+
+  /* A link left compiling no source of its own (every one split out) writes no dependency file:
+     the split compiles did. One that still compiles sources (outside the targets, without
+     sites) keeps the flags for them */
+  bool final_keeps_dep_flags = false;
+  if (!compile_only && has_dep_gen) {
+    arg_vec rest = {0}, srcs = {0};
+    for (int i = 1; i < final_cmd.count; i++) av_push(&rest, final_cmd.items[i]);
+    collect_compile_sources(&rest, &srcs);
+    final_keeps_dep_flags = srcs.count > 0;
+    if (srcs.count == 0) {
+      arg_vec kept = {0};
+      av_push(&kept, final_cmd.items[0]);
+      for (int i = 0; i < rest.count; i++) {
+        const char *f = rest.items[i];
+        if (strcmp(f, "-MD") == 0 || strcmp(f, "-MMD") == 0 || strcmp(f, "-MP") == 0) continue;
+        if ((strcmp(f, "-MF") == 0 || strcmp(f, "-MT") == 0 || strcmp(f, "-MQ") == 0) && i + 1 < rest.count) { i++; continue; }
+        if ((strncmp(f, "-MF", 3) == 0 || strncmp(f, "-MT", 3) == 0 || strncmp(f, "-MQ", 3) == 0) && f[3]) continue;
+        av_push(&kept, f);
+      }
+      av_free(&final_cmd);
+      final_cmd = kept;
+    }
+    av_free(&rest);
+    av_free(&srcs);
   }
 
   /* Always attach ABI-matched C11 runtime archive on link commands (always build RT with C compiler) */
@@ -2008,7 +2126,11 @@ int tmt_cc_main(int argc, char **argv, bool is_cxx) {
     if (n_compiled_here < n_compile_sources) record_plain_compile(workdir, &args, out_path, final_cmd.items, &rc);
   } else {
     rc = run_argv_sync(final_cmd.items);
+    /* the command's last source was split out, yet the link compiled others after it into the
+       same dependency file: the last source's dependencies are what the plain build leaves */
+    if (last_dep_text && final_keeps_dep_flags) tmt_write_file_atomic(last_dep_path, last_dep_text, last_dep_len);
   }
+  free(last_dep_text);
   /* (a dry run, -###, never gets here: it is passed through) The output may be named to the
      linker alone (-Wl,-o,app): the manifest is written all the same, and only an output seen
      written is recorded for removal */
