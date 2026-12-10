@@ -1793,7 +1793,9 @@ assert counts[-1][0] == counts[-1][1], counts
 
 # 1b. Long first trial (> interval) emits an in-flight 0/N heartbeat before first completion
 env1b = dict(os.environ, TMT_PROGRESS_INTERVAL_SEC="0.05")
-p1b = subprocess.run(base_args + ["-j", "1"], env=env1b, capture_output=True, text=True)
+# (each trial outlasts the interval by far: a fast runner finished the first in 0.1 s, before a heartbeat)
+slow_args = [("sleep 0.3; ./prog_bin" if a == "./prog_bin" else a) for a in base_args]
+p1b = subprocess.run(slow_args + ["-j", "1"], env=env1b, capture_output=True, text=True)
 assert p1b.returncode == 0, p1b.stderr
 plines1b = [ln for ln in p1b.stderr.splitlines() if ln.startswith("[tmtc] progress: ")]
 assert any(ln.startswith("[tmtc] progress: 0/") for ln in plines1b), plines1b
