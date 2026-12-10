@@ -225,10 +225,11 @@ static void lock_fd(int fd, bool lock) {
   while (fcntl(fd, F_SETLKW, &fl) < 0 && errno == EINTR) {}
 }
 
-/* Atomically reserve [base, base + count) site IDs across parallel compiler invocations */
-static uint32_t reserve_site_ids(const char *workdir, uint32_t count) {
+/* Atomically reserve [base, base + count) site IDs across parallel compiler invocations (counter:
+   the file in the work directory) */
+static uint32_t reserve_ids(const char *workdir, const char *counter, uint32_t count) {
   char path[1024];
-  snprintf(path, sizeof(path), "%s/site_counter.dat", workdir);
+  snprintf(path, sizeof(path), "%s/%s", workdir, counter);
   int fd = open(path, O_CREAT | O_RDWR, 0644);
   if (fd < 0) return 0;
   lock_fd(fd, true);
@@ -247,6 +248,24 @@ static uint32_t reserve_site_ids(const char *workdir, uint32_t count) {
   lock_fd(fd, false);
   close(fd);
   return cur;
+}
+
+/* Site ids of a TU: the sites with a probe take runtime slots (below TMT_RT_MAX_SITES, one at least
+   so that the TU's marker is its own); the others, judged by rebuilding the source, ids above them
+   that take none (thousands of --full sites would fill the slots of the comparisons otherwise).
+   Returns the TU's first slot id */
+static uint32_t assign_site_ids(const char *workdir, tmt_site_list *sites) {
+  uint32_t n_probe = 0;
+  for (size_t i = 0; i < sites->count; i++) n_probe += sites->items[i].probe_eligible && !sites->items[i].ignored;
+  uint32_t base = reserve_ids(workdir, "site_counter.dat", n_probe > 0 ? n_probe : 1u);
+  uint32_t n_other = (uint32_t)sites->count - n_probe;
+  uint32_t other = n_other ? TMT_RT_MAX_SITES + reserve_ids(workdir, "site_counter_source.dat", n_other) : 0;
+  uint32_t p = 0, q = 0;
+  for (size_t i = 0; i < sites->count; i++) {
+    tmt_site *st = &sites->items[i];
+    st->site_id = st->probe_eligible && !st->ignored ? base + p++ : other + q++;
+  }
+  return base;
 }
 
 static void append_expected_obj(const char *workdir, const char *obj_path) {
@@ -791,7 +810,7 @@ static void record_compile_failure(const char *workdir, const char *rel_src, con
 }
 
 static void write_obj_sidecar(const char *workdir, const char *obj_path,
-                              const tmt_site_list *sites, uint32_t base_id) {
+                              const tmt_site_list *sites) {
   char obj_sha[65];
   size_t obj_len = 0;
   char *obj_data = tmt_read_file(obj_path, &obj_len);
@@ -824,7 +843,7 @@ static void write_obj_sidecar(const char *workdir, const char *obj_path,
     char expr_clean[256];
     tmt_sanitize_terminal(s->expr_text, expr_clean, sizeof(expr_clean));
     sb_appendf(&sb, "SITE2\t%u\t%u\t%u\t%u\t%u\t%u\t%u\t%u\t%u\t%u\t%u\t%u\t%u\t%u\t%u\t%u\t%u\t%u\t%016" PRIx64 "\t%s\t%s\t%s\t%s\n",
-               base_id + (uint32_t)i,
+               s->site_id,
                s->rule, s->dom, s->op,
                s->start_off, s->end_off, s->op_start_off, s->op_end_off,
                s->lhs_start_off, s->lhs_end_off, s->rhs_start_off, s->rhs_end_off,
@@ -1804,7 +1823,7 @@ int tmt_cc_main(int argc, char **argv, bool is_cxx) {
       if (scan_rc == 0 && sites.count > 0) {
         size_t slen = 0;
         char *src = tmt_read_file(abs_src, &slen);
-        uint32_t base_id = reserve_site_ids(workdir, (uint32_t)sites.count);
+        uint32_t base_id = assign_site_ids(workdir, &sites);
         char *inst_src = NULL;
         size_t inst_len = 0;
         char *by_path = NULL;
@@ -1853,7 +1872,7 @@ int tmt_cc_main(int argc, char **argv, bool is_cxx) {
              instrumented object, and gets no sidecar either */
           if (rc == 0) {
             if (output_written(&obj_before, obj_path)) {
-              write_obj_sidecar(workdir, obj_path, &sites, base_id);
+              write_obj_sidecar(workdir, obj_path, &sites);
               record_output(obj_path, NULL);
             }
             if (has_dep_gen) {
@@ -1943,7 +1962,7 @@ int tmt_cc_main(int argc, char **argv, bool is_cxx) {
         if (scan_rc == 0 && sites.count > 0) {
           size_t slen = 0;
           char *src = tmt_read_file(abs_src, &slen);
-          uint32_t base_id = reserve_site_ids(workdir, (uint32_t)sites.count);
+          uint32_t base_id = assign_site_ids(workdir, &sites);
           char *inst_src = NULL;
           size_t inst_len = 0;
           char *by_path = NULL;
@@ -2023,7 +2042,7 @@ int tmt_cc_main(int argc, char **argv, bool is_cxx) {
             free(inst_src); free(src);
 
             if (crc == 0) {
-              write_obj_sidecar(workdir, tmp_o, &sites, base_id);
+              write_obj_sidecar(workdir, tmp_o, &sites);
               if (has_dep_gen && dep_path[0]) fix_depfile(dep_path, tmp_c, a, rt_dir);
               if (has_dep_gen && dep_path[0] && !compile_only && !dep_to_stdout && last_source &&
                   strcmp(a, last_source) == 0) {

@@ -161,7 +161,7 @@ int tmt_instrument_source(const char *src, size_t src_len,
       if (!sites->items[i].probe_eligible) continue;
       if (sites->items[i].ignored) continue;
       nodes[n_nodes].site = &sites->items[i];
-      nodes[n_nodes].assigned_id = base_site_id + (uint32_t)i;
+      nodes[n_nodes].assigned_id = sites->items[i].site_id; /* assign_site_ids in tmt_cc.c */
       nodes[n_nodes].parent = -1;
       nodes[n_nodes].first_child = -1;
       nodes[n_nodes].next_sibling = -1;
@@ -597,9 +597,11 @@ int tmt_apply_single_source_mutant(const char *src, size_t src_len,
     }
     for (uint32_t k = 0; k < rlens[0]; k++) lost -= lost > 0 && repl[k] == '\n';
     if (flattened) {
-      /* Written on the first line of the span, a __LINE__ in it would read another line */
+      /* Written on the first line of the span, a __LINE__ or __builtin_LINE() in it would read
+         another line */
       for (uint32_t k = 0; k + 8 <= rlens[0]; k++) {
-        if (memcmp(repl + k, "__LINE__", 8) == 0) {
+        if (memcmp(repl + k, "__LINE__", 8) == 0 ||
+            (k + 14 <= rlens[0] && memcmp(repl + k, "__builtin_LINE", 14) == 0)) {
           free(spliced);
           return -1;
         }
@@ -617,18 +619,23 @@ int tmt_apply_single_source_mutant(const char *src, size_t src_len,
     }
   }
   /* A written part that starts or ends with a letter, digit or _ next to one in the source would
-     merge with it into one token ("return(a) < b" as "return__extension__ ..."): a space keeps
-     them apart */
+     merge with it into one token ("return(a) < b" as "return__extension__ ..."), as would operator
+     characters ("-++i" with -- for ++ as "---i"): a space keeps them apart (the edges of the
+     expression are token boundaries) */
   char *spaced = NULL;
   if (rlens[0] > 0 && starts[0] <= ends[0] && ends[0] <= src_len) {
 #define TMT_IDENT_CH(c) (isalnum((unsigned char)(c)) || (c) == '_')
+#define TMT_PUNCT_CH(c) ((c) != '\0' && strchr("+-*/%&|^<>=!~.:#?", (c)) != NULL)
     /* only at the edges of the expression: inside it the neighbour is part of the original text
        ("18" written as "17" writes "7" after the "1") */
-    bool lead = starts[0] == m->start_off && starts[0] > 0 && TMT_IDENT_CH(src[starts[0] - 1]) &&
-                TMT_IDENT_CH(repl[0]);
-    bool trail = ends[0] == m->end_off && ends[0] < src_len && TMT_IDENT_CH(src[ends[0]]) &&
-                 TMT_IDENT_CH(repl[rlens[0] - 1]);
+    bool lead = starts[0] == m->start_off && starts[0] > 0 &&
+                ((TMT_IDENT_CH(src[starts[0] - 1]) && TMT_IDENT_CH(repl[0])) ||
+                 (TMT_PUNCT_CH(src[starts[0] - 1]) && TMT_PUNCT_CH(repl[0])));
+    bool trail = ends[0] == m->end_off && ends[0] < src_len &&
+                 ((TMT_IDENT_CH(src[ends[0]]) && TMT_IDENT_CH(repl[rlens[0] - 1])) ||
+                  (TMT_PUNCT_CH(src[ends[0]]) && TMT_PUNCT_CH(repl[rlens[0] - 1])));
 #undef TMT_IDENT_CH
+#undef TMT_PUNCT_CH
     if (lead || trail) {
       spaced = (char *)malloc((size_t)rlens[0] + 3);
       if (!spaced) {
@@ -876,16 +883,23 @@ static void expand_source_rule(const tmt_site *s, uint64_t build_id, tmt_mutant_
              s->expr_text + (s->op_start_off - s->start_off), to);
     push_mutant(out, s, build_id, TMT_RULE_COMPOUND_ASSIGN, 1u, 0, repl, desc, false);
   } else if (s->rule == TMT_RULE_COND_CONST) {
-    push_mutant(out, s, build_id, TMT_RULE_COND_CONST, 1u, 0, "1", "replace the condition with 1 (always true)", false);
-    push_mutant(out, s, build_id, TMT_RULE_COND_CONST, 2u, 0, "0", "replace the condition with 0 (always false)", false);
+    /* op: 1 when the condition is a nonzero constant (while (1)), 2 when it is 0: no mutant writes
+       the value it has */
+    if (s->op != 1u) {
+      push_mutant(out, s, build_id, TMT_RULE_COND_CONST, 1u, 0, "1", "replace the condition with 1 (always true)", false);
+    }
+    if (s->op != 2u) {
+      push_mutant(out, s, build_id, TMT_RULE_COND_CONST, 2u, 0, "0", "replace the condition with 0 (always false)", false);
+    }
     snprintf(repl, sizeof(repl), "!(%s)", s->expr_text);
     if (strlen(repl) == strlen(s->expr_text) + 3) {
       push_mutant(out, s, build_id, TMT_RULE_COND_NEGATE, 1u, 0, repl, "negate the condition", false);
     }
   } else if (s->rule == TMT_RULE_RETURN_VALUE) {
-    /* 0 in place of the value (1 when it is already 0; a null pointer stays as it is) */
-    bool zero = strcmp(s->expr_text, "0") == 0 || strcmp(s->expr_text, "NULL") == 0;
-    if (zero && s->op == 1u) return;
+    /* 0 in place of the value (1 when it is already 0: 0U, (0), 0.0; a null pointer stays as it
+       is). op: 1 a pointer, 2 the value is 0 */
+    bool zero = (s->op & 2u) != 0;
+    if (zero && (s->op & 1u)) return;
     push_mutant(out, s, build_id, TMT_RULE_RETURN_VALUE, zero ? 2u : 1u, 0, zero ? "1" : "0",
                 zero ? "return 1 instead of 0" : "return 0 instead of the value", false);
   } else if (s->rule == TMT_RULE_STMT_REMOVE) {

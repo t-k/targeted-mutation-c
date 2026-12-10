@@ -823,7 +823,29 @@ int tmt_source_replay_mutant(const tmt_config *cfg, const char *abs_proj, const 
     iso_rm_rf(iso_dir);
     *out_verdict = TMT_V_NON_VIABLE;
     snprintf(out_evidence, 32, "source-replay");
-    snprintf(out_detail, 256, "source mutant did not compile (exit=%d)", bres.exit_code);
+    /* with the build's last line that says error (what the compiler rejected) */
+    const char *t = bres.stderr_tail, *err_line = NULL;
+    for (const char *p = t; p && *p;) {
+      const char *nl = strchr(p, '\n');
+      size_t n = nl ? (size_t)(nl - p) : strlen(p);
+      for (size_t k = 0; k + 5 <= n; k++) {
+        if (memcmp(p + k, "error", 5) == 0) {
+          err_line = p;
+          break;
+        }
+      }
+      p = nl ? nl + 1 : NULL;
+    }
+    char line[200] = "";
+    if (err_line) {
+      char raw[200];
+      size_t n = strcspn(err_line, "\n");
+      if (n >= sizeof(raw)) n = sizeof(raw) - 1;
+      memcpy(raw, err_line, n);
+      raw[n] = '\0';
+      tmt_sanitize_terminal(raw, line, sizeof(line));
+    }
+    snprintf(out_detail, 256, "source mutant did not compile (exit=%d)%s%s", bres.exit_code, line[0] ? ": " : "", line);
     return 0;
   }
 

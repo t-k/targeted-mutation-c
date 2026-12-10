@@ -115,6 +115,12 @@ for idx, row in enumerate(rows):
         # statement-remove mutants are equivalent, and survive unless the directive names them
         return place == "previous_code_line" and fd["line"] == 3
 
+    if place == "previous_code_line":
+        # exactly its two mutants, judged (equivalent: they survive, or are ignored when named)
+        mine = sorted((fd["rule"], fd["replacement"]) for fd in found if fixture_stmt(fd))
+        assert mine == [("compound-assign", "z/=1"), ("statement-remove", "(void)0")], f"{ctx} {mine}"
+        assert all(fd["verdict"] not in ("non-viable", "error", "incomplete", "timeout") for fd in found
+                   if fixture_stmt(fd)), ctx
     survivors_elsewhere = [fd for fd in found if fd["verdict"] not in ("killed", "ignored") and not fixture_stmt(fd)]
     assert res.returncode == 0 or (res.returncode == 2 and path == "analyze" and not survivors_elsewhere), ctx
     rules = {(fd["rule"], fd["col"]) for fd in found}

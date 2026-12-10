@@ -1563,8 +1563,7 @@ def section_d30():
                                   "t.c": "int f(int, int, long);\nint main(void) { return f(2, 3, 1) == 1 && f(3, 2, 1) == 0 ? 0 : 1; }\n"})
     res, rp = analyze(root, "$CC c.c t.c -o app", "./app", "--full", paths=("c.c",))
     assert res.returncode in (0, 2) and rp is not None, res.stderr[-400:]
-    # (return-value replaces the whole returned text, which stays sound with the macro in it)
-    assert not [f for f in rp["findings"] if f["original"] == "a < CHECK" and f["rule"] != "return-value"], \
+    assert not [f for f in rp["findings"] if f["original"] == "a < CHECK"], \
         [(f["original"], f["replacement"], f["verdict"]) for f in rp["findings"]]
     # LIBRARY_PATH comes before the -L directories given to the linker: build/libfoo.a is the one linked
     root = project("library-path-order", lib)
@@ -1656,9 +1655,8 @@ def section_d31():
                                     "int main(void) { return f(0, 0, 7) == 7 && g(1, 2, 9) == 1 && g(2, 1, 9) == 9 ? 0 : 1; }\n"})
     res, rp = analyze(root, "$CC c.c t.c -o app", "./app", "--full", paths=("c.c",))
     assert res.returncode in (0, 2) and rp is not None, res.stderr[-400:]
-    # (plus the two return values, replaced whole: sound with the macro in one of them)
-    assert rp["summary"]["sites"] == 3 and \
-        not [f for f in rp["findings"] if f["original"] == "a || FALLBACK" and f["rule"] != "return-value"] and \
+    # (and g's return value: f's holds the macro)
+    assert rp["summary"]["sites"] == 2 and not [f for f in rp["findings"] if f["original"] == "a || FALLBACK"] and \
         rp["summary"]["unreached"] == 0, (rp["summary"], [(f["original"], f["verdict"]) for f in rp["findings"]])
     # An incremental make that reuses an object outside the targets: the checkpoint resumes
     root = project("incremental-archive", dict(lib, **{
@@ -2083,6 +2081,19 @@ def section_d37():
     skipped = [f for f in survivors if f["sanitizer"] == "skipped"]
     assert skipped and all(f.get("sanitizer_skip_reason") for f in skipped), survivors
     assert sm["sanitizer_skipped"] == len(skipped), (sm, len(skipped))
+    # every survivor of a run without the sanitizer build is, by id, killed there or re-run there or
+    # skipped with a reason; the comparison over two lines (i <\n n) is the one skipped for its margin
+    plain = json.loads(run([tmtc, "analyze", "--dir", root, "--no-config", "--format", "json", "--full",
+                            "--build-cmd", "$CC -std=c11 f.c t.c -o app", "--test-cmd", "./app", "f.c"]).stdout)
+    by_id = {f["id"]: f for f in rp["findings"]}
+    not_survived = ("killed", "non-viable", "unreached", "ignored", "timeout", "error", "incomplete")
+    plain_surv = [f for f in plain["findings"] if f["verdict"] not in not_survived]
+    assert plain_surv, plain["summary"]
+    for f in plain_surv:
+        g = by_id.get(f["id"])
+        assert g and (g.get("evidence") == "sanitizer" or g.get("sanitizer")), (f["id"], f["original"], f["replacement"], g)
+    assert {(f["line"], f["rule"]) for f in skipped} == {(11, "comparison-margin")}, \
+        [(f["line"], f["rule"], f["original"], f.get("sanitizer_skip_reason")) for f in skipped]
     text = run([tmtc, "analyze", "--dir", root, "--no-config", "--format", "text", "--full",
                 "--build-cmd", "$CC -std=c11 f.c t.c -o app", "--test-cmd", "./app",
                 "--sanitizer-build-cmd", f"$CC {san} f.c t.c -o app_san", "--sanitizer-test-cmd", "./app_san", "f.c"])
@@ -2108,6 +2119,20 @@ def section_d38():
     text = run(args + ["--format", "text"]).stdout
     assert re.search(r"^time: [0-9.]+s before the mutants \(baseline build [0-9.]+s, tests [0-9.]+s\), [0-9.]+s on the mutants$",
                      text, re.M), text[-600:]
+    # no mutant run (--report-only, a file with no site): all of it before the mutants
+    for extra, target in ((["--report-only"], "f.c"), ([], "t.c")):
+        sm = json.loads(run(args[:-1] + extra + ["--format", "json", target]).stdout)["summary"]
+        ph = sm["phases"]
+        assert ph["mutants_sec"] == 0 and ph["setup_sec"] >= ph["baseline_test_sec"] >= 0.3 * (target == "f.c"), (extra, ph)
+        assert abs(ph["setup_sec"] - sm["duration_sec"]) < 0.5, (extra, ph, sm["duration_sec"])
+    # test files and the whole suite both run in the baseline: both are its test time
+    root2 = project("phases-files", {"f.c": "int lt(int a, int b) { return a < b; }\n",
+                                     "t.c": "int lt(int, int);\nint main(void) { return lt(1, 2) && !lt(2, 2) ? 0 : 1; }\n",
+                                     "tests/a.t": ""})
+    sm = json.loads(run([tmtc, "analyze", "--dir", root2, "--no-config", "--format", "json", "--full",
+                         "--build-cmd", "$CC f.c t.c -o app", "--test-cmd", "sleep 0.4; ./app",
+                         "--test-files", "tests/*.t", "--test-file-cmd", "sleep 0.3; ./app", "f.c"]).stdout)["summary"]
+    assert sm["phases"]["baseline_test_sec"] >= 0.7, sm["phases"]
     print("[cli] S26 the report says where the time went.")
 
 
@@ -2125,6 +2150,9 @@ def section_d39():
             res = run(args + [target])
             assert res.returncode == 1 and not res.stdout.strip() and f"use --lines {target}" in res.stderr and \
                 f"lines {lines} of a.c" in res.stderr, (sub, target, res.returncode, res.stdout[:300], res.stderr[-400:])
+    # [ is a letter in a target path (only * and ? are globs): a range after it is caught too
+    res = run([tmtc, "list", "--dir", root, "--no-config", "--format", "json", "report[debug].c:10"])
+    assert res.returncode == 1 and "use --lines report[debug].c:10" in res.stderr, (res.returncode, res.stderr[-300:])
     # a file whose name is written so is no error (named by a path; not a C source by its name)
     with open(os.path.join(root, "b.c:7"), "w") as f:
         f.write("int h(int c) { return c < 1; }\n")

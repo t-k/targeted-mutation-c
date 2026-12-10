@@ -3150,10 +3150,14 @@ static void note_machine_load(const tmt_config *cfg) {
   double load = 0;
   long ncpu = sysconf(_SC_NPROCESSORS_ONLN);
   if (cfg->quiet || getloadavg(&load, 1) != 1 || ncpu <= 0 || load <= (double)ncpu) return;
-  fprintf(stderr,
-          "targeted-mutation-c: note: the load average is %.1f on %ld CPUs; builds and tests run slower than alone, "
-          "and the baseline tests stop at %g s (--baseline-timeout)\n",
-          load, ncpu, cfg->baseline_timeout_sec);
+  char limit[96];
+  if (cfg->baseline_timeout_sec > 0) {
+    snprintf(limit, sizeof(limit), "and the baseline tests stop at %g s (--baseline-timeout)", cfg->baseline_timeout_sec);
+  } else {
+    snprintf(limit, sizeof(limit), "and the baseline tests have no time limit (--baseline-timeout 0)");
+  }
+  fprintf(stderr, "targeted-mutation-c: note: the load average is %.1f on %ld CPUs; builds and tests run slower than alone, %s\n",
+          load, ncpu, limit);
 }
 
 static int run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_stats *stats) {
@@ -3860,6 +3864,7 @@ static int run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_s
       const char *ctrl_env[] = { NULL };
       tmt_proc_result full_tres;
       int ftrc = tmt_runner_exec(cfg->test_cmd, abs_proj, ctrl_env, cfg->baseline_timeout_sec, cfg->kill_grace_sec, cfg->network_none, &full_tres);
+      stats->baseline_sec += full_tres.elapsed_sec;
       if (ftrc != 0 || full_tres.spawn_failed || full_tres.exit_code != 0 || full_tres.timed_out) {
         sb_free(&formatted_tf_cmd);
         stats->baseline_failed = true;
@@ -3941,6 +3946,7 @@ static int run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_s
     (void)collapse_build_copies(mutants, NULL, false, false, is_source_only, stats);
     compute_stats(mutants, stats);
     stats->total_sec = tmt_now_sec() - t_start;
+    stats->setup_sec = stats->total_sec; /* no mutant ran */
     trace_summary_free(&base_ts);
     sb_free(&formatted_tf_cmd);
     free(tf_cov);
@@ -4445,7 +4451,8 @@ static int run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_s
 
   /* 5c. Re-run survivors with the sanitizer build: an out-of-bounds access or undefined behaviour
      the tests do not check still fails there */
-  stats->mutants_sec = tmt_now_sec() - t_start - stats->setup_sec;
+  /* setup_sec is set when the mutants start (0: they did not) */
+  stats->mutants_sec = stats->setup_sec > 0 ? tmt_now_sec() - t_start - stats->setup_sec : 0;
   if (sanitizer_cfg && !stats->interrupted) {
     double san_start = tmt_now_sec();
     run_sanitizer_replays(sanitizer_cfg, abs_proj, workdir, mutants, sanitizer_timeout(mutant_timeout), ckpt_fp, stats);
@@ -4466,6 +4473,7 @@ static int run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_s
 
   compute_stats(mutants, stats);
   stats->total_sec = tmt_now_sec() - t_start;
+  if (stats->setup_sec == 0) stats->setup_sec = stats->total_sec - stats->sanitizer_sec;
 
   /* A signal that came after the mutants (the wrapper then reports the run interrupted) */
   uint32_t late_sig = 0;

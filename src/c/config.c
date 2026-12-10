@@ -28,11 +28,11 @@ void tmt_config_init_defaults(tmt_config *cfg) {
   cfg->timeout_recheck_serial = true;
 }
 
-/* Whether a target ends in :N or :N-M after a name (no glob characters): the digits in first and
+/* Whether a target ends in :N or :N-M after a name (no * or ?): the digits in first and
    last (last empty for :N) */
 bool tmt_target_looks_like_range(const char *t, char first[32], char last[32]) {
   const char *c = strrchr(t, ':');
-  if (!c || c == t || strpbrk(t, "*?[")) return false;
+  if (!c || c == t || strpbrk(t, "*?")) return false; /* the globs tmt_glob_match knows ([ is a letter) */
   const char *p = c + 1;
   size_t n = strspn(p, "0123456789");
   if (n == 0 || n >= 32) return false;

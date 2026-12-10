@@ -122,7 +122,7 @@ for idx, row in enumerate(rows):
     # the construct under test (a nested block's own loop has a condition and an increment too)
     mine = [m for m in mine if m["original"] == written]
     got = {m["replacement"] for m in mine}
-    assert expected <= got, (ctx, sorted(got), sorted(expected), src)
+    assert expected == got, (ctx, sorted(got), sorted(expected), src)
     for m in mine:
         assert m["original"] == written, (ctx, m["original"], written)
         verdict_ignored = m.get("verdict") == "ignored"
@@ -139,3 +139,178 @@ for idx, row in enumerate(rows):
         assert comp.returncode == 0, (ctx, m["replacement"], comp.stderr[-600:], mutated)
 
 print(f"[cli] S28 full rules: {len(rows)} PICT rows, each construct mutated as specified where it applies.")
+
+# --- The constructs a review found, through the real rebuild: each mutant's f.c, as the rebuild
+#     wrote it, is saved by the test command; none fails to compile, and each says what it should
+EDGE = r"""int g(int);
+int h(int);
+#define STEP(x) g(x); h(x)
+int nested(int *a, int i) { return a[i++]++; }
+int nested_ca(int *a, int i, int v) { a[i += 1] += v; return i; }
+int neg_pre(int i) { return -++i; }
+int macro_stmt(int x) { STEP(x); return x; }
+int counter(int x) { if (x + __COUNTER__) return 3; return __COUNTER__; }
+int multiline(int n) { return n +
+  __builtin_LINE(); }
+int digraph(int x) {
+  if (x
+%:define FLAG 3
+  + 1) return FLAG;
+  return 0;
+}
+int consts(int x) {
+  int a[2 + 3];
+  int b[10] = {[1 + 2] = 3};
+  static int c = 4 + 5;
+  struct { unsigned w : 1 + 2; } s = {0};
+  a[0] = x;
+  return a[0] + b[3] + c + (int)s.w;
+}
+int stmtexpr(int x) { return ({ x++; }); }
+int stmtexpr2(int x) { return ({ x++; x; }); }
+void nine(void) { g(1); g(2); g(3); g(4); g(5); g(6); g(7); g(8); g(9); (void)g(10); }
+int sw(int x) {
+  switch (x) {
+    case 1: if (x) return 1; break;
+    case 2 ... 4: if (x > 2) return 2; break;
+    case 5: return g(x == 5) + g(x - 5);
+  }
+  return 0;
+}
+int elvis(int x) { return (x++) ?: 7; }
+int loop(int x) { while (1) { if (x) break; } return 0U; }
+double zero_d(void) { return 0.0; }
+int paren0(void) { return (0); }
+void *np(void) { return (void *)0; }
+int init_cmp(int x) { int y = g(x < 3) + g(x * 2); return y; }
+"""
+EDGE_T = r"""int g(int x) { return x; }
+int h(int x) { return x; }
+int nested(int *, int); int nested_ca(int *, int, int); int neg_pre(int); int macro_stmt(int); int counter(int);
+int multiline(int); int digraph(int); int consts(int); int stmtexpr(int); int stmtexpr2(int); void nine(void);
+int sw(int); int elvis(int); int loop(int); double zero_d(void); int paren0(void); void *np(void); int init_cmp(int);
+int main(void) {
+  int a[4] = {0};
+  return nested(a, 0) + nested_ca(a, 0, 1) + neg_pre(1) + macro_stmt(1) + counter(1) + multiline(1) + digraph(1) +
+         consts(1) + stmtexpr(1) + stmtexpr2(1) + sw(1) + elvis(1) + loop(1) + (int)zero_d() + paren0() + (np() != 0) + init_cmp(1) < 0;
+}
+"""
+proj = os.path.join(scratch, "edge")
+dump = os.path.join(scratch, "edge-dump")
+os.makedirs(proj)
+os.makedirs(dump)
+with open(os.path.join(proj, "f.c"), "w") as f:
+    f.write(EDGE)
+with open(os.path.join(proj, "t.c"), "w") as f:
+    f.write(EDGE_T)
+res = subprocess.run([tmtc, "list", "--dir", proj, "--no-config", "--format", "json", "--full", "f.c"],
+                     capture_output=True, text=True, timeout=300)
+rp = json.loads(res.stdout)
+fs = rp["findings"]
+
+
+def of(fn, rule=None):
+    return [(m["original"], m["replacement"]) for m in fs if m["fn"] == fn and (rule is None or m["rule"] == rule)]
+
+
+# the outer operator, not the one inside the subscript
+assert ("a[i++]++", "a[i++]--") in of("nested", "inc-dec") and ("i++", "i--") in of("nested", "inc-dec"), of("nested")
+assert len(of("nested", "inc-dec")) == 2, of("nested")
+assert ("a[i += 1] += v", "a[i += 1] -= v") in of("nested_ca", "compound-assign"), of("nested_ca")
+assert len(of("nested_ca", "compound-assign")) == 2, of("nested_ca")
+# macros (one expanding to two statements, __COUNTER__, __builtin_LINE() over two lines, a digraph directive)
+assert not of("macro_stmt", "statement-remove"), of("macro_stmt")
+assert not [o for o, _ in of("counter") if "__COUNTER__" in o], of("counter")
+assert not [o for o, _ in of("multiline") if "__builtin_LINE" in o], of("multiline")
+assert not [o for o, _ in of("digraph") if "FLAG" in o or "%:" in o], of("digraph")
+# constant contexts in a block: array sizes, designators, static initializers, bit-field widths
+assert not [o for o, _ in of("consts") if o in ("2 + 3", "1 + 2", "4 + 5")], of("consts")
+# a statement expression's value stays; earlier statements may go
+assert not of("stmtexpr", "statement-remove") and of("stmtexpr2", "statement-remove") == [("x++", "(void)0")], \
+    (of("stmtexpr"), of("stmtexpr2"))
+# every statement of a long block, a call cast to void
+assert len(of("nine", "statement-remove")) == 10, of("nine")
+# below a declaration's initializer and in a case: comparisons as under the default profile, the
+# new rules as well
+dflt = json.loads(subprocess.run([tmtc, "list", "--dir", proj, "--no-config", "--format", "json", "f.c"],
+                                 capture_output=True, text=True, timeout=300).stdout)["findings"]
+for fn, cmp_text, arith in (("init_cmp", "x < 3", "x * 2"), ("sw", "x == 5", "x - 5")):
+    assert [m for m in dflt if m["fn"] == fn and m["original"] == cmp_text], (fn, [(m["fn"], m["original"]) for m in dflt])
+    assert [o for o, _ in of(fn, "arithmetic-op") if o == arith], (fn, of(fn))
+# the ids of the comparison, logical and loop-control mutants are those 0.4.0 gave (0e70192), under
+# either profile (sw aside: its case range's statement was not visited then, and its break of a
+# switch in no loop is gone)
+OLD_IDS = {("init_cmp", "x <= 3"): "d8168c3b0e59e86a", ("init_cmp", "x >= 3"): "b00c9b6c78d49c63",
+           ("init_cmp", "x < 2"): "fbcba23bac1caa63", ("init_cmp", "x < 4"): "b7a41150593d4646"}
+for prof_fs, extra in ((dflt, {}), (fs, {("loop", "continue"): "cfdfc851fdffb86c"})):
+    got = {(m["fn"], m["replacement"]): m["id"] for m in prof_fs
+           if m["fn"] != "sw" and (m["rule"].startswith("comparison") or m["rule"] in ("integer-threshold", "logical-op",
+                                                                                      "logical-operand", "loop-control"))}
+    assert got == {**OLD_IDS, **extra}, got
+# the break of a switch in no loop stays a break (continue would not compile)
+assert not of("sw", "loop-control"), of("sw")
+# the conditions in a switch's cases, a GNU case range too
+assert ("x", "0") in of("sw", "condition-const") and ("x > 2", "0") in of("sw", "condition-const"), of("sw")
+# GNU ?: holds its condition twice: one site
+assert of("elvis", "inc-dec") == [("x++", "x--")], of("elvis")
+# no mutant writes the value there already
+assert ("1", "1") not in of("loop", "condition-const") and ("1", "0") in of("loop", "condition-const"), of("loop")
+assert of("loop", "return-value") == [("0U", "1")], of("loop")
+assert of("zero_d", "return-value") == [("0.0", "1")] and of("paren0", "return-value") == [("(0)", "1")], \
+    (of("zero_d"), of("paren0"))
+assert not of("np", "return-value"), of("np")
+
+# through the rebuild: none fails to compile, each written as listed
+# (--timeout-as-killed: a condition of while (1) made 0 never ends)
+res = subprocess.run([tmtc, "analyze", "--dir", proj, "--no-config", "--format", "json", "--full", "-j", "4",
+                      "--timeout-as-killed",
+                      "--build-cmd", "$CC -std=gnu11 -w f.c t.c -o app",
+                      "--test-cmd", f'cp f.c "{dump}/$(mktemp -u XXXXXXXX).c"; ./app', "f.c"],
+                     capture_output=True, text=True, timeout=1800)
+rp = json.loads(res.stdout)
+assert rp["evaluation"] == "complete" and rp["summary"]["non_viable"] == 0 and rp["summary"]["incomplete"] == 0, \
+    (rp["summary"], [(m["original"], m["replacement"], m.get("detail")) for m in rp["findings"]
+                     if m["verdict"] in ("non-viable", "incomplete", "error")][:8])
+written = []
+for name in os.listdir(dump):
+    with open(os.path.join(dump, name)) as f:
+        written.append(f.read())
+
+
+def lines_of(prefix):
+    return {ln for text in written for ln in text.split("\n") if ln.startswith(prefix)}
+
+
+# each mutant of the line writes its own change (the outer ++ at the end, the inner one in the
+# subscript), and -- after a - is written apart from it
+assert lines_of("int nested(") == {"int nested(int *a, int i) { return a[i++]++; }",
+                                   "int nested(int *a, int i) { return a[i++]--; }",
+                                   "int nested(int *a, int i) { return a[i--]++; }",
+                                   "int nested(int *a, int i) { return 0; }"}, lines_of("int nested(")
+assert lines_of("int nested_ca(") == {"int nested_ca(int *a, int i, int v) { a[i += 1] += v; return i; }",
+                                      "int nested_ca(int *a, int i, int v) { a[i += 1] -= v; return i; }",
+                                      "int nested_ca(int *a, int i, int v) { a[i -= 1] += v; return i; }",
+                                      "int nested_ca(int *a, int i, int v) { (void)0; return i; }",
+                                      "int nested_ca(int *a, int i, int v) { a[i += 1] += v; return 0; }"}, \
+    lines_of("int nested_ca(")
+assert lines_of("int neg_pre(") == {"int neg_pre(int i) { return -++i; }", "int neg_pre(int i) { return - --i; }",
+                                    "int neg_pre(int i) { return (++i); }", "int neg_pre(int i) { return 0; }"}, \
+    lines_of("int neg_pre(")
+print("[cli] S28 full rules: nested operators, macros, constant contexts, statement expressions, cases and constants.")
+
+# --- Sites without a probe take no runtime slot: 32768 helpers with arithmetic before a comparison
+big = os.path.join(scratch, "slots")
+os.makedirs(big)
+with open(os.path.join(big, "f.c"), "w") as f:
+    for k in range(32768):
+        f.write(f"int f_{k}(int x) {{ return x + 1; }}\n")
+    f.write("int lt(int a, int b) { return a < b; }\n")
+with open(os.path.join(big, "t.c"), "w") as f:
+    f.write("int lt(int, int);\nint main(void) { return lt(1, 2) && !lt(2, 2) ? 0 : 1; }\n")
+res = subprocess.run([tmtc, "analyze", "--dir", big, "--no-config", "--format", "json", "--full", "--rule",
+                      "comparison-boundary", "--build-cmd", "$CC -w f.c t.c -o app", "--test-cmd", "./app", "f.c"],
+                     capture_output=True, text=True, timeout=1800)
+rp = json.loads(res.stdout) if res.stdout.strip() else None
+assert rp and rp["evaluation"] == "complete" and rp["summary"]["killed"] >= 1, \
+    (res.returncode, rp and rp["summary"], res.stderr[-600:])
+print("[cli] S28 full rules: thousands of rebuilt sites leave the comparisons their runtime slots.")
