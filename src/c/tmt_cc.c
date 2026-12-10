@@ -1147,7 +1147,7 @@ static bool bytes_contain(const char *hay, size_t hl, const char *needle, size_t
 }
 
 /* Whether the link's output took this member: its marker with the TU's site id is there. A member
-   whose marker is not spelled out (LLVM bitcode) is taken to be linked */
+   whose marker is not spelled out (LLVM bitcode, GCC's slim LTO objects) is taken to be linked */
 static bool member_in_link_output(const char *data, size_t len) {
   if (!g_link_out_data) return true;
   static const char part1[] = "tmt-c-", part2[] = "instrumented-tu:";
@@ -1158,6 +1158,11 @@ static bool member_in_link_output(const char *data, size_t len) {
   size_t ml = l1 + l2;
   for (size_t i = 0; i + ml + 8 <= len; i++) {
     if (data[i] == 't' && memcmp(data + i, mark, ml) == 0) {
+      /* the 8 hex digits spelled out (GCC's slim LTO objects store the string their own way:
+         not compared, taken to be linked) */
+      bool spelled = true;
+      for (size_t k = 0; k < 8; k++) spelled = spelled && isxdigit((unsigned char)data[i + ml + k]);
+      if (!spelled) return true;
       char full[48];
       memcpy(full, data + i, ml + 8);
       return bytes_contain(g_link_out_data, g_link_out_len, full, ml + 8);

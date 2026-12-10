@@ -1567,14 +1567,17 @@ static char *load_built_object_shas(const char *workdir, uint64_t build_id) {
    one of the build's own) */
 static tmt_strbuf g_digest_loose_shas;
 
-static bool built_member(const char *data, size_t len) {
+/* copy_of_loose: a member with the bytes of a loose object is a copy of the build's own. Not for
+   a thin archive's member, which is that file itself: a prebuilt one (vendor/libx.a T) names
+   prebuilt objects, an input */
+static bool built_member_of(const char *data, size_t len, bool copy_of_loose) {
   /* an object tmt-cc wrote in the run, whatever its form (bitcode, GCC's slim LTO objects, whose
      marker is compressed) */
   if (g_digest_built_shas || g_digest_loose_shas.len) {
     char sha[65];
     tmt_sha256_hex((const uint8_t *)data, len, sha);
     if (g_digest_built_shas && strstr(g_digest_built_shas, sha) != NULL) return true;
-    if (g_digest_loose_shas.len && strstr(g_digest_loose_shas.data, sha) != NULL) return true;
+    if (copy_of_loose && g_digest_loose_shas.len && strstr(g_digest_loose_shas.data, sha) != NULL) return true;
   }
   /* an instrumented object of an earlier build (its sidecar is gone): it carries that build's id */
   static const char part1[] = "tmt-c-", part2[] = "instrumented-tu";
@@ -1588,6 +1591,8 @@ static bool built_member(const char *data, size_t len) {
   }
   return false;
 }
+
+static bool built_member(const char *data, size_t len) { return built_member_of(data, len, true); }
 
 static uint32_t be32(const unsigned char *p) {
   return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | (uint32_t)p[3];
@@ -1921,7 +1926,7 @@ static void append_thin_archive_members(const char *abs_path, tmt_strbuf *sb) {
       size_t mlen = 0;
       char *mdata = mn > 0 && (size_t)mn < sizeof(member) ? tmt_read_file(member, &mlen) : NULL;
       if (mdata) tmt_sha256_hex((const uint8_t *)mdata, mlen, mhex);
-      if (!mdata || !built_member(mdata, mlen)) sb_appendf(sb, "T:%s=%s\n", name, mhex);
+      if (!mdata || !built_member_of(mdata, mlen, false)) sb_appendf(sb, "T:%s=%s\n", name, mhex);
       free(mdata);
     }
     if (!inline_data) {

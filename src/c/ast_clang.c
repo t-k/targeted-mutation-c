@@ -6,7 +6,16 @@
 
 #include "tmt_internal.h"
 
+/* libclang 21 marks parts of its header deprecated (CXRemapping), which GCC reports from the
+   header itself under -Werror; none of them is used here */
+#if defined(__GNUC__)
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wdeprecated-declarations"
+#endif
 #include <clang-c/Index.h>
+#if defined(__GNUC__)
+#pragma GCC diagnostic pop
+#endif
 #include <ctype.h>
 #include <dirent.h>
 #include <dlfcn.h>
