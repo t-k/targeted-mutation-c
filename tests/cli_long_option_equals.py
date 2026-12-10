@@ -104,7 +104,10 @@ _, report, _, _ = run("list", "--no-config", "--format=json", "a.c")
 rep = os.path.join(scratch, "report.json")
 with open(rep, "w") as f:
     f.write(report)
-assert run("explain", f"--from={rep}", "a.c:2") == run("explain", "--from", rep, "a.c:2")
+first_id = json.loads(report)["findings"][0]["id"]
+got = run("explain", f"--from={rep}", first_id)
+assert got == run("explain", "--from", rep, first_id), got[:3]
+assert got[0] == 0 and json.loads(got[1])["id"] == first_id, got[:3]
 
 # --help, --version and --list-rules still end parsing before a later `--full=1`, and the first
 # bad argument is the one reported
