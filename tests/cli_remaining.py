@@ -1463,7 +1463,7 @@ def section_d28():
     res, rp = analyze(root, "$CC main.c foo.c bar.c -o app", "./app", "--audit", "3", "--clone-exclude", "foo.c")
     assert rp["evaluation"] == "complete" and rp["summary"]["killed"] >= 1 and rp["summary"]["source_replays"] == 0 and \
         not any(f["verdict"] == "audit-disagreement" for f in rp["findings"]), \
-        ([(f["replacement"], f["verdict"]) for f in rp["findings"]], rp["summary"])
+        ([(f["replacement"], f["verdict"]) for f in rp["findings"]], rp["summary"], rp.get("error"), res.stderr[-600:])
     # GCC slim LTO objects in an archive: an unchanged project resumes from its checkpoint
     if sys.platform.startswith("linux") and cc_is_gcc():
         root = project("slim-lto", lib)
@@ -1656,6 +1656,8 @@ def section_d31():
     res, rp = analyze(root, "$CC c.c t.c -o app", "./app", "--full", paths=("c.c",))
     assert res.returncode in (0, 2) and rp is not None, res.stderr[-400:]
     # (and g's return value: f's holds the macro)
+    assert {(f["fn"], f["rule"]) for f in rp["findings"]} >= {("g", "comparison-boundary"), ("g", "return-value")}, \
+        [(f["fn"], f["rule"], f["original"]) for f in rp["findings"]]
     assert rp["summary"]["sites"] == 2 and not [f for f in rp["findings"] if f["original"] == "a || FALLBACK"] and \
         rp["summary"]["unreached"] == 0, (rp["summary"], [(f["original"], f["verdict"]) for f in rp["findings"]])
     # An incremental make that reuses an object outside the targets: the checkpoint resumes
@@ -2133,6 +2135,19 @@ def section_d38():
                          "--build-cmd", "$CC f.c t.c -o app", "--test-cmd", "sleep 0.4; ./app",
                          "--test-files", "tests/*.t", "--test-file-cmd", "sleep 0.3; ./app", "f.c"]).stdout)["summary"]
     assert sm["phases"]["baseline_test_sec"] >= 0.7, sm["phases"]
+    # every mutant taken from a checkpoint: none runs
+    ck = os.path.join(root2, "ck.jsonl")
+    base = [tmtc, "analyze", "--dir", root2, "--no-config", "--format", "json", "--build-cmd", "$CC f.c t.c -o app",
+            "--test-cmd", "./app", "--checkpoint", ck, "f.c"]
+    run(base)
+    ph = json.loads(run(base).stdout)["summary"]["phases"]
+    assert ph["mutants_sec"] == 0 and ph["setup_sec"] > 0, ph
+    # a baseline that runs past its limit: its time is the run's, before the mutants
+    rp = json.loads(run([tmtc, "analyze", "--dir", root2, "--no-config", "--format", "json", "--build-cmd",
+                         "$CC f.c t.c -o app", "--test-cmd", "sleep 3", "--baseline-timeout", "1", "f.c"]).stdout)
+    sm = rp["summary"]
+    assert rp["evaluation"] == "baseline-failed" and sm["duration_sec"] >= 1 and \
+        abs(sm["phases"]["setup_sec"] - sm["duration_sec"]) < 0.01, sm
     print("[cli] S26 the report says where the time went.")
 
 

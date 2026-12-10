@@ -3103,7 +3103,13 @@ static int run_analyze_locked(const tmt_config *cfg_in, tmt_mutant_list *mutants
               tmp_base, strerror(errno));
     }
   }
+  double started = tmt_now_sec();
   int rc = run_analyze(&run_cfg, mutants, stats);
+  if (stats->total_sec == 0) {
+    /* a run that stopped early (a failed or timed-out baseline): all of it before the mutants */
+    stats->total_sec = tmt_now_sec() - started;
+    stats->setup_sec = stats->total_sec;
+  }
   if (run_cfg.outputs_log[0]) {
     settle_instrumented_outputs(&run_cfg, run_cfg.outputs_log);
     unlink(run_cfg.outputs_log);
@@ -4266,7 +4272,7 @@ static int run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_s
     }
     size_t pending_total = pending_source + pending_probe;
     double eval_start = tmt_now_sec();
-    stats->setup_sec = eval_start - t_start;
+    if (pending_total > 0) stats->setup_sec = eval_start - t_start; /* 0: none runs (a resumed checkpoint) */
     wp.progress_start_sec = eval_start;
     wp.progress_last_sec = eval_start;
     wp.progress_interval_sec = tmt_progress_resolve_interval_sec(

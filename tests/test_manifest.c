@@ -91,10 +91,11 @@ static void test_multiline_source_mutant(void) {
   apply_one(src, expr, recorded, "x < 9", "int f(int x) {\n  return x < 9\n;\n}\n");
   /* The text as a direct scan records it (with the line break) */
   apply_one(src, expr, expr, "x <= // why\n         10", "int f(int x) {\n  return x <= // why\n         10;\n}\n");
-  /* A span that is not the recorded expression: replaced whole, as before */
-  apply_one(src, expr, "y < 10", "y <= 10", "int f(int x) {\n  return y <= 10\n;\n}\n");
-  /* Of the same length but another text: replaced whole too (its line comment as a block comment) */
-  apply_one(src, expr, "y < // why          10", "y <= // why          10", "int f(int x) {\n  return y <= /* why*/          10\n;\n}\n");
+  /* A span that is not the recorded expression (the record lost a character the source has, such as
+     a bidirectional control in a string): refused, a rewrite from the record would change it too */
+  apply_refused(src, expr, "y < 10", "y <= 10");
+  /* Of the same length but another text: refused too */
+  apply_refused(src, expr, "y < // why          10", "y <= // why          10");
   /* A line break before the change and none after it */
   static const char src2[] = "int g(int a) { return a\n    < 10; }\n";
   apply_one(src2, "a\n    < 10", "a     < 10", "a     <= 10", "int g(int a) { return a\n    <= 10; }\n");

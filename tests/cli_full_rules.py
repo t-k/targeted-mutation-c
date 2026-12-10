@@ -30,8 +30,8 @@ def construct(rule, ty):
     t = CTYPE[ty]
     if rule == "arith":
         if ty == "pointer":
-            return "", "return p + n;", "p + n", {"((p) - (n))", "(p)"}
-        return "", "return a + b;", "a + b", {"((a) - (b))", "(a)"}
+            return "", "return p + n;", "p + n", {"p - n", "(p)"}
+        return "", "return a + b;", "a + b", {"a - b", "(a)"}
     if rule == "bitwise":
         return "", "return a & b;", "a & b", {"((a) | (b))"}
     if rule == "unary":
@@ -183,16 +183,42 @@ double zero_d(void) { return 0.0; }
 int paren0(void) { return (0); }
 void *np(void) { return (void *)0; }
 int init_cmp(int x) { int y = g(x < 3) + g(x * 2); return y; }
+int mbreak(int n) {
+  while (n) {
+#define STOP break
+    STOP;
+#undef STOP
+    g(n);
+    n--;
+  }
+  return n;
+}
+int col(int n) { return n + __builtin_COLUMN(); }
+int cm(int a, int b) { return a /* units */ + b; }
+int matches(const char *, const char *);
+int bidi(const char *s) { if (matches(s, "\u2067tag")) return 1; return 0; }
+int sec(void) { return (/* value */ { g(1); }); }
+int fp(int mode) { int (*fn)(int) = mode ? g : h; return fn(1); }
+int pa(int n, int a[n + 1]) { return a[0] + n; }
+void ps(int x) { (g(x)); }
+int fe(int x) { if ((g(x), 1)) return 1; return 0; }
+int wide(void) { if ((unsigned __int128)1 << 64) return 1; return 0; }
+int swid(int x) { switch (x) { case 1: break; } return x < 3; }
 """
+EDGE = EDGE.replace("\\u2067", "\u2067")
 EDGE_T = r"""int g(int x) { return x; }
 int h(int x) { return x; }
 int nested(int *, int); int nested_ca(int *, int, int); int neg_pre(int); int macro_stmt(int); int counter(int);
 int multiline(int); int digraph(int); int consts(int); int stmtexpr(int); int stmtexpr2(int); void nine(void);
 int sw(int); int elvis(int); int loop(int); double zero_d(void); int paren0(void); void *np(void); int init_cmp(int);
+int mbreak(int); int col(int); int cm(int, int); int bidi(const char *); int sec(void); int fp(int); int pa(int, int *);
+void ps(int); int fe(int); int wide(void); int swid(int);
+int matches(const char *a, const char *b) { return a == b; }
 int main(void) {
   int a[4] = {0};
   return nested(a, 0) + nested_ca(a, 0, 1) + neg_pre(1) + macro_stmt(1) + counter(1) + multiline(1) + digraph(1) +
-         consts(1) + stmtexpr(1) + stmtexpr2(1) + sw(1) + elvis(1) + loop(1) + (int)zero_d() + paren0() + (np() != 0) + init_cmp(1) < 0;
+         consts(1) + stmtexpr(1) + stmtexpr2(1) + sw(1) + elvis(1) + loop(1) + (int)zero_d() + paren0() + (np() != 0) + init_cmp(1) +
+         mbreak(2) + col(1) + cm(1, 2) + bidi("") + sec() + fp(1) + pa(1, a) + fe(1) + wide() + swid(1) < 0;
 }
 """
 proj = os.path.join(scratch, "edge")
@@ -241,12 +267,31 @@ for fn, cmp_text, arith in (("init_cmp", "x < 3", "x * 2"), ("sw", "x == 5", "x 
 # either profile (sw aside: its case range's statement was not visited then, and its break of a
 # switch in no loop is gone)
 OLD_IDS = {("init_cmp", "x <= 3"): "d8168c3b0e59e86a", ("init_cmp", "x >= 3"): "b00c9b6c78d49c63",
-           ("init_cmp", "x < 2"): "fbcba23bac1caa63", ("init_cmp", "x < 4"): "b7a41150593d4646"}
+           ("init_cmp", "x < 2"): "fbcba23bac1caa63", ("init_cmp", "x < 4"): "b7a41150593d4646",
+           # after a case whose statement is a break (counted as 0.4.0 did not)
+           ("swid", "x <= 3"): "47e88d560fac7459", ("swid", "x >= 3"): "7a8f8650244bf2a3",
+           ("swid", "x < 2"): "3fd881de3afc8f74", ("swid", "x < 4"): "76f8798ed4fc004f"}
 for prof_fs, extra in ((dflt, {}), (fs, {("loop", "continue"): "cfdfc851fdffb86c"})):
     got = {(m["fn"], m["replacement"]): m["id"] for m in prof_fs
            if m["fn"] != "sw" and (m["rule"].startswith("comparison") or m["rule"] in ("integer-threshold", "logical-op",
                                                                                       "logical-operand", "loop-control"))}
     assert got == {**OLD_IDS, **extra}, got
+# a break from a macro is not rewritten (the text there is the invocation)
+assert not of("mbreak", "loop-control"), of("mbreak")
+# what reads its own column, a string the record would not keep as it is: no site there
+assert not [o for o, _ in of("col") if "__builtin_COLUMN" in o], of("col")
+assert not of("bidi", "condition-const") and not of("bidi", "condition-negate"), of("bidi")
+# swapped in place: the comment between operand and operator stays
+assert ("a /* units */ + b", "a /* units */ - b") in of("cm", "arithmetic-op"), of("cm")
+# a statement expression after a comment still gives its value; a statement in parentheses goes
+assert not of("sec", "statement-remove"), of("sec")
+assert of("ps", "statement-remove") == [("(g(x))", "(void)0")], of("ps")
+# the initializer of a function pointer is found; a parameter's array size is no site
+assert [r for o, r in of("fp", "condition-const") if o == "mode"], of("fp")
+assert not [o for o, _ in of("pa") if o == "n + 1"], of("pa")
+# a constant condition with an effect, or wider than 64 bits, gets both constants
+assert {r for o, r in of("fe", "condition-const")} == {"0", "1"}, of("fe")
+assert {r for o, r in of("wide", "condition-const")} == {"0", "1"}, of("wide")
 # the break of a switch in no loop stays a break (continue would not compile)
 assert not of("sw", "loop-control"), of("sw")
 # the conditions in a switch's cases, a GNU case range too
@@ -293,10 +338,26 @@ assert lines_of("int nested_ca(") == {"int nested_ca(int *a, int i, int v) { a[i
                                       "int nested_ca(int *a, int i, int v) { (void)0; return i; }",
                                       "int nested_ca(int *a, int i, int v) { a[i += 1] += v; return 0; }"}, \
     lines_of("int nested_ca(")
+assert "int cm(int a, int b) { return a /* units */ - b; }" in lines_of("int cm("), lines_of("int cm(")
 assert lines_of("int neg_pre(") == {"int neg_pre(int i) { return -++i; }", "int neg_pre(int i) { return - --i; }",
                                     "int neg_pre(int i) { return (++i); }", "int neg_pre(int i) { return 0; }"}, \
     lines_of("int neg_pre(")
 print("[cli] S28 full rules: nested operators, macros, constant contexts, statement expressions, cases and constants.")
+
+# --- A trigraph and a digraph split by a line splice are directives too (C11: trigraphs on)
+tri = os.path.join(scratch, "tri")
+os.makedirs(tri)
+with open(os.path.join(tri, "f.c"), "w") as f:
+    f.write("int tri(int x) {\n  return x +\n??=define FEATURE 1\n  1;\n}\n"
+            "int dig(int x) {\n  return x +\n%\\\n:define FEATURE2 1\n  1;\n}\n"
+            "int plain(int x) {\n  return x +\n  1;\n}\n")
+res = subprocess.run([tmtc, "list", "--dir", tri, "--no-config", "--format", "json", "--full", "--parse-arg", "-std=c11",
+                      "f.c"], capture_output=True, text=True, timeout=120)
+tf = json.loads(res.stdout)["findings"]
+assert not [m for m in tf if m["fn"] in ("tri", "dig") and m["rule"] in ("arithmetic-op", "return-value")], \
+    [(m["fn"], m["original"]) for m in tf]
+assert [m for m in tf if m["fn"] == "plain" and m["rule"] == "arithmetic-op"], tf
+print("[cli] S28 full rules: trigraph and spliced digraph directives.")
 
 # --- Sites without a probe take no runtime slot: 32768 helpers with arithmetic before a comparison
 big = os.path.join(scratch, "slots")

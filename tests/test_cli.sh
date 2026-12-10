@@ -366,6 +366,9 @@ for idx, row in enumerate(rows, 1):
     elif tk == "C_ONLY":
         assert proc.returncode == 0, (idx, row, proc.returncode, rep)
         assert s["sites"] == 1 + ret_sites and s["killed"] >= 3 and s["survived"] == 0 and s["incomplete"] == 0, (idx, row, s)
+        # the comparison's own mutants are killed, whatever the return values add
+        cmp_f = [f for f in rep["findings"] if f["rule"].startswith("comparison") or f["rule"] == "integer-threshold"]
+        assert len(cmp_f) >= 3 and all(f["verdict"] == "killed" for f in cmp_f), (idx, row, [(f["rule"], f["verdict"]) for f in cmp_f])
         if prof == "SOURCE_ONLY":
             assert s["source_replays"] >= 3 and s["probe_replays"] == 0, (idx, row, s)
             if quiet == "NO":

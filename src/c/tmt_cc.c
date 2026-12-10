@@ -250,16 +250,17 @@ static uint32_t reserve_ids(const char *workdir, const char *counter, uint32_t c
   return cur;
 }
 
-/* Site ids of a TU: the sites with a probe take runtime slots (below TMT_RT_MAX_SITES, one at least
-   so that the TU's marker is its own); the others, judged by rebuilding the source, ids above them
-   that take none (thousands of --full sites would fill the slots of the comparisons otherwise).
+/* Site ids of a TU: the sites with a probe take runtime slots (from 0, one at least so that the
+   TU's marker is its own; past TMT_RT_MAX_SITES they overflow as before); the others, judged by
+   rebuilding the source, ids from TMT_SOURCE_SITE_BASE that take none (thousands of --full sites
+   would fill the slots of the comparisons otherwise), apart from any probe's.
    Returns the TU's first slot id */
 static uint32_t assign_site_ids(const char *workdir, tmt_site_list *sites) {
   uint32_t n_probe = 0;
   for (size_t i = 0; i < sites->count; i++) n_probe += sites->items[i].probe_eligible && !sites->items[i].ignored;
   uint32_t base = reserve_ids(workdir, "site_counter.dat", n_probe > 0 ? n_probe : 1u);
   uint32_t n_other = (uint32_t)sites->count - n_probe;
-  uint32_t other = n_other ? TMT_RT_MAX_SITES + reserve_ids(workdir, "site_counter_source.dat", n_other) : 0;
+  uint32_t other = n_other ? TMT_SOURCE_SITE_BASE + reserve_ids(workdir, "site_counter_source.dat", n_other) : 0;
   uint32_t p = 0, q = 0;
   for (size_t i = 0; i < sites->count; i++) {
     tmt_site *st = &sites->items[i];

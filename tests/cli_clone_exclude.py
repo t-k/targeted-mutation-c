@@ -301,8 +301,10 @@ assert pre.returncode == 0, pre.stderr
 res = run([tmtc, "analyze", "--dir", only, "--no-config", "--format", "json", "--quiet",
            "--build-cmd", 'case "$CC" in *tmt-cc*) make -s -B;; *) make -s;; esac', "--test-cmd", "./app && ./app2",
            "--clone-exclude", "inc", "lib.c", "oth.c"])
-ctx = f"touch only replayed: rc={res.returncode} {res.stderr[-800:]} {res.stdout[:1500]}"
 rep = json.loads(res.stdout)
+ctx = f"touch only replayed: rc={res.returncode} {res.stderr[-800:]} " + \
+    str([(fd["file"], fd["replacement"], fd["verdict"], fd.get("detail")) for fd in rep["findings"]
+         if fd["verdict"] not in ("killed",)])
 assert res.returncode == 0 and rep["evaluation"] == "complete", ctx
 ev = {(fd["file"], fd["evidence"]) for fd in rep["findings"]}
 assert ("lib.c", "source-replay") in ev and ("oth.c", "replayed") in ev, ctx

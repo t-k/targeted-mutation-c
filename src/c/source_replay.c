@@ -823,19 +823,22 @@ int tmt_source_replay_mutant(const tmt_config *cfg, const char *abs_proj, const 
     iso_rm_rf(iso_dir);
     *out_verdict = TMT_V_NON_VIABLE;
     snprintf(out_evidence, 32, "source-replay");
-    /* with the build's last line that says error (what the compiler rejected) */
-    const char *t = bres.stderr_tail, *err_line = NULL;
-    for (const char *p = t; p && *p;) {
+    /* with the build's first line that says "error:" (the compiler's diagnostic, not the "1 error
+       generated." after it), or else its last line that says error */
+    const char *t = bres.stderr_tail, *err_line = NULL, *any_line = NULL;
+    for (const char *p = t; p && *p && !err_line;) {
       const char *nl = strchr(p, '\n');
       size_t n = nl ? (size_t)(nl - p) : strlen(p);
       for (size_t k = 0; k + 5 <= n; k++) {
         if (memcmp(p + k, "error", 5) == 0) {
-          err_line = p;
+          if (k + 6 <= n && p[k + 5] == ':') err_line = p;
+          else any_line = p;
           break;
         }
       }
       p = nl ? nl + 1 : NULL;
     }
+    if (!err_line) err_line = any_line;
     char line[200] = "";
     if (err_line) {
       char raw[200];

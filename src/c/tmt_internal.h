@@ -88,6 +88,10 @@ typedef struct tmt_strbuf_s {
 #define TMT_SRC_RHS_PTR 0x200u
 #define TMT_SRC_FLOAT 0x400u
 
+/* The first site id of the sites judged by rebuilding the source (assign_site_ids in tmt_cc.c): far
+   above any probe's, which count up from 0 */
+#define TMT_SOURCE_SITE_BASE 0x80000000u
+
 typedef struct tmt_site_s {
   uint32_t site_id;          /* runtime slot index within build */
   uint32_t rule;             /* primary rule (1..17) */

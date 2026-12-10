@@ -453,7 +453,13 @@ static bool span_has_directive(const char *src, unsigned a, unsigned b) {
       break;
     }
     if (j < b && src[j] == '#') return true;
-    if (j + 1 < b && src[j] == '%' && src[j + 1] == ':') return true; /* the digraph of # */
+    /* the digraph %: (a line splice may stand between its characters) and the trigraph ??= */
+    if (j < b && src[j] == '%') {
+      unsigned k = j + 1;
+      while (k + 1 < b && src[k] == '\\' && src[k + 1] == '\n') k += 2;
+      if (k < b && src[k] == ':') return true;
+    }
+    if (j + 2 < b && src[j] == '?' && src[j + 1] == '?' && src[j + 2] == '=') return true;
   }
   return false;
 }
@@ -608,19 +614,40 @@ static uint32_t operand_flags(CXCursor lhs, CXCursor rhs) {
   return f;
 }
 
-/* Whether [s, e) spans lines and calls __builtin_LINE(): a rewrite is written on the span's first
-   line (tmt_apply_single_source_mutant refuses it) */
+/* Whether [s, e) reads where it is written: __builtin_COLUMN() (a rewrite moves the text in its
+   line), __builtin_LINE() over lines (a rewrite is written on the span's first line) */
 static bool span_reads_its_line(const scan_ctx *ctx, unsigned s, unsigned e) {
-  if (!memchr(ctx->src + s, '\n', e - s)) return false;
+  bool lines = memchr(ctx->src + s, '\n', e - s) != NULL;
   for (unsigned i = s; i + 14 <= e; i++) {
-    if (memcmp(ctx->src + i, "__builtin_LINE", 14) == 0) return true;
+    if (i + 16 <= e && memcmp(ctx->src + i, "__builtin_COLUMN", 16) == 0) return true;
+    if (lines && memcmp(ctx->src + i, "__builtin_LINE", 14) == 0) return true;
   }
   return false;
 }
 
-/* Whether [s, e) overlaps a macro expansion of the main file (or reads its own line) */
+/* Whether the text of [s, e) is recorded as it is (tmt_sanitize_terminal in the compiler's sidecar
+   keeps it, line breaks and tabs as spaces aside): a rewrite from a text that lost a character
+   would change that text too */
+static bool span_records_whole(const scan_ctx *ctx, unsigned s, unsigned e) {
+  char raw[sizeof(((tmt_site *)0)->expr_text)], clean[sizeof(raw) * 4];
+  if (e - s >= sizeof(raw)) return true; /* not recorded whole anyway: refused where it is rewritten */
+  memcpy(raw, ctx->src + s, e - s);
+  raw[e - s] = '\0';
+  if (strlen(raw) != e - s) return false; /* a NUL in it */
+  tmt_sanitize_terminal(raw, clean, sizeof(clean));
+  if (strlen(clean) != e - s) return false;
+  for (unsigned i = 0; i < e - s; i++) {
+    char a = raw[i] == '\n' || raw[i] == '\t' || raw[i] == '\r' ? ' ' : raw[i];
+    char b = clean[i] == '\n' || clean[i] == '\t' || clean[i] == '\r' ? ' ' : clean[i];
+    if (a != b) return false;
+  }
+  return true;
+}
+
+/* Whether [s, e) overlaps a macro expansion of the main file (or reads its own line, or would not
+   be recorded as it is) */
 static bool span_has_macro(const scan_ctx *ctx, unsigned s, unsigned e) {
-  if (span_reads_its_line(ctx, s, e)) return true;
+  if (span_reads_its_line(ctx, s, e) || !span_records_whole(ctx, s, e)) return true;
   size_t lo = 0, hi = ctx->n_mx;
   while (lo < hi) { /* the first expansion that ends after s */
     size_t mid = lo + (hi - lo) / 2;
@@ -765,8 +792,11 @@ static void push_source_site(scan_ctx *ctx, CXCursor node, uint32_t rule, uint32
   tmt_site_list_push(ctx->out, &site);
 }
 
-/* The value of a constant expression: 1 nonzero, 0 zero, -1 not a constant */
+/* The value of a constant expression: 1 nonzero, 0 zero, -1 not a constant (or one with effects,
+   (log(), 1), or wider than 64 bits, which the accessors cut) */
 static int const_truth(CXCursor c) {
+  long long size = g_lc.Type_getSizeOf(g_lc.getCanonicalType(g_lc.getCursorType(c)));
+  if (size > 8 || subtree_has_side_effect(c)) return -1;
   CXEvalResult ev = g_lc.Cursor_Evaluate(c);
   if (!ev) return -1;
   int r = -1;
@@ -782,7 +812,7 @@ static bool is_null_constant(CXCursor c) {
   for (int depth = 0; depth < 16; depth++) {
     enum CXCursorKind k = g_lc.getCursorKind(c);
     if (k == CXCursor_IntegerLiteral) return const_truth(c) == 0;
-    if (k == CXCursor_GNUNullExpr) return true;
+    if (k == CXCursor_GNUNullExpr || k == CXCursor_CXXNullPtrLiteralExpr) return true; /* nullptr (C23) */
     if (k != CXCursor_ParenExpr && k != CXCursor_CStyleCastExpr && k != CXCursor_UnexposedExpr) return false;
     child_list cl = { 0 };
     g_lc.visitChildren(c, collect_children, &cl);
@@ -806,7 +836,8 @@ static bool statement_acts(CXCursor c) {
     return uk == CXUnaryOperator_PostInc || uk == CXUnaryOperator_PreInc || uk == CXUnaryOperator_PostDec ||
            uk == CXUnaryOperator_PreDec;
   }
-  if (ck == CXCursor_CStyleCastExpr && g_lc.getCanonicalType(g_lc.getCursorType(c)).kind == CXType_Void) {
+  if (ck == CXCursor_ParenExpr ||
+      (ck == CXCursor_CStyleCastExpr && g_lc.getCanonicalType(g_lc.getCursorType(c)).kind == CXType_Void)) {
     child_list cl = { 0 };
     g_lc.visitChildren(c, collect_children, &cl);
     bool acts = cl.count > 0 && statement_acts(cl.c[cl.count - 1]);
@@ -816,14 +847,27 @@ static bool statement_acts(CXCursor c) {
   return false;
 }
 
-/* Whether the block at offset s is the body of a GNU statement expression: "({" */
-static bool block_is_statement_expression(const scan_ctx *ctx, unsigned s) {
+/* The character before offset s, blanks, line splices and block comments skipped ('\0': none) */
+static char char_before(const scan_ctx *ctx, unsigned s) {
   while (s > 0) {
     char ch = ctx->src[--s];
-    if (ch == ' ' || ch == '\t' || ch == '\n' || ch == '\r' || ch == '\f' || ch == '\v') continue;
-    return ch == '(';
+    if (ch == ' ' || ch == '\t' || ch == '\n' || ch == '\r' || ch == '\f' || ch == '\v' || ch == '\\') continue;
+    if (ch == '/' && s > 0 && ctx->src[s - 1] == '*') {
+      /* back to the comment's start */
+      s--;
+      while (s >= 2 && !(ctx->src[s - 2] == '/' && ctx->src[s - 1] == '*')) s--;
+      if (s < 2) return '\0';
+      s -= 2;
+      continue;
+    }
+    return ch;
   }
-  return false;
+  return '\0';
+}
+
+/* Whether the block at offset s is the body of a GNU statement expression: "({" */
+static bool block_is_statement_expression(const scan_ctx *ctx, unsigned s) {
+  return char_before(ctx, s) == '(';
 }
 
 /* Where a declaration's initializer starts: after the first "=" at bracket depth 0 from its name
@@ -840,7 +884,7 @@ static unsigned decl_init_offset(const scan_ctx *ctx, unsigned name, unsigned en
     } else if (ch == '(' || ch == '[' || ch == '{') {
       depth++;
     } else if (ch == ')' || ch == ']' || ch == '}') {
-      depth--;
+      if (depth > 0) depth--; /* one opened before the name: int (*fn)(int) = ... */
     } else if (depth == 0 && ch == '=') {
       return i + 1;
     } else if (depth == 0 && (ch == ',' || ch == ';')) {
@@ -890,7 +934,12 @@ static void scan_source_rules(scan_ctx *ctx, CXCursor cursor, enum CXCursorKind 
     int at = kind == CXCursor_DoStmt ? 1 : kind == CXCursor_ForStmt ? 1 : 0;
     bool known = kind == CXCursor_ForStmt ? cl.count == 4 : kind == CXCursor_ConditionalOperator ? cl.count == 3 :
                  kind == CXCursor_IfStmt ? cl.count >= 2 && cl.count <= 3 : cl.count == 2;
-    if (known && at < cl.count && g_lc.isExpression(g_lc.getCursorKind(cl.c[at]))) {
+    /* and written where a condition stands: after "(" (if, while, do), after ";" (for); C++'s
+       for (; int x = n; ) points its condition at the declarator */
+    unsigned cs = 0, ce = 0;
+    char before = known && at < cl.count && cursor_span(ctx, cl.c[at], &cs, &ce) ? char_before(ctx, cs) : '\0';
+    bool placed = kind == CXCursor_ConditionalOperator || (kind == CXCursor_ForStmt ? before == ';' : before == '(');
+    if (known && placed && at < cl.count && g_lc.isExpression(g_lc.getCursorKind(cl.c[at]))) {
       /* a constant condition (while (1)) gets no mutant that writes the same value */
       int t = const_truth(cl.c[at]);
       uint32_t op = t == 1 ? 1u : t == 0 ? 2u : 0u;
@@ -1010,7 +1059,24 @@ static enum CXChildVisitResult ast_visit_node(CXCursor cursor, CXClientData data
   if (kind == CXCursor_CaseStmt) {
     child_list cl = { 0 };
     g_lc.visitChildren(cursor, collect_children, &cl);
-    if (cl.count >= 2) ast_visit_one(cl.c[cl.count - 1], cursor, ctx);
+    if (cl.count >= 2) {
+      /* A statement is visited itself; an expression, a break or a continue as 0.4.0 did: its
+         children only (so that the occurrences, and the ids, after it stay), the rules judged by
+         rebuilding the source on the node apart */
+      CXCursor body = cl.c[cl.count - 1];
+      enum CXCursorKind bk = g_lc.getCursorKind(body);
+      if (bk == CXCursor_IfStmt || bk == CXCursor_WhileStmt || bk == CXCursor_ForStmt || bk == CXCursor_DoStmt ||
+          bk == CXCursor_SwitchStmt || bk == CXCursor_ReturnStmt || bk == CXCursor_CompoundStmt ||
+          bk == CXCursor_DefaultStmt || bk == CXCursor_LabelStmt) {
+        ast_visit_one(body, cursor, ctx);
+      } else {
+        if (g_lc.isExpression(bk) && ctx->no_src_rules == 0 && ctx->opts->profile != TMT_PROFILE_TARGETED &&
+            ctx->opts->profile != TMT_PROFILE_LOGIC) {
+          scan_source_rules(ctx, body, bk);
+        }
+        g_lc.visitChildren(body, ast_visit, ctx);
+      }
+    }
     free(cl.c);
     return CXChildVisit_Continue;
   }
@@ -1024,7 +1090,7 @@ static enum CXChildVisitResult ast_visit_node(CXCursor cursor, CXClientData data
       (kind == CXCursor_VarDecl || kind == CXCursor_InitListExpr || kind == CXCursor_CompoundLiteralExpr ||
        kind == CXCursor_CStyleCastExpr || kind == CXCursor_GenericSelectionExpr || kind == CXCursor_StructDecl ||
        kind == CXCursor_UnionDecl || kind == CXCursor_EnumDecl || kind == CXCursor_TypedefDecl ||
-       kind == CXCursor_FieldDecl) &&
+       kind == CXCursor_FieldDecl || kind == CXCursor_ParmDecl) &&
       ctx->in_const_ctx == 0) {
     if (kind != CXCursor_VarDecl && kind != CXCursor_InitListExpr && kind != CXCursor_CompoundLiteralExpr &&
         kind != CXCursor_CStyleCastExpr && kind != CXCursor_GenericSelectionExpr) {
@@ -1250,9 +1316,11 @@ static enum CXChildVisitResult ast_visit_node(CXCursor cursor, CXClientData data
   } else if (ctx->opts->profile != TMT_PROFILE_TARGETED && ctx->opts->profile != TMT_PROFILE_LOGIC &&
              ctx->current_fn[0] != '\0' &&
              (kind == CXCursor_BreakStmt || kind == CXCursor_ContinueStmt)) {
-    unsigned line = 0, col = 0, s_off = 0, e_off = 0;
+    unsigned line = 0, col = 0, s_off = 0, e_off = 0, exp_s = 0, exp_e = 0;
     g_lc.getSpellingLocation(start_loc, NULL, &line, &col, &s_off);
     g_lc.getSpellingLocation(g_lc.getRangeEnd(range), NULL, NULL, NULL, &e_off);
+    g_lc.getExpansionLocation(start_loc, NULL, NULL, NULL, &exp_s);
+    g_lc.getExpansionLocation(g_lc.getRangeEnd(range), NULL, NULL, NULL, &exp_e);
     if (s_off < e_off && e_off <= ctx->src_len &&
         verify_tokens_non_macro(ctx, range, NULL, 0, NULL, NULL)) {
       uint32_t occ = ++ctx->fn_occ_counter;
@@ -1261,6 +1329,8 @@ static enum CXChildVisitResult ast_visit_node(CXCursor cursor, CXClientData data
       } else if (kind == CXCursor_BreakStmt && ctx->loop_depth == 0) {
         /* the break of a switch in no loop: continue would not compile (counted above all the
            same, so that the occurrences after it stay what they were) */
+      } else if (exp_s >= exp_e || span_has_macro(ctx, exp_s, exp_e)) {
+        /* from a macro (#define STOP break): the text there is the invocation; counted above too */
       } else {
         tmt_site site;
         memset(&site, 0, sizeof(site));

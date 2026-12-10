@@ -119,8 +119,9 @@ for idx, row in enumerate(rows):
         # exactly its two mutants, judged (equivalent: they survive, or are ignored when named)
         mine = sorted((fd["rule"], fd["replacement"]) for fd in found if fixture_stmt(fd))
         assert mine == [("compound-assign", "z/=1"), ("statement-remove", "(void)0")], f"{ctx} {mine}"
-        assert all(fd["verdict"] not in ("non-viable", "error", "incomplete", "timeout") for fd in found
-                   if fixture_stmt(fd)), ctx
+        # equivalent: survived (z is z either way), or ignored when the directive names them
+        assert all(fd["verdict"] not in ("non-viable", "error", "incomplete", "timeout", "killed", "unreached")
+                   for fd in found if fixture_stmt(fd)), (ctx, [(fd["rule"], fd["verdict"]) for fd in found if fixture_stmt(fd)])
     survivors_elsewhere = [fd for fd in found if fd["verdict"] not in ("killed", "ignored") and not fixture_stmt(fd)]
     assert res.returncode == 0 or (res.returncode == 2 and path == "analyze" and not survivors_elsewhere), ctx
     rules = {(fd["rule"], fd["col"]) for fd in found}

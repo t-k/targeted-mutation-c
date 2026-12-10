@@ -563,7 +563,10 @@ int tmt_apply_single_source_mutant(const char *src, size_t src_len,
   size_t span = m->end_off >= m->start_off && m->end_off <= src_len ? (size_t)(m->end_off - m->start_off) : 0;
   bool same = span > 0 && span == olen;
   for (size_t i = 0; same && i < olen; i++) same = flat_char(src[m->start_off + i]) == flat_char(m->original[i]);
-  if (same) {
+  /* A recorded text that is not the source's (the record drops what a terminal would misread, such
+     as a bidirectional control in a string): a rewrite from it would change that text too */
+  if (!same) return -1;
+  {
     size_t rlen = rlens[0];
     size_t pre = 0;
     while (pre < olen && pre < rlen && flat_char(m->original[pre]) == flat_char(repl[pre])) pre++;
@@ -809,6 +812,22 @@ static int site_part(const tmt_site *s, uint32_t a, uint32_t b, const char **tex
   return (int)(b - a);
 }
 
+/* The operator swapped where it is written, with a blank on a side where it touches another
+   character (a+-b as a - -b, not a--b): for operators of the same precedence and associativity,
+   whose operands then group as before; comments, line breaks and columns stay */
+static bool swap_op_in_place(const tmt_site *s, const char *op, char *out, size_t cap) {
+  size_t olen = strlen(s->expr_text);
+  if (s->op_start_off < s->start_off || s->op_end_off <= s->op_start_off || s->op_end_off - s->start_off > olen) {
+    return false;
+  }
+  size_t pre = s->op_start_off - s->start_off, post = s->op_end_off - s->start_off;
+  bool lpad = pre > 0 && !isspace((unsigned char)s->expr_text[pre - 1]);
+  bool rpad = post < olen && !isspace((unsigned char)s->expr_text[post]);
+  int n = snprintf(out, cap, "%.*s%s%s%s%s", (int)pre, s->expr_text, lpad ? " " : "", op, rpad ? " " : "",
+                   s->expr_text + post);
+  return n > 0 && (size_t)n < cap;
+}
+
 /* "((L) op (R))": the operands as they are written, grouped as the original groups them */
 static bool binary_form(const tmt_site *s, const char *op, char *out, size_t cap) {
   const char *l = NULL, *r = NULL;
@@ -835,7 +854,7 @@ static void expand_source_rule(const tmt_site *s, uint64_t build_id, tmt_mutant_
     else if (kind == TMT_SRC_MUL) to = "/";
     else if (kind == TMT_SRC_DIV) to = "*";
     else if (kind == TMT_SRC_REM && !fl) to = "*";
-    if (to && binary_form(s, to, repl, sizeof(repl))) {
+    if (to && swap_op_in_place(s, to, repl, sizeof(repl))) {
       snprintf(desc, sizeof(desc), "replace %s with %s", from, to);
       push_mutant(out, s, build_id, TMT_RULE_ARITH_OP, 1u, 0, repl, desc, false);
     }
@@ -853,7 +872,9 @@ static void expand_source_rule(const tmt_site *s, uint64_t build_id, tmt_mutant_
                      kind == TMT_SRC_SHR ? "<<" : NULL;
     const char *from = kind == TMT_SRC_AND ? "&" : kind == TMT_SRC_OR ? "|" :
                        kind == TMT_SRC_XOR ? "^" : kind == TMT_SRC_SHL ? "<<" : ">>";
-    if (to && binary_form(s, to, repl, sizeof(repl))) {
+    /* << and >> share a precedence: swapped in place; &, | and ^ do not: grouped as written */
+    bool same_level = kind == TMT_SRC_SHL || kind == TMT_SRC_SHR;
+    if (to && (same_level ? swap_op_in_place(s, to, repl, sizeof(repl)) : binary_form(s, to, repl, sizeof(repl)))) {
       snprintf(desc, sizeof(desc), "replace %s with %s", from, to);
       push_mutant(out, s, build_id, TMT_RULE_BITWISE_OP, 1u, 0, repl, desc, false);
     }
