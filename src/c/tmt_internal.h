@@ -345,6 +345,11 @@ typedef struct tmt_stats_s {
   double baseline_build_sec;
   double baseline_sec;
   double total_sec;
+  /* where the time went: everything before the first mutant (scan, copies, the baseline build and
+     tests, the copy check, the sanitizer baseline), the mutants, the sanitizer re-runs */
+  double setup_sec;
+  double mutants_sec;
+  double sanitizer_sec;
   uint32_t merged_build_copies;   /* duplicate compiled copies folded into another finding */
   tmt_scan_summary scan;
 } tmt_stats;

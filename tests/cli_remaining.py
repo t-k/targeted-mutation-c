@@ -2090,7 +2090,28 @@ def section_d37():
     print("[cli] S26 the sanitizer build re-runs a short allocation; skipped survivors are counted with reasons.")
 
 
+
+# --- D38: where the time went ---------------------------------------------------------------------
+def section_d38():
+    root = project("phases", {"f.c": "int lt(int a, int b) { return a < b; }\n",
+                              "t.c": "int lt(int, int);\nint main(void) { return lt(1, 2) && !lt(2, 2) ? 0 : 1; }\n"})
+    args = [tmtc, "analyze", "--dir", root, "--no-config", "--build-cmd", "$CC f.c t.c -o app",
+            "--test-cmd", "sleep 0.3; ./app", "f.c"]
+    res = run(args + ["--format", "json"])
+    sm = json.loads(res.stdout)["summary"]
+    ph = sm["phases"]
+    assert set(ph) == {"setup_sec", "baseline_build_sec", "baseline_test_sec", "mutants_sec", "sanitizer_sec"}, ph
+    # the baseline is part of the setup; the parts add up to the total
+    assert ph["baseline_test_sec"] >= 0.3 and ph["setup_sec"] >= ph["baseline_build_sec"] + ph["baseline_test_sec"] - 0.01, ph
+    assert ph["mutants_sec"] > 0 and ph["sanitizer_sec"] == 0, ph
+    assert abs(ph["setup_sec"] + ph["mutants_sec"] + ph["sanitizer_sec"] - sm["duration_sec"]) < 0.5, (ph, sm["duration_sec"])
+    text = run(args + ["--format", "text"]).stdout
+    assert re.search(r"^time: [0-9.]+s before the mutants \(baseline build [0-9.]+s, tests [0-9.]+s\), [0-9.]+s on the mutants$",
+                     text, re.M), text[-600:]
+    print("[cli] S26 the report says where the time went.")
+
+
 only = {t for t in os.environ.get("S26_ONLY", "").split(",") if t}
-for tag, fn in (("D1", section_d1), ("D2", section_d2), ("D3", section_d3), ("D8/D9", section_d8_d9), ("D4", section_d4), ("D5", section_d5), ("D6", section_d6), ("D13", section_d13), ("D14", section_d14), ("D15", section_d15), ("D17", section_d17), ("D19", section_d19), ("D20", section_d20), ("D21", section_d21), ("D22", section_d22), ("D23", section_d23), ("D24", section_d24), ("D25", section_d25), ("D26", section_d26), ("D27", section_d27), ("D28", section_d28), ("D29", section_d29), ("D30", section_d30), ("D31", section_d31), ("D32", section_d32), ("D33", section_d33), ("D34", section_d34), ("D35", section_d35), ("D36", section_d36), ("D37", section_d37)):
+for tag, fn in (("D1", section_d1), ("D2", section_d2), ("D3", section_d3), ("D8/D9", section_d8_d9), ("D4", section_d4), ("D5", section_d5), ("D6", section_d6), ("D13", section_d13), ("D14", section_d14), ("D15", section_d15), ("D17", section_d17), ("D19", section_d19), ("D20", section_d20), ("D21", section_d21), ("D22", section_d22), ("D23", section_d23), ("D24", section_d24), ("D25", section_d25), ("D26", section_d26), ("D27", section_d27), ("D28", section_d28), ("D29", section_d29), ("D30", section_d30), ("D31", section_d31), ("D32", section_d32), ("D33", section_d33), ("D34", section_d34), ("D35", section_d35), ("D36", section_d36), ("D37", section_d37), ("D38", section_d38)):
     if not only or any(t in only for t in tag.split("/")):
         fn()

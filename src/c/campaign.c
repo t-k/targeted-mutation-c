@@ -3134,8 +3134,26 @@ static void time_limit_note(bool timed_out, double limit_sec, const char *option
     out[0] = '\0';
     return;
   }
+  double load = 0;
+  long ncpu = sysconf(_SC_NPROCESSORS_ONLN);
+  char now[96] = "";
+  if (getloadavg(&load, 1) == 1 && ncpu > 0) {
+    snprintf(now, sizeof(now), "; the load average is %.1f on %ld CPUs now", load, ncpu);
+  }
   snprintf(out, cap, "; it ran past its time limit of %g s (raise it with %s <SEC> or %s in tmt.toml; a loaded "
-                     "machine runs it slower)", limit_sec, option, key);
+                     "machine runs it slower%s)", limit_sec, option, key, now);
+}
+
+/* A machine busier than its CPUs (other runs, builds): said before the baseline, whose time limit
+   does not grow with the load */
+static void note_machine_load(const tmt_config *cfg) {
+  double load = 0;
+  long ncpu = sysconf(_SC_NPROCESSORS_ONLN);
+  if (cfg->quiet || getloadavg(&load, 1) != 1 || ncpu <= 0 || load <= (double)ncpu) return;
+  fprintf(stderr,
+          "targeted-mutation-c: note: the load average is %.1f on %ld CPUs; builds and tests run slower than alone, "
+          "and the baseline tests stop at %g s (--baseline-timeout)\n",
+          load, ncpu, cfg->baseline_timeout_sec);
 }
 
 static int run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_stats *stats) {
@@ -3147,6 +3165,7 @@ static int run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_s
   double t_start = tmt_now_sec();
   tmt_runner_install_signal_handlers();
   tmt_runner_set_private_tmpdir(!cfg->shared_tmpdir);
+  note_machine_load(cfg);
 
   if (!cfg->build_cmd[0] || (!cfg->test_cmd[0] && !(cfg->test_file_cmd[0] && cfg->test_files_glob[0]))) {
     stats->baseline_failed = true;
@@ -4241,6 +4260,7 @@ static int run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_s
     }
     size_t pending_total = pending_source + pending_probe;
     double eval_start = tmt_now_sec();
+    stats->setup_sec = eval_start - t_start;
     wp.progress_start_sec = eval_start;
     wp.progress_last_sec = eval_start;
     wp.progress_interval_sec = tmt_progress_resolve_interval_sec(
@@ -4425,8 +4445,11 @@ static int run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_s
 
   /* 5c. Re-run survivors with the sanitizer build: an out-of-bounds access or undefined behaviour
      the tests do not check still fails there */
+  stats->mutants_sec = tmt_now_sec() - t_start - stats->setup_sec;
   if (sanitizer_cfg && !stats->interrupted) {
+    double san_start = tmt_now_sec();
     run_sanitizer_replays(sanitizer_cfg, abs_proj, workdir, mutants, sanitizer_timeout(mutant_timeout), ckpt_fp, stats);
+    stats->sanitizer_sec = tmt_now_sec() - san_start;
   }
   free(sanitizer_cfg);
   mark_out_of_bounds_suspects(abs_proj, mutants);

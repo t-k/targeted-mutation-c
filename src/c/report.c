@@ -182,6 +182,12 @@ static void emit_text(const tmt_config *cfg, const tmt_mutant_list *mutants,
     fprintf(fp, "sanitizer build: %u survivors re-run, %u killed there, %u not judged, %u not re-run (reasons above)\n",
             stats->sanitizer_replays, stats->sanitizer_kills, stats->sanitizer_inconclusive, stats->sanitizer_skipped);
   }
+  if (stats->setup_sec > 0) {
+    fprintf(fp, "time: %.1fs before the mutants (baseline build %.1fs, tests %.1fs), %.1fs on the mutants", stats->setup_sec,
+            stats->baseline_build_sec, stats->baseline_sec, stats->mutants_sec);
+    if (cfg->sanitizer_build_cmd[0]) fprintf(fp, ", %.1fs re-running survivors in the sanitizer build", stats->sanitizer_sec);
+    fprintf(fp, "\n");
+  }
   emit_scan_text(stats, fp);
 }
 
@@ -270,7 +276,11 @@ static void emit_json(const tmt_mutant_list *mutants, const tmt_stats *stats, FI
     stats->merged_build_copies, stats->interrupted ? "true" : "false");
   if (denom > 0) sb_appendf(&sb, "%.2f", 100.0 * (double)stats->killed / (double)denom);
   else sb_append_str(&sb, "null");
-  sb_appendf(&sb, ",\"duration_sec\":%.3f},\"scan\":", stats->total_sec);
+  sb_appendf(&sb,
+             ",\"duration_sec\":%.3f,\"phases\":{\"setup_sec\":%.3f,\"baseline_build_sec\":%.3f,"
+             "\"baseline_test_sec\":%.3f,\"mutants_sec\":%.3f,\"sanitizer_sec\":%.3f}},\"scan\":",
+             stats->total_sec, stats->setup_sec, stats->baseline_build_sec, stats->baseline_sec, stats->mutants_sec,
+             stats->sanitizer_sec);
   tmt_scan_summary_json(&stats->scan, &sb);
   sb_append_str(&sb, ",\"findings\":[");
 
