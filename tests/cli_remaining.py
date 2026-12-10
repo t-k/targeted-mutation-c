@@ -2180,7 +2180,53 @@ def section_d39():
     print("[cli] S26 a target written as a line range that names no file points to --lines.")
 
 
+# --- D40: a logical chain written over several lines, built with -Werror=misleading-indentation -----
+def section_d40():
+    # The probe of a && / || writes its operands into if statements. The line breaks between the
+    # operands move into those statements (the lines after keep their numbers), and an unbraced if
+    # followed by a statement on the next line is what -Wmisleading-indentation reports.
+    # PICT multiline_logic.tsv: operator x number of terms x where the line breaks x the context
+    for i, row in enumerate(rows("multiline_logic.tsv")):
+        is_and, n = row["Op"] == "and", int(row["Terms"])
+        op = "&&" if is_and else "||"
+        # || of x == k is true for x in 1..n; && of x != k is true for x outside 1..n
+        terms = [f"t{k}(x)" for k in range(1, n + 1)]
+        if row["Break"] == "after_op":
+            expr = f" {op}\n           ".join(terms)
+        elif row["Break"] == "before_op":
+            expr = f"\n           {op} ".join(terms)
+        else:
+            expr = f" {op} ".join(t.replace("(x)", "(\n             x)") for t in terms)
+        body = {"return": f"    return {expr};\n",
+                "unbraced_if_body": f"    if (x >= 0)\n        return {expr};\n    return 0;\n",
+                "if_condition": f"    if ({expr})\n        return 1;\n    return 0;\n",
+                "initializer": f"    int r = {expr};\n    return r;\n"}[row["Context"]]
+        cmp = "!=" if is_and else "=="
+        src = "".join(f"int t{k}(int x) {{ return x {cmp} {k}; }}\n" for k in range(1, n + 1))
+        src += "int chain(int x) {\n" + body + "}\n"
+        line_after = src.count("\n") + 1
+        src += "int line_after(void) { return __LINE__; }\n"
+        checks = " && ".join(f"chain({x}) == {int((x < 1 or x > n) if is_and else (1 <= x <= n))}" for x in range(5))
+        test = ("int chain(int); int line_after(void);\n"
+                f"int main(void) {{ return {checks} && line_after() == {line_after} ? 0 : 1; }}\n")
+        root = project(f"multiline-logic-{i}", {"f.c": src, "t.c": test})
+        build = "$CC -Wall -Werror -Wmisleading-indentation -c f.c -o f.o && $CC t.c f.o -o app"
+        res = run([tmtc, "--dir", root, "--no-config", "--format", "json", "--full",
+                   "--build-cmd", build, "--test-cmd", "./app", "f.c"])
+        rp = json.loads(res.stdout)
+        sm = rp["summary"]
+        assert res.returncode in (0, 2) and rp["evaluation"] == "complete" and sm["incomplete"] == 0 and \
+            "misleading" not in res.stderr, (row, res.returncode, sm, res.stderr[-600:])
+        logic = [f for f in rp["findings"] if f["rule"] in ("logical-op", "logical-operand")]
+        # each operator: its swap and two operand mutants, judged by the probe
+        assert sum(f["rule"] == "logical-op" for f in logic) == n - 1 and len(logic) == 3 * (n - 1), \
+            (row, [(f["line"], f["rule"], f["original"]) for f in logic])
+        assert all(f["verdict"] == "killed" and f["evidence"] == "replayed" for f in logic), \
+            (row, [(f["line"], f["rule"], f["verdict"], f["evidence"], f.get("detail")) for f in logic])
+    print("[cli] S26 logical chains over several lines are instrumented under -Werror=misleading-indentation.")
+
+
 only = {t for t in os.environ.get("S26_ONLY", "").split(",") if t}
-for tag, fn in (("D1", section_d1), ("D2", section_d2), ("D3", section_d3), ("D8/D9", section_d8_d9), ("D4", section_d4), ("D5", section_d5), ("D6", section_d6), ("D13", section_d13), ("D14", section_d14), ("D15", section_d15), ("D17", section_d17), ("D19", section_d19), ("D20", section_d20), ("D21", section_d21), ("D22", section_d22), ("D23", section_d23), ("D24", section_d24), ("D25", section_d25), ("D26", section_d26), ("D27", section_d27), ("D28", section_d28), ("D29", section_d29), ("D30", section_d30), ("D31", section_d31), ("D32", section_d32), ("D33", section_d33), ("D34", section_d34), ("D35", section_d35), ("D36", section_d36), ("D37", section_d37), ("D38", section_d38), ("D39", section_d39)):
+for tag, fn in (("D1", section_d1), ("D2", section_d2), ("D3", section_d3), ("D8/D9", section_d8_d9), ("D4", section_d4), ("D5", section_d5), ("D6", section_d6), ("D13", section_d13), ("D14", section_d14), ("D15", section_d15), ("D17", section_d17), ("D19", section_d19), ("D20", section_d20), ("D21", section_d21), ("D22", section_d22), ("D23", section_d23), ("D24", section_d24), ("D25", section_d25), ("D26", section_d26), ("D27", section_d27), ("D28", section_d28), ("D29", section_d29), ("D30", section_d30), ("D31", section_d31), ("D32", section_d32), ("D33", section_d33), ("D34", section_d34), ("D35", section_d35), ("D36", section_d36), ("D37", section_d37), ("D38", section_d38), ("D39", section_d39), ("D40", section_d40)):
     if not only or any(t in only for t in tag.split("/")):
         fn()

@@ -96,18 +96,20 @@ static void render_probe_node(const char *src, const span_node *nodes, size_t n_
        it once per mode made the instrumented source grow as 3^(terms-1).
        Modes: 0 the original operator, 1 the flipped one, 2 !!lhs, 3 !!rhs, 4 constant 1, else 0.
        The operator that decides on the left operand alone does so when lhs differs from its
-       identity (&&: 0, ||: 1), and the value is then lhs */
+       identity (&&: 0, ||: 1), and the value is then lhs.
+       Every if body is braced: the line breaks of the operands land inside them, and an unbraced body
+       followed by a statement on the next line is what -Wmisleading-indentation (-Werror) reports */
     int is_and = (s->op == 1u) ? 1 : 0;
     (void)orig_op;
     (void)flip_op;
     sb_appendf(out,
       "(__extension__ ({ tmt_rt_u32 tmt_rt_m_%u_ = tmt_rt_gate_logic_mode(%uu); int tmt_rt_v_%u_ = 0; "
       "int tmt_rt_r_%u_ = 1; "
-      "if (tmt_rt_m_%u_ <= 2u) tmt_rt_v_%u_ = !!(%s); "
+      "if (tmt_rt_m_%u_ <= 2u) { tmt_rt_v_%u_ = !!(%s); } "
       "if (tmt_rt_m_%u_ >= 4u) { tmt_rt_r_%u_ = 0; tmt_rt_v_%u_ = tmt_rt_m_%u_ == 4u; } "
-      "else if (tmt_rt_m_%u_ == 2u) tmt_rt_r_%u_ = 0; "
-      "else if (tmt_rt_m_%u_ != 3u && tmt_rt_v_%u_ != ((tmt_rt_m_%u_ == 0u) == %d)) tmt_rt_r_%u_ = 0; "
-      "if (tmt_rt_r_%u_) tmt_rt_v_%u_ = !!(%s); "
+      "else if (tmt_rt_m_%u_ == 2u) { tmt_rt_r_%u_ = 0; } "
+      "else if (tmt_rt_m_%u_ != 3u && tmt_rt_v_%u_ != ((tmt_rt_m_%u_ == 0u) == %d)) { tmt_rt_r_%u_ = 0; } "
+      "if (tmt_rt_r_%u_) { tmt_rt_v_%u_ = !!(%s); } "
       "tmt_rt_v_%u_; }))",
       sid, sid, sid,
       sid,

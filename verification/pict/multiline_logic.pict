@@ -1,0 +1,5 @@
+# A logical chain written over several lines, built with -Werror=misleading-indentation (tests/cli_remaining.py D40)
+Op: and, or
+Terms: 2, 3
+Break: after_op, before_op, in_operand
+Context: return, unbraced_if_body, if_condition, initializer
