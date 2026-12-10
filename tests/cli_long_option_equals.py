@@ -104,6 +104,13 @@ _, report, _, _ = run("list", "--no-config", "--format=json", "a.c")
 rep = os.path.join(scratch, "report.json")
 with open(rep, "w") as f:
     f.write(report)
+# --config=FILE reads that file (without --no-config): its parse_arg reaches the parser
+toml = os.path.join(scratch, "parse.toml")
+with open(toml, "w") as f:
+    f.write('parse_arg = "-DFROM_TOML=1"\n')
+got = run("list", f"--config={toml}", "--format=json", "a.c")
+assert got == run("list", "--config", toml, "--format=json", "a.c"), got[:3]
+assert got[0] == 0 and "-DFROM_TOML=1" in json.loads(got[1])["scan"]["parser_args"], got[:3]
 first_id = json.loads(report)["findings"][0]["id"]
 got = run("explain", f"--from={rep}", first_id)
 assert got == run("explain", "--from", rep, first_id), got[:3]
