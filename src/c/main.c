@@ -17,7 +17,7 @@ static void print_help(void) {
     "  targeted-mutation-c list [options] [files...]\n"
     "  targeted-mutation-c explain <ID|FILE:LINE> [--from <REPORT>]\n"
     "  targeted-mutation-c --list-rules | --version | --help (-h)\n\n"
-    "Key options:\n"
+    "Key options (an option that takes a value also accepts --name=value):\n"
     "  --dir <DIR>                   Project root directory (default: .)\n"
     "  --build-cmd <CMD>             Build command (CC=tmt-cc, CXX=tmt-cxx injected; max 8191 bytes)\n"
     "  --test-cmd <CMD>              Test command (max 8191 bytes)\n"

@@ -1988,6 +1988,10 @@ python3 tests/cli_remaining.py "$TMTC" "$TMPDIR_TEST/s26_remaining" "$(pwd)/veri
 # S27: every option --help lists is documented in README.md
 python3 tests/readme_options.py "$TMTC" README.md src/c/config.c
 
+# S29: --name=value for every option that takes a value, and errors for the rest
+python3 tests/cli_long_option_equals.py "$TMTC" "$TMPDIR_TEST/s29_long_option_equals" src/c/config.c \
+  "$(pwd)/verification/pict/long_option_equals.tsv"
+
 # S28: the --full rules judged by rebuilding the source make the mutants they promise
 mkdir -p "$TMPDIR_TEST/s28_full_rules"
 python3 tests/cli_full_rules.py "$TMTC" "$TMPDIR_TEST/s28_full_rules" "$(pwd)/verification/pict/full_rules.tsv"

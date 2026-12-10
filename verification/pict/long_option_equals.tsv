@@ -1,0 +1,17 @@
+Kind	Shape	Position
+Value	LeadingDash	Alone
+Value	ContainsEquals	Alone
+Boolean	Plain	Alone
+Unknown	Plain	Alone
+Value	Plain	AfterTwoWordValueOption
+Short	LeadingDash	AfterTwoWordValueOption
+Unknown	LeadingDash	AfterTwoWordValueOption
+Boolean	Empty	AfterTwoWordValueOption
+Boolean	ContainsEquals	AfterTwoWordValueOption
+Value	Empty	Alone
+Unknown	Empty	AfterTwoWordValueOption
+Boolean	LeadingDash	AfterTwoWordValueOption
+Short	Empty	Alone
+Short	Plain	AfterTwoWordValueOption
+Short	ContainsEquals	Alone
+Unknown	ContainsEquals	Alone
