@@ -2111,7 +2111,33 @@ def section_d38():
     print("[cli] S26 the report says where the time went.")
 
 
+
+# --- D39: a target written as a line range ---------------------------------------------------------
+def section_d39():
+    files = {"a.c": "int f(int a) {\n  return a < 3;\n}\nint g(int b) {\n  return b > 4;\n}\n",
+             "t.c": "int f(int);\nint g(int);\nint main(void) { return f(1) && !f(3) && g(5) && !g(4) ? 0 : 1; }\n"}
+    root = project("range-target", files)
+    for target, lines in (("a.c:1-3", "1-3"), ("a.c:2", "2")):
+        for sub in ("analyze", "list"):
+            args = [tmtc, sub, "--dir", root, "--no-config", "--format", "json"]
+            if sub == "analyze":
+                args += ["--build-cmd", "$CC a.c t.c -o app", "--test-cmd", "./app"]
+            res = run(args + [target])
+            assert res.returncode == 1 and not res.stdout.strip() and f"use --lines {target}" in res.stderr and \
+                f"lines {lines} of a.c" in res.stderr, (sub, target, res.returncode, res.stdout[:300], res.stderr[-400:])
+    # a file whose name is written so is no error (named by a path; not a C source by its name)
+    with open(os.path.join(root, "b.c:7"), "w") as f:
+        f.write("int h(int c) { return c < 1; }\n")
+    res = run([tmtc, "list", "--dir", root, "--no-config", "--format", "json", "b.c:7"])
+    assert res.returncode == 0 and "--lines" not in res.stderr, (res.returncode, res.stderr[-400:])
+    # --lines takes it
+    res = run([tmtc, "list", "--dir", root, "--no-config", "--format", "json", "--lines", "a.c:1-3"])
+    rp = json.loads(res.stdout)
+    assert res.returncode == 0 and {f["line"] for f in rp["findings"]} == {2}, (res.returncode, rp["findings"][:3])
+    print("[cli] S26 a target written as a line range that names no file points to --lines.")
+
+
 only = {t for t in os.environ.get("S26_ONLY", "").split(",") if t}
-for tag, fn in (("D1", section_d1), ("D2", section_d2), ("D3", section_d3), ("D8/D9", section_d8_d9), ("D4", section_d4), ("D5", section_d5), ("D6", section_d6), ("D13", section_d13), ("D14", section_d14), ("D15", section_d15), ("D17", section_d17), ("D19", section_d19), ("D20", section_d20), ("D21", section_d21), ("D22", section_d22), ("D23", section_d23), ("D24", section_d24), ("D25", section_d25), ("D26", section_d26), ("D27", section_d27), ("D28", section_d28), ("D29", section_d29), ("D30", section_d30), ("D31", section_d31), ("D32", section_d32), ("D33", section_d33), ("D34", section_d34), ("D35", section_d35), ("D36", section_d36), ("D37", section_d37), ("D38", section_d38)):
+for tag, fn in (("D1", section_d1), ("D2", section_d2), ("D3", section_d3), ("D8/D9", section_d8_d9), ("D4", section_d4), ("D5", section_d5), ("D6", section_d6), ("D13", section_d13), ("D14", section_d14), ("D15", section_d15), ("D17", section_d17), ("D19", section_d19), ("D20", section_d20), ("D21", section_d21), ("D22", section_d22), ("D23", section_d23), ("D24", section_d24), ("D25", section_d25), ("D26", section_d26), ("D27", section_d27), ("D28", section_d28), ("D29", section_d29), ("D30", section_d30), ("D31", section_d31), ("D32", section_d32), ("D33", section_d33), ("D34", section_d34), ("D35", section_d35), ("D36", section_d36), ("D37", section_d37), ("D38", section_d38), ("D39", section_d39)):
     if not only or any(t in only for t in tag.split("/")):
         fn()

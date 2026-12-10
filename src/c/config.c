@@ -28,6 +28,26 @@ void tmt_config_init_defaults(tmt_config *cfg) {
   cfg->timeout_recheck_serial = true;
 }
 
+/* Whether a target ends in :N or :N-M after a name (no glob characters): the digits in first and
+   last (last empty for :N) */
+bool tmt_target_looks_like_range(const char *t, char first[32], char last[32]) {
+  const char *c = strrchr(t, ':');
+  if (!c || c == t || strpbrk(t, "*?[")) return false;
+  const char *p = c + 1;
+  size_t n = strspn(p, "0123456789");
+  if (n == 0 || n >= 32) return false;
+  memcpy(first, p, n);
+  first[n] = '\0';
+  last[0] = '\0';
+  if (p[n] == '\0') return true;
+  if (p[n] != '-') return false;
+  size_t m = strspn(p + n + 1, "0123456789");
+  if (m == 0 || m >= 32 || p[n + 1 + m] != '\0') return false;
+  memcpy(last, p + n + 1, m);
+  last[m] = '\0';
+  return true;
+}
+
 static const char *known_flags[] = {
   "--dir", "--work-dir", "--config", "--no-config",
   "--build-cmd", "--test-cmd", "--test-file-cmd", "--test-files",
@@ -690,6 +710,24 @@ int tmt_cli_parse(int argc, char **argv, tmt_config *cfg, char *err, size_t err_
         snprintf(cfg->include_globs[cfg->include_count++], 256, "%s", a);
       }
     }
+  }
+
+  /* A target written as a line range (a.c:10-20, a.c:10) that names no file: --lines was meant.
+     Taken as a path it matched the file's name up to the colon nowhere, or the whole file */
+  for (int k = 0; k < cfg->include_count; k++) {
+    char first[32], last[32];
+    if (!tmt_target_looks_like_range(cfg->include_globs[k], first, last)) continue;
+    char path[PATH_MAX + 600];
+    const char *t = cfg->include_globs[k];
+    if (t[0] == '/' || !cfg->project_dir[0]) snprintf(path, sizeof(path), "%s", t);
+    else snprintf(path, sizeof(path), "%s/%s", cfg->project_dir, t);
+    struct stat st;
+    if (stat(path, &st) == 0) continue;
+    size_t colon = strlen(t) - strlen(strrchr(t, ':'));
+    snprintf(err, err_cap,
+             "no file '%s': for lines %s%s%s of %.*s, use --lines %s (a target path names whole files)", t, first,
+             last[0] ? "-" : "", last, (int)colon, t, t);
+    return -1;
   }
 
   if (cfg->undo_changes && !cfg->since_rev[0]) {

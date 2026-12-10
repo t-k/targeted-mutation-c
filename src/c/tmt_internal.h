@@ -428,6 +428,7 @@ void tmt_ignore_map_apply(const tmt_ignore_map *map, size_t start_off, size_t en
 bool tmt_glob_match(const char *pattern, const char *text);
 bool tmt_path_matches_pattern(const char *abs_proj, const char *raw_pat, const char *rel_path);
 const char *tmt_rule_name(uint32_t rule);
+bool tmt_target_looks_like_range(const char *t, char first[32], char last[32]);
 uint32_t tmt_rule_from_name(const char *name);
 const char *tmt_verdict_name(uint32_t verdict);
 const char *tmt_op_symbol(uint32_t op);

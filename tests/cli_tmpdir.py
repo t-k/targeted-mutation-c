@@ -81,8 +81,10 @@ def pict_row(idx, row):
     t = '"${TMPDIR:-/tmp}"'
     parts = [f'printf "%s\\n" "${{TMPDIR:-}}" >> {log}']
     if leaves == "link_and_locked":
-        parts.append(f'{{ ln -s {outside} {t}/{tag}link-$$ && mkdir {t}/{tag}locked-$$ && touch {t}/{tag}locked-$$/f && '
-                     f'chmod 000 {t}/{tag}locked-$$; }} || exit 97')
+        # names of their own (mktemp): with a shared TMPDIR a reused process id would meet the
+        # leftovers of an earlier command
+        parts.append(f'{{ L=$(mktemp -u {t}/{tag}link-XXXXXX) && ln -s {outside} "$L" && D=$(mktemp -d {t}/{tag}locked-XXXXXX) && '
+                     f'touch "$D/f" && chmod 000 "$D"; }} || exit 97')
     # a build copy holds another command's TMPDIR (under tmp/ or .tmt-c-work/)
     parts.append(f'if [ "$(pwd -P)" != "{root}" ] && {{ [ -e .tmt-c-work ] || /bin/ls tmp 2>/dev/null | grep -q "^tmt[.]"; }}; '
                  f'then touch {copied}; fi')
