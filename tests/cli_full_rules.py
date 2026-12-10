@@ -193,6 +193,9 @@ int mbreak(int n) {
   }
   return n;
 }
+#ifndef __clang__
+static int __builtin_COLUMN(void) { return 1; } /* GCC has it in C++ only */
+#endif
 int col(int n) { return n + __builtin_COLUMN(); }
 int cm(int a, int b) { return a /* units */ + b; }
 int matches(const char *, const char *);
