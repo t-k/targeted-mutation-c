@@ -57,15 +57,35 @@ def run(*args):
     return r.returncode, r.stdout.replace(d, "."), err.replace(d, "."), files
 
 
-# A value each option accepts or rejects the same way in both forms (the comparison is the point)
-sample = {"--format": "json", "--lines": "a.c:2-2", "--parse-arg": "-DX=1", "--mutators": "full",
-          "--rule": "comparison-boundary", "--exclude-rule": "comparison-boundary", "--jobs": "1",
-          "--shard": "1/2", "--min-score": "0", "--timeout": "5", "--network": "inherit"}
+# A value each option accepts: both forms succeed and give the same status, output and files.
+# Every listed option has one, so a newly listed option needs a sample here.
+valid = {"--format": "json", "--lines": "a.c:2-2", "--parse-arg": "-DX=1", "--mutators": "full",
+         "--rule": "comparison-boundary", "--exclude-rule": "comparison-boundary", "--jobs": "1",
+         "--shard": "1/2", "--min-score": "0", "--timeout": "5", "--network": "inherit",
+         "--dir": ".", "--work-dir": "wd", "--build-cmd": "true", "--test-cmd": "true",
+         "--test-file-cmd": "true {}", "--test-files": "t/*.sh", "--include": "a.c", "--exclude": "b.c",
+         "--clone-exclude": "build", "--candidate": "0", "--audit": "1", "--sanitizer-build-cmd": "true",
+         "--sanitizer-test-cmd": "true", "--baseline-timeout": "10", "--build-timeout": "10",
+         "--kill-grace": "1", "--timeout-recheck": "serial", "--after-abnormal-exit": "x", "--after-failed-trial": "x",
+         "--checkpoint": "cp.jsonl", "--write-baseline": "base.json", "--skip-killed-from": "x",
+         "--sample-prior-killed": "1", "--out": "o.txt", "--json-out": "o.json", "--jsonl-out": "o.jsonl",
+         "--sarif-out": "o.sarif", "--markdown-out": "o.md", "--html-out": "o.html", "--emit-todos": "todo.md"}
+empty_toml = os.path.join(scratch, "empty.toml")
+open(empty_toml, "w").close()
+valid["--config"] = empty_toml
+needs_setup = {"--since", "--baseline", "--from"}  # a git history or a report; compared below
+missing = sorted(listed - set(valid) - needs_setup)
+assert not missing, f"no valid sample for {missing}"
+for flag in sorted(listed - needs_setup):
+    two = run("list", "--no-config", flag, valid[flag], "a.c")
+    one = run("list", "--no-config", f"{flag}={valid[flag]}", "a.c")
+    assert one == two, (flag, one[:3], two[:3], sorted(one[3]), sorted(two[3]))
+    assert two[0] == 0, (flag, two[2])
+# Every listed option: a value that starts with `-` and holds `=` is judged the same in both forms
 for flag in sorted(listed):
-    value = sample.get(flag, "-x=y")  # a value that starts with `-` and holds `=`
-    two = run("list", "--no-config", flag, value, "a.c")
-    one = run("list", "--no-config", f"{flag}={value}", "a.c")
-    assert one == two, (flag, value, one[:3], two[:3], sorted(one[3]), sorted(two[3]))
+    two = run("list", "--no-config", flag, "-x=y", "a.c")
+    one = run("list", "--no-config", f"{flag}=-x=y", "a.c")
+    assert one == two, (flag, one[:3], two[:3], sorted(one[3]), sorted(two[3]))
 
 # Effects: the value reaches the option
 rc, out, err, _ = run("list", "--no-config", "--format=json", "a.c")
@@ -76,6 +96,14 @@ assert one_line != all_sites and '"line":5' not in one_line.replace(" ", ""), on
 # The word after a two-word value option is its value, even when it looks like --x=y
 rc, _, err, _ = run("list", "--no-config", "--parse-arg", "--format=text", "a.c")
 assert rc == 0, err
+
+# --help, --version and --list-rules still end parsing before a later `--full=1`, and the first
+# bad argument is the one reported
+for early in ("--help", "--version", "--list-rules"):
+    rc, out, err, _ = run(early, "--full=1")
+    assert rc == 0 and out, (early, err)
+rc, _, err, _ = run("list", "--no-config", "--formatt", "--full=1", "a.c")
+assert rc != 0 and "unknown option '--formatt'" in err, err
 
 # Errors
 rc, _, err, _ = run("list", "--no-config", "--full=1", "a.c")

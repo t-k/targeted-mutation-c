@@ -462,12 +462,8 @@ int tmt_cli_parse(int argc, char **argv, tmt_config *cfg, char *err, size_t err_
     }
     const size_t len = (size_t)(eq - a);
     if (!is_value_flag(a, len)) {
-      if (is_known_flag_n(a, len)) {
-        snprintf(err, err_cap, "option '%.*s' does not take a value", (int)len, a);
-        rc = -1;
-        break;
-      }
-      split[n++] = argv[i]; /* unknown: reported whole by the parser, with a suggestion */
+      /* Left whole: the parser reports it where it stands, after any --help before it */
+      split[n++] = argv[i];
       continue;
     }
     char *name = strndup(a, len);
@@ -769,10 +765,14 @@ static int parse_split_args(int argc, char **argv, tmt_config *cfg, char *err, s
     } else if (strcmp(a, "--progress") == 0) {
       cfg->progress = true;
     } else if (a[0] == '-') {
-      /* `--formatt=json` suggests from the name alone */
+      /* `--full=1`: a known option that takes no value; `--formatt=json` suggests from the name */
       char name[128];
       const char *eq = strncmp(a, "--", 2) == 0 ? strchr(a, '=') : NULL;
       snprintf(name, sizeof(name), "%.*s", eq ? (int)(eq - a) : (int)strlen(a), a);
+      if (eq && is_known_flag_n(a, (size_t)(eq - a))) {
+        snprintf(err, err_cap, "option '%s' does not take a value", name);
+        return -1;
+      }
       const char *sug = suggest_flag(name);
       if (sug) snprintf(err, err_cap, "unknown option '%s'. Did you mean '%s'?", a, sug);
       else snprintf(err, err_cap, "unknown option '%s'", a);

@@ -188,7 +188,7 @@ Two `analyze` runs in one tree rebuild the same outputs and run the same program
 
 ### Other Options
 
-- An option that takes a value accepts it in the same word after `=`, as in `--parse-arg=-Iinclude` or `--format=json`; the value runs from the first `=` to the end of the word, so it may start with `-` or hold another `=`. An option that takes none, such as `--full=1`, is an error, as is any one-letter form with `=`.
+- An option that takes a value accepts it in the same word after `=`, as in `--parse-arg=-Iinclude` or `--format=json`; the value runs from the first `=` to the end of the word, so it may hold another `=`; each option then checks the value as it does in the two-word form (`--include=-x` is refused like `--include -x`). An option that takes none, such as `--full=1`, is an error, as is any one-letter form with `=`.
 - `--config <FILE>` reads that file instead of looking for `tmt.toml`, `.tmt.toml` or `.config/tmt.toml` in `--dir`; `--no-config` reads none. Command-line options override the file.
 - `--work-dir <DIR>` keeps the work directory (traces, instrumented sources, copies) there instead of a temporary one that is removed. `-j` / `--jobs <N|auto>` judges N mutants at once (`auto`: one per CPU, up to 32).
 - `--since <REV>` mutates only lines changed since that git revision; with `--undo-changes`, each changed C file also gets a mutant that reverts it, reported as `untested-change` when no test fails.
