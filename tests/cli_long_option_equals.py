@@ -88,14 +88,23 @@ for flag in sorted(listed):
     assert one == two, (flag, one[:3], two[:3], sorted(one[3]), sorted(two[3]))
 
 # Effects: the value reaches the option
-rc, out, err, _ = run("list", "--no-config", "--format=json", "a.c")
-assert rc == 0 and out.lstrip().startswith("{"), (rc, out, err)
+rc, out, err, _ = run("list", "--no-config", "--format=text", "a.c")  # JSON is the default off a TTY
+assert rc == 0 and not out.lstrip().startswith("{") and "mutants" in out, (rc, out, err)
 _, all_sites, _, _ = run("list", "--no-config", "--format=json", "a.c")
 _, one_line, _, _ = run("list", "--no-config", "--format=json", "--lines=a.c:2-2", "a.c")
 assert one_line != all_sites and '"line":5' not in one_line.replace(" ", ""), one_line
 # The word after a two-word value option is its value, even when it looks like --x=y
-rc, _, err, _ = run("list", "--no-config", "--parse-arg", "--format=text", "a.c")
-assert rc == 0, err
+import json
+rc, out, err, _ = run("list", "--no-config", "--parse-arg", "--format=text", "a.c")
+assert rc == 0 and json.loads(out)["scan"]["parser_args"].endswith(" --format=text"), (out, err)
+rc, out, err, _ = run("list", "--no-config", "--parse-arg=-DX=1", "a.c")
+assert rc == 0 and json.loads(out)["scan"]["parser_args"].endswith(" -DX=1"), (out, err)
+# explain: subcommand first, --from=FILE, then the target
+_, report, _, _ = run("list", "--no-config", "--format=json", "a.c")
+rep = os.path.join(scratch, "report.json")
+with open(rep, "w") as f:
+    f.write(report)
+assert run("explain", f"--from={rep}", "a.c:2") == run("explain", "--from", rep, "a.c:2")
 
 # --help, --version and --list-rules still end parsing before a later `--full=1`, and the first
 # bad argument is the one reported
@@ -104,6 +113,8 @@ for early in ("--help", "--version", "--list-rules"):
     assert rc == 0 and out, (early, err)
 rc, _, err, _ = run("list", "--no-config", "--formatt", "--full=1", "a.c")
 assert rc != 0 and "unknown option '--formatt'" in err, err
+rc, _, err, _ = run("--", "--full=1")
+assert rc != 0 and "unknown option '--'" in err, err
 
 # Errors
 rc, _, err, _ = run("list", "--no-config", "--full=1", "a.c")
@@ -126,9 +137,12 @@ if len(sys.argv) > 4:
                 got = run("list", "--no-config", "--parse-arg", word, "a.c")
                 assert got == run("list", "--no-config", f"--parse-arg={word}", "a.c"), label
                 assert got[0] == 0, (label, got[2])
+                assert json.loads(got[1])["scan"]["parser_args"].endswith(" " + word), (label, got[1])
             elif row["Kind"] == "Value":
                 got = run("list", "--no-config", word, "a.c")
                 assert got == run("list", "--no-config", "--parse-arg", shapes[row["Shape"]], "a.c"), label
+                if shapes[row["Shape"]]:
+                    assert json.loads(got[1])["scan"]["parser_args"].endswith(" " + shapes[row["Shape"]]), (label, got[1])
             else:
                 rc, _, err, _ = run("list", "--no-config", word, "a.c")
                 want = ("option '--full' does not take a value" if row["Kind"] == "Boolean"
