@@ -344,6 +344,7 @@ typedef struct tmt_stats_s {
   bool interrupted;
   uint32_t interrupted_code;
   bool baseline_failed;
+  bool diagnostic_complete;
   char baseline_error[512];
   char incomplete_reason[600]; /* why a run left mutants undecided without stopping (e.g. tmt-cc failed) */
   double baseline_build_sec;

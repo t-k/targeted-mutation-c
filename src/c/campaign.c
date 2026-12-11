@@ -1010,7 +1010,7 @@ static void compute_stats(const tmt_mutant_list *mutants, tmt_stats *stats) {
         break;
       case TMT_V_UNEVALUATED:
         stats->unevaluated++;
-        stats->incomplete++;
+        if (!stats->diagnostic_complete) stats->incomplete++;
         break;
       default:
         stats->incomplete++;
@@ -3175,6 +3175,7 @@ static int run_analyze_locked(const tmt_config *cfg_in, tmt_mutant_list *mutants
        run (verification/tla/RunOutcome.tla) */
     stats->baseline_failed = false;
     stats->baseline_error[0] = '\0';
+    stats->diagnostic_complete = false;
     stats->interrupted = true;
     stats->interrupted_code = sig_code;
     for (size_t j = 0; j < mutants->count; j++) {
@@ -3237,13 +3238,18 @@ static int run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_s
              "analyze requires --build-cmd and --test-cmd (or --test-file-cmd with --test-files / tmt.toml)");
     return 1;
   }
-  if (!cfg->test_cmd[0] && (cfg->profile == TMT_PROFILE_SOURCE_ONLY || cfg->audit_count > 0 || cfg->undo_changes)) {
+  if (cfg->report_only && cfg->test_files_glob[0] && !cfg->test_file_cmd[0]) {
+    stats->baseline_failed = true;
+    snprintf(stats->baseline_error, sizeof(stats->baseline_error), "--report-only with --test-files requires --test-file-cmd");
+    return 1;
+  }
+  if (!cfg->report_only && !cfg->test_cmd[0] && (cfg->profile == TMT_PROFILE_SOURCE_ONLY || cfg->audit_count > 0 || cfg->undo_changes)) {
     stats->baseline_failed = true;
     snprintf(stats->baseline_error, sizeof(stats->baseline_error),
              "--source-only, --audit, and --undo-changes require --test-cmd alongside --test-file-cmd");
     return 1;
   }
-  if (cfg->sanitizer_build_cmd[0] && !cfg->sanitizer_test_cmd[0] && !cfg->test_cmd[0]) {
+  if (!cfg->report_only && cfg->sanitizer_build_cmd[0] && !cfg->sanitizer_test_cmd[0] && !cfg->test_cmd[0]) {
     stats->baseline_failed = true;
     snprintf(stats->baseline_error, sizeof(stats->baseline_error),
              "sanitizer_build_cmd requires sanitizer_test_cmd or --test-cmd (--test-file-cmd alone is not enough)");
@@ -3765,7 +3771,7 @@ static int run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_s
      run more than one copy, which is only known after the baseline: be ready for it */
   bool has_build_copies = mutant_list_has_build_copies(mutants);
   if (has_build_copies) any_source_replay_needed = true;
-  if (any_source_replay_needed && !cfg->test_cmd[0]) {
+  if (!cfg->report_only && any_source_replay_needed && !cfg->test_cmd[0]) {
     stats->baseline_failed = true;
     snprintf(stats->baseline_error, sizeof(stats->baseline_error),
              "%s",
@@ -3792,7 +3798,7 @@ static int run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_s
   size_t tf_count = 0;
   tmt_strbuf formatted_tf_cmd;
   sb_init(&formatted_tf_cmd);
-  bool use_test_files = (cfg->test_file_cmd[0] && cfg->test_files_glob[0] && !is_source_only);
+  bool use_test_files = (cfg->test_file_cmd[0] && cfg->test_files_glob[0] && (cfg->report_only || !is_source_only));
   if (use_test_files) {
     target_file_list tfl = {0};
     if (walk_test_files(abs_proj, abs_proj, cfg->test_files_glob, 0, &tfl) != 0) {
@@ -3808,7 +3814,7 @@ static int run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_s
     if (tfl.count > 1) qsort(tfl.items, tfl.count, sizeof(target_file), cmp_target_file);
     if (tfl.count == 0) {
       tfl_free(&tfl);
-      if (!cfg->test_cmd[0]) {
+      if (cfg->report_only || !cfg->test_cmd[0]) {
         stats->baseline_failed = true;
         snprintf(stats->baseline_error, sizeof(stats->baseline_error),
                  "no test files matched --test-files '%s'", cfg->test_files_glob);
@@ -3936,7 +3942,7 @@ static int run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_s
     }
     stats->baseline_sec = total_bsec;
     /* If source-replay or --audit will invoke --test-cmd, verify --test-cmd passes baseline too */
-    if ((any_source_replay_needed || cfg->audit_count > 0) && cfg->test_cmd[0]) {
+    if (!cfg->report_only && (any_source_replay_needed || cfg->audit_count > 0) && cfg->test_cmd[0]) {
       const char *ctrl_env[] = { NULL };
       tmt_proc_result full_tres;
       int ftrc = tmt_runner_exec(cfg->test_cmd, abs_proj, ctrl_env, cfg->baseline_timeout_sec, cfg->kill_grace_sec, cfg->network_none, &full_tres);
@@ -4548,6 +4554,12 @@ static int run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_s
     }
   }
 
+  if (cfg->report_only) {
+    stats->diagnostic_complete = true;
+    for (size_t i = 0; i < mutants->count; i++) {
+      if (mutants->items[i].verdict == 0) mutants->items[i].verdict = TMT_V_UNEVALUATED;
+    }
+  }
   compute_stats(mutants, stats);
   stats->total_sec = tmt_now_sec() - t_start;
   if (stats->setup_sec == 0) stats->setup_sec = stats->total_sec - stats->sanitizer_sec;
@@ -4579,7 +4591,7 @@ static int run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_s
     stats->interrupted ? stats->interrupted_code : 0u,
     stats->baseline_failed || io_error,
     stats->incomplete,
-    stats->reported_gaps,
+    cfg->report_only ? 0 : stats->reported_gaps,
     below_min,
     empty_or_gate);
 }

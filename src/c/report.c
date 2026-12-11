@@ -98,6 +98,7 @@ static void emit_text(const tmt_config *cfg, const tmt_mutant_list *mutants,
     return;
   }
 
+  if (stats->diagnostic_complete) fprintf(fp, "Baseline passed (report only).\n");
   for (size_t i = 0; i < mutants->count; i++) {
     const tmt_mutant *m = &mutants->items[i];
     bool show = is_gap_verdict(m->verdict) && !m->suppressed;
@@ -245,15 +246,20 @@ static void append_mutant_json(tmt_strbuf *sb, const tmt_mutant *m) {
   sb_appendf(sb, ",\"duration_sec\":%.4f}", m->duration_sec);
 }
 
-static void emit_json(const tmt_mutant_list *mutants, const tmt_stats *stats, FILE *fp) {
+static const char *evaluation(const tmt_stats *stats) {
+  if (stats->interrupted) return "interrupted";
+  if (stats->baseline_failed) return "baseline-failed";
+  if (stats->incomplete > 0) return "incomplete";
+  return stats->diagnostic_complete ? "baseline-only" : "complete";
+}
+
+static void emit_json(const tmt_config *cfg, const tmt_mutant_list *mutants, const tmt_stats *stats, FILE *fp) {
   tmt_strbuf sb;
   sb_init(&sb);
   uint32_t denom = stats->killed + stats->survived;
   sb_appendf(&sb, "{\"schema\":1,\"tool\":\"targeted-mutation-c\",\"version\":\"%s\",", TMT_VERSION);
-  sb_appendf(&sb, "\"evaluation\":%s,",
-             stats->baseline_failed ? "\"baseline-failed\"" :
-             (stats->interrupted ? "\"interrupted\"" :
-              (stats->incomplete > 0 ? "\"incomplete\"" : "\"complete\"")));
+  sb_appendf(&sb, "\"evaluation\":\"%s\",", evaluation(stats));
+  if (cfg->report_only) sb_appendf(&sb, "\"baseline_passed\":%s,", stats->diagnostic_complete ? "true" : "false");
   if (stats->baseline_failed) {
     sb_append_str(&sb, "\"error\":");
     sb_append_json_escaped(&sb, stats->baseline_error);
@@ -293,12 +299,11 @@ static void emit_json(const tmt_mutant_list *mutants, const tmt_stats *stats, FI
   sb_free(&sb);
 }
 
-static void emit_jsonl(const tmt_mutant_list *mutants, const tmt_stats *stats, FILE *fp) {
+static void emit_jsonl(const tmt_config *cfg, const tmt_mutant_list *mutants, const tmt_stats *stats, FILE *fp) {
   tmt_strbuf sb;
   sb_init(&sb);
-  sb_appendf(&sb, "{\"type\":\"summary\",\"schema\":1,\"evaluation\":%s,\"killed\":%u,\"survived\":%u,\"incomplete\":%u,\"timed_out\":%u,\"kill_grace_exited\":%u,\"forced_kills\":%u}\n",
-             stats->baseline_failed ? "\"baseline-failed\"" :
-             (stats->interrupted ? "\"interrupted\"" : (stats->incomplete > 0 ? "\"incomplete\"" : "\"complete\"")),
+  sb_appendf(&sb, "{\"type\":\"summary\",\"schema\":1,\"evaluation\":\"%s\",%s\"killed\":%u,\"survived\":%u,\"incomplete\":%u,\"timed_out\":%u,\"kill_grace_exited\":%u,\"forced_kills\":%u}\n",
+             evaluation(stats), cfg->report_only ? (stats->diagnostic_complete ? "\"baseline_passed\":true," : "\"baseline_passed\":false,") : "",
              stats->killed, stats->survived, stats->incomplete,
              stats->timed_out, stats->grace_exited, stats->forced_kills);
   for (size_t i = 0; i < mutants->count; i++) {
@@ -369,6 +374,7 @@ static void emit_markdown(const tmt_config *cfg, const tmt_mutant_list *mutants,
   char stopped[128];
   interrupted_line(stats, stopped, sizeof(stopped));
   if (stopped[0]) fprintf(fp, "**%s**: " TMT_INTERRUPTED_NOTE "\n\n", stopped);
+  if (stats->diagnostic_complete) fprintf(fp, "Baseline passed (report only).\n\n");
   fprintf(fp, "| Metric | Count |\n|---|---|\n");
   fprintf(fp, "| Sites | %u |\n| Killed | %u |\n| Survived (reported / suppressed) | %u (%u / %u) |\n",
           stats->total_sites, stats->killed, stats->survived, stats->reported_gaps, stats->suppressed_gaps);
@@ -419,6 +425,7 @@ static void emit_html(const tmt_mutant_list *mutants, const tmt_stats *stats, FI
   char stopped[128];
   interrupted_line(stats, stopped, sizeof(stopped));
   if (stopped[0]) fprintf(fp, "</p><p><strong>%s</strong>: " TMT_INTERRUPTED_NOTE, stopped);
+  if (stats->diagnostic_complete) fprintf(fp, "</p><p>Baseline passed (report only).");
   fprintf(fp, "</p><table><tr><th>Verdict</th><th>Location</th><th>Rule</th><th>Original</th><th>Replacement</th><th>Witness</th></tr>");
   for (size_t i = 0; i < mutants->count; i++) {
     const tmt_mutant *m = &mutants->items[i];
@@ -452,8 +459,8 @@ int tmt_report_emit(const tmt_config *cfg, const tmt_mutant_list *mutants,
     eff = cfg && cfg->markdown_summary ? TMT_FMT_MARKDOWN : isatty(fileno(stream)) ? TMT_FMT_TEXT : TMT_FMT_JSON;
   }
   switch (eff) {
-    case TMT_FMT_JSON:     emit_json(mutants, stats, stream); break;
-    case TMT_FMT_JSONL:    emit_jsonl(mutants, stats, stream); break;
+    case TMT_FMT_JSON:     emit_json(cfg, mutants, stats, stream); break;
+    case TMT_FMT_JSONL:    emit_jsonl(cfg, mutants, stats, stream); break;
     case TMT_FMT_SARIF:    emit_sarif(mutants, stats, stream); break;
     case TMT_FMT_MARKDOWN: emit_markdown(cfg, mutants, stats, stream); break;
     case TMT_FMT_HTML:     emit_html(mutants, stats, stream); break;

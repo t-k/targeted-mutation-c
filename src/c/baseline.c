@@ -52,7 +52,7 @@ int tmt_baseline_apply(const char *path, tmt_mutant_list *mutants, char *err, si
 
 int tmt_baseline_write(const char *path, const tmt_mutant_list *mutants,
                        bool replace, const tmt_stats *stats, char *err, size_t err_cap) {
-  if (stats->interrupted || stats->incomplete > 0) {
+  if (stats->interrupted || stats->incomplete > 0 || (stats->diagnostic_complete && stats->unevaluated > 0)) {
     snprintf(err, err_cap, "refusing to update baseline: run was incomplete or interrupted");
     return -1;
   }

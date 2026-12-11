@@ -1,0 +1,10 @@
+Selection	Profile	Failure
+matched	full	suite
+none	full	neither
+matched	source-only	selected
+none	source-only	suite
+missing	full	suite
+none	full	selected
+matched	source-only	neither
+missing	source-only	selected
+missing	source-only	neither
