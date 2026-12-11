@@ -737,6 +737,53 @@ static void collect_compile_sources(const arg_vec *args, arg_vec *srcs) {
   }
 }
 
+/* Preserve include settings scoped to the compiler command by the build. */
+static void append_include_environment(arg_vec *flags, const char *name, const char *option) {
+  const char *path = getenv(name);
+  if (!path || !path[0]) return;
+  for (const char *end; path; path = end ? end + 1 : NULL) {
+    end = strchr(path, ':');
+    size_t len = end ? (size_t)(end - path) : strlen(path);
+    char *directory = len ? strndup(path, len) : strdup(".");
+    if (!directory) break;
+    av_push(flags, option);
+    av_push(flags, directory);
+    free(directory);
+  }
+}
+
+/* Save even out-of-scope C inputs: a header may be the campaign's only target. */
+static void record_header_contexts(const char *workdir, uint64_t build_id, const arg_vec *args,
+                                   const arg_vec *parse_flags) {
+  char cwd[PATH_MAX];
+  if (!getcwd(cwd, sizeof(cwd))) return;
+  for (int i = 0; i < args->count; i++) {
+    const char *arg = args->items[i];
+    if (arg[0] == '-') {
+      int values = 0;
+      (void)tmt_cc_flag_class(arg, &values);
+      i += values;
+      continue;
+    }
+    const char *lang = lang_at(args, i);
+    char source[PATH_MAX];
+    if (!(lang ? strcmp(lang, "c") == 0 : has_ext(arg, ".c")) || !realpath(arg, source)) continue;
+    char spelled[PATH_MAX];
+    int len = arg[0] == '/' ? snprintf(spelled, sizeof(spelled), "%s", arg)
+                            : snprintf(spelled, sizeof(spelled), "%s/%s", cwd, arg);
+    if (len < 0 || (size_t)len >= sizeof(spelled)) continue;
+    arg_vec input = {0}, one_arch = {0};
+    flags_for_input(parse_flags, args, i, &input);
+    one_arch_flags(&input, &one_arch);
+    append_include_environment(&one_arch, "CPATH", "-I");
+    append_include_environment(&one_arch, "C_INCLUDE_PATH", "-isystem");
+    tmt_header_context_record(workdir, build_id, source, cwd, spelled,
+                              (const char *const *)one_arch.items, one_arch.count);
+    av_free(&one_arch);
+    av_free(&input);
+  }
+}
+
 /* For a -c compile passed through as it is: the objects it wrote are recorded as the build's own.
    With -o that is the one output whatever the input; otherwise one object per source in the
    working directory (a source after -x <language> whatever its name) */
@@ -1753,6 +1800,9 @@ int tmt_cc_main(int argc, char **argv, bool is_cxx) {
     }
     av_free(&al);
   }
+  const char *header_env = getenv("TMT_HEADER_CONTEXTS");
+  bool capture_headers = !passthrough && !is_cxx && header_env && strcmp(header_env, "1") == 0;
+  uint64_t build_id = current_build_id(workdir);
   if (passthrough || (c_inputs.count == 0 && o_inputs.count == 0 && !archive_link)) {
     arg_vec pass = {0};
     av_push(&pass, real_cc);
@@ -1760,6 +1810,7 @@ int tmt_cc_main(int argc, char **argv, bool is_cxx) {
     int rc = 0;
     if (compile_only) record_plain_compile(workdir, &args, out_path, pass.items, &rc); /* assembly, C++ */
     else rc = run_argv_sync(pass.items);
+    if (capture_headers && rc == 0) record_header_contexts(workdir, build_id, &args, &clang_parse_flags);
     av_free(&pass); av_free(&args); av_free(&c_inputs); av_free(&o_inputs);
     av_free(&abi_flags); av_free(&clang_parse_flags); av_free(&narrow_parse_flags); av_free(&compile_flags);
     return rc;
@@ -1781,10 +1832,6 @@ int tmt_cc_main(int argc, char **argv, bool is_cxx) {
   const char *exc_env = targets.exc;
   const char *prof_env = getenv("TMT_PROFILE");
   int profile = prof_env ? atoi(prof_env) : TMT_PROFILE_TARGETED;
-  const char *bid_env = getenv("TMT_BUILD_ID");
-  uint64_t build_id = bid_env ? strtoull(bid_env, NULL, 16) : tmt_fnv1a64(workdir, strlen(workdir));
-  if (build_id == 0) build_id = 1ULL;
-
   /* 2. Compile each in-scope .c individually with highest-priority -iquote <orig_dir> */
   char inst_dir[1024];
   snprintf(inst_dir, sizeof(inst_dir), "%s/inst", workdir);
@@ -1893,6 +1940,7 @@ int tmt_cc_main(int argc, char **argv, bool is_cxx) {
                 unlink(dep_path);
               }
             }
+            if (capture_headers) record_header_contexts(workdir, build_id, &args, &clang_parse_flags);
             free(inst_src); free(src); tmt_site_list_free(&sites);
             targets_free(&targets); av_free(&final_cmd); av_free(&linked_objs); av_free(&args);
             av_free(&c_inputs); av_free(&o_inputs); av_free(&abi_flags); av_free(&clang_parse_flags); av_free(&narrow_parse_flags); av_free(&compile_flags);
@@ -1914,6 +1962,7 @@ int tmt_cc_main(int argc, char **argv, bool is_cxx) {
     for (int i = 0; i < args.count; i++) av_push(&final_cmd, args.items[i]);
     int rc = 0;
     record_plain_compile(workdir, &args, out_path, final_cmd.items, &rc);
+    if (capture_headers && rc == 0) record_header_contexts(workdir, build_id, &args, &clang_parse_flags);
     targets_free(&targets); av_free(&final_cmd); av_free(&linked_objs); av_free(&args);
     av_free(&c_inputs); av_free(&o_inputs); av_free(&abi_flags); av_free(&clang_parse_flags); av_free(&narrow_parse_flags); av_free(&compile_flags);
     return rc;
@@ -2174,6 +2223,7 @@ int tmt_cc_main(int argc, char **argv, bool is_cxx) {
   if (!compile_only) record_instrumented_archives(workdir, &archives);
   av_free(&archives);
 
+  if (capture_headers && rc == 0) record_header_contexts(workdir, build_id, &args, &clang_parse_flags);
   targets_free(&targets); av_free(&final_cmd); av_free(&linked_objs); av_free(&args);
   av_free(&c_inputs); av_free(&o_inputs); av_free(&abi_flags); av_free(&clang_parse_flags); av_free(&narrow_parse_flags); av_free(&compile_flags);
   return rc;

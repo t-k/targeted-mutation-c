@@ -1,0 +1,11 @@
+Owners	Build	Override
+single	link	absent
+multiple	subdir	absent
+multiple	subdir	present
+unused	compile	present
+multiple	compile	absent
+multiple	link	present
+single	compile	present
+single	subdir	present
+unused	subdir	absent
+unused	link	present

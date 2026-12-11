@@ -1262,29 +1262,83 @@ static int collect_target_files(const tmt_config *cfg, const char *abs_proj,
   return 0;
 }
 
-/* Direct scans only know the file's own directory and the project root as include paths */
+/* Search paths use first-match precedence; options such as -D/-U and -std use the last setting. */
+static bool explicit_include_path(const char *arg) {
+  return strncmp(arg, "-I", 2) == 0 || strncmp(arg, "-iquote", 7) == 0 ||
+         strncmp(arg, "-isystem", 8) == 0 || strncmp(arg, "-idirafter", 10) == 0;
+}
+
+static void show_header_context(const char *abs_proj, const char *rel_path,
+                                const tmt_header_context *context, const char *const *args, int argc) {
+  char file[PATH_MAX], source[PATH_MAX], clean[PATH_MAX];
+  const char *source_path = context->source;
+  size_t root_len = strlen(abs_proj);
+  if (strncmp(source_path, abs_proj, root_len) == 0 && source_path[root_len] == '/') {
+    source_path += root_len + 1;
+  }
+  tmt_sanitize_terminal(rel_path, file, sizeof(file));
+  tmt_sanitize_terminal(source_path, source, sizeof(source));
+  fprintf(stderr, "[tmtc] %s inherits build arguments from %s (libclang argv", file, source);
+  for (int i = 0; i < argc; i++) {
+    tmt_sanitize_terminal(args[i], clean, sizeof(clean));
+    fprintf(stderr, " [%s]", clean);
+  }
+  fputs(")\n", stderr);
+}
+
 static int scan_single_file_direct(const tmt_config *cfg, const char *abs_proj,
                                    const char *abs_path, const char *rel_path,
                                    const tmt_scan_opts *sopts, tmt_site_list *out,
-                                   tmt_scan_summary *scan) {
+                                   tmt_scan_summary *scan, const tmt_header_context *context) {
   /* Empty until the scan fills it: the callers free it and read its diagnostics on failure too */
   memset(out, 0, sizeof(*out));
   char dir_copy[PATH_MAX];
   snprintf(dir_copy, sizeof(dir_copy), "%s", abs_path);
   char *orig_dir = dirname(dir_copy);
-  const char *cc_args[4 + TMT_PARSE_ARG_MAX] = { "-iquote", orig_dir, "-I", abs_proj };
-  int cc_argc = 4;
+  const char *default_args[4 + TMT_PARSE_ARG_MAX];
+  const char **cc_args = context ? malloc((4 + TMT_PARSE_ARG_MAX + (size_t)context->argc) * sizeof(*cc_args))
+                                 : default_args;
+  if (!cc_args) return -1;
+  int cc_argc = 0;
+  cc_args[cc_argc++] = "-iquote";
+  cc_args[cc_argc++] = orig_dir;
   int nparse = cfg->parse_arg_count < TMT_PARSE_ARG_MAX ? cfg->parse_arg_count : TMT_PARSE_ARG_MAX;
   char (*resolved)[TMT_PARSE_ARG_RESOLVED_LEN] =
-      nparse > 0 ? (char (*)[TMT_PARSE_ARG_RESOLVED_LEN])malloc((size_t)nparse * TMT_PARSE_ARG_RESOLVED_LEN) : NULL;
-  if (nparse > 0 && !resolved) return -1;
+      nparse > 0 ? malloc((size_t)nparse * sizeof(*resolved)) : NULL;
+  if (nparse > 0 && !resolved) {
+    if (context) free(cc_args);
+    return -1;
+  }
   for (int i = 0; i < nparse; i++) {
     tmt_resolve_parse_arg(abs_proj, i > 0 ? cfg->parse_args[i - 1] : NULL, cfg->parse_args[i],
                           resolved[i], sizeof(resolved[i]));
-    cc_args[cc_argc++] = resolved[i];
   }
+  bool used[TMT_PARSE_ARG_MAX] = {0};
+  if (context) {
+    for (int i = 0; i < nparse; i++) {
+      int values = 0;
+      (void)tmt_cc_flag_class(resolved[i], &values);
+      if (explicit_include_path(resolved[i])) {
+        used[i] = true;
+        cc_args[cc_argc++] = resolved[i];
+        if (values && i + 1 < nparse) {
+          used[i + 1] = true;
+          cc_args[cc_argc++] = resolved[i + 1];
+        }
+      }
+      if (values && i + 1 < nparse) i++;
+    }
+    for (int i = 0; i < context->argc; i++) cc_args[cc_argc++] = context->args[i];
+  }
+  cc_args[cc_argc++] = "-I";
+  cc_args[cc_argc++] = abs_proj;
+  for (int i = 0; i < nparse; i++) {
+    if (!used[i]) cc_args[cc_argc++] = resolved[i];
+  }
+  if (context && !cfg->quiet) show_header_context(abs_proj, rel_path, context, cc_args, cc_argc);
   int rc = tmt_ast_scan_file(abs_path, rel_path, cc_args, cc_argc, sopts, out);
   if (rc == 0) tmt_scan_summary_add(scan, rel_path, out, cc_args, cc_argc);
+  if (context) free(cc_args);
   free(resolved);
   return rc;
 }
@@ -1390,7 +1444,7 @@ int tmt_run_list(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_stats *
   }
   for (size_t i = 0; i < files.count; i++) {
     tmt_site_list sites;
-    if (scan_single_file_direct(cfg, abs_proj, files.items[i].abs_path, files.items[i].rel_path, &sopts, &sites, &stats->scan) != 0) {
+    if (scan_single_file_direct(cfg, abs_proj, files.items[i].abs_path, files.items[i].rel_path, &sopts, &sites, &stats->scan, NULL) != 0) {
       stats->baseline_failed = true;
       snprintf(stats->baseline_error, sizeof(stats->baseline_error), "failed to parse '%s' with libclang", files.items[i].rel_path);
       tmt_site_list_free(&sites);
@@ -3262,6 +3316,7 @@ static int run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_s
   /* 1. Build target (instrumented via CC=tmt-cc, or plain CC for --source-only) */
   bool empty_since = is_empty_since_sentinel(cfg);
   bool is_source_only = (cfg->profile == TMT_PROFILE_SOURCE_ONLY);
+  bool scan_headers = !empty_since && (cfg->include_count > 0 || cfg->line_range_count > 0 || cfg->include_headers);
   uint64_t build_id = tmt_fnv1a64(abs_proj, strlen(abs_proj)) ^ (uint64_t)getpid() ^ ((uint64_t)time(NULL) << 16);
   if (build_id == 0) build_id = 1ULL;
 
@@ -3341,6 +3396,7 @@ static int run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_s
   snprintf(env_outlog, sizeof(env_outlog), "TMT_OUTPUTS_LOG=%s", cfg->outputs_log);
   const char *build_env_inst[] = {
     env_cc, env_cxx, env_wd, env_pr, env_rt, env_bid, env_prof, env_targets,
+    scan_headers ? "TMT_HEADER_CONTEXTS=1" : "TMT_HEADER_CONTEXTS=0",
     cfg->outputs_log[0] ? env_outlog : NULL, NULL
   };
   const char *build_env_plain[] = {
@@ -3439,7 +3495,7 @@ static int run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_s
       }
       for (size_t i = 0; i < tfiles.count; i++) {
         tmt_site_list fsites;
-        int scan_rc = scan_single_file_direct(cfg, abs_proj, tfiles.items[i].abs_path, tfiles.items[i].rel_path, &direct_sopts, &fsites, &stats->scan);
+        int scan_rc = scan_single_file_direct(cfg, abs_proj, tfiles.items[i].abs_path, tfiles.items[i].rel_path, &direct_sopts, &fsites, &stats->scan, NULL);
         if (scan_rc != 0 || (fsites.count == 0 && fsites.parse_errors > 0)) {
           stats->baseline_failed = true;
           format_parse_failure(stats->baseline_error, sizeof(stats->baseline_error), "",
@@ -3480,7 +3536,7 @@ static int run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_s
     tmt_scan_records_load(workdir, build_id, &stats->scan);
     if (!cfg->quiet) tmt_scan_summary_warn(&stats->scan, stderr);
     /* Directly scan explicitly targeted headers (or all project headers with --include-headers) for source-replay */
-    if (!empty_since && (cfg->include_count > 0 || cfg->line_range_count > 0 || cfg->include_headers)) {
+    if (scan_headers) {
       target_file_list hfiles;
       if (collect_target_files(cfg, abs_proj, COLLECT_HEADERS_ONLY, &hfiles, &rejected_outside) != 0) {
         stats->baseline_failed = true;
@@ -3499,14 +3555,19 @@ static int run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_s
         if (temp_workdir) rm_rf_dir(workdir);
         return 1;
       }
+      size_t context_count = 0;
+      tmt_header_context *contexts = hfiles.count ? tmt_header_contexts_load(workdir, build_id, &context_count) : NULL;
       for (size_t i = 0; i < hfiles.count; i++) {
         tmt_site_list hsites;
-        int scan_rc = scan_single_file_direct(cfg, abs_proj, hfiles.items[i].abs_path, hfiles.items[i].rel_path, &direct_sopts, &hsites, &stats->scan);
+        const tmt_header_context *context = tmt_header_context_find(contexts, context_count, hfiles.items[i].abs_path);
+        int scan_rc = scan_single_file_direct(cfg, abs_proj, hfiles.items[i].abs_path, hfiles.items[i].rel_path,
+                                              &direct_sopts, &hsites, &stats->scan, context);
         if (scan_rc != 0 || (hsites.count == 0 && hsites.parse_errors > 0)) {
           stats->baseline_failed = true;
           format_parse_failure(stats->baseline_error, sizeof(stats->baseline_error), "header ",
                                hfiles.items[i].rel_path, &hsites);
           tmt_site_list_free(&hsites);
+          tmt_header_contexts_free(contexts, context_count);
           tfl_free(&hfiles);
           tmt_mutant_list_free(&undo_mutants);
           tmt_site_list_free(&sites);
@@ -3526,6 +3587,7 @@ static int run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_s
             stats->baseline_failed = true;
             snprintf(stats->baseline_error, sizeof(stats->baseline_error), "out of memory storing header mutation sites");
             tmt_site_list_free(&hsites);
+            tmt_header_contexts_free(contexts, context_count);
             tfl_free(&hfiles);
             tmt_mutant_list_free(&undo_mutants);
             tmt_site_list_free(&sites);
@@ -3535,6 +3597,7 @@ static int run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_s
         }
         tmt_site_list_free(&hsites);
       }
+      tmt_header_contexts_free(contexts, context_count);
       tfl_free(&hfiles);
     }
   }

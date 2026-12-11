@@ -52,6 +52,7 @@ typedef struct libclang_api_s {
   void (*getExpansionLocation)(CXSourceLocation, CXFile *, unsigned *, unsigned *, unsigned *);
   int (*Location_isFromMainFile)(CXSourceLocation);
   int (*Location_isInSystemHeader)(CXSourceLocation);
+  void (*getInclusions)(CXTranslationUnit, CXInclusionVisitor, CXClientData);
   CXString (*getFileName)(CXFile);
   CXFile (*getFile)(CXTranslationUnit, const char *);
   int (*File_isEqual)(CXFile, CXFile);
@@ -202,6 +203,7 @@ static int load_libclang(void) {
   LOAD_SYM(getExpansionLocation, clang_getExpansionLocation);
   LOAD_SYM(Location_isFromMainFile, clang_Location_isFromMainFile);
   LOAD_SYM(Location_isInSystemHeader, clang_Location_isInSystemHeader);
+  LOAD_SYM(getInclusions, clang_getInclusions);
   LOAD_SYM(getFileName, clang_getFileName);
   LOAD_SYM(getFile, clang_getFile);
   LOAD_SYM(File_isEqual, clang_File_isEqual);
@@ -1367,6 +1369,16 @@ static void capture_diagnostic(CXDiagnostic d, tmt_site_list *out) {
   g_lc.disposeString(text);
 }
 
+static void visit_inclusion(CXFile file, CXSourceLocation *stack, unsigned depth, CXClientData data) {
+  (void)stack;
+  if (depth == 0) return;
+  const tmt_scan_opts *opts = data;
+  CXString name = g_lc.getFileName(file);
+  const char *path = g_lc.getCString(name);
+  if (path) opts->visit_include(path, opts->include_data);
+  g_lc.disposeString(name);
+}
+
 int tmt_ast_scan_file(const char *abs_path, const char *rel_path,
                       const char *const *cc_args, int cc_argc,
                       const tmt_scan_opts *opts, tmt_site_list *out) {
@@ -1377,8 +1389,8 @@ int tmt_ast_scan_file(const char *abs_path, const char *rel_path,
   }
 
   size_t src_len = 0;
-  char *src = tmt_read_file(abs_path, &src_len);
-  if (!src) return -1;
+  char *src = opts->visit_include ? NULL : tmt_read_file(abs_path, &src_len);
+  if (!src && !opts->visit_include) return -1;
 
   CXIndex idx = g_lc.createIndex(0, 0);
   CXTranslationUnit tu = NULL;
@@ -1415,7 +1427,8 @@ int tmt_ast_scan_file(const char *abs_path, const char *rel_path,
 
   enum CXErrorCode ec = g_lc.parseTranslationUnit2(
     idx, abs_path, eff_args, eff_argc, NULL, 0,
-    CXTranslationUnit_DetailedPreprocessingRecord, &tu);
+    opts->visit_include ? CXTranslationUnit_SkipFunctionBodies
+                        : CXTranslationUnit_DetailedPreprocessingRecord, &tu);
   free(eff_args);
 
   if (ec != CXError_Success || !tu) {
@@ -1423,6 +1436,13 @@ int tmt_ast_scan_file(const char *abs_path, const char *rel_path,
     g_lc.disposeIndex(idx);
     free(src);
     return -1;
+  }
+
+  if (opts->visit_include) {
+    g_lc.getInclusions(tu, visit_inclusion, (void *)opts);
+    g_lc.disposeTranslationUnit(tu);
+    g_lc.disposeIndex(idx);
+    return 0;
   }
 
   unsigned ndiag = g_lc.getNumDiagnostics(tu);

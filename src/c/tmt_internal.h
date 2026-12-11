@@ -454,11 +454,33 @@ typedef struct tmt_scan_opts_s {
   bool include_headers;
   const tmt_line_range *line_ranges;
   int line_range_count;
+  void (*visit_include)(const char *path, void *data);
+  void *include_data;
 } tmt_scan_opts;
 
 int tmt_ast_scan_file(const char *abs_path, const char *rel_path,
                       const char *const *cc_args, int cc_argc,
                       const tmt_scan_opts *opts, tmt_site_list *out);
+
+/* header_context.c */
+typedef struct tmt_header_context_s {
+  char *record;
+  size_t record_len;
+  const char *source;
+  const char *directory;
+  const char *input_path;
+  const char **args;
+  int argc;
+  bool scanned;
+  tmt_strbuf includes;
+} tmt_header_context;
+
+void tmt_header_context_record(const char *workdir, uint64_t build_id, const char *source,
+                               const char *directory, const char *input_path, const char *const *args, int argc);
+tmt_header_context *tmt_header_contexts_load(const char *workdir, uint64_t build_id, size_t *count);
+const tmt_header_context *tmt_header_context_find(tmt_header_context *contexts, size_t count,
+                                                  const char *header);
+void tmt_header_contexts_free(tmt_header_context *contexts, size_t count);
 
 /* scan_diag.c */
 void tmt_scan_summary_add(tmt_scan_summary *sum, const char *rel_path, const tmt_site_list *sites,
