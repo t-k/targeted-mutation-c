@@ -9,7 +9,7 @@
 #include "Custard.h"
 #include "tmt_c_rt.h"
 
-#define TMT_VERSION "0.5.2"
+#define TMT_VERSION "0.6.0"
 
 /* A struct stat's modification time as a struct timespec */
 #ifdef __APPLE__
