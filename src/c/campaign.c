@@ -3688,12 +3688,14 @@ static int run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_s
 
   /* Reject source-replay mutants when --test-cmd is omitted (would run empty shell command) */
   bool any_source_replay_needed = false;
+  bool has_probe_sites = false;
   for (size_t i = 0; i < mutants->count; i++) {
     const tmt_mutant *m = &mutants->items[i];
     if (m->verdict != 0) continue;
-    if (!m->probe_eligible || is_source_only || m->rule == TMT_RULE_PR_REVERT) {
+    if (mutant_uses_source_replay(m, is_source_only)) {
       any_source_replay_needed = true;
-      break;
+    } else {
+      has_probe_sites = true;
     }
   }
   /* A source compiled into several objects is judged by rebuilding it once the tests turn out to
@@ -3713,7 +3715,7 @@ static int run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_s
     return 1;
   }
 
-  /* 3. Baseline run with full trace completion verification */
+  /* 3. Check that the baseline passes, and collect traces if any mutant needs a probe */
   trace_summary base_ts;
   if (trace_summary_init_full(&base_ts) != 0) {
     stats->baseline_failed = true;
@@ -3791,9 +3793,13 @@ static int run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_s
     }
     for (size_t ti = 0; ti < tf_count; ti++) {
       char f_tdir[1280], f_env_td[1400], f_env_tf[768];
-      snprintf(f_tdir, sizeof(f_tdir), "%s/trace-base-tf-%zu", workdir, ti);
-      tmt_mkdir_p(f_tdir);
-      snprintf(f_env_td, sizeof(f_env_td), "TMT_C_TRACE_DIR=%s", f_tdir);
+      if (has_probe_sites) {
+        snprintf(f_tdir, sizeof(f_tdir), "%s/trace-base-tf-%zu", workdir, ti);
+        tmt_mkdir_p(f_tdir);
+        snprintf(f_env_td, sizeof(f_env_td), "TMT_C_TRACE_DIR=%s", f_tdir);
+      } else {
+        snprintf(f_env_td, sizeof(f_env_td), "TMT_C_TRACE_DIR=");
+      }
       snprintf(f_env_tf, sizeof(f_env_tf), "TMT_TEST_FILE=%s", tf_cov[ti].rel_path);
       const char *f_env[] = { f_env_td, f_env_tf, NULL };
 
@@ -3815,6 +3821,7 @@ static int run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_s
         if (temp_workdir) rm_rf_dir(workdir);
         return 1;
       }
+      if (!has_probe_sites) continue;
       trace_summary fts;
       if (trace_summary_init_full(&fts) != 0) {
         sb_free(&formatted_tf_cmd);
@@ -3888,11 +3895,12 @@ static int run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_s
       }
     }
   } else {
-    char base_tdir[1280];
-    snprintf(base_tdir, sizeof(base_tdir), "%s/trace-baseline", workdir);
-    tmt_mkdir_p(base_tdir);
-    char env_tdir[1400];
-    snprintf(env_tdir, sizeof(env_tdir), "TMT_C_TRACE_DIR=%s", base_tdir);
+    char base_tdir[1280], env_tdir[1400] = "TMT_C_TRACE_DIR=";
+    if (has_probe_sites) {
+      snprintf(base_tdir, sizeof(base_tdir), "%s/trace-baseline", workdir);
+      tmt_mkdir_p(base_tdir);
+      snprintf(env_tdir, sizeof(env_tdir), "TMT_C_TRACE_DIR=%s", base_tdir);
+    }
     const char *base_env[] = { env_tdir, NULL };
 
     tmt_proc_result tres;
@@ -3914,13 +3922,9 @@ static int run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_s
       return 1;
     }
 
-    collect_trace_dir(base_tdir, manifest_bid, tres.stderr_tail, tres.saw_rt_err, &base_ts);
+    if (has_probe_sites) collect_trace_dir(base_tdir, manifest_bid, tres.stderr_tail, tres.saw_rt_err, &base_ts);
   }
 
-  bool has_probe_sites = false;
-  for (size_t i = 0; i < mutants->count; i++) {
-    if (mutants->items[i].probe_eligible) { has_probe_sites = true; break; }
-  }
   bool baseline_trace_incomplete = tmt_baseline_is_incomplete(
       cfg->profile == TMT_PROFILE_SOURCE_ONLY, has_probe_sites,
       base_ts.expected_build_starts, base_ts.done_count,
@@ -4463,6 +4467,10 @@ static int run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_s
     double san_start = tmt_now_sec();
     run_sanitizer_replays(sanitizer_cfg, abs_proj, workdir, mutants, sanitizer_timeout(mutant_timeout), ckpt_fp, stats);
     stats->sanitizer_sec = tmt_now_sec() - san_start;
+    if (!cfg->quiet) {
+      fprintf(stderr, "[tmtc] sanitizer replays: %.1fs, %u killed / %u re-run\n",
+              stats->sanitizer_sec, stats->sanitizer_kills, stats->sanitizer_replays);
+    }
   }
   free(sanitizer_cfg);
   mark_out_of_bounds_suspects(abs_proj, mutants);

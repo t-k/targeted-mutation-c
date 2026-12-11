@@ -389,6 +389,9 @@ for idx, row in enumerate(rows, 1):
 print(f"[cli] PICT header/analyze matrix: {len(rows)}/{len(rows)} rows verified.")
 PY
 
+python3 tests/cli_header_baseline_trace.py "$TMTC" "$TMPDIR_TEST" \
+  "verification/pict/header_baseline_trace.tsv"
+
 # 5b. Verify path normalization (--lines abs/./..), outside-project rejection (../ & symlink), and --include-headers attribution
 OUTSIDE_HDR=$(mktemp -d)
 trap 'rm -rf "$TMPDIR_TEST" "$GIT_DIR_TEST" "$HDR_DIR_TEST" "$OUTSIDE_HDR"' EXIT

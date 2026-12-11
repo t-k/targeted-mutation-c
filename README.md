@@ -103,6 +103,8 @@ clone_exclude = "tools/diff-oracle/target"
 
 `.git`, `.worktree`, `.claude/worktrees` (other worktrees, each with its own build outputs) and a work directory inside the project are always left out. A mutated source inside an excluded path is reported as an error instead of being evaluated. On case-insensitive volumes (the macOS default) an exclusion matches whatever the case of its letters.
 
+When the selected mutants all use source replay, baseline tests must still pass, but no runtime trace is required. This includes header-only runs with `--test-files` alongside `--test-cmd`. The source replays use `--test-cmd`.
+
 The baseline runs in the project itself, so when paths are excluded the unmutated project is first built and tested in one copy. If that fails (a fixture or header the build needs was left out), the run stops with `baseline-failed` instead of counting every mutant as killed.
 
 Probes and the baseline run in the project itself, so do not rebuild or change the project's build outputs while a run is in progress: a binary replaced mid-run is detected as a trace integrity failure and those mutants are reported incomplete.
@@ -122,9 +124,11 @@ sanitizer_build_cmd = "make -B CFLAGS='-g -fsanitize=address,undefined -fno-sani
 sanitizer_test_cmd = "./test_bin"   # default: test_cmd
 ```
 
-(or `--sanitizer-build-cmd` / `--sanitizer-test-cmd`). After the normal evaluation, each survivor is rebuilt with that command in a copy of the project and tested again. A failure there kills it, reported with evidence `sanitizer`. The summary counts `sanitizer_replays` and `sanitizer_kills`.
+(or `--sanitizer-build-cmd` / `--sanitizer-test-cmd`). After the normal evaluation, each survivor is rebuilt with that command in a copy of the project and tested again. A failure there kills it, reported with evidence `sanitizer`. The summary counts `sanitizer_replays` and `sanitizer_kills`. The JSON summary records the wall time in `phases.sanitizer_sec`. Unless `--quiet` is set, stderr reports that time, the number of kills, and the number of replays together.
 
 - Before any mutant (also when resuming from a checkpoint), the unmutated project is built and tested the same way. If that fails, the run stops with exit 1, since a failure would not be the mutant's.
+- Each survivor runs the full sanitizer test command, even when ordinary probe replays use `--test-files`. A sanitizer build or test command can take different paths. Set `sanitizer_test_cmd` to a dedicated sanitizer suite if that suite provides the coverage you need.
+- ASan tracks the bounds of allocator-visible allocations. An access past an array carved out of an arena or pool can remain within the backing allocation and go undetected. A custom allocator can expose the logical boundaries by poisoning redzones and unpoisoning live regions for ASan.
 - The copy starts from the project's own build outputs, so the command has to rebuild what the sanitizer must instrument (`make -B`, or a separate build directory).
 - The sanitizer tests get three times the per-mutant timeout. A timeout, or a build that fails, keeps the mutant a survivor (counted in `sanitizer_inconclusive`).
 - `comparison-margin` survivors (`i < n + 1`) are rebuilt in a form that does what their probe does: a GNU statement expression (under `__extension__`) that keeps the original result where `n + 1` or `n - 1` would leave the type, so the sanitizer never kills them on an overflow the probe avoids.

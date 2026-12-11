@@ -1,0 +1,5 @@
+Target: header, mixed
+Tests: single, split
+Baseline: pass, no_trace, fail, full_fail
+
+IF [Baseline] = "full_fail" THEN [Tests] = "split";

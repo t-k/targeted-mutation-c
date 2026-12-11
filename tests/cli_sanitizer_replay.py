@@ -29,6 +29,7 @@ Usage: cli_sanitizer_replay.py <tmtc> <scratch dir> <pict tsv>
 import csv
 import json
 import os
+import re
 import shlex
 import subprocess
 import sys
@@ -88,11 +89,13 @@ with open(pict_tsv, newline="") as f:
 assert rows, "empty PICT table"
 
 
-def run(proj, extra, toml_lines):
+def run(proj, extra, toml_lines, quiet=True):
     with open(os.path.join(proj, "tmt.toml"), "w") as f:
         f.write("\n".join(toml_lines) + "\n")
-    args = [tmtc, "analyze", "--dir", proj, "--format", "json", "--quiet",
+    args = [tmtc, "analyze", "--dir", proj, "--format", "json",
             "--build-cmd", PLAIN_BUILD, "--test-cmd", "./app"] + extra + ["f.c"]
+    if quiet:
+        args.append("--quiet")
     return subprocess.run(args, capture_output=True, text=True, timeout=600)
 
 
@@ -131,7 +134,8 @@ for idx, row in enumerate(rows):
             extra += ["--" + key.replace("_", "-"), val]
         else:
             toml_lines.append(f"{key} = {json.dumps(val)}")
-    res = run(proj, extra, toml_lines)
+    quiet = jobs == "4"
+    res = run(proj, extra, toml_lines, quiet)
     ctx = f"row {idx} {row}: rc={res.returncode} stderr={res.stderr[-1500:]} stdout={res.stdout[:2500]}"
 
     if config == "test_only":
@@ -150,6 +154,15 @@ for idx, row in enumerate(rows):
     found = rep["findings"]
     summary = rep["summary"]
     sanitized = config != "none"
+    if sanitized and not quiet:
+        match = re.search(r"^\[tmtc\] sanitizer replays: ([0-9.]+)s, (\d+) killed / (\d+) re-run$",
+                          res.stderr, re.MULTILINE)
+        assert match, ctx
+        assert abs(float(match[1]) - summary["phases"]["sanitizer_sec"]) <= 0.051, ctx
+        assert int(match[2]) == summary["sanitizer_kills"], ctx
+        assert int(match[3]) == summary["sanitizer_replays"], ctx
+    else:
+        assert "[tmtc] sanitizer replays:" not in res.stderr, ctx
     survivors = {"input-gap", "assertion-gap", "probed-survivor", "source-survivor"}
 
     get_line, over_line, big_line = 2, 6, 9
