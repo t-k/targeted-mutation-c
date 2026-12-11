@@ -360,9 +360,9 @@ for idx, row in enumerate(rows, 1):
         assert s["sites"] == 1 + ret_sites and s["source_replays"] >= 3, (idx, row, s)
         assert s["killed"] >= 1 and s["survived"] >= 1 and s["incomplete"] == 0, (idx, row, s)
         if quiet == "NO":
-            assert "est. ~" in proc.stderr and "baseline build=" in proc.stderr, (idx, row, proc.stderr)
+            assert "rough upper estimate assuming full rebuilds: ~" in proc.stderr and "baseline build=" in proc.stderr, (idx, row, proc.stderr)
         else:
-            assert "est. ~" not in proc.stderr, (idx, row, proc.stderr)
+            assert "[tmtc] evaluating" not in proc.stderr, (idx, row, proc.stderr)
     elif tk == "C_ONLY":
         assert proc.returncode == 0, (idx, row, proc.returncode, rep)
         assert s["sites"] == 1 + ret_sites and s["killed"] >= 3 and s["survived"] == 0 and s["incomplete"] == 0, (idx, row, s)
@@ -372,9 +372,9 @@ for idx, row in enumerate(rows, 1):
         if prof == "SOURCE_ONLY":
             assert s["source_replays"] >= 3 and s["probe_replays"] == 0, (idx, row, s)
             if quiet == "NO":
-                assert "est. ~" in proc.stderr, (idx, row, proc.stderr)
+                assert "rough upper estimate assuming full rebuilds: ~" in proc.stderr, (idx, row, proc.stderr)
             else:
-                assert "est. ~" not in proc.stderr, (idx, row, proc.stderr)
+                assert "[tmtc] evaluating" not in proc.stderr, (idx, row, proc.stderr)
     elif tk == "MIXED_C_AND_H":
         assert proc.returncode == 2, (idx, row, proc.returncode, rep)
         assert s["sites"] == 2 + ret_sites and s["incomplete"] == 0, (idx, row, s)
@@ -382,9 +382,9 @@ for idx, row in enumerate(rows, 1):
         if prof == "TARGETED" and bcc == "USES_CC":
             assert s["probe_replays"] >= 1, (idx, row, s)
         if quiet == "NO":
-            assert "est. ~" in proc.stderr, (idx, row, proc.stderr)
+            assert "rough upper estimate assuming full rebuilds: ~" in proc.stderr, (idx, row, proc.stderr)
         else:
-            assert "est. ~" not in proc.stderr, (idx, row, proc.stderr)
+            assert "[tmtc] evaluating" not in proc.stderr, (idx, row, proc.stderr)
 
 print(f"[cli] PICT header/analyze matrix: {len(rows)}/{len(rows)} rows verified.")
 PY

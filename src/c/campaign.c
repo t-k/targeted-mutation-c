@@ -4353,7 +4353,7 @@ static int run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_s
       format_duration_eta(est_sec, eta_buf, sizeof(eta_buf));
       if (pending_source > 0) {
         fprintf(stderr,
-                "[tmtc] evaluating %zu mutant(s) (%zu source-replay, %zu probe, jobs=%d, baseline build=%.2fs, test=%.2fs, est. ~%s)...\n",
+                "[tmtc] evaluating %zu mutant(s) (%zu source-replay, %zu probe, jobs=%d, baseline build=%.2fs, test=%.2fs, rough upper estimate assuming full rebuilds: ~%s)...\n",
                 pending_total, pending_source, pending_probe, njobs,
                 stats->baseline_build_sec, stats->baseline_sec, eta_buf);
       } else {
