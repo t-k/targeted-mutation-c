@@ -16,6 +16,7 @@
 #include <inttypes.h>
 #include <libgen.h>
 #include <limits.h>
+#include <math.h>
 #include <pthread.h>
 #include <stdatomic.h>
 #include <stdlib.h>
@@ -641,9 +642,8 @@ static void record_checkpoint(const char *path, const char *fp, const tmt_mutant
   }
 }
 
-/* Sanitizer builds run the tests several times slower */
-static double sanitizer_timeout(double mutant_timeout) {
-  return mutant_timeout * 3.0;
+static double replay_timeout(double configured_sec, double baseline_sec) {
+  return configured_sec > 0 ? fmax(5.0, configured_sec) : 5.0 + 5.0 * baseline_sec;
 }
 
 /* A mutant the tests did not catch (test-file mutants excluded: they change the tests, not the code) */
@@ -687,7 +687,7 @@ static void *sanitizer_worker(void *arg) {
     char detail[256] = "";
     uint32_t v = TMT_V_ERROR;
     tmt_source_replay_mutant(p->cfg, p->abs_proj, p->workdir, 200000 + p->todo[k], p->timeout, m, &v,
-                             p->evidence[k], detail);
+                             p->evidence[k], detail, NULL);
     if (tmt_runner_interrupted(&sig)) return NULL; /* a test killed by the signal proves nothing */
     p->verdicts[k] = v;
     p->done[k] = true;
@@ -2255,7 +2255,7 @@ static void *eval_worker_fn(void *arg) {
       double t0 = tmt_now_sec();
       uint32_t sv = TMT_V_ERROR;
       char sev[32] = {0}, sdet[256] = {0};
-      tmt_source_replay_mutant(wp->cfg, wp->abs_proj, wp->workdir, i, wp->mutant_timeout, m, &sv, sev, sdet);
+      tmt_source_replay_mutant(wp->cfg, wp->abs_proj, wp->workdir, i, wp->mutant_timeout, m, &sv, sev, sdet, NULL);
       if (tmt_runner_interrupted(&sig_code)) {
         pthread_mutex_lock(&wp->mu);
         wp->stats->interrupted = true;
@@ -4099,6 +4099,8 @@ static int run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_s
       return (int)TmtCTypes_compute_exit_code(sig_code, false, stats->incomplete, 0, false, false);
     }
   }
+  const char *sanitizer_limit_source = cfg->sanitizer_baseline_timeout_source;
+  double sanitizer_baseline_limit = sanitizer_limit_source ? cfg->sanitizer_baseline_timeout_sec : cfg->baseline_timeout_sec;
   if (cfg->checkpoint_path[0]) {
     char proj_digest[65];
     compute_project_content_digest(cfg, abs_proj, workdir, build_id, proj_digest);
@@ -4126,6 +4128,7 @@ static int run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_s
     }
     /* Sanitizer kills are kept in the checkpoint: they hold only for the same sanitizer build */
     if (cfg->sanitizer_build_cmd[0]) {
+      sb_appendf(&fp_in, "|SBL%.6g", sanitizer_baseline_limit);
       const char *stest = cfg->sanitizer_test_cmd[0] ? cfg->sanitizer_test_cmd : cfg->test_cmd;
       sb_appendf(&fp_in, "|SB%zu:%s|ST%zu:%s", strlen(cfg->sanitizer_build_cmd), cfg->sanitizer_build_cmd,
                  strlen(stest), stest);
@@ -4171,8 +4174,8 @@ static int run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_s
     }
   }
 
-  double mutant_timeout = cfg->timeout_sec > 0.0 ? cfg->timeout_sec : (5.0 + 5.0 * stats->baseline_sec);
-  if (mutant_timeout < 5.0) mutant_timeout = 5.0;
+  double mutant_timeout = replay_timeout(cfg->timeout_sec, stats->baseline_sec);
+  double sanitizer_replay_timeout = 0.0;
 
   /* The baseline build and test have written every output the replays will clone */
   tmt_source_replay_outputs_built();
@@ -4229,13 +4232,26 @@ static int run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_s
                "out of memory listing the sources to check in a build copy");
     } else {
       copy_rc = check_copy ? tmt_source_replay_check_copy(cfg, abs_proj, workdir, mutant_timeout, copy_touch, ncopy,
-                                                          false, stats->baseline_error, sizeof(stats->baseline_error))
+                                                          false, NULL, stats->baseline_error, sizeof(stats->baseline_error))
                            : 0;
     }
     if (copy_rc == 0 && check_sanitizer) {
-      copy_rc = tmt_source_replay_check_copy(sanitizer_cfg, abs_proj, workdir, sanitizer_timeout(mutant_timeout),
-                                             san_touch, nsan, true, stats->baseline_error,
-                                             sizeof(stats->baseline_error));
+      if (!cfg->quiet) {
+        fprintf(stderr, "[tmtc] sanitizer baseline test limit: %g s (%s)%s\n", sanitizer_baseline_limit,
+                sanitizer_limit_source ? sanitizer_limit_source : cfg->baseline_timeout_source,
+                sanitizer_baseline_limit == 0 ? " (unlimited)" : "");
+      }
+      double test_sec = 0;
+      copy_rc = tmt_source_replay_check_copy(sanitizer_cfg, abs_proj, workdir, sanitizer_baseline_limit, san_touch, nsan, true,
+                                             &test_sec, stats->baseline_error, sizeof(stats->baseline_error));
+      if (copy_rc == 0) {
+        sanitizer_replay_timeout = cfg->timeout_sec > 0 ? 3.0 * mutant_timeout : replay_timeout(0, test_sec);
+        if (!cfg->quiet) {
+          fprintf(stderr, "[tmtc] sanitizer survivor test limit: %.3f s (%s; sanitizer baseline test %.3f s)\n",
+                  sanitizer_replay_timeout, cfg->timeout_sec > 0 ? "explicit mutant timeout x 3" : "adaptive",
+                  test_sec);
+        }
+      }
     }
     free(copy_touch);
     free(san_touch);
@@ -4507,7 +4523,7 @@ static int run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_s
 
       uint32_t sv = TMT_V_ERROR;
       char sev[32] = {0}, sdet[256] = {0};
-      tmt_source_replay_mutant(cfg, abs_proj, workdir, 100000 + i, mutant_timeout, rebuilt, &sv, sev, sdet);
+      tmt_source_replay_mutant(cfg, abs_proj, workdir, 100000 + i, mutant_timeout, rebuilt, &sv, sev, sdet, NULL);
       if (tmt_runner_interrupted(&sig_code)) {
         stats->interrupted = true;
         stats->interrupted_code = sig_code;
@@ -4534,7 +4550,7 @@ static int run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_s
   stats->mutants_sec = stats->setup_sec > 0 ? tmt_now_sec() - t_start - stats->setup_sec : 0;
   if (sanitizer_cfg && !stats->interrupted) {
     double san_start = tmt_now_sec();
-    run_sanitizer_replays(sanitizer_cfg, abs_proj, workdir, mutants, sanitizer_timeout(mutant_timeout), ckpt_fp, stats);
+    run_sanitizer_replays(sanitizer_cfg, abs_proj, workdir, mutants, sanitizer_replay_timeout, ckpt_fp, stats);
     stats->sanitizer_sec = tmt_now_sec() - san_start;
     if (!cfg->quiet) {
       fprintf(stderr, "[tmtc] sanitizer replays: %.1fs, %u killed / %u re-run\n",

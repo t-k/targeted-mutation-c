@@ -1,0 +1,12 @@
+Limit	Replay	Suite
+default	adaptive	passing
+toml	adaptive	slow
+cli	explicit	passing
+inherited	adaptive	passing
+inherited	explicit	passing
+default	explicit	passing
+unlimited	adaptive	passing
+toml	explicit	passing
+unlimited	explicit	passing
+cli	explicit	slow
+cli	adaptive	passing

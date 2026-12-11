@@ -1,0 +1,4 @@
+Limit: default, inherited, toml, cli, unlimited
+Replay: adaptive, explicit
+Suite: passing, slow
+IF [Suite] = "slow" THEN [Limit] = "toml" OR [Limit] = "cli";

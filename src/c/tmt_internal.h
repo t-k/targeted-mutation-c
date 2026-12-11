@@ -265,6 +265,9 @@ typedef struct tmt_config_s {
   int sample_prior_killed;
   double timeout_sec;        /* <= 0 means adaptive 5s + 5*baseline */
   double baseline_timeout_sec;
+  double sanitizer_baseline_timeout_sec;
+  const char *baseline_timeout_source;
+  const char *sanitizer_baseline_timeout_source;
   double build_timeout_sec;
   double kill_grace_sec;
   double min_score;          /* < 0 means disabled */
@@ -590,7 +593,7 @@ void tmt_source_replay_outputs_built(void);
    them, as it will for a mutant. sanitizer only selects the error message. */
 int tmt_source_replay_check_copy(const tmt_config *cfg, const char *abs_proj, const char *workdir,
                                  double timeout_sec, const char *const *touch_files, size_t touch_count,
-                                 bool sanitizer, char *err, size_t err_cap);
+                                 bool sanitizer, double *test_sec, char *err, size_t err_cap);
 /* An expression comparing something named like an index or a length (i, idx, len, n_items, buf->size,
    sizeof ...): a survivor there may read or write out of bounds without any test noticing */
 bool tmt_expr_mentions_bound(const char *expr);
@@ -605,7 +608,7 @@ bool tmt_source_replay_excluded(const tmt_config *cfg, const char *abs_proj, con
                                 const char *rel_file);
 int tmt_source_replay_mutant(const tmt_config *cfg, const char *abs_proj, const char *workdir,
                              size_t trial_idx, double timeout_sec, const tmt_mutant *m,
-                             uint32_t *out_verdict, char out_evidence[32], char out_detail[256]);
+                             uint32_t *out_verdict, char out_evidence[32], char out_detail[256], double *test_sec);
 
 /* campaign.c */
 int tmt_run_analyze(const tmt_config *cfg, tmt_mutant_list *mutants, tmt_stats *stats);

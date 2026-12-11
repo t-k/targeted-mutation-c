@@ -6,6 +6,8 @@
 #include "tmt_internal.h"
 
 #include <ctype.h>
+#include <errno.h>
+#include <math.h>
 #include <fcntl.h>
 #include <limits.h>
 #include <stdlib.h>
@@ -22,6 +24,7 @@ void tmt_config_init_defaults(tmt_config *cfg) {
   cfg->jobs = 1;
   cfg->timeout_sec = 0.0; /* adaptive 5s + 5 * baseline */
   cfg->baseline_timeout_sec = 120.0;
+  cfg->baseline_timeout_source = "default";
   cfg->build_timeout_sec = 300.0;
   cfg->kill_grace_sec = 2.0;
   cfg->min_score = -1.0;
@@ -48,6 +51,20 @@ bool tmt_target_looks_like_range(const char *t, char first[32], char last[32]) {
   return true;
 }
 
+static int set_sanitizer_baseline_timeout(tmt_config *cfg, const char *value, const char *source,
+                                          char *err, size_t err_cap) {
+  char *end;
+  errno = 0;
+  double seconds = strtod(value, &end);
+  if (end == value || *end || errno == ERANGE || !isfinite(seconds) || seconds < 0) {
+    snprintf(err, err_cap, "%s expects nonnegative seconds (0 for no limit)", source);
+    return -1;
+  }
+  cfg->sanitizer_baseline_timeout_sec = seconds;
+  cfg->sanitizer_baseline_timeout_source = source;
+  return 0;
+}
+
 static const char *known_flags[] = {
   "--dir", "--work-dir", "--config", "--no-config",
   "--build-cmd", "--test-cmd", "--test-file-cmd", "--test-files",
@@ -57,7 +74,7 @@ static const char *known_flags[] = {
   "--rule", "--exclude-rule", "--candidate",
   "--deterministic", "--verify-survivors", "--verify-unreached",
   "--audit", "--audit-ignores", "--sanitizer-build-cmd", "--sanitizer-test-cmd",
-  "--jobs", "-j", "--timeout", "--baseline-timeout", "--build-timeout",
+  "--jobs", "-j", "--timeout", "--baseline-timeout", "--sanitizer-baseline-timeout", "--build-timeout",
   "--kill-grace", "--timeout-as-killed", "--timeout-recheck",
   "--after-abnormal-exit", "--after-failed-trial", "--network", "--shared-tmpdir",
   "--keep-instrumented-outputs", "--allow-concurrent-runs",
@@ -331,7 +348,15 @@ int tmt_config_load_file(tmt_config *cfg, const char *path, char *err, size_t er
     }
     else if (strcmp(k, "jobs") == 0) cfg->jobs = atoi(v);
     else if (strcmp(k, "timeout") == 0) cfg->timeout_sec = atof(v);
-    else if (strcmp(k, "baseline_timeout") == 0) cfg->baseline_timeout_sec = atof(v);
+    else if (strcmp(k, "baseline_timeout") == 0) {
+      cfg->baseline_timeout_sec = atof(v);
+      cfg->baseline_timeout_source = "baseline_timeout in tmt.toml";
+    } else if (strcmp(k, "sanitizer_baseline_timeout") == 0) {
+      if (set_sanitizer_baseline_timeout(cfg, v, "sanitizer_baseline_timeout in tmt.toml", err, err_cap) != 0) {
+        free(buf);
+        return -1;
+      }
+    }
     else if (strcmp(k, "build_timeout") == 0) cfg->build_timeout_sec = atof(v);
     else if (strcmp(k, "kill_grace") == 0) cfg->kill_grace_sec = atof(v);
     else if (strcmp(k, "min_score") == 0) cfg->min_score = atof(v);
@@ -590,6 +615,9 @@ int tmt_cli_parse(int argc, char **argv, tmt_config *cfg, char *err, size_t err_
       cfg->timeout_sec = atof(argv[++i]);
     } else if (strcmp(a, "--baseline-timeout") == 0 && i + 1 < argc) {
       cfg->baseline_timeout_sec = atof(argv[++i]);
+      cfg->baseline_timeout_source = "--baseline-timeout";
+    } else if (strcmp(a, "--sanitizer-baseline-timeout") == 0 && i + 1 < argc) {
+      if (set_sanitizer_baseline_timeout(cfg, argv[++i], "--sanitizer-baseline-timeout", err, err_cap) != 0) return -1;
     } else if (strcmp(a, "--build-timeout") == 0 && i + 1 < argc) {
       cfg->build_timeout_sec = atof(argv[++i]);
     } else if (strcmp(a, "--kill-grace") == 0 && i + 1 < argc) {

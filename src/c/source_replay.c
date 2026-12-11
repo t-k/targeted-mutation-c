@@ -657,19 +657,22 @@ static void keep_check_tail(const tmt_mutant *m, const tmt_proc_result *r) {
 
 int tmt_source_replay_check_copy(const tmt_config *cfg, const char *abs_proj, const char *workdir,
                                  double timeout_sec, const char *const *touch_files, size_t touch_count,
-                                 bool sanitizer, char *err, size_t err_cap) {
+                                 bool sanitizer, double *test_sec, char *err, size_t err_cap) {
   uint32_t verdict = 0;
   char evidence[32] = "", detail[256] = "";
   g_touch_files = touch_files;
   g_touch_count = touch_count;
   g_check_tail[0] = '\0';
-  int rc = tmt_source_replay_mutant(cfg, abs_proj, workdir, 0, timeout_sec, NULL, &verdict, evidence, detail);
+  int rc = tmt_source_replay_mutant(cfg, abs_proj, workdir, 0, timeout_sec, NULL, &verdict, evidence, detail, test_sec);
   g_touch_files = NULL;
   g_touch_count = 0;
   if (rc == 0 && verdict == TMT_V_SOURCE_SURVIVOR) return 0;
+  if (verdict == TMT_V_TIMEOUT) {
+    snprintf(detail, sizeof(detail), "the tests ran past their time limit of %g s (raise it with %s <SEC>)",
+             timeout_sec, sanitizer ? "--sanitizer-baseline-timeout" : "--timeout");
+  }
   const char *what = detail[0] ? detail
                      : verdict == TMT_V_NON_VIABLE ? "the build failed"
-                     : verdict == TMT_V_TIMEOUT    ? "the tests timed out"
                                                    : "the tests failed";
   if (verdict == TMT_V_NON_VIABLE && strncmp(detail, "source mutant did not compile", 29) == 0) {
     what = "the build failed";
@@ -690,7 +693,7 @@ int tmt_source_replay_check_copy(const tmt_config *cfg, const char *abs_proj, co
 
 int tmt_source_replay_mutant(const tmt_config *cfg, const char *abs_proj, const char *workdir,
                              size_t trial_idx, double timeout_sec, const tmt_mutant *m,
-                             uint32_t *out_verdict, char out_evidence[32], char out_detail[256]) {
+                             uint32_t *out_verdict, char out_evidence[32], char out_detail[256], double *test_sec) {
   (void)trial_idx;
   char iso_dir[1280];
   int in = snprintf(iso_dir, sizeof(iso_dir), "%s/iso-XXXXXX", workdir);
@@ -862,6 +865,7 @@ int tmt_source_replay_mutant(const tmt_config *cfg, const char *abs_proj, const 
     return -1;
   }
   iso_rm_rf(iso_dir);
+  if (test_sec) *test_sec = tres.elapsed_sec;
   if (tres.exit_code != 0 || tres.term_sig != 0 || tres.timed_out) keep_check_tail(m, &tres);
 
   if (tres.timed_out) {
@@ -871,11 +875,6 @@ int tmt_source_replay_mutant(const tmt_config *cfg, const char *abs_proj, const 
     } else {
       *out_verdict = TMT_V_TIMEOUT;
       snprintf(out_evidence, 32, "source-replay");
-      if (!m) {
-        /* the copy check: name the limit (the per-mutant one, from --timeout or the baseline's time) */
-        snprintf(out_detail, 256, "the tests ran past their time limit of %g s (raise it with --timeout <SEC>)",
-                 timeout_sec);
-      }
     }
   } else if (tres.term_sig == 0 && (tres.exit_code == 126 || tres.exit_code == 127)) {
     *out_verdict = TMT_V_ERROR;

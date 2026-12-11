@@ -76,6 +76,8 @@ static void print_help(void) {
     "  --report-only                 Run selected --test-files with --test-file-cmd, or --test-cmd without a selection; skip mutant evaluation\n"
     "  --baseline-timeout <SEC>      Time limit of each baseline test run (default 120; 0: none; tmt.toml:\n"
     "                                baseline_timeout)\n"
+    "  --sanitizer-baseline-timeout <SEC>  Limit for the unmutated sanitizer test (defaults to\n"
+    "                                --baseline-timeout; 0: none; tmt.toml: sanitizer_baseline_timeout)\n"
     "  --build-timeout <SEC>         Time limit of the baseline build and each source rebuild (default 300;\n"
     "                                tmt.toml: build_timeout)\n"
     "  --kill-grace <SEC>            Wait after SIGTERM before SIGKILL (default 2; tmt.toml: kill_grace)\n"

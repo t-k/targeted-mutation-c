@@ -1,0 +1,4 @@
+Limit	Replay	Suite
+default	adaptive	passing
+toml	adaptive	slow
+cli	explicit	passing
