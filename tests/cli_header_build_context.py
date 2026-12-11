@@ -17,6 +17,9 @@ def run_case(root, row):
         include.mkdir()
         (include / "settings.h").write_text(f"#define BOUNDARY {boundary}\n")
     (root / "sub").mkdir()
+    # This earlier source includes a different header. Its include flags must not be selected.
+    (root / "unrelated.h").write_text("#define UNRELATED 1\n")
+    (root / "0.c").write_text('#include "unrelated.h"\nint unrelated(void) { return UNRELATED; }\n')
     (root / "bridge.h").write_text('#include "target.h"\n')
     (root / "target.h").write_text(
         "#include <settings.h>\n"
@@ -49,6 +52,7 @@ def run_case(root, row):
                    $CC -I '../wrong includes' -c ../z.c -o z.o & z=$!
                    (cd sub && $CC -I '../right includes' -c ../a.c -o a.o) & a=$!
                    wait "$z" && wait "$a" && $CC sub/z.o sub/a.o -o app"""
+    build = ("$CC -I 'wrong includes' -c 0.c -o 0.o && (\n" + build + "\n)")
     build = build.replace("$CC ", "$CC -DBUILD_CHOICE=1 ")
     args = [tmtc, "analyze", "--dir", str(root), "--no-config", "--format", "json",
             "--build-cmd", build, "--test-cmd", "./app"]
