@@ -253,13 +253,17 @@ static const char *evaluation(const tmt_stats *stats) {
   return stats->diagnostic_complete ? "baseline-only" : "complete";
 }
 
+static void append_evaluation(tmt_strbuf *sb, const tmt_config *cfg, const tmt_stats *stats) {
+  sb_appendf(sb, "\"evaluation\":\"%s\",", evaluation(stats));
+  if (cfg && cfg->report_only) sb_appendf(sb, "\"baseline_passed\":%s,", stats->diagnostic_complete ? "true" : "false");
+}
+
 static void emit_json(const tmt_config *cfg, const tmt_mutant_list *mutants, const tmt_stats *stats, FILE *fp) {
   tmt_strbuf sb;
   sb_init(&sb);
   uint32_t denom = stats->killed + stats->survived;
   sb_appendf(&sb, "{\"schema\":1,\"tool\":\"targeted-mutation-c\",\"version\":\"%s\",", TMT_VERSION);
-  sb_appendf(&sb, "\"evaluation\":\"%s\",", evaluation(stats));
-  if (cfg->report_only) sb_appendf(&sb, "\"baseline_passed\":%s,", stats->diagnostic_complete ? "true" : "false");
+  append_evaluation(&sb, cfg, stats);
   if (stats->baseline_failed) {
     sb_append_str(&sb, "\"error\":");
     sb_append_json_escaped(&sb, stats->baseline_error);
@@ -302,8 +306,9 @@ static void emit_json(const tmt_config *cfg, const tmt_mutant_list *mutants, con
 static void emit_jsonl(const tmt_config *cfg, const tmt_mutant_list *mutants, const tmt_stats *stats, FILE *fp) {
   tmt_strbuf sb;
   sb_init(&sb);
-  sb_appendf(&sb, "{\"type\":\"summary\",\"schema\":1,\"evaluation\":\"%s\",%s\"killed\":%u,\"survived\":%u,\"incomplete\":%u,\"timed_out\":%u,\"kill_grace_exited\":%u,\"forced_kills\":%u}\n",
-             evaluation(stats), cfg->report_only ? (stats->diagnostic_complete ? "\"baseline_passed\":true," : "\"baseline_passed\":false,") : "",
+  sb_append_str(&sb, "{\"type\":\"summary\",\"schema\":1,");
+  append_evaluation(&sb, cfg, stats);
+  sb_appendf(&sb, "\"killed\":%u,\"survived\":%u,\"incomplete\":%u,\"timed_out\":%u,\"kill_grace_exited\":%u,\"forced_kills\":%u}\n",
              stats->killed, stats->survived, stats->incomplete,
              stats->timed_out, stats->grace_exited, stats->forced_kills);
   for (size_t i = 0; i < mutants->count; i++) {

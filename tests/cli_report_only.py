@@ -35,3 +35,18 @@ with matrix.open() as table:
                 assert report["summary"]["incomplete"] == report["summary"]["mutants_run"] == 0
                 assert report["summary"]["unevaluated"] > 0
                 assert "no mutant could be judged" not in result.stderr
+
+# A source-only diagnostic accepts a per-file command without a full suite.
+# A successful shell command that produces no expected probe trace still fails diagnostics.
+with tempfile.TemporaryDirectory() as scratch:
+    root = Path(scratch)
+    (root / "one.test").touch()
+    (root / "f.c").write_text("int main(int n, char **v) { return n < 1; }\n")
+    args = [str(binary), "analyze", "--no-config", "--report-only", "--dir", scratch,
+            "--format", "jsonl", "--build-cmd", "$CC f.c -o app", "--test-files", "*.test", "f.c"]
+    for profile, command, state, code in (("--source-only", "./app", "baseline-only", 0),
+                                         ("--full", "true", "incomplete", 3)):
+        result = subprocess.run(args + [profile, "--test-file-cmd", command], capture_output=True, text=True, timeout=45)
+        summary = json.loads(result.stdout.splitlines()[0])
+        assert result.returncode == code and summary["evaluation"] == state, (summary, result)
+        assert summary["baseline_passed"] == (code == 0), summary
