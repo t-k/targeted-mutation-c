@@ -10,6 +10,11 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+/* The witness text also survives checkpoint round trips. */
+static bool outside_success_range(const tmt_mutant *m) {
+  return strstr(m->witness, "outside snprintf success range") != NULL;
+}
+
 /* Why a survivor was not re-run in the sanitizer build */
 /* A Markdown table cell: "|" (as in a || b) would end the cell, even in a code span; a line break
    (a source-only original over two lines) the row */
@@ -124,7 +129,8 @@ static void emit_text(const tmt_config *cfg, const tmt_mutant_list *mutants,
             tmt_verdict_name(m->verdict), f_c, m->line, m->col, m->id, tmt_rule_name(m->rule));
     fprintf(fp, "    %s  ->  %s  [%s]\n", o_c, r_c, m->evidence[0] ? m->evidence : "replayed");
     if (iv_c[0]) fprintf(fp, "  undistinguished threshold interval: %s\n", iv_c);
-    if (w_c[0]) fprintf(fp, "  %s (suggested value, feasibility unknown)\n", w_c);
+    if (w_c[0]) fprintf(fp, "  %s (%s)\n", w_c,
+                        outside_success_range(m) ? "estimated, assumes terminated strings" : "suggested value, feasibility unknown");
     if (m->likely_equivalent) fprintf(fp, "  note: possibly equivalent clamp at equality, check conversions and side effects\n");
     if (d_c[0]) fprintf(fp, "  note: %s\n", d_c);
     if (m->sanitizer_detail[0]) {
@@ -234,7 +240,8 @@ void tmt_append_mutant_json(tmt_strbuf *sb, const tmt_mutant *m) {
   if (m->witness[0]) {
     sb_append_str(sb, ",\"witness\":");
     sb_append_json_escaped(sb, m->witness);
-    sb_append_str(sb, ",\"witness_feasibility\":\"unknown\"");
+    sb_append_str(sb, outside_success_range(m) ? ",\"witness_feasibility\":\"outside-estimated-success-range\""
+                                               : ",\"witness_feasibility\":\"unknown\"");
   } else {
     sb_append_str(sb, ",\"witness\":null");
   }

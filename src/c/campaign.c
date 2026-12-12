@@ -505,9 +505,10 @@ static int load_manifests(const char *workdir, uint64_t expected_build_id,
         int n;
         if (v2) {
           n = sscanf(fields,
-            "%u\t%u\t%u\t%u\t%u\t%u\t%u\t%u\t%u\t%u\t%u\t%u\t%u\t%u\t%u\t%u\t%u\t%u\t%llx\t%511[^\t]\t%127[^\t]\t%255[^\t]\t%255[^\t\n]",
+            "%u\t%u\t%u\t%u\t%u\t%u\t%u\t%u\t%u\t%u\t%u\t%u\t%u\t%u\t%u\t%u\t%u\t%u\t%llx\t%511[^\t]\t%127[^\t]\t%255[^\t]\t%255[^\t\n]\t%u\t%u",
             &sid, &rule, &dom, &op, &so, &eo, &oso, &oeo, &lso, &leo, &rso, &reo, &ln, &cl, &occ,
-            &pe, &rc, &isu, &rconst, file, fn, expr, ign);
+            &pe, &rc, &isu, &rconst, file, fn, expr, ign, &s.format_min, &s.format_max);
+          if (n < 25 || s.format_min > s.format_max) s.format_min = s.format_max = 0;
         } else {
           /* Before 0.4.0: a reason other than "-" ignored every mutant of the site */
           n = sscanf(fields,
@@ -599,6 +600,18 @@ static void format_val_from_rank(uint32_t dom, uint64_t rank, char *out, size_t 
   } else {
     snprintf(out, cap, "%" PRIu64, rank);
   }
+}
+
+static void set_witness(tmt_mutant *m, const char *value) {
+  if (m->format_min) {
+    uint64_t n = strtoull(value, NULL, 10);
+    if (value[0] == '-' || n < m->format_min || n > m->format_max) {
+      snprintf(m->witness, sizeof(m->witness), "lhs == %s is outside snprintf success range [%u, %u]",
+               value, m->format_min, m->format_max);
+      return;
+    }
+  }
+  snprintf(m->witness, sizeof(m->witness), "add input where lhs == %s", value);
 }
 
 /* Locate our own executable directory to find tmt-cc and src/runtime */
@@ -2522,7 +2535,7 @@ static void *eval_worker_fn(void *arg) {
               m->dom >= TMT_DOM_I32 && m->dom <= TMT_DOM_U64) {
             char vbuf[64];
             format_val_from_rank(m->dom, bslot->last_rhs, vbuf, sizeof(vbuf));
-            snprintf(m->witness, sizeof(m->witness), "add input where lhs == %s", vbuf);
+            set_witness(m, vbuf);
           }
         }
       } else if (m->rule == TMT_RULE_INT_THRESHOLD && bslot->rhs_const &&
@@ -2545,7 +2558,7 @@ static void *eval_worker_fn(void *arg) {
           format_val_from_rank(m->dom, plan.lower_witness, wbuf, sizeof(wbuf));
           format_val_from_rank(m->dom, plan.undist_lo, lo_s, sizeof(lo_s));
           format_val_from_rank(m->dom, plan.undist_hi, hi_s, sizeof(hi_s));
-          snprintf(m->witness, sizeof(m->witness), "add input where lhs == %s", wbuf);
+          set_witness(m, wbuf);
           snprintf(m->interval_str, sizeof(m->interval_str), "[%s, %s]", lo_s, hi_s);
         } else if (plan.has_upper && param_rank == plan.upper_threshold) {
           provable_input_gap = true;
@@ -2553,7 +2566,7 @@ static void *eval_worker_fn(void *arg) {
           format_val_from_rank(m->dom, plan.upper_witness, wbuf, sizeof(wbuf));
           format_val_from_rank(m->dom, plan.undist_lo, lo_s, sizeof(lo_s));
           format_val_from_rank(m->dom, plan.undist_hi, hi_s, sizeof(hi_s));
-          snprintf(m->witness, sizeof(m->witness), "add input where lhs == %s", wbuf);
+          set_witness(m, wbuf);
           snprintf(m->interval_str, sizeof(m->interval_str), "[%s, %s]", lo_s, hi_s);
         }
       }

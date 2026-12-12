@@ -107,6 +107,7 @@ typedef struct tmt_site_s {
   uint32_t rhs_end_off;
   uint32_t line;
   uint32_t col;
+  uint32_t format_min, format_max; /* Estimated snprintf success range, zero minimum if unknown */
   uint32_t occurrence;       /* occurrence index within enclosing_fn */
   uint8_t probe_eligible;    /* 1 if safe for 1-build probe */
   uint8_t rhs_is_const;      /* 1 if RHS is constant integer */
@@ -169,6 +170,7 @@ typedef struct tmt_mutant_s {
   uint32_t verdict;          /* TMT_V_* */
   char evidence[32];         /* observed / replayed / replayed-crash / source-replay / timeout-killed / prior-report / static */
   char timeout_evidence[16]; /* diverged / reached / "" */
+  uint32_t format_min, format_max;
   char witness[128];         /* distinguishing input or interval */
   char interval_str[128];    /* undistinguished threshold interval */
   char killed_by[256];       /* test file or command that killed it */

@@ -693,6 +693,8 @@ static void push_mutant(tmt_mutant_list *out, const tmt_site *s, uint64_t build_
   memset(&m, 0, sizeof(m));
   m.build_id = build_id;
   m.site_id = s->site_id;
+  m.format_min = s->format_min;
+  m.format_max = s->format_max;
   m.rule = rule;
   m.dom = s->dom;
   m.orig_op = s->op;
