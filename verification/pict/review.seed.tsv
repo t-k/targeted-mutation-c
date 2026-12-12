@@ -1,0 +1,4 @@
+Format	Query	Input	Path
+json	location	report	simple
+jsonl	id	stdin	quoted
+json	file	report	simple

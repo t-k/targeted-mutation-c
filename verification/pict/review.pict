@@ -1,0 +1,4 @@
+Format: json, jsonl
+Query: id, location, file, absent
+Input: stdin, report
+Path: simple, quoted
