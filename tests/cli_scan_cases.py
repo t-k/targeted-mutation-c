@@ -54,6 +54,10 @@ with tempfile.TemporaryDirectory() as tmp:
                 assert result.returncode == 0 and len(findings) == len(want), result
                 assert all(m["verdict"] == "killed" and m["evidence"] == "source-replay" for m in findings), result
 
+    (root / "a.c").write_text(source.replace("unsigned __int128", "__int128"))
+    result = run(root, "list", "--rule", "comparison-boundary", "--lines", "a.c:10", "a.c")
+    assert [m["replacement"] for m in json.loads(result.stdout)["findings"]] == ["elapsed <= 1000000000U"], result
+
     (root / "a.c").write_text("""#include <stdbool.h>
 #define PASS(x) x
 #define YES true

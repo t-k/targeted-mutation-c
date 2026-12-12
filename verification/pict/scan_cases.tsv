@@ -2,6 +2,9 @@ Construct	Profile	Scope
 call	full	hit
 field	full	hit
 wide	targeted	hit
-call	targeted	miss
+call	targeted	hit
+field	targeted	hit
+call	full	miss
+field	full	miss
 wide	full	miss
 field	targeted	miss
