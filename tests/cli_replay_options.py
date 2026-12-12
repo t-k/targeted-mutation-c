@@ -121,6 +121,31 @@ class Replay(unittest.TestCase):
         self.assertIn("--source-only", p.stderr)
         self.check("--source-only", "--rule", "comparison-boundary", compile=compile, test="./replay && ./app")
 
+    def test_unscanned_target(self):
+        (self.root / "target.h").write_text("static int f(int n) { return n > 3; }\n")
+        self.src.write_text('#include "target.h"\nint check(void) { return f(3); }\n')
+        for direct in (False, True):
+            for paths in ([], ["sample.c", "target.h"]):
+                with self.subTest(direct=direct, paths=paths):
+                    main = 'int check(void);' if direct else '#include "sample.c"'
+                    (self.root / "harness.c").write_text(main + '\nint main(void) { return check(); }\n')
+                    cmd = '"$CC" harness.c ' + ('sample.c ' if direct else '') + '-o app'
+                    p = subprocess.run([binary, "analyze", "--no-config", "--lines", "sample.c:1",
+                                        "--lines", "sample.c:2", "--lines", "target.h:1", *paths,
+                                        "--rule", "comparison-boundary", "--build-cmd", cmd, "--test-cmd", "./app",
+                                        "--fail-on-empty", "--fail-on-parse-error", "--format", "json"],
+                                       cwd=self.root, capture_output=True, text=True)
+                    self.assertEqual(p.returncode, 0, p)
+                    result = json.loads(p.stdout)
+                    self.assertEqual(result["summary"]["killed"], 1)
+                    scan = result["scan"]
+                    self.assertEqual(scan.get("unscanned_files", []), [] if direct else ["sample.c"])
+                    self.assertEqual(scan.get("unscanned_count", 0), int(not direct))
+                    if not direct:
+                        self.assertIn("not scanned: sample.c", p.stderr)
+                        self.assertIn("--source-only", p.stderr)
+                        self.assertIn("--parse-arg", p.stderr)
+
     def test_missing_env(self):
         rows = self.check(test="env -i ./app", rc=3)["findings"]
         self.assertTrue(rows)
