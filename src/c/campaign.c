@@ -1041,7 +1041,27 @@ static bool keep_sanitizer(const void *ctx, const tmt_mutant *m) {
 /* A surviving bound on an index or a length: worth a sanitizer run when there was none */
 /* The mutant's expression as its source has it (line breaks kept: a line comment in it ends where
    its line does), or the record when the source cannot be read */
-static void expression_text(const char *abs_proj, const tmt_mutant *m, char *out, size_t cap) {
+/* A review hint only: at equality the two arms of a simple integer clamp
+   appear to agree. Macros, volatile reads and conversions still need review. */
+static bool clamp_hint(const tmt_mutant *m, const char *expr) {
+  if (m->dom < TMT_DOM_I32 || m->dom > TMT_DOM_U64 ||
+      (m->rule != TMT_RULE_CMP_BOUNDARY && m->rule != TMT_RULE_INT_THRESHOLD)) return false;
+  char name[128], other[128], bound[11], arm[11], op;
+  int offset = 0;
+  if (sscanf(expr, " %127[a-zA-Z_0-9] %c %10[0-9] ? %10[0-9]%n", name, &op, bound, arm, &offset) != 4 ||
+      (op != '>' && op != '<') || (name[0] >= '0' && name[0] <= '9') ||
+      bound[0] == '0' || strcmp(bound, arm) != 0) return false;
+  const char *p = expr + offset;
+  if (*p == 'U' || *p == 'u') p++;
+  if (sscanf(p, " : (size_t) %127[a-zA-Z_0-9] %n", other, &offset) != 1 &&
+      sscanf(p, " : %127[a-zA-Z_0-9] %n", other, &offset) != 1) return false;
+  if (p[offset] != ';' || strcmp(name, other) != 0) return false;
+  uint64_t k = strtoull(bound, NULL, 10);
+  return k < INT32_MAX && (m->rule == TMT_RULE_CMP_BOUNDARY ||
+                          m->param_u64 == (op == '>' ? k - 1 : k + 1));
+}
+
+static void expression_text(const char *abs_proj, tmt_mutant *m, char *out, size_t cap) {
   snprintf(out, cap, "%s", m->original);
   if (!abs_proj) return;
   char path[PATH_MAX + 600];
@@ -1050,6 +1070,7 @@ static void expression_text(const char *abs_proj, const tmt_mutant *m, char *out
   char *src = tmt_read_file(path, &len);
   if (!src) return;
   if (m->start_off <= m->end_off && m->end_off <= len && (size_t)(m->end_off - m->start_off) < cap) {
+    m->likely_equivalent = clamp_hint(m, src + m->start_off);
     memcpy(out, src + m->start_off, m->end_off - m->start_off);
     out[m->end_off - m->start_off] = '\0';
   }
@@ -4837,7 +4858,7 @@ static int run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_s
   uint32_t late_sig = 0;
   if (cfg->write_baseline_path[0] && tmt_runner_interrupted(&late_sig)) {
     fprintf(stderr, "targeted-mutation-c: the baseline is not written: the run was interrupted\n");
-  } else if (cfg->write_baseline_path[0]) {
+  } else if (cfg->write_baseline_path[0] && !(cfg->fail_on_parse_error && stats->scan.parse_errors)) {
     char berr[256];
     if (tmt_baseline_write(cfg->write_baseline_path, mutants, cfg->replace_baseline, stats, berr, sizeof(berr)) != 0) {
       fprintf(stderr, "targeted-mutation-c: %s\n", berr);

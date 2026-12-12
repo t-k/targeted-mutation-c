@@ -625,6 +625,7 @@ int tmt_run_list(const tmt_config *cfg, tmt_mutant_list *mutants, tmt_stats *sta
 /* report.c */
 int tmt_report_emit(const tmt_config *cfg, const tmt_mutant_list *mutants,
                     const tmt_stats *stats, FILE *stream, int fmt);
+void tmt_append_mutant_json(tmt_strbuf *sb, const tmt_mutant *m);
 int tmt_report_write_all(const tmt_config *cfg, const tmt_mutant_list *mutants,
                          const tmt_stats *stats);
 int tmt_report_emit_todos(const char *path, const tmt_mutant_list *mutants,

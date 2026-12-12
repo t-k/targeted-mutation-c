@@ -124,7 +124,8 @@ static void emit_text(const tmt_config *cfg, const tmt_mutant_list *mutants,
             tmt_verdict_name(m->verdict), f_c, m->line, m->col, m->id, tmt_rule_name(m->rule));
     fprintf(fp, "    %s  ->  %s  [%s]\n", o_c, r_c, m->evidence[0] ? m->evidence : "replayed");
     if (iv_c[0]) fprintf(fp, "  undistinguished threshold interval: %s\n", iv_c);
-    if (w_c[0]) fprintf(fp, "  %s\n", w_c);
+    if (w_c[0]) fprintf(fp, "  %s (suggested value, feasibility unknown)\n", w_c);
+    if (m->likely_equivalent) fprintf(fp, "  note: possibly equivalent clamp at equality, check conversions and side effects\n");
     if (d_c[0]) fprintf(fp, "  note: %s\n", d_c);
     if (m->sanitizer_detail[0]) {
       char reason[256];
@@ -200,15 +201,19 @@ static void emit_text(const tmt_config *cfg, const tmt_mutant_list *mutants,
   emit_scan_text(stats, fp);
 }
 
-static void append_mutant_json(tmt_strbuf *sb, const tmt_mutant *m) {
+void tmt_append_mutant_json(tmt_strbuf *sb, const tmt_mutant *m) {
   sb_append_str(sb, "{\"id\":");
   sb_append_json_escaped(sb, m->id);
   sb_append_str(sb, ",\"file\":");
   sb_append_json_escaped(sb, m->file);
   sb_appendf(sb, ",\"line\":%u,\"col\":%u,\"fn\":", m->line, m->col);
   sb_append_json_escaped(sb, m->enclosing_fn);
-  sb_appendf(sb, ",\"site_id\":%u,\"mut_op_or_mode\":%u,\"param_u64\":%" PRIu64 ",\"probe_eligible\":%s",
-             m->site_id, m->mut_op_or_mode, m->param_u64, m->probe_eligible ? "true" : "false");
+  if (m->build_id && m->probe_eligible && m->site_id < TMT_RT_MAX_SITES)
+    sb_appendf(sb, ",\"site_id\":%u,\"build_id\":\"%016" PRIx64 "\"", m->site_id, m->build_id);
+  else
+    sb_append_str(sb, ",\"site_id\":null");
+  sb_appendf(sb, ",\"rule_id\":%u,\"is_signed\":%s,\"mut_op_or_mode\":%u,\"param_u64\":%" PRIu64 ",\"probe_eligible\":%s",
+             m->rule, m->is_unsigned ? "false" : "true", m->mut_op_or_mode, m->param_u64, m->probe_eligible ? "true" : "false");
   if (m->sanitizer_detail[0]) {
     sb_append_str(sb, ",\"sanitizer_detail\":");
     sb_append_json_escaped(sb, m->sanitizer_detail);
@@ -229,6 +234,7 @@ static void append_mutant_json(tmt_strbuf *sb, const tmt_mutant *m) {
   if (m->witness[0]) {
     sb_append_str(sb, ",\"witness\":");
     sb_append_json_escaped(sb, m->witness);
+    sb_append_str(sb, ",\"witness_feasibility\":\"unknown\"");
   } else {
     sb_append_str(sb, ",\"witness\":null");
   }
@@ -246,6 +252,7 @@ static void append_mutant_json(tmt_strbuf *sb, const tmt_mutant *m) {
   }
   if (m->build_copies > 1) sb_appendf(sb, ",\"build_copies\":%u", m->build_copies);
   if (m->oob_suspect) sb_append_str(sb, ",\"out_of_bounds_suspect\":true");
+  if (m->likely_equivalent) sb_append_str(sb, ",\"likely_equivalent\":true");
   if (m->limit_suspect) sb_append_str(sb, ",\"limit_guard_suspect\":true");
   if (m->ignore_unmatched && is_gap_verdict(m->verdict)) sb_append_str(sb, ",\"ignore_unmatched\":true");
   if (m->sanitizer_result) {
@@ -311,7 +318,7 @@ static void emit_json(const tmt_config *cfg, const tmt_mutant_list *mutants, con
 
   for (size_t i = 0; i < mutants->count; i++) {
     if (i > 0) sb_append(&sb, ",", 1);
-    append_mutant_json(&sb, &mutants->items[i]);
+    tmt_append_mutant_json(&sb, &mutants->items[i]);
   }
   sb_append_str(&sb, "]}\n");
   fwrite(sb.data, 1, sb.len, fp);
@@ -328,7 +335,7 @@ static void emit_jsonl(const tmt_config *cfg, const tmt_mutant_list *mutants, co
              stats->killed, stats->survived, stats->incomplete,
              stats->timed_out, stats->grace_exited, stats->forced_kills);
   for (size_t i = 0; i < mutants->count; i++) {
-    append_mutant_json(&sb, &mutants->items[i]);
+    tmt_append_mutant_json(&sb, &mutants->items[i]);
     sb_append(&sb, "\n", 1);
   }
   fwrite(sb.data, 1, sb.len, fp);

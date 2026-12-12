@@ -894,7 +894,7 @@ static void record_compile_failure(const char *workdir, const char *rel_src, con
   record_inst_failure(workdir, rel_src, reason);
 }
 
-static void write_obj_sidecar(const char *workdir, const char *obj_path,
+static void write_obj_sidecar(const char *workdir, const char *obj_path, int profile,
                               const tmt_site_list *sites) {
   char obj_sha[65];
   size_t obj_len = 0;
@@ -940,6 +940,28 @@ static void write_obj_sidecar(const char *workdir, const char *obj_path,
   tmt_write_file_atomic(sc_path, sb.data ? sb.data : "", sb.len);
   sb_free(&sb);
   append_expected_obj(workdir, key_path);
+
+  /* Export the slots actually assigned to this object, including in compile-only builds. */
+  const char *export_mutants = getenv("TMT_EXPORT_MUTANTS");
+  if (export_mutants && strcmp(export_mutants, "1") == 0) {
+    snprintf(sc_path, sizeof(sc_path), "%s/%s.sites.jsonl", dir, key_sha);
+    unlink(sc_path);
+    sb_init(&sb);
+    uint64_t bid = current_build_id(workdir);
+    tmt_mutant_list expanded = {0};
+    for (size_t i = 0; i < sites->count; i++) {
+      expanded.count = 0;
+      tmt_expand_site_mutants(&sites->items[i], bid, profile, &expanded);
+      for (size_t j = 0; j < expanded.count; j++) {
+        tmt_append_mutant_json(&sb, &expanded.items[j]);
+        sb_append_str(&sb, "\n");
+      }
+    }
+    tmt_mutant_list_free(&expanded);
+    if (tmt_write_file_atomic(sc_path, sb.data ? sb.data : "", sb.len) != 0)
+      fprintf(stderr, "tmt-cc: cannot export mutants to %s\n", sc_path);
+    sb_free(&sb);
+  }
 }
 
 /* Resolve compiler executable identity (realpath + size + mtime) without spawning a process */
@@ -1967,7 +1989,7 @@ int tmt_cc_main(int argc, char **argv, bool is_cxx, bool record_only) {
              instrumented object, and gets no sidecar either */
           if (rc == 0) {
             if (output_written(&obj_before, obj_path)) {
-              write_obj_sidecar(workdir, obj_path, &sites);
+              write_obj_sidecar(workdir, obj_path, profile, &sites);
               record_output(obj_path, NULL);
             }
             if (has_dep_gen) {
@@ -2141,7 +2163,7 @@ int tmt_cc_main(int argc, char **argv, bool is_cxx, bool record_only) {
             free(inst_src); free(src);
 
             if (crc == 0) {
-              write_obj_sidecar(workdir, tmp_o, &sites);
+              write_obj_sidecar(workdir, tmp_o, profile, &sites);
               if (has_dep_gen && dep_path[0]) fix_depfile(dep_path, tmp_c, a, rt_dir);
               if (has_dep_gen && dep_path[0] && !compile_only && !dep_to_stdout && last_source &&
                   strcmp(a, last_source) == 0) {
