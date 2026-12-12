@@ -603,7 +603,7 @@ static void format_val_from_rank(uint32_t dom, uint64_t rank, char *out, size_t 
 }
 
 static void set_witness(tmt_mutant *m, const char *value) {
-  if (m->format_min) {
+  if (m->format_max) {
     uint64_t n = strtoull(value, NULL, 10);
     if (value[0] == '-' || n < m->format_min || n > m->format_max) {
       snprintf(m->witness, sizeof(m->witness), "lhs == %s is outside snprintf success range [%u, %u]",

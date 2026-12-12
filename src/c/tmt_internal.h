@@ -107,7 +107,7 @@ typedef struct tmt_site_s {
   uint32_t rhs_end_off;
   uint32_t line;
   uint32_t col;
-  uint32_t format_min, format_max; /* Estimated snprintf success range, zero minimum if unknown */
+  uint32_t format_min, format_max; /* Estimated snprintf success range, zero maximum if unknown */
   uint32_t occurrence;       /* occurrence index within enclosing_fn */
   uint8_t probe_eligible;    /* 1 if safe for 1-build probe */
   uint8_t rhs_is_const;      /* 1 if RHS is constant integer */

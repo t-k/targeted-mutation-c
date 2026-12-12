@@ -733,6 +733,11 @@ int tmt_runner_exec_build(const char *cmd, const char *cwd, const char *const *e
   return rc;
 }
 
+static void child_launch_failure(int fd, int error, int code) {
+  while (write(fd, &error, sizeof(error)) < 0 && errno == EINTR) {}
+  _exit(code);
+}
+
 void tmt_process_failure(char detail[256], const char *where, const tmt_proc_result *r) {
   snprintf(detail, 256, "%s during %s (%s, errno=%d: %s)",
            r->failure_step && strcmp(r->failure_step, "wait") == 0 ? "wait failure" : "spawn failure",
@@ -743,6 +748,7 @@ void tmt_append_trial_stderr(char detail[256], const tmt_proc_result *r) {
   char clean[sizeof(r->stderr_tail)];
   tmt_sanitize_terminal(r->stderr_tail, clean, sizeof(clean));
   size_t used = strlen(detail), n = strlen(clean);
+  while (n && clean[n-1] == ' ') clean[--n] = 0;
   if (!n || used + 10 >= 256) return;
   size_t room = 255 - used - 9; /* "; stderr=" */
   size_t from = n > room ? n - room : 0;
@@ -852,10 +858,12 @@ static int runner_exec(const char *cmd, const char *cwd, const char *const *extr
     out->elapsed_sec = tmt_now_sec() - t0;
     return 0;
   }
-  int err_pipe[2];
-  if (pipe(err_pipe) != 0) {
+  int err_pipe[2], launch[2] = {-1, -1};
+  if (pipe(launch) != 0 || fcntl(launch[1], F_SETFD, FD_CLOEXEC) != 0 ||
+      fcntl(launch[0], F_SETFD, FD_CLOEXEC) != 0 || pipe(err_pipe) != 0) {
     out->failure_errno = errno;
     out->failure_step = "pipe";
+    if (launch[0] >= 0) { close(launch[0]); close(launch[1]); }
     pthread_mutex_unlock(&g_spawn_mu);
     free(child_envp);
     out->spawn_failed = true;
@@ -873,6 +881,8 @@ static int runner_exec(const char *cmd, const char *cwd, const char *const *extr
   if (pid < 0) {
     out->failure_errno = errno;
     out->failure_step = "fork";
+    close(launch[0]);
+    close(launch[1]);
     pthread_mutex_unlock(&g_spawn_mu);
     free(child_envp);
     close(err_pipe[0]);
@@ -898,27 +908,29 @@ static int runner_exec(const char *cmd, const char *cwd, const char *const *extr
     dup2(err_pipe[1], STDERR_FILENO);
     close(err_pipe[1]);
 
-    if (cwd && cwd[0] && chdir(cwd) != 0) _exit(126);
+    close(launch[0]);
+    if (cwd && cwd[0] && chdir(cwd) != 0) child_launch_failure(launch[1], -errno, 126);
 
     if (network_none) {
 #ifdef __APPLE__
       const char *profile = "(version 1)(allow default)(deny network-outbound)(allow network-outbound (local ip))";
       char *argv_net[] = { "sandbox-exec", "-p", (char *)profile, "/bin/sh", "-c", (char *)cmd, NULL };
       execve("/usr/bin/sandbox-exec", argv_net, child_envp);
-      _exit(126); /* fail closed if sandbox-exec unavailable */
+      child_launch_failure(launch[1], errno, 126); /* fail closed if sandbox-exec unavailable */
 #else
       char *argv_net[] = { "unshare", "--user", "--map-root-user", "--net", "/bin/sh", "-c", (char *)cmd, NULL };
       execve("/usr/bin/unshare", argv_net, child_envp);
-      _exit(126);
+      child_launch_failure(launch[1], errno, 126);
 #endif
     } else {
       char *argv_sh[] = { "sh", "-c", (char *)cmd, NULL };
       execve("/bin/sh", argv_sh, child_envp);
-      _exit(127);
+      child_launch_failure(launch[1], errno, 127);
     }
   }
 
   close(err_pipe[1]);
+  close(launch[1]);
   pthread_mutex_unlock(&g_spawn_mu);
   free(child_envp);
   setpgid(pid, pid);
@@ -1077,7 +1089,19 @@ static int runner_exec(const char *cmd, const char *cwd, const char *const *extr
   }
   if (kq >= 0) close(kq);
 
+  /* Only pre-exec failures write here. The shell can itself return 126 or 127. */
+  int launch_error = 0;
+  ssize_t bytes;
+  do { bytes = read(launch[0], &launch_error, sizeof(launch_error)); } while (bytes < 0 && errno == EINTR);
+  close(launch[0]);
   out->elapsed_sec = tmt_now_sec() - t0;
+  if (bytes == sizeof(launch_error)) {
+    out->failure_step = launch_error < 0 ? "chdir" : "execve";
+    out->failure_errno = abs(launch_error);
+    out->spawn_failed = true;
+    out->exit_code = -1;
+    return -1;
+  }
   if (!status_valid) {
     out->failure_step = "wait";
     out->spawn_failed = true;

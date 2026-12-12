@@ -18,9 +18,17 @@
 #include <time.h>
 #include <unistd.h>
 
-/* Baseline format (line-oriented TSV, schema 1):
- * BLV1\t<id>\t<file>\t<fn>\t<rule>\t<original>\t<replacement>\t<reason>
+/* Baseline format (line-oriented TSV, schema 2):
+ * BLV2\t<id>\t<file>\t<fn>\t<rule>\t<original>\t<replacement>\t<reason>
  */
+/* Schema 1 did not record the profile. A full-profile ID could now refer to
+   a different occurrence of the same expression. Never merge ambiguous IDs. */
+static bool legacy_baseline(const char *buf, char *err, size_t cap) {
+  if (strncmp(buf, "BLV1\t", 5) && !strstr(buf, "\nBLV1\t")) return false;
+  snprintf(err, cap, "legacy baseline IDs may have shifted; regenerate with --write-baseline and --replace-baseline");
+  return true;
+}
+
 int tmt_baseline_apply(const char *path, tmt_mutant_list *mutants, char *err, size_t err_cap) {
   size_t len = 0;
   char *buf = tmt_read_file(path, &len);
@@ -28,11 +36,12 @@ int tmt_baseline_apply(const char *path, tmt_mutant_list *mutants, char *err, si
     snprintf(err, err_cap, "cannot read baseline file '%s'", path);
     return -1;
   }
+  if (legacy_baseline(buf, err, err_cap)) { free(buf); return -1; }
   char *line = buf;
   while (line && *line) {
     char *nl = strchr(line, '\n');
     if (nl) *nl = '\0';
-    if (strncmp(line, "BLV1\t", 5) == 0) {
+    if (strncmp(line, "BLV2\t", 5) == 0) {
       char *id = line + 5;
       char *tab = strchr(id, '\t');
       if (tab) {
@@ -63,18 +72,19 @@ int tmt_baseline_write(const char *path, const tmt_mutant_list *mutants,
 
   tmt_strbuf sb;
   sb_init(&sb);
-  sb_append_str(&sb, "# targeted-mutation-c baseline schema 1\n");
+  sb_append_str(&sb, "# targeted-mutation-c baseline schema 2\n");
 
   /* Preserve existing out-of-scope entries when merging (!replace) */
   if (!replace) {
     size_t old_len = 0;
     char *old = tmt_read_file(path, &old_len);
     if (old) {
+      if (legacy_baseline(old, err, err_cap)) { free(old); sb_free(&sb); return -1; }
       char *line = old;
       while (line && *line) {
         char *nl = strchr(line, '\n');
         if (nl) *nl = '\0';
-        if (strncmp(line, "BLV1\t", 5) == 0) {
+        if (strncmp(line, "BLV2\t", 5) == 0) {
           char id_buf[32] = {0};
           const char *p = line + 5;
           const char *t = strchr(p, '\t');
@@ -104,7 +114,7 @@ int tmt_baseline_write(const char *path, const tmt_mutant_list *mutants,
       char o_clean[256], r_clean[256];
       tmt_sanitize_terminal(m->original, o_clean, sizeof(o_clean));
       tmt_sanitize_terminal(m->replacement, r_clean, sizeof(r_clean));
-      sb_appendf(&sb, "BLV1\t%s\t%s\t%s\t%s\t%s\t%s\tbaseline\n",
+      sb_appendf(&sb, "BLV2\t%s\t%s\t%s\t%s\t%s\t%s\tbaseline\n",
                  m->id, m->file, m->enclosing_fn, tmt_rule_name(m->rule), o_clean, r_clean);
     }
   }

@@ -822,7 +822,7 @@ static void snprintf_bounds(scan_ctx *ctx, CXCursor lhs, tmt_site *site) {
     min++;
     max++;
   }
-  if (*p == '"' && !p[1] && index == argc && min) {
+  if (*p == '"' && !p[1] && index == argc && max) {
     site->format_min = min;
     site->format_max = max;
   }
