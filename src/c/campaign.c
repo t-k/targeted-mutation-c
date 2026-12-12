@@ -1256,6 +1256,20 @@ static int collect_target_files(const tmt_config *cfg, const char *abs_proj,
       return -1;
     }
   }
+  /* With explicit targets, both literal files and directory/glob matches must also
+     match a range before we parse them on their own. Includes inside a TU are unaffected. */
+  if (cfg->include_count > 0 && cfg->line_range_count > 0) {
+    size_t kept = 0;
+    for (size_t i = 0; i < out->count; i++) {
+      for (int r = 0; r < cfg->line_range_count; r++) {
+        if (!tmt_path_matches_pattern(abs_proj, cfg->line_ranges[r].path, out->items[i].rel_path)) continue;
+        if (kept != i) out->items[kept] = out->items[i];
+        kept++;
+        break;
+      }
+    }
+    out->count = kept;
+  }
   if (out->count > 1) {
     qsort(out->items, out->count, sizeof(target_file), cmp_target_file);
   }
