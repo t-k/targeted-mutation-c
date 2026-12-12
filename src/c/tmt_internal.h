@@ -9,7 +9,7 @@
 #include "Custard.h"
 #include "tmt_c_rt.h"
 
-#define TMT_VERSION "0.7.0"
+#define TMT_VERSION "0.8.0"
 
 /* A struct stat's modification time as a struct timespec */
 #ifdef __APPLE__
@@ -287,6 +287,7 @@ typedef struct tmt_config_s {
   bool shared_tmpdir; /* run commands with the inherited TMPDIR, not one of their own */
   bool keep_instrumented_outputs; /* leave the build outputs tmt-cc wrote in the project */
   bool allow_concurrent_runs;     /* take no lock on the project (take_tree_lock in campaign.c) */
+  char source_cc[1100]; /* same CC name for the source-only baseline and its incremental replays */
   char outputs_log[1100]; /* set by tmt_run_analyze: where tmt-cc records its outputs (TMT_OUTPUTS_LOG) */
   bool markdown_summary;
   bool show_unreached;
@@ -515,7 +516,8 @@ void tmt_expand_site_mutants(const tmt_site *s, uint64_t build_id, int profile,
                              tmt_mutant_list *out);
 
 /* tmt_cc.c */
-int tmt_cc_main(int argc, char **argv, bool is_cxx);
+bool tmt_cc_flag_rejected(const tmt_site_list *sites, const char *flag);
+int tmt_cc_main(int argc, char **argv, bool is_cxx, bool record_only);
 
 /* config.c */
 void tmt_config_init_defaults(tmt_config *cfg);

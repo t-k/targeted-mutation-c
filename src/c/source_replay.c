@@ -735,9 +735,7 @@ int tmt_source_replay_mutant(const tmt_config *cfg, const char *abs_proj, const 
     return *out_verdict == TMT_V_NON_VIABLE ? 0 : -1;
   }
 
-  const char *real_cc = getenv("TMT_REAL_CC");
-
-
+  const char *real_cc = cfg->source_cc[0] ? cfg->source_cc : getenv("TMT_REAL_CC");
   const char *real_cxx = getenv("TMT_REAL_CXX");
 #ifdef __APPLE__
   if (!real_cc || !real_cc[0]) real_cc = "/usr/bin/clang";
@@ -746,7 +744,7 @@ int tmt_source_replay_mutant(const tmt_config *cfg, const char *abs_proj, const 
   if (!real_cc || !real_cc[0]) real_cc = "cc";
   if (!real_cxx || !real_cxx[0]) real_cxx = "c++";
 #endif
-  char env_cc[512], env_cxx[512];
+  char env_cc[1200], env_cxx[512];
   snprintf(env_cc, sizeof(env_cc), "CC=%s", real_cc);
   snprintf(env_cxx, sizeof(env_cxx), "CXX=%s", real_cxx);
   /* Messages in English, the rest of the locale as it was: whether a process of the build was

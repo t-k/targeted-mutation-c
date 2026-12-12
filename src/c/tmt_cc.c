@@ -1471,21 +1471,22 @@ static bool rejected_flag_in_diag(const char *diag, char *out, size_t cap) {
   return false;
 }
 
+bool tmt_cc_flag_rejected(const tmt_site_list *sites, const char *flag) {
+  char rejected[TMT_SCAN_DIAG_LEN];
+  for (uint32_t i = 0; i < sites->parse_diag_count && i < TMT_SCAN_DIAG_MAX; i++) {
+    if (rejected_flag_in_diag(sites->parse_diags[i], rejected, sizeof(rejected)) && strcmp(flag, rejected) == 0) return true;
+  }
+  return false;
+}
+
 /* flags without those libclang rejected in this scan (never the value of a flag, such as a -I
    directory spelled like one); false when none of them was dropped */
 static bool drop_rejected_flags(const arg_vec *flags, const tmt_site_list *sites, arg_vec *out) {
-  char rejected[TMT_SCAN_DIAG_MAX][TMT_SCAN_DIAG_LEN];
-  size_t nrej = 0;
-  for (uint32_t i = 0; i < sites->parse_diag_count && i < TMT_SCAN_DIAG_MAX; i++) {
-    if (rejected_flag_in_diag(sites->parse_diags[i], rejected[nrej], sizeof(rejected[nrej]))) nrej++;
-  }
   bool dropped = false;
   for (int i = 0; i < flags->count; i++) {
     int nval = 0;
     (void)tmt_cc_flag_class(flags->items[i], &nval);
-    bool drop = false;
-    for (size_t r = 0; r < nrej && !drop; r++) drop = strcmp(flags->items[i], rejected[r]) == 0;
-    if (drop) {
+    if (tmt_cc_flag_rejected(sites, flags->items[i])) {
       dropped = true;
       continue;
     }
@@ -1648,7 +1649,7 @@ static int load_targets(cc_targets *t) {
   return rc;
 }
 
-int tmt_cc_main(int argc, char **argv, bool is_cxx) {
+int tmt_cc_main(int argc, char **argv, bool is_cxx, bool record_only) {
   const char *real_cc = getenv(is_cxx ? "TMT_REAL_CXX" : "TMT_REAL_CC");
   if (!real_cc || !real_cc[0]) {
 #ifdef __APPLE__
@@ -1749,6 +1750,16 @@ int tmt_cc_main(int argc, char **argv, bool is_cxx) {
       if (has_ext(a, ".c")) av_push(&c_inputs, a);
       else if (has_ext(a, ".o") || has_ext(a, ".obj") || has_ext(a, ".bc")) av_push(&o_inputs, a); /* objects, LLVM bitcode */
     }
+  }
+
+  if (record_only) {
+    /* Keep the original command, including response files, for the actual build. */
+    argv[0] = (char *)real_cc;
+    int rc = run_argv_sync(argv);
+    if (!passthrough && rc == 0) record_header_contexts(workdir, current_build_id(workdir), &args, &clang_parse_flags);
+    av_free(&args); av_free(&c_inputs); av_free(&o_inputs);
+    av_free(&abi_flags); av_free(&clang_parse_flags); av_free(&narrow_parse_flags); av_free(&compile_flags);
+    return rc;
   }
 
   /* A link may name its output to the linker alone: the manifest and the output record go by that

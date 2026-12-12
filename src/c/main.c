@@ -19,7 +19,7 @@ static void print_help(void) {
     "  targeted-mutation-c --list-rules | --version | --help (-h)\n\n"
     "Key options:\n"
     "  --dir <DIR>                   Project root directory (default: .)\n"
-    "  --build-cmd <CMD>             Build command (CC=tmt-cc, CXX=tmt-cxx injected; max 8191 bytes)\n"
+    "  --build-cmd <CMD>             Build command (instrumented CC=tmt-cc, CXX=tmt-cxx; max 8191 bytes)\n"
     "  --test-cmd <CMD>              Test command (max 8191 bytes)\n"
     "  --test-file-cmd <CMD>         Per-file test command template (max 8191 bytes)\n"
     "  --include <GLOB>              Include C source glob (repeatable, max 256; overrides tmt.toml include)\n"
@@ -38,7 +38,8 @@ static void print_help(void) {
     "  --mutators <PROFILE>          targeted | logic | full | conventional | source-only\n"
     "  --rule <RULE>                 Only mutants of this rule (repeatable, max 16; --list-rules)\n"
     "  --exclude-rule <RULE>         Leave out mutants of this rule (repeatable, max 16)\n"
-    "  --full / --source-only        Profile shorthands\n"
+    "  --full / --source-only        Profile shorthands. Source-only records CC flags without probes\n"
+    "                                (CC=tmt-source-cc). For skipped compiles use --parse-arg\n"
     "  --deterministic               Skip provable survivors via F* interval algebra\n"
     "  --verify-survivors            Force probe replay of all survivors\n"
     "  --timeout <SEC>               Per-mutant timeout (default: adaptive 5s+5*baseline)\n"
@@ -103,21 +104,24 @@ static void print_rules(void) {
 }
 
 int main(int argc, char **argv) {
-  /* Dispatch compiler wrapper mode when invoked as tmt-cc / tmt-cxx */
+  /* Dispatch compiler wrappers by executable name. */
   char argv0_copy[512];
   snprintf(argv0_copy, sizeof(argv0_copy), "%s", argc > 0 ? argv[0] : "targeted-mutation-c");
   const char *prog = basename(argv0_copy);
+  if (strcmp(prog, "tmt-source-cc") == 0) {
+    return tmt_cc_main(argc, argv, false, true);
+  }
   if (strcmp(prog, "tmt-cc") == 0) {
-    return tmt_cc_main(argc, argv, false);
+    return tmt_cc_main(argc, argv, false, false);
   }
   if (strcmp(prog, "tmt-cxx") == 0) {
-    return tmt_cc_main(argc, argv, true);
+    return tmt_cc_main(argc, argv, true, false);
   }
   if (argc >= 2 && strcmp(argv[1], "cc") == 0) {
-    return tmt_cc_main(argc - 1, argv + 1, false);
+    return tmt_cc_main(argc - 1, argv + 1, false, false);
   }
   if (argc >= 2 && strcmp(argv[1], "cxx") == 0) {
-    return tmt_cc_main(argc - 1, argv + 1, true);
+    return tmt_cc_main(argc - 1, argv + 1, true, false);
   }
 
   /* Large (the target lists): kept off the stack */

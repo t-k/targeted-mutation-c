@@ -19,7 +19,7 @@ RT_OBJS = $(BUILD)/tmt_c_rt_core.o
 
 all: build
 
-build: $(BUILD)/targeted-mutation-c $(BUILD)/tmtc $(BUILD)/tmt-cc $(BUILD)/tmt-cxx
+build: $(BUILD)/targeted-mutation-c $(BUILD)/tmtc $(BUILD)/tmt-cc $(BUILD)/tmt-source-cc $(BUILD)/tmt-cxx
 
 $(BUILD)/Custard.o: src/generated/Custard.c src/generated/Custard.h
 	@mkdir -p $(BUILD)
@@ -39,7 +39,7 @@ $(BUILD)/targeted-mutation-c: $(HOST_OBJS) $(RT_OBJS) $(BUILD)/Custard.o
 $(BUILD)/tmtc: $(BUILD)/targeted-mutation-c
 	ln -sf targeted-mutation-c $@
 
-$(BUILD)/tmt-cc: $(BUILD)/targeted-mutation-c
+$(BUILD)/tmt-cc $(BUILD)/tmt-source-cc: $(BUILD)/targeted-mutation-c
 	ln -sf targeted-mutation-c $@
 
 $(BUILD)/tmt-cxx: $(BUILD)/targeted-mutation-c
@@ -163,11 +163,12 @@ install: build
 	cp $(BUILD)/targeted-mutation-c $(PREFIX)/bin/targeted-mutation-c
 	ln -sf targeted-mutation-c $(PREFIX)/bin/tmtc
 	ln -sf targeted-mutation-c $(PREFIX)/bin/tmt-cc
+	ln -sf targeted-mutation-c $(PREFIX)/bin/tmt-source-cc
 	ln -sf targeted-mutation-c $(PREFIX)/bin/tmt-cxx
 	cp src/runtime/tmt_c_rt.h src/runtime/tmt_c_rt_core.c src/runtime/tmt_c_rt.c src/runtime/pal.h $(PREFIX)/share/targeted-mutation-c/runtime/
 
 uninstall:
-	rm -f $(PREFIX)/bin/targeted-mutation-c $(PREFIX)/bin/tmtc $(PREFIX)/bin/tmt-cc $(PREFIX)/bin/tmt-cxx
+	rm -f $(PREFIX)/bin/targeted-mutation-c $(PREFIX)/bin/tmtc $(PREFIX)/bin/tmt-cc $(PREFIX)/bin/tmt-source-cc $(PREFIX)/bin/tmt-cxx
 	rm -rf $(PREFIX)/share/targeted-mutation-c
 
 clean:

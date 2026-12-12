@@ -1314,6 +1314,7 @@ static int scan_single_file_direct(const tmt_config *cfg, const char *abs_proj,
                           resolved[i], sizeof(resolved[i]));
   }
   bool used[TMT_PARSE_ARG_MAX] = {0};
+  int inherited = 0;
   if (context) {
     for (int i = 0; i < nparse; i++) {
       int values = 0;
@@ -1328,6 +1329,7 @@ static int scan_single_file_direct(const tmt_config *cfg, const char *abs_proj,
       }
       if (values && i + 1 < nparse) i++;
     }
+    inherited = cc_argc;
     for (int i = 0; i < context->argc; i++) cc_args[cc_argc++] = context->args[i];
   }
   cc_args[cc_argc++] = "-I";
@@ -1335,8 +1337,44 @@ static int scan_single_file_direct(const tmt_config *cfg, const char *abs_proj,
   for (int i = 0; i < nparse; i++) {
     if (!used[i]) cc_args[cc_argc++] = resolved[i];
   }
-  if (context && !cfg->quiet) show_header_context(abs_proj, rel_path, context, cc_args, cc_argc);
   int rc = tmt_ast_scan_file(abs_path, rel_path, cc_args, cc_argc, sopts, out);
+  /* Only prune compiler flags. Preserve the working directory pair and explicit parser arguments. */
+  int end = context ? inherited + context->argc : 0;
+  for (int round = 0; context && rc == 0 && out->parse_errors && round < 32; round++) {
+    const char **retry = malloc((size_t)cc_argc * sizeof(*retry));
+    if (!retry) break;
+    int n = inherited + 2;
+    memcpy(retry, cc_args, (size_t)n * sizeof(*retry));
+    for (int i = n; i < end; i++) {
+      int values = 0;
+      (void)tmt_cc_flag_class(cc_args[i], &values);
+      bool drop = tmt_cc_flag_rejected(out, cc_args[i]);
+      if (!drop) retry[n++] = cc_args[i];
+      while (values-- > 0 && i + 1 < end) {
+        i++;
+        if (!drop) retry[n++] = cc_args[i];
+      }
+    }
+    if (n == end) {
+      free(retry);
+      break;
+    }
+    memcpy(retry + n, cc_args + end, (size_t)(cc_argc - end) * sizeof(*retry));
+    int count = n + cc_argc - end;
+    tmt_site_list alt;
+    if (tmt_ast_scan_file(abs_path, rel_path, retry, count, sopts, &alt) != 0 || alt.parse_errors >= out->parse_errors) {
+      tmt_site_list_free(&alt);
+      free(retry);
+      break;
+    }
+    tmt_site_list_free(out);
+    *out = alt;
+    free(cc_args);
+    cc_args = retry;
+    cc_argc = count;
+    end = n;
+  }
+  if (context && !cfg->quiet) show_header_context(abs_proj, rel_path, context, cc_args, cc_argc);
   if (rc == 0) tmt_scan_summary_add(scan, rel_path, out, cc_args, cc_argc);
   if (context) free(cc_args);
   free(resolved);
@@ -3297,8 +3335,14 @@ static int run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_s
   char workdir[1024];
   bool temp_workdir = false;
   if (cfg->work_dir[0]) {
-    snprintf(workdir, sizeof(workdir), "%s", cfg->work_dir);
-    tmt_mkdir_p(workdir);
+    char resolved[PATH_MAX];
+    if (tmt_mkdir_p(cfg->work_dir) != 0 || !realpath(cfg->work_dir, resolved) || strlen(resolved) >= sizeof(workdir)) {
+      stats->baseline_failed = true;
+      snprintf(stats->baseline_error, sizeof(stats->baseline_error), "failed to resolve --work-dir");
+      tmt_mutant_list_free(&undo_mutants);
+      return 1;
+    }
+    memcpy(workdir, resolved, strlen(resolved) + 1);
   } else {
     /* Absolute: the build and the tests run in other directories */
     const char *tmp_base = tmt_runner_tmp_base();
@@ -3319,7 +3363,7 @@ static int run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_s
     unlink(stale_failures);
   }
 
-  /* 1. Build target (instrumented via CC=tmt-cc, or plain CC for --source-only) */
+  /* 1. Build target (instrumented via CC=tmt-cc, or record flags only for --source-only) */
   bool empty_since = is_empty_since_sentinel(cfg);
   bool is_source_only = (cfg->profile == TMT_PROFILE_SOURCE_ONLY);
   bool scan_headers = !empty_since && (cfg->include_count > 0 || cfg->line_range_count > 0 || cfg->include_headers);
@@ -3332,17 +3376,15 @@ static int run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_s
   memset(&targets_id, 0, sizeof(targets_id));
   char *targets_text = NULL; /* ... and what it held, which the build must not change */
   size_t targets_len = 0;
-  const char *real_cc = getenv("TMT_REAL_CC");
   const char *real_cxx = getenv("TMT_REAL_CXX");
 #ifdef __APPLE__
-  if (!real_cc || !real_cc[0]) real_cc = "/usr/bin/clang";
   if (!real_cxx || !real_cxx[0]) real_cxx = "/usr/bin/clang++";
 #else
-  if (!real_cc || !real_cc[0]) real_cc = "cc";
   if (!real_cxx || !real_cxx[0]) real_cxx = "c++";
 #endif
   if (is_source_only) {
-    snprintf(env_cc, sizeof(env_cc), "CC=%s", real_cc);
+    snprintf(eff_cfg.source_cc, sizeof(eff_cfg.source_cc), "%s/tmt-source-cc", bin_dir);
+    snprintf(env_cc, sizeof(env_cc), "CC=%s", cfg->source_cc);
     snprintf(env_cxx, sizeof(env_cxx), "CXX=%s", real_cxx);
   } else {
     snprintf(env_cc, sizeof(env_cc), "CC=%s/tmt-cc", bin_dir);
@@ -3406,7 +3448,7 @@ static int run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_s
     cfg->outputs_log[0] ? env_outlog : NULL, NULL
   };
   const char *build_env_plain[] = {
-    env_cc, env_cxx, NULL
+    env_cc, env_cxx, env_wd, env_pr, env_rt, env_bid, NULL
   };
 
   if (cfg->progress && !cfg->quiet) {
@@ -3499,14 +3541,38 @@ static int run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_s
         if (temp_workdir) rm_rf_dir(workdir);
         return 1;
       }
+      size_t context_count = 0;
+      tmt_header_context *contexts = tmt_header_contexts_load(workdir, build_id, &context_count);
       for (size_t i = 0; i < tfiles.count; i++) {
         tmt_site_list fsites;
-        int scan_rc = scan_single_file_direct(cfg, abs_proj, tfiles.items[i].abs_path, tfiles.items[i].rel_path, &direct_sopts, &fsites, &stats->scan, NULL);
+        const char *path = tfiles.items[i].abs_path;
+        const tmt_header_context *context = NULL;
+        if (is_header_ext(path)) {
+          context = tmt_header_context_find(contexts, context_count, path);
+        } else {
+          /* Sorted records give the same choice regardless of parallel compile order. */
+          for (size_t k = 0; k < context_count; k++) {
+            if (strcmp(contexts[k].source, path) == 0) {
+              char resolved[PATH_MAX];
+              if (realpath(contexts[k].input_path, resolved) && strcmp(resolved, path) == 0) {
+                context = &contexts[k];
+                path = context->input_path;
+              }
+              break;
+            }
+          }
+        }
+        int scan_rc = scan_single_file_direct(cfg, abs_proj, path, tfiles.items[i].rel_path,
+                                              &direct_sopts, &fsites, &stats->scan, context);
+        if (!context && fsites.parse_errors && !cfg->quiet) {
+          fprintf(stderr, "[tmtc] no matching compile through CC in this build. Rebuild the target or supply --parse-arg flags.\n");
+        }
         if (scan_rc != 0 || (fsites.count == 0 && fsites.parse_errors > 0)) {
           stats->baseline_failed = true;
           format_parse_failure(stats->baseline_error, sizeof(stats->baseline_error), "",
                                tfiles.items[i].rel_path, &fsites);
           tmt_site_list_free(&fsites);
+          tmt_header_contexts_free(contexts, context_count);
           tfl_free(&tfiles);
           tmt_mutant_list_free(&undo_mutants);
           tmt_site_list_free(&sites);
@@ -3526,6 +3592,7 @@ static int run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_s
             stats->baseline_failed = true;
             snprintf(stats->baseline_error, sizeof(stats->baseline_error), "out of memory storing mutation sites");
             tmt_site_list_free(&fsites);
+            tmt_header_contexts_free(contexts, context_count);
             tfl_free(&tfiles);
             tmt_mutant_list_free(&undo_mutants);
             tmt_site_list_free(&sites);
@@ -3535,6 +3602,7 @@ static int run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_s
         }
         tmt_site_list_free(&fsites);
       }
+      tmt_header_contexts_free(contexts, context_count);
       tfl_free(&tfiles);
     }
   } else {
