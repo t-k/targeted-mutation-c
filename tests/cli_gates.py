@@ -56,6 +56,14 @@ with tempfile.TemporaryDirectory() as tmp:
     p = run('analyze', '--no-config', *base, '--progress', '--test-files', '*.suite', '--test-file-cmd', './app {}')
     assert 'selected test limit' in p.stderr, p.stderr
 
+    # Empty selections are valid without the gate. Diagnostics always run the test.
+    empty = ['analyze', '--no-config', '--build-cmd', build, '--test-cmd', 'touch ran', '--lines', 'a.c:1']
+    run(*empty)
+    assert (root / 'ran').is_file()
+    (root / 'ran').unlink()
+    run(*empty, '--report-only', '--fail-on-empty', rc=1)
+    assert (root / 'ran').is_file()
+
     work = root / 'objects'
     work.mkdir()
     env = dict(os.environ, TMT_WORK_DIR=str(work), TMT_PROJECT_ROOT=str(root),
