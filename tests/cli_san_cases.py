@@ -23,6 +23,8 @@ else exit 0; fi
         build = "true"
         if result == "build":
             build = detect + 'echo "build $id" >>"$log"; echo "error: invalid build" >&2; exit 1'
+        if result == "timeout" and progress != "on":
+            build = detect + 'echo "build $id" >>"$log"; sleep 10'
         test = detect + f"""
 attempt=first
 if grep -q "end $id first" "$log" 2>/dev/null; then attempt=retry; fi
@@ -45,7 +47,9 @@ esac
         if progress == "quiet":
             args.append("--quiet")
         if result == "timeout":
-            args.extend(["--timeout", "0.5", "--timeout-as-killed"])
+            args.append("--timeout-as-killed")
+            if progress != "on":
+                args.extend(["--build-timeout", "1"])
         env = dict(os.environ, TMT_PROGRESS_INTERVAL_SEC="0" if progress == "off" else "0.05")
         proc = subprocess.run(args, env=env, capture_output=True, text=True, timeout=45)
         assert proc.returncode == (0 if result == "repeat" else 2), (result, proc)
@@ -53,7 +57,7 @@ esac
         s = r["summary"]
         events = (Path(tmp) / "log").read_text().splitlines()
         retry = result in ("flaky", "repeat", "retry_error")
-        if result != "build":
+        if build == "true":
             seen, active = set(), set()
             for event in events:
                 action, name, attempt = event.split()
@@ -83,6 +87,13 @@ esac
                     why = {"flaky": "flaky", "timeout": "time limit", "exec": "failed to execute",
                            "retry_error": "failed to execute", "build": "did not compile"}[result]
                     assert m["sanitizer"] == "inconclusive" and why in m["sanitizer_detail"], m
+        if result == "exec" and slots == "inherited":
+            args[args.index("json")] = "text"
+            text = subprocess.run(args, env=env, capture_output=True, text=True, timeout=45)
+            assert text.returncode == 2, text
+            for m in r["findings"]:
+                line = text.stdout.split(f"[{m['id']}]", 1)[1].split("source-survivor", 1)[0]
+                assert f"sanitizer: {m['sanitizer_detail']}" in line, text
         lines = [line for line in proc.stderr.splitlines() if "sanitizer-progress" in line]
         if progress != "on":
             assert not lines, lines

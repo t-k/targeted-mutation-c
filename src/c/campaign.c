@@ -652,11 +652,39 @@ static bool is_code_survivor(const tmt_mutant *m) {
          m->verdict == TMT_V_PROBED_SURVIVOR || m->verdict == TMT_V_SOURCE_SURVIVOR;
 }
 
+static void wp_init_progress_cond(pthread_cond_t *cond, bool *out_monotonic);
+
+static void progress_wait(pthread_cond_t *cond, pthread_mutex_t *mu, bool monotonic, double remain) {
+  struct timespec ts;
+#ifdef __APPLE__
+  (void)monotonic;
+  /* Use monotonic relative wait on macOS so wall-clock jumps never stall heartbeats */
+  ts.tv_sec = (time_t)remain;
+  ts.tv_nsec = (long)((remain - (double)ts.tv_sec) * 1e9);
+  if (ts.tv_nsec >= 1000000000L) {
+    ts.tv_sec += 1;
+    ts.tv_nsec -= 1000000000L;
+  }
+  (void)pthread_cond_timedwait_relative_np(cond, mu, &ts);
+#else
+  clock_gettime(monotonic ? CLOCK_MONOTONIC : CLOCK_REALTIME, &ts);
+  time_t add_sec = (time_t)remain;
+  long add_nsec = (long)((remain - (double)add_sec) * 1e9);
+  ts.tv_sec += add_sec;
+  ts.tv_nsec += add_nsec;
+  if (ts.tv_nsec >= 1000000000L) {
+    ts.tv_sec += 1;
+    ts.tv_nsec -= 1000000000L;
+  }
+  (void)pthread_cond_timedwait(cond, mu, &ts);
+#endif
+}
+
 typedef struct sanitizer_pool_s {
   const tmt_config *cfg;
   const char *abs_proj;
   const char *workdir;
-  const tmt_mutant_list *mutants;
+  tmt_mutant_list *mutants;
   const size_t *todo;
   char (*forms)[256]; /* the source to rebuild in place of the replacement, or "" */
   size_t todo_count;
@@ -665,11 +693,84 @@ typedef struct sanitizer_pool_s {
   size_t next;
   uint32_t *verdicts;
   char (*evidence)[32];
-  bool *done;
+  pthread_cond_t progress_cond;
+  bool monotonic, stop, confirming;
+  double start, interval;
+  size_t completed, running, killed, inconclusive;
 } sanitizer_pool;
 
+static void *sanitizer_monitor(void *arg) {
+  sanitizer_pool *p = arg;
+  double last = p->start;
+  uint64_t emitted = 0;
+  pthread_mutex_lock(&p->mu);
+  for (;;) {
+    double now = tmt_now_sec();
+    if (!p->stop && now - last < p->interval) {
+      progress_wait(&p->progress_cond, &p->mu, p->monotonic, p->interval - (now - last));
+      continue;
+    }
+    bool stop = p->stop;
+    char line[320] = "";
+    if (tmt_progress_should_emit(false, false, p->completed, p->todo_count, now - last, p->interval, emitted)) {
+      snprintf(line, sizeof(line),
+               "[tmtc] sanitizer-progress %zu/%zu killed=%zu inconclusive=%zu running=%zu waiting=%zu elapsed=%.1fs%s\n",
+               p->completed, p->todo_count, p->killed, p->inconclusive, p->running,
+               p->todo_count - p->completed - p->running, now - p->start, p->confirming ? " confirming" : "");
+      emitted++;
+      last = now;
+    }
+    pthread_mutex_unlock(&p->mu);
+    if (*line) {
+      fputs(line, stderr);
+      fflush(stderr);
+    }
+    if (stop) return NULL;
+    pthread_mutex_lock(&p->mu);
+  }
+}
+
+/* The initial pass leaves test failures pending. Only the serial pass can confirm a kill. */
+static void sanitizer_trial(sanitizer_pool *p, size_t k, bool confirm) {
+  tmt_mutant *m = &p->mutants->items[p->todo[k]];
+  tmt_mutant formed;
+  const tmt_mutant *trial = m;
+  if (p->forms[k][0]) {
+    formed = *m;
+    memcpy(formed.replacement, p->forms[k], sizeof(formed.replacement));
+    trial = &formed;
+  }
+  pthread_mutex_lock(&p->mu);
+  p->running++;
+  p->confirming = confirm;
+  pthread_mutex_unlock(&p->mu);
+  char detail[256] = "";
+  uint32_t v = TMT_V_ERROR;
+  tmt_source_replay_mutant(p->cfg, p->abs_proj, p->workdir, 200000 + p->todo[k], p->timeout, trial, &v,
+                           p->evidence[k], detail, NULL, NULL);
+  uint32_t sig = 0;
+  bool interrupted = tmt_runner_interrupted(&sig);
+  bool pending = !confirm && v == TMT_V_KILLED;
+  if (confirm && v == TMT_V_SOURCE_SURVIVOR) {
+    v = TMT_V_ERROR;
+    snprintf(detail, sizeof(detail), "flaky: sanitizer failure did not reproduce in isolation");
+  }
+  if (!interrupted && !pending) {
+    p->verdicts[k] = v;
+    tmt_sanitize_terminal(detail, m->sanitizer_detail, sizeof(m->sanitizer_detail));
+  }
+  pthread_mutex_lock(&p->mu);
+  p->running--;
+  if (!interrupted && !pending) {
+    p->completed++;
+    if (v == TMT_V_KILLED) p->killed++;
+    else if (v != TMT_V_SOURCE_SURVIVOR) p->inconclusive++;
+  }
+  pthread_mutex_unlock(&p->mu);
+}
+
 static void *sanitizer_worker(void *arg) {
-  sanitizer_pool *p = (sanitizer_pool *)arg;
+  sanitizer_pool *p = arg;
   for (;;) {
     uint32_t sig = 0;
     if (tmt_runner_interrupted(&sig)) return NULL;
@@ -677,20 +778,7 @@ static void *sanitizer_worker(void *arg) {
     size_t k = p->next < p->todo_count ? p->next++ : p->todo_count;
     pthread_mutex_unlock(&p->mu);
     if (k == p->todo_count) return NULL;
-    const tmt_mutant *m = &p->mutants->items[p->todo[k]];
-    tmt_mutant formed;
-    if (p->forms[k][0]) {
-      formed = *m;
-      memcpy(formed.replacement, p->forms[k], sizeof(formed.replacement));
-      m = &formed;
-    }
-    char detail[256] = "";
-    uint32_t v = TMT_V_ERROR;
-    tmt_source_replay_mutant(p->cfg, p->abs_proj, p->workdir, 200000 + p->todo[k], p->timeout, m, &v,
-                             p->evidence[k], detail, NULL, NULL);
-    if (tmt_runner_interrupted(&sig)) return NULL; /* a test killed by the signal proves nothing */
-    p->verdicts[k] = v;
-    p->done[k] = true;
+    sanitizer_trial(p, k, false);
   }
 }
 
@@ -709,8 +797,8 @@ static bool source_span_has_break(const char *abs_proj, const tmt_mutant *m) {
   return brk;
 }
 
-/* Rebuild each survivor with the sanitizer build and run its tests: a failure there kills it */
-static void run_sanitizer_replays(const tmt_config *scfg, const char *abs_proj, const char *workdir,
+/* Rebuild each survivor, then confirm failures one at a time in fresh copies. */
+static void run_sanitizer_replays(tmt_config *scfg, const char *abs_proj, const char *workdir,
                                   tmt_mutant_list *mutants, double timeout, const char *ckpt_fp,
                                   tmt_stats *stats) {
   size_t *todo = (size_t *)calloc(mutants->count + 1, sizeof(size_t));
@@ -767,6 +855,7 @@ static void run_sanitizer_replays(const tmt_config *scfg, const char *abs_proj, 
   }
   sanitizer_pool p;
   memset(&p, 0, sizeof(p));
+  scfg->sanitizer_replay = true;
   p.cfg = scfg;
   p.abs_proj = abs_proj;
   p.workdir = workdir;
@@ -777,10 +866,16 @@ static void run_sanitizer_replays(const tmt_config *scfg, const char *abs_proj, 
   p.timeout = timeout;
   p.verdicts = (uint32_t *)calloc(n + 1, sizeof(uint32_t));
   p.evidence = (char (*)[32])calloc(n + 1, 32);
-  p.done = (bool *)calloc(n + 1, sizeof(bool));
-  if (n > 0 && p.verdicts && p.evidence && p.done) {
+  if (n > 0 && p.verdicts && p.evidence) {
     pthread_mutex_init(&p.mu, NULL);
-    int jobs = scfg->jobs > 0 ? scfg->jobs : 1;
+    int jobs = scfg->sanitizer_jobs > 0 ? scfg->sanitizer_jobs : scfg->jobs;
+    if (jobs < 1) jobs = 1;
+    p.interval = tmt_progress_resolve_interval_sec(getenv("TMT_PROGRESS_INTERVAL_SEC"), scfg->progress);
+    p.start = tmt_now_sec();
+    wp_init_progress_cond(&p.progress_cond, &p.monotonic);
+    pthread_t monitor;
+    bool monitoring = scfg->progress && !scfg->quiet && p.interval > 0 &&
+                      pthread_create(&monitor, NULL, sanitizer_monitor, &p) == 0;
     if ((size_t)jobs > n) jobs = (int)n;
     pthread_t tids[64];
     if (jobs > 64) jobs = 64;
@@ -791,10 +886,23 @@ static void run_sanitizer_replays(const tmt_config *scfg, const char *abs_proj, 
     }
     sanitizer_worker(&p);
     for (int t = 0; t < started; t++) pthread_join(tids[t], NULL);
+    for (size_t k = 0; k < n; k++) {
+      uint32_t sig = 0;
+      if (tmt_runner_interrupted(&sig)) break;
+      if (p.verdicts[k] == 0) sanitizer_trial(&p, k, true);
+    }
+    if (monitoring) {
+      pthread_mutex_lock(&p.mu);
+      p.stop = true;
+      pthread_cond_signal(&p.progress_cond);
+      pthread_mutex_unlock(&p.mu);
+      pthread_join(monitor, NULL);
+    }
+    pthread_cond_destroy(&p.progress_cond);
     pthread_mutex_destroy(&p.mu);
 
     for (size_t k = 0; k < n; k++) {
-      if (!p.done[k]) continue;
+      if (p.verdicts[k] == 0) continue;
       tmt_mutant *m = &mutants->items[todo[k]];
       stats->sanitizer_replays++;
       if (p.verdicts[k] != TMT_V_KILLED) {
@@ -825,7 +933,6 @@ static void run_sanitizer_replays(const tmt_config *scfg, const char *abs_proj, 
   }
   free(p.verdicts);
   free(p.evidence);
-  free(p.done);
   free(todo);
   free(forms);
 }
@@ -2264,28 +2371,7 @@ static void *progress_monitor_fn(void *arg) {
       double now = tmt_now_sec();
       double remain = wp->progress_interval_sec - (now - wp->progress_last_sec);
       if (remain > 0.0) {
-        struct timespec ts;
-#ifdef __APPLE__
-        /* Use monotonic relative wait on macOS so wall-clock jumps never stall heartbeats */
-        ts.tv_sec = (time_t)remain;
-        ts.tv_nsec = (long)((remain - (double)ts.tv_sec) * 1e9);
-        if (ts.tv_nsec >= 1000000000L) {
-          ts.tv_sec += 1;
-          ts.tv_nsec -= 1000000000L;
-        }
-        (void)pthread_cond_timedwait_relative_np(&wp->progress_cond, &wp->mu, &ts);
-#else
-        clock_gettime(wp->progress_cond_monotonic ? CLOCK_MONOTONIC : CLOCK_REALTIME, &ts);
-        time_t add_sec = (time_t)remain;
-        long add_nsec = (long)((remain - (double)add_sec) * 1e9);
-        ts.tv_sec += add_sec;
-        ts.tv_nsec += add_nsec;
-        if (ts.tv_nsec >= 1000000000L) {
-          ts.tv_sec += 1;
-          ts.tv_nsec -= 1000000000L;
-        }
-        (void)pthread_cond_timedwait(&wp->progress_cond, &wp->mu, &ts);
-#endif
+        progress_wait(&wp->progress_cond, &wp->mu, wp->progress_cond_monotonic, remain);
       }
     }
     double now = tmt_now_sec();
