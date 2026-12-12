@@ -225,8 +225,8 @@ def section_d3():
                              "t.c": "int all3(int a, int b, int c);\nint any3(int a, int b, int c);\n"
                                     "int main(void) { return all3(1, 0, 0) == 0 && all3(1, 1, 1) == 1 && all3(0, 0, 1) == 0"
                                     " && any3(0, 0, 0) == 0 && any3(1, 0, 0) == 1 ? 0 : 1; }\n"})
-    expect = {(2, "a&&b"): ("(a || b)", False), (2, "a&&b&&c"): ("(a && b || c)", True),
-              (5, "a||b"): ("(a) && (b)", True), (5, "a||b||c"): ("(a || b) && (c)", True)}
+    expect = {(2, "a&&b"): ("(a || b)", False), (2, "a&&b&&c"): ("((a && b) || (c))", True),
+              (5, "a||b"): ("((a) && (b))", True), (5, "a||b||c"): ("((a || b) && (c))", True)}
     seen = {}
     for prof in ("--full", "--source-only"):
         res = run([tmtc, "analyze", "--dir", root, "--no-config", "--format", "json", prof, "--rule", "logical-op",
