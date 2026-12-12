@@ -906,6 +906,12 @@ static void expand_source_rule(const tmt_site *s, uint64_t build_id, tmt_mutant_
              s->expr_text + (s->op_start_off - s->start_off), to);
     push_mutant(out, s, build_id, TMT_RULE_COMPOUND_ASSIGN, 1u, 0, repl, desc, false);
   } else if (s->rule == TMT_RULE_COND_CONST) {
+    /* A direct boolean argument (3 true, 4 false) has one type-preserving flip. */
+    if (s->op == 3u || s->op == 4u) {
+      push_mutant(out, s, build_id, TMT_RULE_COND_NEGATE, 1u, 0, s->op == 3u ? "false" : "true",
+                  "flip boolean argument", false);
+      return;
+    }
     /* op: 1 when the condition is a nonzero constant (while (1)), 2 when it is 0: no mutant writes
        the value it has */
     if (s->op != 1u) {

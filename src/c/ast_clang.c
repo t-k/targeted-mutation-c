@@ -73,6 +73,8 @@ typedef struct libclang_api_s {
   CXSourceLocation (*getTokenLocation)(CXTranslationUnit, CXToken);
   CXSourceRange (*getTokenExtent)(CXTranslationUnit, CXToken);
   CXString (*getTokenSpelling)(CXTranslationUnit, CXToken);
+  int (*Cursor_getNumArguments)(CXCursor);
+  CXCursor (*Cursor_getArgument)(CXCursor, unsigned);
   enum CX_StorageClass (*Cursor_getStorageClass)(CXCursor);
   unsigned (*isExpression)(enum CXCursorKind);
   CXSourceLocation (*getCursorLocation)(CXCursor);
@@ -224,6 +226,8 @@ static int load_libclang(void) {
   LOAD_SYM(getTokenLocation, clang_getTokenLocation);
   LOAD_SYM(getTokenExtent, clang_getTokenExtent);
   LOAD_SYM(getTokenSpelling, clang_getTokenSpelling);
+  LOAD_SYM(Cursor_getNumArguments, clang_Cursor_getNumArguments);
+  LOAD_SYM(Cursor_getArgument, clang_Cursor_getArgument);
   LOAD_SYM(Cursor_getStorageClass, clang_Cursor_getStorageClass);
   LOAD_SYM(isExpression, clang_isExpression);
   LOAD_SYM(getCursorLocation, clang_getCursorLocation);
@@ -341,10 +345,13 @@ static bool is_signed_kind(enum CXTypeKind k) {
          k == CXType_Int || k == CXType_Long || k == CXType_LongLong || k == CXType_Enum;
 }
 
-static uint32_t classify_common_domain(CXCursor lhs, CXCursor rhs, bool *is_unsigned) {
+static uint32_t classify_common_domain(CXCursor lhs, CXCursor rhs, bool *is_unsigned, bool *wide) {
   CXType lt = g_lc.getCanonicalType(g_lc.getCursorType(lhs));
   CXType rt = g_lc.getCanonicalType(g_lc.getCursorType(rhs));
   *is_unsigned = false;
+  /* No probe domain can hold 128 bits. Rewrite only the operator, leaving the
+     comparison at the width selected by the compiler. */
+  *wide = lt.kind == rt.kind && (lt.kind == CXType_Int128 || lt.kind == CXType_UInt128);
 
   if (lt.kind == CXType_Pointer || rt.kind == CXType_Pointer) {
     return TMT_DOM_PTR;
@@ -735,6 +742,41 @@ static bool src_site_seen(scan_ctx *ctx, unsigned s, unsigned e, uint32_t rule) 
   return false;
 }
 
+/* The value of a constant expression: 1 nonzero, 0 zero, -1 not a constant (or one with effects,
+   (log(), 1), or wider than 64 bits, which the accessors cut) */
+static int const_truth(CXCursor c) {
+  long long size = g_lc.Type_getSizeOf(g_lc.getCanonicalType(g_lc.getCursorType(c)));
+  if (size > 8 || subtree_has_side_effect(c)) return -1;
+  CXEvalResult ev = g_lc.Cursor_Evaluate(c);
+  if (!ev) return -1;
+  int r = -1;
+  CXEvalResultKind k = g_lc.EvalResult_getKind(ev);
+  if (k == CXEval_Int) r = g_lc.EvalResult_getAsLongLong(ev) != 0;
+  else if (k == CXEval_Float) r = g_lc.EvalResult_getAsDouble(ev) != 0.0;
+  g_lc.EvalResult_dispose(ev);
+  return r;
+}
+
+/* C11 stdbool.h defines these as macros. Only accept the complete, directly written
+   argument or assignment RHS, with its expected value and no side effects. */
+static uint32_t boolean_literal(scan_ctx *ctx, CXCursor c, unsigned *start, unsigned *end) {
+  if (!cursor_span(ctx, c, start, end)) return 0;
+  const char *text = ctx->src + *start;
+  if (*end - *start == 4 && !memcmp(text, "true", 4) && const_truth(c) == 1) return 3u;
+  if (*end - *start == 5 && !memcmp(text, "false", 5) && const_truth(c) == 0) return 4u;
+  return 0;
+}
+
+static bool ends_in_boolean_assignment(scan_ctx *ctx, CXCursor node, unsigned start, unsigned end) {
+  if (g_lc.getCursorKind(node) != CXCursor_BinaryOperator ||
+      g_lc.getCursorBinaryOperatorKind(node) != CXBinaryOperator_Assign) return false;
+  child_pair cp = { .count = 0 };
+  g_lc.visitChildren(node, collect_two_children, &cp);
+  unsigned rs = 0, re = 0;
+  return cp.count == 2 && boolean_literal(ctx, cp.c[1], &rs, &re) && start < rs && re == end &&
+         !span_has_macro(ctx, start, rs);
+}
+
 /* Where the operator goes in a site's span */
 enum { SRC_OP_NONE, SRC_OP_PREFIX, SRC_OP_AFTER };
 
@@ -757,7 +799,10 @@ static void push_source_site(scan_ctx *ctx, CXCursor node, uint32_t rule, uint32
     min_off = ae;
   }
   uint32_t op_s = 0, op_e = 0;
-  if (span_has_macro(ctx, s_off, e_off) || !verify_tokens_non_macro(ctx, range, op_str, min_off, &op_s, &op_e) ||
+  bool boolean_arg = rule == TMT_RULE_COND_CONST && (op == 3u || op == 4u);
+  bool blocked = span_has_macro(ctx, s_off, e_off) &&
+                 !(rule == TMT_RULE_STMT_REMOVE && ends_in_boolean_assignment(ctx, node, s_off, e_off));
+  if ((!boolean_arg && (blocked || !verify_tokens_non_macro(ctx, range, op_str, min_off, &op_s, &op_e))) ||
       (where == SRC_OP_PREFIX && op_s != s_off) || span_has_directive(ctx->src, s_off, e_off)) {
     if (line_in_ranges(ctx, line)) ctx->out->skipped_macro++;
     return;
@@ -792,21 +837,6 @@ static void push_source_site(scan_ctx *ctx, CXCursor node, uint32_t rule, uint32
   site.expr_text[e_off - s_off] = '\0';
   apply_inline_ignore(&ctx->ignores, s_off, &site);
   tmt_site_list_push(ctx->out, &site);
-}
-
-/* The value of a constant expression: 1 nonzero, 0 zero, -1 not a constant (or one with effects,
-   (log(), 1), or wider than 64 bits, which the accessors cut) */
-static int const_truth(CXCursor c) {
-  long long size = g_lc.Type_getSizeOf(g_lc.getCanonicalType(g_lc.getCursorType(c)));
-  if (size > 8 || subtree_has_side_effect(c)) return -1;
-  CXEvalResult ev = g_lc.Cursor_Evaluate(c);
-  if (!ev) return -1;
-  int r = -1;
-  CXEvalResultKind k = g_lc.EvalResult_getKind(ev);
-  if (k == CXEval_Int) r = g_lc.EvalResult_getAsLongLong(ev) != 0;
-  else if (k == CXEval_Float) r = g_lc.EvalResult_getAsDouble(ev) != 0.0;
-  g_lc.EvalResult_dispose(ev);
-  return r;
 }
 
 /* A null pointer constant: 0 through parentheses and casts ((void *)0, (char *)(0)) */
@@ -899,7 +929,15 @@ static unsigned decl_init_offset(const scan_ctx *ctx, unsigned name, unsigned en
 /* The source-rebuilt rules on statements and expressions other than binary operators */
 static void scan_source_rules(scan_ctx *ctx, CXCursor cursor, enum CXCursorKind kind) {
   child_list cl = { 0 };
-  if (kind == CXCursor_UnaryOperator) {
+  if (kind == CXCursor_CallExpr) {
+    int n = g_lc.Cursor_getNumArguments(cursor);
+    for (int i = 0; i < n; i++) {
+      CXCursor arg = g_lc.Cursor_getArgument(cursor, (unsigned)i);
+      unsigned start = 0, end = 0;
+      uint32_t op = boolean_literal(ctx, arg, &start, &end);
+      if (op) push_source_site(ctx, arg, TMT_RULE_COND_CONST, op, NULL, SRC_OP_NONE, NULL, NULL);
+    }
+  } else if (kind == CXCursor_UnaryOperator) {
     enum CXUnaryOperatorKind uk = g_lc.getCursorUnaryOperatorKind(cursor);
     g_lc.visitChildren(cursor, collect_children, &cl);
     if (cl.count == 1) {
@@ -1261,9 +1299,9 @@ static enum CXChildVisitResult ast_visit_node(CXCursor cursor, CXClientData data
             site.expr_text[elen] = '\0';
 
             if (cmp_op != 0) {
-              bool is_uns = false;
-              uint32_t dom = classify_common_domain(cp.c[0], cp.c[1], &is_uns);
-              if (dom == 0 || (dom == TMT_DOM_PTR && cmp_op != TMT_OP_EQ && cmp_op != TMT_OP_NE)) {
+              bool is_uns = false, wide = false;
+              uint32_t dom = classify_common_domain(cp.c[0], cp.c[1], &is_uns, &wide);
+              if ((dom == 0 && !wide) || (dom == TMT_DOM_PTR && cmp_op != TMT_OP_EQ && cmp_op != TMT_OP_NE)) {
                 ctx->out->skipped_unsupported_type++;
               } else {
                 site.rule = (cmp_op <= TMT_OP_GE) ? TMT_RULE_CMP_BOUNDARY : TMT_RULE_CMP_NEGATION;
@@ -1275,7 +1313,7 @@ static enum CXChildVisitResult ast_visit_node(CXCursor cursor, CXClientData data
                   snprintf(site.skip_reason, sizeof(site.skip_reason), "side-effect-or-volatile");
                   ctx->out->skipped_side_effect++;
                 } else {
-                  site.probe_eligible = (ctx->opts->profile == TMT_PROFILE_SOURCE_ONLY) ? 0 : 1;
+                  site.probe_eligible = (wide || ctx->opts->profile == TMT_PROFILE_SOURCE_ONLY) ? 0 : 1;
                 }
                 /* Evaluate constant RHS if integer domain */
                 if (dom >= TMT_DOM_I32 && dom <= TMT_DOM_U64) {
@@ -1403,6 +1441,13 @@ int tmt_ast_scan_file(const char *abs_path, const char *rel_path,
     return -1;
   }
   int eff_argc = 0;
+  /* Without a language, libclang treats .inc as a linker input and returns no
+     diagnostics. An explicit -x later in the argument list still wins. */
+  const char *ext = strrchr(abs_path, '.');
+  if (ext && strcmp(ext, ".inc") == 0) {
+    eff_args[eff_argc++] = "-x";
+    eff_args[eff_argc++] = "c";
+  }
   bool has_sysroot = false, has_resource_dir = false;
   for (int i = 0; i < cc_argc; i++) {
     if (strcmp(cc_args[i], "-isysroot") == 0) has_sysroot = true;
