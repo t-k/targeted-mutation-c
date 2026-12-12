@@ -129,14 +129,15 @@ static void emit_text(const tmt_config *cfg, const tmt_mutant_list *mutants,
     }
     if (m->ignore_unmatched && is_gap_verdict(m->verdict)) {
       /* A directive is matched per mutant: say what this one would need */
-      /* A replacement holding ']' cannot be written in a directive, which ends at the first one */
-      if (strchr(m->replacement, ']')) {
-        fprintf(fp, "  note: the tmt:ignore here does not cover this mutant; it would need tmt:ignore[%s] or [%s@%u]\n",
-                tmt_rule_name(m->rule), tmt_rule_name(m->rule), m->col);
-      } else {
-        fprintf(fp, "  note: the tmt:ignore here does not cover this mutant; it would need tmt:ignore[%s], [%s@%u] or [%s:%s]\n",
-                tmt_rule_name(m->rule), tmt_rule_name(m->rule), m->col, tmt_rule_name(m->rule), r_c);
+      char exact[2 * sizeof(r_c)];
+      size_t used = 0;
+      for (const char *p = r_c; *p; p++) {
+        if (*p == ',' || *p == ']' || *p == '\\') exact[used++] = '\\';
+        exact[used++] = *p;
       }
+      exact[used] = '\0';
+      fprintf(fp, "  note: the tmt:ignore here does not cover this mutant; it would need tmt:ignore[%s], [%s@%u] or [%s:%s]\n",
+              tmt_rule_name(m->rule), tmt_rule_name(m->rule), m->col, tmt_rule_name(m->rule), exact);
     }
     if (m->limit_suspect) {
       /* --mutators logic leaves out the threshold and margin mutants, not the boundary ones */

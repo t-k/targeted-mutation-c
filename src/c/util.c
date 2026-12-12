@@ -564,13 +564,26 @@ static bool span_is(const char *s, const char *e, const char *word) {
   return (size_t)(e - s) == n && memcmp(s, word, n) == 0;
 }
 
-/* s[0..n) equals word when blanks are left out of both */
+/* Read escapes only in selector text. The original spelling stays in SITE2. */
+static bool selector_escape(const char *p, size_t left) {
+  return left >= 2 && p[0] == '\\' && (p[1] == ',' || p[1] == ']' || p[1] == '\\');
+}
+
+static const char *selector_delimiter(const char *p, const char *end, char delimiter) {
+  while (p < end && *p != delimiter) {
+    p += selector_escape(p, (size_t)(end - p)) ? 2 : 1;
+  }
+  return p;
+}
+
+/* Compare a selector with the unescaped replacement, ignoring blanks in both. */
 static bool equal_ignoring_blanks(const char *s, size_t n, const char *word) {
   size_t i = 0;
   for (;;) {
     while (i < n && isspace((unsigned char)s[i])) i++;
     while (isspace((unsigned char)*word)) word++;
     if (i == n || !*word) return i == n && !*word;
+    if (selector_escape(s + i, n - i)) i++;
     if (s[i] != *word) return false;
     i++;
     word++;
@@ -608,8 +621,8 @@ static bool spec_append_item(char *spec, size_t cap, const char *entries, const 
 bool tmt_ignore_spec_append(char *spec, size_t cap, const char *after_tag) {
   const char *entries = "*", *entries_end = entries + 1, *reason_src = after_tag;
   if (after_tag[0] == '[') {
-    const char *close = strchr(after_tag + 1, ']');
-    if (!close) return false;
+    const char *close = selector_delimiter(after_tag + 1, after_tag + strlen(after_tag), ']');
+    if (!*close) return false;
     entries = after_tag + 1;
     entries_end = close;
     reason_src = close + 1;
@@ -653,8 +666,7 @@ static bool ignore_spec_find(const char *spec, uint32_t rule, uint32_t col, cons
     if (!rsep) rsep = item_end;
     /* Comma-separated entries; blanks around them are ignored */
     for (const char *p = item; p < rsep;) {
-      const char *end = memchr(p, ',', (size_t)(rsep - p));
-      if (!end) end = rsep;
+      const char *end = selector_delimiter(p, rsep, ',');
       while (*p == ' ') p++; /* stops at the ',' or separator at end at the latest */
       const char *e = p + trim_blank_end(p, (size_t)(end - p));
       if (ignore_entry_matches(p, e, rule, col, replacement)) {

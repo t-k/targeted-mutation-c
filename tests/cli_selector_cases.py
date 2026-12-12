@@ -53,6 +53,13 @@ int main(void) { int a[] = {1, 0}; return f(a, 0, 1, 1) || f(a, 1, 1, 1); }
                     elif row["Path"] == "analyze":
                         self.assertEqual(m["verdict"], "killed", m)
 
+    def test_literal(self):
+        for literal, selector in [(r"'\\'", r"'\\\\'"), (r"'\n'", r"'\n'")]:
+            body = (f"int f(int k) {{ return k < {literal}; }} "
+                    f"// tmt:ignore[comparison-boundary:k <= {selector}] exact\n")
+            found = run_case(body, "", "list", "comparison-boundary")
+            self.assertEqual([m["verdict"] for m in found], ["ignored"], found)
+
     def test_chain(self):
         body = "int f(int a, int b, long long c) { return a && b && c == 0LL; }\n"
         test = """int f(int, int, long long);
@@ -60,7 +67,7 @@ int main(void) { return f(1, 0, 0) || f(1, 1, 1); }
 """
         found = run_case(body, test, "analyze", "logical-op", "--source-only", flags="-Wall -Werror -Wparentheses")
         self.assertEqual(len(found), 2, found)
-        self.assertIn("((a && b) || (c == 0LL))", [m["replacement"] for m in found])
+        self.assertEqual({"(a || b)", "((a && b) || (c == 0LL))"}, {m["replacement"] for m in found})
         for m in found:
             self.assertEqual((m["verdict"], m["evidence"]), ("killed", "source-replay"), m)
 
