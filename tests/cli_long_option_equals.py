@@ -59,7 +59,7 @@ def run(*args):
 
 # A value each option accepts: both forms succeed and give the same status, output and files.
 # Every listed option has one, so a newly listed option needs a sample here.
-valid = {"--format": "json", "--lines": "a.c:2-2", "--parse-arg": "-DX=1", "--mutators": "full",
+valid = {"--sanitizer-baseline-timeout": "10", "--sanitizer-jobs": "1", "--format": "json", "--lines": "a.c:2-2", "--parse-arg": "-DX=1", "--mutators": "full",
          "--rule": "comparison-boundary", "--exclude-rule": "comparison-boundary", "--jobs": "1",
          "--shard": "1/2", "--min-score": "0", "--timeout": "5", "--network": "inherit",
          "--dir": ".", "--work-dir": "wd", "--build-cmd": "true", "--test-cmd": "true",

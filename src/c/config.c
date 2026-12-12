@@ -86,7 +86,7 @@ static const char *known_flags[] = {
   "--rule", "--exclude-rule", "--candidate",
   "--deterministic", "--verify-survivors", "--verify-unreached",
   "--audit", "--audit-ignores", "--sanitizer-build-cmd", "--sanitizer-test-cmd",
-  "--jobs", "-j", "--timeout", "--baseline-timeout", "--sanitizer-baseline-timeout", "--build-timeout",
+  "--sanitizer-jobs", "--jobs", "-j", "--timeout", "--baseline-timeout", "--sanitizer-baseline-timeout", "--build-timeout",
   "--kill-grace", "--timeout-as-killed", "--timeout-recheck",
   "--after-abnormal-exit", "--after-failed-trial", "--network", "--shared-tmpdir",
   "--keep-instrumented-outputs", "--allow-concurrent-runs",
@@ -96,7 +96,7 @@ static const char *known_flags[] = {
   "--format", "--out", "--json-out", "--jsonl-out", "--sarif-out",
   "--markdown-out", "--html-out", "--markdown-summary", "--emit-todos",
   "--from", "--show-unreached", "--show-killed", "--show-non-viable",
-  "--ignore-likely-equivalent", "--min-score", "--fail-on-empty",
+  "--ignore-likely-equivalent", "--min-score", "--fail-on-empty", "--fail-on-parse-error", "--no-test-files",
   "--require-reached", "--quiet", "-q", "--verbose", "-v", "--progress",
   "--list", "--list-rules", "--version", "--help", "-h",
   NULL
@@ -459,7 +459,7 @@ static const char *value_flags[] = {
   "--include", "--exclude", "--lines", "--since", "--parse-arg", "--clone-exclude",
   "--mutators", "--rule", "--exclude-rule", "--candidate",
   "--audit", "--sanitizer-build-cmd", "--sanitizer-test-cmd",
-  "--jobs", "--timeout", "--baseline-timeout", "--build-timeout",
+  "--sanitizer-jobs", "--jobs", "--timeout", "--baseline-timeout", "--sanitizer-baseline-timeout", "--build-timeout",
   "--kill-grace", "--timeout-recheck", "--after-abnormal-exit", "--after-failed-trial", "--network",
   "--shard", "--checkpoint", "--baseline", "--write-baseline",
   "--skip-killed-from", "--sample-prior-killed",
@@ -706,6 +706,19 @@ static int parse_split_args(int argc, char **argv, tmt_config *cfg, char *err, s
         cfg->jobs = atoi(jv);
       }
       if (cfg->jobs < 1) cfg->jobs = 1;
+    } else if (strcmp(a, "--sanitizer-jobs") == 0 && i + 1 < argc) {
+      const char *value = argv[++i];
+      char *end;
+      long n = strtol(value, &end, 10);
+      if (*end || n < 1 || n > 64) {
+        snprintf(err, err_cap, "--sanitizer-jobs requires an integer from 1 to 64");
+        return -1;
+      }
+      cfg->sanitizer_jobs = (int)n;
+    } else if (strcmp(a, "--no-test-files") == 0) {
+      cfg->test_files_glob[0] = 0;
+    } else if (strcmp(a, "--fail-on-parse-error") == 0) {
+      cfg->fail_on_parse_error = true;
     } else if (strcmp(a, "--timeout") == 0 && i + 1 < argc) {
       cfg->timeout_sec = atof(argv[++i]);
     } else if (strcmp(a, "--baseline-timeout") == 0 && i + 1 < argc) {

@@ -173,6 +173,7 @@ typedef struct tmt_mutant_s {
   char interval_str[128];    /* undistinguished threshold interval */
   char killed_by[256];       /* test file or command that killed it */
   char detail[256];
+  char sanitizer_detail[256];
   double duration_sec;
   uint32_t build_copies;     /* number of compiled copies of this source mutant (0/1 = single) */
   uint8_t oob_suspect;       /* a surviving bound on an index or length: may read or write out of bounds */
@@ -259,6 +260,8 @@ typedef struct tmt_config_s {
   int profile;               /* TMT_PROFILE_* */
   int format;                /* TMT_FMT_* */
   int jobs;
+  int sanitizer_jobs;
+  bool sanitizer_replay;
   int shard_index;           /* 1-based, 0 = disabled */
   int shard_count;
   int audit_count;
@@ -295,6 +298,7 @@ typedef struct tmt_config_s {
   bool show_non_viable;
   bool ignore_likely_equivalent;
   bool fail_on_empty;
+  bool fail_on_parse_error;
   bool require_reached;
   bool audit_ignores;
   bool quiet;
@@ -347,6 +351,7 @@ typedef struct tmt_stats_s {
   uint32_t skipped_prior_killed;
   bool interrupted;
   uint32_t interrupted_code;
+  bool link_args_limit;
   bool baseline_failed;
   bool diagnostic_complete;
   char baseline_error[512];

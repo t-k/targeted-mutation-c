@@ -5,7 +5,7 @@ Init == /\ phase = "scan"
         /\ tested = FALSE
 Next == /\ UNCHANGED <<empty, gate, diagnostic, fatal>>
         /\ CASE phase = "scan" -> /\ phase' = IF fatal THEN "error" ELSE IF empty /\ gate /\ ~diagnostic THEN "empty" ELSE "baseline"
-                                   /\ UNCHANGED tested
+                                  /\ UNCHANGED tested
               [] phase = "baseline" -> /\ tested' = TRUE
                                        /\ phase' = "report"
               [] OTHER -> UNCHANGED <<phase, tested>>
