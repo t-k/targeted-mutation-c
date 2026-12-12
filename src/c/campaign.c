@@ -784,6 +784,7 @@ static void run_sanitizer_replays(const tmt_config *scfg, const char *abs_proj, 
     if ((size_t)jobs > n) jobs = (int)n;
     pthread_t tids[64];
     if (jobs > 64) jobs = 64;
+    if (tmt_runner_shared_tmpdir_in_project(abs_proj)) jobs = 1;
     int started = 0;
     for (int t = 1; t < jobs; t++) {
       if (pthread_create(&tids[started], NULL, sanitizer_worker, &p) == 0) started++;
@@ -4440,6 +4441,12 @@ static int run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_s
       if (equiv_rep && equiv_rep[j] >= 0) continue;
       if (!m->probe_eligible || is_source_only || m->rule == TMT_RULE_PR_REVERT) pending_source++;
       else pending_probe++;
+    }
+    /* A concurrent command can remove a temporary object while another worker copies
+       the project. The shared directory can also hold inputs, so keep it in the copy. */
+    if (pending_source && njobs > 1 && tmt_runner_shared_tmpdir_in_project(abs_proj)) {
+      njobs = 1;
+      if (!cfg->quiet) fprintf(stderr, "[tmtc] using one worker for source replays because shared TMPDIR is inside the project\n");
     }
     size_t pending_total = pending_source + pending_probe;
     double eval_start = tmt_now_sec();

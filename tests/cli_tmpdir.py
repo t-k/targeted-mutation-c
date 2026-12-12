@@ -102,14 +102,16 @@ def pict_row(idx, row):
         args.append("--shared-tmpdir")
     if profile == "source_only":
         args.append("--source-only")
+    elif jobs == "4":
+        args.append("--progress")
     args += ["--build-cmd", build_cmd, "--test-cmd", test_cmd, "lib.c"]
     res = subprocess.run(args, capture_output=True, text=True, timeout=600, cwd=launch, env=env)
     ctx += f" rc={res.returncode} {res.stderr[-1200:]} {res.stdout[:600]}"
     try:
         rep = json.loads(res.stdout)
         assert res.returncode == 0 and rep["summary"]["killed"] > 0 and rep["summary"]["incomplete"] == 0, ctx
-        if profile == "source_only" and jobs == "4":
-            serial = mode != "private" and base_kind == "inside_project"
+        if jobs == "4":
+            serial = profile == "source_only" and mode != "private" and base_kind == "inside_project"
             assert ("jobs=1," if serial else "jobs=4,") in res.stderr, ctx
         with open(log) as f:
             seen = [ln.rstrip("\n") for ln in f]
@@ -157,6 +159,14 @@ if pict_tsv:
     for idx, row in enumerate(rows):
         pict_row(idx, row)
     print(f"[cli] S24 TMPDIR PICT matrix: {len(rows)}/{len(rows)} rows verified.")
+
+# Some projects create the shared temporary directory during the baseline build.
+root = project("late-tmpdir")
+late = os.path.join(root, "tmp")
+res = run([tmtc, "analyze", "--dir", root, "--no-config", "--format", "json", "--source-only",
+           "--shared-tmpdir", "-j", "4", "--build-cmd", 'mkdir -p "$TMPDIR" && $CC main.c lib.c -o app',
+           "--test-cmd", "./app", "lib.c"], late)
+assert res.returncode == 0 and "jobs=1," in res.stderr, res
 
 # A test that records its TMPDIR, fills it (with a directory it cannot write to), and on failure
 # leaves an entry at a fixed path in the shared temporary directory

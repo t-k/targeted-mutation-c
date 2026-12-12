@@ -164,7 +164,7 @@ Ignored mutants are reported as `ignored` with the reason of the directive that 
 
 Every build and test command tmtc runs gets `TMPDIR=<TMPDIR>/tmt.XXXXXX` (an absolute path under the inherited `TMPDIR`, or `/tmp`), removed with all it holds when the command ends. A test that a mutant makes fail or crash before its own cleanup no longer leaves files behind. Removal does not follow links or enter other file systems or mounts; when something still writes there after the command ended, the run ends with a warning naming the directory. When the inherited `TMPDIR` is the project or lies inside it, the commands' own directories go to a directory of the run's own under `<project>/.tmt-c-work/tmp` instead (removed after the run; a `.tmt-c-work` that is a link is refused), which build copies leave out; whatever the project keeps under its `TMPDIR` is copied as usual. A relative `TMPDIR` is passed on as the absolute path it names, since commands run in other directories than tmtc.
 
-- `--shared-tmpdir` (`isolate_tmpdir = false` in `tmt.toml`) keeps the inherited `TMPDIR`, for a build and tests that share files through it, or tests that bind Unix sockets under a long `TMPDIR` (the suffix adds 11 bytes to a socket path's 104-byte limit). The mode is part of the checkpoint fingerprint.
+- `--shared-tmpdir` (`isolate_tmpdir = false` in `tmt.toml`) keeps the inherited `TMPDIR`, for a build and tests that share files through it, or tests that bind Unix sockets under a long `TMPDIR` (the suffix adds 11 bytes to a socket path's 104-byte limit). The mode is part of the checkpoint fingerprint. When the shared directory is inside the project, evaluation batches that rebuild sources and sanitizer replays use one worker so copies cannot race with temporary file removal. To keep parallelism, use the default private directories or set `TMPDIR` outside the project.
 - A command that moves its `TMPDIR` away and puts another directory at that name keeps the new one: only the directory tmtc made is removed. The check and the removal are separate steps, so a directory swapped in by a background process at that very moment is not protected.
 - A test that writes to a fixed path such as `/tmp/name-XXXXXX` is not covered. After the run, entries the user owns that appeared in `TMPDIR` or `/tmp` and are still there are named on stderr (not with `--quiet`). Any program running at the same time may have made them (tmtc cannot tell which); tmtc's own files, such as its project lock, are left out.
 
@@ -235,7 +235,7 @@ A compare or logical operator that a macro writes in part is not a site when the
 ```sh
 make verify-fstar   # F* + Pulse proofs (--report_assumes error) & KaRaMeL diff reproducibility
 make verify-pal     # C-with-PAL proofs for all 9 runtime kernels
-make verify-tla     # TLA+ TLC model checking (campaign state, runtime publish, runner lifecycle, fork traces, run outcome, project lock)
+make verify-tla     # TLA+ TLC model checking (campaign state, runtime publish, runner lifecycle, fork traces, run outcome, project lock, build contexts, shared TMPDIR)
 ```
 
 ## Dynamic Analysis (Maintainers)

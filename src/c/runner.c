@@ -106,6 +106,17 @@ static void rmdir_if_same(int dirfd, const char *name, const struct stat *id) {
 /* TMPDIR is inside the project (with --shared-tmpdir nothing private is made there) */
 static bool g_tmp_base_in_project = false;
 
+bool tmt_runner_shared_tmpdir_in_project(const char *abs_proj) {
+  if (g_private_tmpdir) return false;
+  /* An absolute TMPDIR may have been created or redirected by the baseline build. */
+  const char *base = getenv("TMPDIR");
+  if (!base || !base[0] || base[0] != '/') return g_tmp_base_in_project;
+  char resolved[PATH_MAX];
+  size_t len = strlen(abs_proj);
+  return realpath(base, resolved) && strncmp(resolved, abs_proj, len) == 0 &&
+         (resolved[len] == '/' || resolved[len] == '\0');
+}
+
 int tmt_runner_place_private_tmpdirs(const char *abs_proj) {
   close_private();
   const char *base = tmt_runner_tmp_base();

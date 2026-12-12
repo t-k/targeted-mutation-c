@@ -7,3 +7,4 @@ shared_cli	absolute	nothing	targeted	1
 shared_toml	unset	fixed_path	targeted	1
 shared_cli	inside_project	nothing	source_only	4
 shared_toml	inside_project	nothing	source_only	4
+shared_cli	inside_project	nothing	targeted	4
