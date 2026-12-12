@@ -933,7 +933,7 @@ static int runner_exec(const char *cmd, const char *cwd, const char *const *extr
         } else {
           size_t keep = sizeof(out->stderr_tail) - 1;
           size_t take = (size_t)r > keep ? keep : (size_t)r;
-          memmove(out->stderr_tail, out->stderr_tail + take, keep - take);
+          memmove(out->stderr_tail, out->stderr_tail + (err_len - (keep - take)), keep - take);
           memcpy(out->stderr_tail + (keep - take), buf + ((size_t)r - take), take);
           out->stderr_tail[keep] = '\0';
           err_len = keep;
@@ -1027,7 +1027,7 @@ static int runner_exec(const char *cmd, const char *cwd, const char *const *extr
       } else {
         size_t keep = sizeof(out->stderr_tail) - 1;
         size_t take = (size_t)r > keep ? keep : (size_t)r;
-        memmove(out->stderr_tail, out->stderr_tail + take, keep - take);
+        memmove(out->stderr_tail, out->stderr_tail + (err_len - (keep - take)), keep - take);
         memcpy(out->stderr_tail + (keep - take), buf + ((size_t)r - take), take);
         out->stderr_tail[keep] = '\0';
         err_len = keep;

@@ -307,16 +307,19 @@ int tmt_checkpoint_load(const char *path, const char *expected_fp,
       bool whole = ll >= 2 && strcmp(line + ll - 2, "\t.") == 0;
       if (whole) line[ll - 2] = '\0';
       char id[32] = {0}, ev[32] = {0}, wit[128] = {0}, to_ev[16] = {0};
+      char reason[256] = {0};
       unsigned v = 0;
-      int nf = whole ? sscanf(line + 4, "%31[^\t]\t%u\t%31[^\t]\t%127[^\t\n]\t%15[^\t\n]", id, &v, ev, wit, to_ev) : 0;
+      int nf = whole ? sscanf(line + 4, "%31[^\t]\t%u\t%31[^\t]\t%127[^\t\n]\t%15[^\t\n]\t%255[^\t\n]", id, &v, ev, wit, to_ev, reason) : 0;
       /* An error (a rebuild out of time on a loaded machine, a broken trace) is no verdict: the
          resumed run tries the mutant again rather than keeping the run incomplete */
-      if (nf == 5 && v != TMT_V_ERROR && v != TMT_V_UNEVALUATED) {
+      if (nf >= 5 && v != TMT_V_ERROR && v != TMT_V_UNEVALUATED) {
         for (size_t i = 0; i < mutants->count; i++) {
           if (strcmp(mutants->items[i].id, id) == 0) {
             mutants->items[i].verdict = (uint32_t)v;
             snprintf(mutants->items[i].evidence, sizeof(mutants->items[i].evidence), "%s", ev);
             /* A later record replaces an earlier one whole (a sanitizer kill after its survivor) */
+            snprintf(mutants->items[i].sanitizer_detail, sizeof(mutants->items[i].sanitizer_detail),
+                     "%s", strcmp(ev, "sanitizer") == 0 ? reason : "");
             bool has_wit = strcmp(wit, "-") != 0;
             bool has_to = strcmp(to_ev, "-") != 0;
             snprintf(mutants->items[i].witness, sizeof(mutants->items[i].witness), "%s", has_wit ? wit : "");
@@ -369,9 +372,10 @@ int tmt_checkpoint_append(const char *path, const char *fp, const tmt_mutant *m)
   if (ok && last != '\n') ok = sb_appendf(&sb, "\n") == 0;
   if (ok && need_hdr) ok = sb_appendf(&sb, "FP2\t%s\n", fp) == 0;
   if (ok) {
-    ok = sb_appendf(&sb, "RES\t%s\t%u\t%s\t%s\t%s\t.\n", m->id, m->verdict,
+    ok = sb_appendf(&sb, "RES\t%s\t%u\t%s\t%s\t%s%s%s\t.\n", m->id, m->verdict,
                     m->evidence[0] ? m->evidence : "replayed", m->witness[0] ? m->witness : "-",
-                    m->timeout_evidence[0] ? m->timeout_evidence : "-") == 0;
+                    m->timeout_evidence[0] ? m->timeout_evidence : "-", m->sanitizer_detail[0] ? "\t" : "",
+                    m->sanitizer_detail) == 0;
   }
   if (ok) {
     ssize_t w = write(fd, sb.data, sb.len);
