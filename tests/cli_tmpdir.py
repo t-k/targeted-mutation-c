@@ -108,6 +108,9 @@ def pict_row(idx, row):
     try:
         rep = json.loads(res.stdout)
         assert res.returncode == 0 and rep["summary"]["killed"] > 0 and rep["summary"]["incomplete"] == 0, ctx
+        if profile == "source_only" and jobs == "4":
+            serial = mode != "private" and base_kind == "inside_project"
+            assert ("jobs=1," if serial else "jobs=4,") in res.stderr, ctx
         with open(log) as f:
             seen = [ln.rstrip("\n") for ln in f]
         assert seen, ctx
