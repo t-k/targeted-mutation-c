@@ -1,0 +1,8 @@
+Target	Build	Override
+source	make	no
+source	bypass	no
+header	subdir	yes
+header	make	no
+source	make	yes
+header	bypass	yes
+source	subdir	no

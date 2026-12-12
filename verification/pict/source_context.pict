@@ -1,0 +1,3 @@
+Target: source, header
+Build: make, subdir, bypass
+Override: no, yes
