@@ -28,13 +28,26 @@ for i, (fmt, arg, value) in enumerate(cases):
   {'length = 123;' if value == 'reassigned' else ''}
 """
     for offset in (1, 2):
-        expected[source.count("\n") + offset] = i == 0
+        expected[source.count("\n") + offset] = "[35, 288]" if i == 0 else None
     source += """  if (length > 0 &&
       (size_t)length < sizeof(prefix)) return 1;
   return 0;
 }
 """
-source += 'int main(void) { struct names n = {"a", "b", "c"}; return !('
+source += """static int percent(const struct names *p) {
+  char dst[3];
+  int n = snprintf(dst, sizeof(dst), "P%%/%s", p->a);
+  return n > 0;
+}
+static int upper(const struct names *p) {
+  char dst[80];
+  int n = snprintf(dst, sizeof(dst), "P%%/%s", p->a);
+  return n < 66;
+}
+"""
+expected[source.split('return n >')[0].count("\n") + 1] = "[3, 66]"
+expected[source.split('return n <')[0].count("\n") + 1] = "inside"
+source += 'int main(void) { struct names n = {"a", "b", "c"}; return !(percent(&n) && upper(&n) && '
 source += ' && '.join(f'f{i}(&n)' for i in range(len(cases))) + '); }\n'
 
 with tempfile.TemporaryDirectory() as tmp:
@@ -49,7 +62,10 @@ with tempfile.TemporaryDirectory() as tmp:
     assert sorted(m['line'] for m in findings) == sorted(expected), findings
     for m in findings:
         assert m['verdict'] == 'input-gap' and m['witness'], m
-        if expected[m['line']]:
-            assert 'outside snprintf success range [35, 288]' in m['witness'], m
-        else:
+        bounds = expected[m['line']]
+        if bounds is None:
             assert 'snprintf' not in m['witness'], m
+        elif bounds == 'inside':
+            assert 'outside' not in m['witness'] and '66' in m['witness'], m
+        else:
+            assert 'outside snprintf success range ' + bounds in m['witness'], m

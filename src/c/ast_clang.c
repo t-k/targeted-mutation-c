@@ -42,6 +42,9 @@ typedef struct libclang_api_s {
   CXCursor (*getTranslationUnitCursor)(CXTranslationUnit);
   unsigned (*visitChildren)(CXCursor, CXCursorVisitor, CXClientData);
   enum CXCursorKind (*getCursorKind)(CXCursor);
+  CXCursor (*getCursorReferenced)(CXCursor);
+  CXCursor (*Cursor_getVarDeclInitializer)(CXCursor);
+  CXType (*getArrayElementType)(CXType);
   CXString (*getCursorSpelling)(CXCursor);
   const char *(*getCString)(CXString);
   void (*disposeString)(CXString);
@@ -195,6 +198,9 @@ static int load_libclang(void) {
   LOAD_SYM(getTranslationUnitCursor, clang_getTranslationUnitCursor);
   LOAD_SYM(visitChildren, clang_visitChildren);
   LOAD_SYM(getCursorKind, clang_getCursorKind);
+  LOAD_SYM(getCursorReferenced, clang_getCursorReferenced);
+  LOAD_SYM(Cursor_getVarDeclInitializer, clang_Cursor_getVarDeclInitializer);
+  LOAD_SYM(getArrayElementType, clang_getArrayElementType);
   LOAD_SYM(getCursorSpelling, clang_getCursorSpelling);
   LOAD_SYM(getCString, clang_getCString);
   LOAD_SYM(disposeString, clang_disposeString);
@@ -723,6 +729,104 @@ static bool cursor_span(scan_ctx *ctx, CXCursor c, unsigned *s_off, unsigned *e_
   g_lc.getExpansionLocation(g_lc.getRangeStart(r), &f, NULL, NULL, s_off);
   g_lc.getExpansionLocation(g_lc.getRangeEnd(r), NULL, NULL, NULL, e_off);
   return f && *s_off < *e_off && *e_off <= ctx->src_len;
+}
+
+/* Peel array decay and parentheses. On the result side accept only integer
+   conversions that preserve every successful snprintf result. */
+static CXCursor format_operand(CXCursor c, bool result) {
+  for (int depth = 0; depth < 16; depth++) {
+    enum CXCursorKind k = g_lc.getCursorKind(c);
+    if (k != CXCursor_UnexposedExpr && k != CXCursor_ParenExpr &&
+        !(result && k == CXCursor_CStyleCastExpr)) break;
+    if (result) {
+      CXType t = g_lc.getCanonicalType(g_lc.getCursorType(c));
+      if ((!is_signed_kind(t.kind) && !is_unsigned_kind(t.kind)) ||
+          t.kind == CXType_Enum || g_lc.Type_getSizeOf(t) < 4) break;
+    }
+    child_pair cp = { 0 };
+    g_lc.visitChildren(c, collect_two_children, &cp);
+    if (cp.count == 0 || (cp.count == 2 && g_lc.getCursorKind(cp.c[0]) != CXCursor_TypeRef)) break;
+    c = cp.c[cp.count - 1];
+  }
+  return c;
+}
+
+/* Restrict the use to the immediately following guard. In particular a later
+   assignment or a call with &length must invalidate the initializer estimate. */
+static bool immediate_guard(scan_ctx *ctx, CXCursor var, unsigned lhs) {
+  unsigned start, end;
+  if (!cursor_span(ctx, var, &start, &end) || end >= lhs || span_has_macro(ctx, end, lhs)) return false;
+  char prefix[128];
+  size_t n = 0;
+  for (unsigned i = end; i < lhs; i++) {
+    if (isspace((unsigned char)ctx->src[i])) continue;
+    if (n == sizeof(prefix) - 1) return false;
+    prefix[n++] = ctx->src[i];
+  }
+  prefix[n] = 0;
+  const char *guard;
+  if (strncmp(prefix, ";if(", 4) == 0) guard = prefix + 4;
+  else if (strncmp(prefix, ";return", 7) == 0) guard = prefix + 7;
+  else return false;
+  if (!*guard) return true;
+  CXString name = g_lc.getCursorSpelling(var);
+  const char *id = g_lc.getCString(name);
+  bool ok = id && strncmp(guard, id, strlen(id)) == 0 && strcmp(guard + strlen(id), ">0&&") == 0;
+  g_lc.disposeString(name);
+  return ok;
+}
+
+/* Estimate successful output bytes only. Each %s must be a NUL-terminated
+   char array of known extent. An unsupported conversion invalidates the range. */
+static void snprintf_bounds(scan_ctx *ctx, CXCursor lhs, tmt_site *site) {
+  CXCursor ref = format_operand(lhs, true);
+  if (g_lc.getCursorKind(ref) != CXCursor_DeclRefExpr) return;
+  CXCursor var = g_lc.getCursorReferenced(ref);
+  if (g_lc.getCursorKind(var) != CXCursor_VarDecl ||
+      g_lc.getCanonicalType(g_lc.getCursorType(var)).kind != CXType_Int) return;
+  CXCursor call = g_lc.Cursor_getVarDeclInitializer(var);
+  if (g_lc.getCursorKind(call) != CXCursor_CallExpr ||
+      !immediate_guard(ctx, var, site->lhs_start_off)) return;
+  CXCursor fn = g_lc.getCursorReferenced(call);
+  if (g_lc.getCursorKind(fn) != CXCursor_FunctionDecl) return;
+  CXString name = g_lc.getCursorSpelling(fn);
+  const char *id = g_lc.getCString(name);
+  int index = id && strcmp(id, "snprintf") == 0 ? 2 :
+              id && strcmp(id, "__builtin___snprintf_chk") == 0 ? 4 : -1;
+  g_lc.disposeString(name);
+  int argc = g_lc.Cursor_getNumArguments(call);
+  if (index < 0 || index >= argc) return;
+  CXCursor fmt = format_operand(g_lc.Cursor_getArgument(call, index++), false);
+  if (g_lc.getCursorKind(fmt) != CXCursor_StringLiteral) return;
+  CXString spelling = g_lc.getCursorSpelling(fmt);
+  const char *p = g_lc.getCString(spelling);
+  uint32_t min = 0, max = 0;
+  if (!p || *p++ != '"') goto done;
+  while (*p && *p != '"') {
+    if (*p == '\\' || (unsigned char)*p >= 128 || max == INT_MAX) goto done;
+    if (*p++ == '%') {
+      if (*p == 's' && index < argc) {
+        p++;
+        CXCursor arg = format_operand(g_lc.Cursor_getArgument(call, index++), false);
+        CXType type = g_lc.getCanonicalType(g_lc.getCursorType(arg));
+        if (type.kind != CXType_ConstantArray) goto done;
+        enum CXTypeKind elem = g_lc.getArrayElementType(type).kind;
+        long long size = g_lc.Type_getSizeOf(type);
+        if ((elem != CXType_Char_S && elem != CXType_Char_U) || size < 1 || size - 1 > INT_MAX - max) goto done;
+        max += (uint32_t)(size - 1);
+        continue;
+      }
+      if (*p++ != '%') goto done;
+    }
+    min++;
+    max++;
+  }
+  if (*p == '"' && !p[1] && index == argc && min) {
+    site->format_min = min;
+    site->format_max = max;
+  }
+done:
+  g_lc.disposeString(spelling);
 }
 
 /* Whether the site (s, e, rule) was taken already in this function (and takes it when not) */
@@ -1320,6 +1424,7 @@ static enum CXChildVisitResult ast_visit_node(CXCursor cursor, CXClientData data
                   CXEvalResult ev = g_lc.Cursor_Evaluate(cp.c[1]);
                   if (ev && g_lc.EvalResult_getKind(ev) == CXEval_Int) {
                     site.rhs_is_const = 1;
+                    if (site.probe_eligible) snprintf_bounds(ctx, cp.c[0], &site);
                     if (is_uns) {
                       uint64_t uv = g_lc.EvalResult_isUnsignedInt(ev)
                                     ? (uint64_t)g_lc.EvalResult_getAsUnsigned(ev)
