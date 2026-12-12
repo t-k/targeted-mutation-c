@@ -1,0 +1,5 @@
+Result	Slots	Progress
+repeat	inherited	on
+flaky	single	on
+pass	inherited	off
+timeout	single	on
