@@ -1,0 +1,4 @@
+Flags	Output	Position
+user	app	first
+user	implicit	last
+mixed	implicit	first

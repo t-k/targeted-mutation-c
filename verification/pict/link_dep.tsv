@@ -1,0 +1,7 @@
+Flags	Output	Position
+user	app	first
+user	implicit	last
+mixed	implicit	first
+mixed	app	last
+mixed	shared_name	first
+user	shared_name	last
