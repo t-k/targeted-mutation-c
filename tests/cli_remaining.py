@@ -1927,6 +1927,13 @@ def section_d35():
     with open(os.path.join(root, "deps", "foo.d")) as f:
         text = f.read()
     assert "foo.c" in text and "tu_" not in text, text
+    # A driver may follow the symlink or replace it. Match the plain compiler either way.
+    same_depfiles("dep-follow", "touch regular.d && ln -s regular.d link.d && "
+                  "$CC -isystem sys -MMD -MF link.d -c foo.c -o foo.o && $CC main.c bar.c foo.o -o app")
+    def link_state(case):
+        path = os.path.join(scratch, case, "link.d")
+        return os.readlink(path) if os.path.islink(path) else None
+    assert link_state("dep-follow") == link_state("dep-follow-plain")
     # Objects named .obj, and bitcode in a linker response file
     root = project("obj-link", lib)
     res, rp = analyze(root, "$CC -isystem sys -c foo.c -o foo.obj && $CC main.c bar.c foo.obj -o app", "./app")
@@ -1964,13 +1971,14 @@ def section_d35():
     root = project("link-cap", {})
     env = dict(os.environ, TMT_WORK_DIR=root, TMT_PROJECT_ROOT=root, TMT_RUNTIME_DIR=root,
                TMT_REAL_CC="/usr/bin/true")
-    for count in (262144, 262145):
+    for count, flag in ((262145, "-###"), (262144, "-L."), (262145, "-L.")):
         with open(os.path.join(root, "limit.rsp"), "w") as f:
             f.write("-L.\n" * (count - 1))
-        res = run([os.path.join(os.path.dirname(tmtc), "tmt-cc"), "-###", "-Wl,@limit.rsp"], cwd=root, env=env)
+        res = run([os.path.join(os.path.dirname(tmtc), "tmt-cc"), flag, "-Wl,@limit.rsp"], cwd=root, env=env)
         assert res.returncode == 0, res.stderr
-        assert ("more than 262144 linker arguments" in res.stderr) == (count > 262144), res.stderr
-        assert os.path.isfile(os.path.join(root, "link-args-limit")) == (count > 262144), count
+        overflow = count > 262144 and flag != "-###"
+        assert ("more than 262144 linker arguments" in res.stderr) == overflow, res.stderr
+        assert os.path.isfile(os.path.join(root, "link-args-limit")) == overflow, count
     print("[cli] S26 linked and device dependency files, .obj and bitcode links, plain-matching dependency files, big response files.")
 
 

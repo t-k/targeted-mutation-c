@@ -411,7 +411,8 @@ static void push_linker_token(arg_vec *seq, bool *linker, int cap, const char *t
    warning */
 #define TMT_LINK_ARGS_CAP 262144
 
-static void flatten_link_args(const arg_vec *args, arg_vec *seq, bool *linker, int cap) {
+static void flatten_link_args(const arg_vec *args, arg_vec *seq, bool *linker) {
+  const int cap = TMT_LINK_ARGS_CAP + 1; /* one lookahead to distinguish an exact fit */
   for (int i = 0; i < args->count && seq->count < cap; i++) {
     const char *a = args->items[i];
     if (strcmp(a, "-Xlinker") == 0 && i + 1 < args->count) {
@@ -436,20 +437,29 @@ static void flatten_link_args(const arg_vec *args, arg_vec *seq, bool *linker, i
     }
   }
   static bool warned = false;
-  if (seq->count >= cap && !warned) {
+  if (seq->count > TMT_LINK_ARGS_CAP) {
+    free(seq->items[--seq->count]);
+    seq->items[seq->count] = NULL;
+    if (warned) return;
     warned = true;
     fprintf(stderr, "[tmt-cc] WARNING: more than %d linker arguments; those after them are not followed "
-                    "(objects, archives and the output named there)\n", cap);
+                    "(objects, archives and the output named there)\n", TMT_LINK_ARGS_CAP);
+    /* Multiple links in the same build can exceed the limit concurrently. */
+    char path[PATH_MAX];
+    int len = snprintf(path, sizeof(path), "%s/link-args-limit", getenv("TMT_WORK_DIR"));
+    if (len > 0 && (size_t)len < sizeof(path)) {
+      int fd = open(path, O_CREAT | O_EXCL | O_WRONLY, 0600);
+      if (fd >= 0) close(fd);
+    }
   }
 }
 
 /* The objects named to the linker alone (-Wl,obj.o, or in a response file it reads) */
 static void collect_linker_objects(const arg_vec *args, arg_vec *out) {
-  enum { CAP = TMT_LINK_ARGS_CAP };
   arg_vec seq = {0};
-  bool *linker = (bool *)calloc(CAP, sizeof(bool));
+  bool *linker = (bool *)calloc(TMT_LINK_ARGS_CAP + 1, sizeof(bool));
   if (!linker) return;
-  flatten_link_args(args, &seq, linker, CAP);
+  flatten_link_args(args, &seq, linker);
   for (int i = 0; i < seq.count; i++) {
     struct stat st;
     if (linker[i] && (has_ext(seq.items[i], ".o") || has_ext(seq.items[i], ".obj") || has_ext(seq.items[i], ".bc")) &&
@@ -465,11 +475,10 @@ static void collect_linker_objects(const arg_vec *args, arg_vec *out) {
    the working directory), also given to the linker (-Wl,... / -Xlinker), read in order with
    -Bstatic / -Bdynamic, --push-state / --pop-state, and -static for all */
 static void collect_link_archives(const arg_vec *args, arg_vec *out) {
-  enum { CAP = TMT_LINK_ARGS_CAP };
   arg_vec seq = {0};
-  bool *linker = (bool *)calloc(CAP, sizeof(bool));
+  bool *linker = (bool *)calloc(TMT_LINK_ARGS_CAP + 1, sizeof(bool));
   if (!linker) return;
-  flatten_link_args(args, &seq, linker, CAP);
+  flatten_link_args(args, &seq, linker);
   /* The search order the linker sees: the driver puts its own -L directories before the
      arguments it passes through (-Wl, -Xlinker), which keep their order */
   const char *dirs[1024]; /* -L, LIBRARY_PATH and the linker's -L */
@@ -606,6 +615,34 @@ static void default_dep_path(const char *obj, char *dep, size_t cap) {
   const char *dot = strrchr(obj, '.');
   size_t stem = dot && (!slash || dot > slash + 1) ? (size_t)(dot - obj) : strlen(obj);
   snprintf(dep, cap, "%.*s.d", (int)stem, obj);
+}
+
+/* With no driver output, GCC 11+ writes a-foo.d while Clang writes foo.d.
+   Ask the actual driver for its dry-run command once, including when invoked as cc. */
+static bool implicit_dep_prefix(const char *cc) {
+  FILE *out = tmpfile();
+  if (!out) return false;
+  pid_t pid = fork();
+  if (pid == 0) {
+    if (dup2(fileno(out), STDERR_FILENO) < 0) _exit(127);
+    execlp(cc, cc, "-###", "-MMD", "-x", "c", "/dev/null", (char *)NULL);
+    _exit(127);
+  }
+  bool prefix = false;
+  if (pid > 0) {
+    int status = 0;
+    pid_t done;
+    do { done = waitpid(pid, &status, 0); } while (done < 0 && errno == EINTR);
+    if (done == pid && WIFEXITED(status) && WEXITSTATUS(status) == 0) {
+      rewind(out);
+      char line[4096];
+      while (fgets(line, sizeof(line), out)) {
+        if (strstr(line, "a-null.d")) { prefix = true; break; }
+      }
+    }
+  }
+  fclose(out);
+  return prefix;
 }
 
 /* -emit-llvm: a -c writes LLVM bitcode, named foo.bc */
@@ -1768,12 +1805,11 @@ int tmt_cc_main(int argc, char **argv, bool is_cxx, bool record_only) {
      has options that start so, -order_file). The driver passes its own -o first, so one given to
      the linker wins (-o tmp -Wl,-o,app writes app) */
   const char *driver_out = out_path; /* what the driver names (dependency files go by it) */
-  if (!compile_only) {
+  if (!passthrough && !compile_only) {
     static char linker_out[PATH_MAX]; /* one link per process */
-    enum { CAP = TMT_LINK_ARGS_CAP };
     arg_vec seq = {0};
-    bool *linker = (bool *)calloc(CAP, sizeof(bool));
-    if (linker) flatten_link_args(&args, &seq, linker, CAP); /* response files read too */
+    bool *linker = (bool *)calloc(TMT_LINK_ARGS_CAP + 1, sizeof(bool));
+    if (linker) flatten_link_args(&args, &seq, linker); /* response files read too */
     for (int t = 0; linker && t < seq.count; t++) {
       if (!linker[t]) continue;
       const char *tk = seq.items[t];
@@ -1981,6 +2017,7 @@ int tmt_cc_main(int argc, char **argv, bool is_cxx, bool record_only) {
 
   /* 3. Link command (possibly with direct .c inputs): split-compile in-scope .c, then link + runtime */
   int n_compiled_here = 0;
+  bool prefix_deps = has_dep_gen && !compile_only && !explicit_mf && !driver_out && implicit_dep_prefix(real_cc);
   /* A link whose compiles all write one dependency file (-MF, or the output's name) leaves in it
      those of the source it compiles last; when that is a split one and the link still compiles
      others after it, its contents are put back after the link */
@@ -2066,9 +2103,10 @@ int tmt_cc_main(int argc, char **argv, bool is_cxx, bool record_only) {
               else if (compile_only) default_dep_path(obj_name, dep_path, sizeof(dep_path));
               else if (driver_out) default_dep_path(driver_out, dep_path, sizeof(dep_path)); /* build/libfoo.so -> build/libfoo.d */
               else {
-                char bc[512];
-                snprintf(bc, sizeof(bc), "%s", a);
-                default_dep_path(basename(bc), dep_path, sizeof(dep_path)); /* foo.c -> foo.d */
+                const char *base = strrchr(a, '/');
+                base = base ? base + 1 : a;
+                snprintf(dep_path, sizeof(dep_path), "%s%.*s.d", prefix_deps ? "a-" : "",
+                         (int)strlen(base) - 2, base); /* a is a .c input */
               }
               av_push(&cc_cmd, "-MF");
               av_push(&cc_cmd, dep_path);
