@@ -78,6 +78,9 @@ with tempfile.TemporaryDirectory() as tmp:
         records = [json.loads(row) for row in table.with_suffix('.jsonl').read_text().splitlines()]
         assert records and all(m['site_id'] == int(site[1]) for m in records), records
     assert len(ids) == 2, ids
+    (root / 'second.c').write_text('int second(int a){return a;}\n')
+    subprocess.run([cli.parent / 'tmt-cc', '-c', 'second.c'], env=env, cwd=root, check=True)
+    assert len(list((work / 'objs').glob('*.sites.jsonl'))) == 1
     old = root / 'old'
     old.write_text('BLV1\t0123456789abcdef\n')
     run('analyze', *base, '--no-config', '--parse-arg=-DBAD', '--fail-on-parse-error',
@@ -95,6 +98,11 @@ with tempfile.TemporaryDirectory() as tmp:
     assert any(m.get('witness_feasibility') == 'unknown' for m in rows), rows
 
     source.write_text('int f(int a){return a < 5;}\n')
+    for stream in ('', '>&2'):
+        cmd = f"if grep -q '<=' a.c; then (printf '%504s' x; echo 'Too many open files'; printf '%1100s' x) {stream}; exit 1; fi"
+        p = run('analyze', '--source-only', '--no-config', '--build-cmd', cmd, '--test-cmd', 'true',
+                '--rule', 'comparison-boundary', '--format=json', 'a.c', rc=3)
+        assert 'Too many open files' in json.loads(p.stdout)['findings'][0]['detail']
     for message, expected, status in [('Too many open files', 'error', 3),
                                       ('Resource temporarily unavailable', 'error', 3),
                                       ('invalid operands', 'non-viable', 0)]:
