@@ -1,0 +1,3 @@
+Result: repeat, flaky, pass, build, exec, timeout, retry_error
+Slots: inherited, single
+Progress: on, quiet, off

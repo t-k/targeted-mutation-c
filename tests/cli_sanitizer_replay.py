@@ -2,7 +2,7 @@
 """PICT matrix for sanitizer_build_cmd (verification/pict/sanitizer_replay.tsv).
 
 Survivors are rebuilt with sanitizer_build_cmd and tested with sanitizer_test_cmd (default:
-test_cmd) once more; a failure there kills them with evidence "sanitizer". Before that, the
+test_cmd). Only a failure repeated in isolation kills them with evidence "sanitizer". Before that, the
 unmutated project must pass in the sanitizer build, or the run fails (exit 1).
 
 get() bounds an index with `i < n`. The tests call get(a, 4, 4) and ignore the result, so the

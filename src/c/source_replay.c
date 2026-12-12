@@ -645,14 +645,17 @@ bool tmt_source_replay_excluded(const tmt_config *cfg, const char *abs_proj, con
 /* The end of the failing command's output in the copy check (which runs alone, with m == NULL) */
 static char g_check_tail[200];
 
-static void keep_check_tail(const tmt_mutant *m, const tmt_proc_result *r) {
-  if (m) return;
+static void output_tail(const tmt_proc_result *r, char tail[200]) {
   const char *t = r->stderr_tail;
   size_t n = strlen(t);
   while (n > 0 && (t[n - 1] == '\n' || t[n - 1] == ' ')) n--;
-  size_t from = n > sizeof(g_check_tail) - 1 ? n - (sizeof(g_check_tail) - 1) : 0;
+  size_t from = n > 199 ? n - 199 : 0;
   while (from < n && ((unsigned char)t[from] & 0xC0) == 0x80) from++; /* start on a whole character */
-  snprintf(g_check_tail, sizeof(g_check_tail), "%.*s", (int)(n - from), t + from);
+  snprintf(tail, 200, "%.*s", (int)(n - from), t + from);
+}
+
+static void keep_check_tail(const tmt_mutant *m, const tmt_proc_result *r) {
+  if (!m) output_tail(r, g_check_tail);
 }
 
 int tmt_source_replay_check_copy(const tmt_config *cfg, const char *abs_proj, const char *workdir,
@@ -883,6 +886,12 @@ int tmt_source_replay_mutant(const tmt_config *cfg, const char *abs_proj, const 
   } else if (tres.exit_code != 0 || tres.term_sig != 0) {
     *out_verdict = TMT_V_KILLED;
     snprintf(out_evidence, 32, tres.term_sig != 0 ? "replayed-crash" : "source-replay");
+    if (cfg->sanitizer_replay) {
+      char tail[200];
+      output_tail(&tres, tail);
+      snprintf(out_detail, 256, "test %s=%d%s%s", tres.term_sig ? "signal" : "exit",
+               tres.term_sig ? tres.term_sig : tres.exit_code, tail[0] ? ": " : "", tail);
+    }
   } else {
     *out_verdict = (m && m->rule == TMT_RULE_PR_REVERT) ? TMT_V_UNTESTED_CHANGE : TMT_V_SOURCE_SURVIVOR;
     snprintf(out_evidence, 32, "source-replay");
