@@ -34,6 +34,26 @@ make install PREFIX=~/.local
 
 Prebuilt tarballs for `linux-x64`, `linux-arm64` and `darwin-arm64` are attached to each [GitHub Release](https://github.com/t-k/targeted-mutation-c/releases), with `SHA256SUMS.txt`. They load the system `libclang` at runtime in the same way.
 
+### Using the Linux arm64 package in a vault
+
+From the target checkout on an arm64 Mac, stage the verified Linux package before starting the isolated guest. This example uses the LLVM 22 image. Keep the package outside the project being scanned in the guest.
+
+```sh
+mkdir -p .tmt-tools
+gh release download v0.10.0 -R t-k/targeted-mutation-c -D .tmt-tools -p SHA256SUMS.txt -p targeted-mutation-c-linux-arm64.tar.gz
+(cd .tmt-tools && grep 'targeted-mutation-c-linux-arm64.tar.gz$' SHA256SUMS.txt | shasum -a 256 -c -) &&
+sbx vault --image targeted-fuzzing-dev:latest --cpus 4 --memory 6G -- sh -ec '
+  tar -xzf .tmt-tools/targeted-mutation-c-linux-arm64.tar.gz -C /tmp
+  export PATH=/tmp/targeted-mutation-c-linux-arm64/bin:/usr/lib/llvm-22/bin:$PATH
+  export TMT_LIBCLANG=/usr/lib/llvm-22/lib/libclang.so TMT_REAL_CC=clang
+  command -v clang && command -v tmt-cc
+  tmtc --version
+  tmtc list --no-config src/example.c
+'
+```
+
+Replace `src/example.c` with a file in the checkout. For a development build, `make BUILD=build/linux build` stages the runtime under the build directory. `TMT_RUNTIME_DIR` overrides discovery.
+
 ### Run on a C Project
 
 ```sh
@@ -95,6 +115,10 @@ Consequences and limits:
 - An expression with a preprocessor line inside it (`a && b &&` followed by `#if`) is not a site: neither the probe nor a rewrite keeps the directives of each branch in place. The expressions inside each branch still are.
 
 ### Source Mutants Rebuilt in a Copy
+
+If your Makefile separates objects by compiler name, use a fresh private checkout for the exact revision. First run `make -j2 CC=clang build/test_main` there. Then set `TMT_REAL_CC=clang` and run `tmtc analyze --build-cmd 'make -j2 build/test_main' --test-cmd ./build/test_main` there with the same flags. The instrumented baseline uses `tmt-cc`. Each replay copies the ordinary objects and rebuilds the affected source. Keep the ordinary objects inside the project, outside any `--clone-exclude` paths, and separate from the instrumented objects. Use a new checkout when flags or dependencies change. Never point the copy at a shared output directory.
+
+After an interrupted or empty run, Make may reuse stale instrumented objects. If no new artifacts are recorded, try `make -W path/to/target.c app` with GNU Make, or remove just the corresponding object and relink. For an include fragment, name the translation unit that includes it.
 
 Mutants that cannot be probed (headers, `--source-only`, `--since --undo-changes`, sources running in several executables) are built and tested in a copy of the project, one per mutant. On APFS and reflink file systems the copy shares blocks with the original, but its cost still grows with the number of files, so large build outputs that the build does not need slow every such mutant (a 36,000-file fuzzing corpus took 3.5 s per copy, longer than the incremental build).
 
@@ -186,7 +210,7 @@ Two `analyze` runs in one tree rebuild the same outputs and run the same program
   - `compound-assign`: `+=` and `-=` swap, `*=` and `/=` swap, `%=` becomes `*=`, `&=` and `|=` swap, `^=` becomes `|=`, `<<=` and `>>=` swap.
   - `inc-dec`: `++` and `--` swap (written apart from a `-` or `+` next to them: `-++i` becomes `- --i`). In `a[i++]++` the outer and the inner one are two sites.
   - `loop-control`: `break` and `continue` swap; the `break` of a `switch` in no loop is left (`continue` would not compile), and so is one a macro writes.
-  None is made where the expression's text holds a macro expansion (a macro's body or argument, or a built-in one such as `__COUNTER__` or `__LINE__`), where the expression calls `__builtin_COLUMN()` or, over lines, `__builtin_LINE()`, where its text holds a character the report would not keep (a control or bidirectional character in a string), over a preprocessor line (`#`, `%:` or `??=`), or outside a run-time expression of a statement: enum values, `case` labels, `sizeof`, initializers at file scope and of `static` or `extern` variables, array sizes and other parts of a declaration's or a parameter's type, initializer lists (designators), the types of casts and compound literals, member declarations (bit-field widths) and `_Generic`'s controlling expression. These sites take no runtime slot of the comparisons' probes. Their occurrences are counted apart from those of the comparison and logical rules, so `--full` leaves those mutants' ids as they were. Before 0.5.0 only `loop-control` of these made mutants; the others were listed but made none.
+  Direct `true` and `false` arguments can be flipped by `condition-negate` with `--full`. Standalone field assignments ending in these literals can be removed. Apart from these boolean tokens, no mutant is made where the expression's text holds a macro expansion (a macro's body or argument, or a built-in one such as `__COUNTER__` or `__LINE__`), where the expression calls `__builtin_COLUMN()` or, over lines, `__builtin_LINE()`, where its text holds a character the report would not keep (a control or bidirectional character in a string), over a preprocessor line (`#`, `%:` or `??=`), or outside a run-time expression of a statement: enum values, `case` labels, `sizeof`, initializers at file scope and of `static` or `extern` variables, array sizes and other parts of a declaration's or a parameter's type, initializer lists (designators), the types of casts and compound literals, member declarations (bit-field widths) and `_Generic`'s controlling expression. These sites take no runtime slot of the comparisons' probes. Their occurrences are counted apart from those of the comparison and logical rules, so `--full` leaves those mutants' ids as they were. Before 0.5.0 only `loop-control` of these made mutants; the others were listed but made none.
 - `--rule <RULE>` keeps only the mutants of that rule and `--exclude-rule <RULE>` leaves them out (each repeatable, up to 16; names as `--list-rules` prints them, an unknown name is an error).
 - A survivor that guards against a limit near a type's maximum (an uppercase name holding `MAX`, such as `SIZE_MAX` or `ARENA_MAX_BYTES`, or an integer literal of 2^31 or more, outside comments and string literals) is flagged `limit_guard_suspect` in JSON, with a note in the text and Markdown reports: only an input at that limit tells it apart. Leave such lines out with `tmt:ignore[rule]`; `--mutators logic` leaves out the integer-threshold and comparison-margin ones (not comparison-boundary).
 - `--timeout <SEC>` sets the per-mutant timeout (minimum 5 seconds, default 5 seconds plus five times the baseline test time). For selective probe replays, the adaptive limit uses only the sum of baseline times of the selected files and applies to each command, including rechecks. Use `--progress` to see the limits. `--timeout-as-killed` counts a mutant that timed out after its run diverged from the baseline or reached the mutated code as killed.
@@ -199,7 +223,7 @@ Two `analyze` runs in one tree rebuild the same outputs and run the same program
 - An option that takes a value accepts it in the same word after `=`, as in `--parse-arg=-Iinclude` or `--format=json`; the value runs from the first `=` to the end of the word, so it may hold another `=`; each option then checks the value as it does in the two-word form (`--include=-x` is refused like `--include -x`). An option that takes none, such as `--full=1`, is an error, as is any one-letter form with `=`.
 - `--config <FILE>` reads that file instead of looking for `tmt.toml`, `.tmt.toml` or `.config/tmt.toml` in `--dir`; `--no-config` reads none. Command-line options override the file.
 - `--work-dir <DIR>` keeps the work directory (traces, instrumented sources, copies) there instead of a temporary one that is removed. `-j` / `--jobs <N|auto>` judges N mutants at once (`auto`: one per CPU, up to 32).
-- `--since <REV>` mutates only lines changed since that git revision. When `--dir` names a subdirectory of a Git repository, paths are relative to that directory. With `--undo-changes`, each changed C file also gets a mutant that reverts it, reported as `untested-change` when no test fails.
+- `--since <REV>` mutates only lines changed since that git revision. It cannot be combined with `--lines`. To run just the revert mutants, use `--since HEAD^ --undo-changes --rule pr-revert`. When `--dir` names a subdirectory of a Git repository, paths are relative to that directory. With `--undo-changes`, each changed C file also gets a mutant that reverts it, reported as `untested-change` when no test fails.
 - `--test-files <GLOB>` names the test files `--test-file-cmd` runs one at a time; a mutant runs only the files whose baseline reached it.
 - `--candidate <ID-PREFIX>` judges only the mutants whose ID starts so. `--include-headers` also collects headers for source mutants when no `--include` or `--lines` names them.
 - `--verify-unreached` rebuilds from source every mutant of a source compiled into several programs; `--audit <N>` rebuilds up to N probe-judged mutants from source and reports a disagreement (exit 3) when the verdicts differ. `--report-only` builds and runs the baseline. With `--test-files` it runs only the matching files through `--test-file-cmd`; an empty match fails. Without a file selection it runs `--test-cmd`. A successful diagnostic reports `evaluation: "baseline-only"` and `baseline_passed: true` in JSON and JSONL. Pending mutants count as unevaluated. In a regular campaign a full baseline also runs when source replay or an audit needs the full suite.
@@ -209,7 +233,35 @@ Two `analyze` runs in one tree rebuild the same outputs and run the same program
 - `--show-killed`, `--show-unreached` and `--show-non-viable` list those mutants in the text report too, and `-v` / `--verbose` the survivors `--baseline` hides. `--list` is the `list` subcommand. The one-letter forms are `-h` (`--help`), `-q` (`--quiet`), `-j` (`--jobs`) and `-v` (`--verbose`).
 - `--no-weakened-tests`, `--audit-ignores`, `--timeout-recheck`, `--after-abnormal-exit`, `--after-failed-trial`, `--skip-killed-from`, `--sample-prior-killed` and `--ignore-likely-equivalent` come from the other TMT tools. tmtc accepts them and changes nothing, and says so on stderr.
 
+### Linking instrumented objects with a different runtime
+
+Use a fresh, absolute work directory per build. Run `tmt-cc -c` for each C file and use the real compiler for the final link. Compile-only invocations do not link the bundled runtime. For an installed package:
+
+```sh
+export TMT_PROJECT_ROOT="$PWD" TMT_WORK_DIR="$(mktemp -d)"
+export TMT_RUNTIME_DIR="$(dirname "$(command -v tmt-cc)")/../share/targeted-mutation-c/runtime"
+export TMT_REAL_CC=clang TMT_EXPORT_MUTANTS=1
+printf 'I\texample.c\n' > "$TMT_WORK_DIR/targets"
+export TMT_TARGETS_FILE="$TMT_WORK_DIR/targets"
+tmt-cc -c example.c -o example.o
+cat "$TMT_WORK_DIR"/objs/*.sites.jsonl
+```
+
+The optional target file accepts one tab-separated record per line. Use `I` or `E` followed by an include or exclude pattern, `P` followed by one parser argument, or `L` followed by first line, last line and relative path. `TMT_PROFILE` defaults to 0 (targeted), with 1 for full. `TMT_BUILD_ID` may specify a nonzero hexadecimal build ID shared by the objects.
+
+`TMT_EXPORT_MUTANTS=1` writes a JSON line per mutation beside the object's `.sites.tsv`. Require a successful compile, a fresh export and a non-null `site_id`. Check `probe_eligible` and skip ignored mutants. The slot belongs to this build. `list` has no compiled objects and returns `site_id: null`. The remaining encoding fields are available in JSON and JSONL. For the bundled runtime, the `TMT_C_MUTANT` fields in order are ABI version 1, `build_id` (hex), `site_id`, `rule_id`, `mut_op_or_mode`, `is_signed` (1 or 0) and `param_u64` (convert this unsigned integer to 16 hex digits without rounding), separated by colons.
+
+The tab-separated `SITE2` record has the following columns after its tag: site ID, rule, domain, operator, four byte-offset pairs (expression, operator, left operand, right operand, each end exclusive), line, column, occurrence, probe eligibility, constant RHS flag, unsigned flag, RHS constant in hex, file, function, expression and ignore specification. Incompatible layout changes require a new record tag.
+
+Implement the ABI in `tmt_c_rt.h`, including `tmt_rt_register_build`, `tmt_rt_cmp_*`, `tmt_rt_logic_mode`, `tmt_rt_mark_reached` and `tmt_rt_fast_active_site`. The latter selects one slot, `TMT_RT_FAST_OFF` for original behavior, or `TMT_RT_FAST_SLOWPATH` to dispatch all probes. Keep the state stable while instrumented code runs. The bundled runtime reads the selection at startup. Incompatible probe changes require a new `TMT_RT_ABI_VERSION`.
+
 ### Limits
+
+- Comparisons of 128-bit integers use source rebuilds for boundary and negation mutants. A standalone `.inc` scan defaults to C and reports missing declarations. It cannot inherit declarations preceding the include in the parent translation unit.
+- `likely_equivalent` marks simple integer clamps whose arms appear to agree at equality. Check casts, macros and side effects before suppressing a finding. A proposed witness is a distinguishing operand value. `witness_feasibility: "unknown"` means that the tool has not established that a real input can produce it. For instance, a formatted result may never fill a buffer sized for every possible value. Neither hint changes the score.
+- When linker tracking exceeds 262144 arguments, text reports warn and JSON reports include `link_args_limit: true`. Unused LLVM bitcode members of archives may still be treated as linked. An isolated build reporting resource exhaustion on stderr or within the first 64 MiB of build stdout (for example `Too many open files`) is incomplete.
+- On upgrade, regenerate baselines and exact selectors for changed logical expressions. Additional parentheses for mixed logical operators can change mutation IDs.
+
 
 When you combine target paths or `--include` with `--lines`, only files matching both selections are scanned on their own. For example, `--lines src/api.h:24 src` skips standalone scans of other headers and `.inc` fragments in `src`. The preprocessor still reads files included by the selected code.
 
@@ -229,7 +281,7 @@ A compare or logical operator that a macro writes in part is not a site when the
 | Code | Meaning |
 |---|---|
 | `0` | Complete run with zero unsuppressed gaps (or `list` / `explain` / `--version` / `--help`) |
-| `1` | CLI/config error, baseline build/test failure, no mutation site because a target failed to parse, or `--fail-on-empty` / `--require-reached` failure |
+| `1` | CLI/config error, baseline build/test failure, no mutation site because a target failed to parse, or `--fail-on-empty` / `--require-reached` / `--fail-on-parse-error` failure |
 | `2` | Complete run (`incomplete == 0`) with unsuppressed gaps or score below `--min-score` |
 | `3` | Incomplete run (`incomplete > 0`: trace integrity error, failed instrumented compile, timeout, unstable, audit disagreement) |
 | `130` / `143` | Interrupted by `SIGINT` / `SIGTERM` (child process groups reaped, partial report flushed). Also when the signal comes during the baseline build or test, and when the command running then traps it and exits 0. Every report format marks the run as interrupted, and `--write-baseline` writes nothing |
@@ -239,7 +291,7 @@ A compare or logical operator that a macro writes in part is not a site when the
 ```sh
 make verify-fstar   # F* + Pulse proofs (--report_assumes error) & KaRaMeL diff reproducibility
 make verify-pal     # C-with-PAL proofs for all 9 runtime kernels
-make verify-tla     # TLA+ TLC model checking (campaign state, runtime publish, runner lifecycle, fork traces, run outcome, project lock, build contexts, shared TMPDIR, replay estimates, checkpoint permissions)
+make verify-tla     # TLA+ TLC model checking (campaign state, runtime publish, runner lifecycle, fork traces, run outcome, project lock, build contexts, shared TMPDIR, replay estimates, checkpoint permissions, empty selections, sanitizer confirmation, linker warnings)
 ```
 
 ## Dynamic Analysis (Maintainers)
