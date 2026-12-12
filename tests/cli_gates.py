@@ -93,3 +93,13 @@ with tempfile.TemporaryDirectory() as tmp:
     hints = [m for m in rows if m.get('likely_equivalent')]
     assert len(hints) == 2 and all(m['line'] == 2 for m in hints), rows
     assert any(m.get('witness_feasibility') == 'unknown' for m in rows), rows
+
+    source.write_text('int f(int a){return a < 5;}\n')
+    for message, expected, status in [('Too many open files', 'error', 3),
+                                      ('Resource temporarily unavailable', 'error', 3),
+                                      ('invalid operands', 'non-viable', 0)]:
+        cmd = f"if grep -q '<=' a.c; then echo 'error: {message}' >&2; exit 1; fi"
+        p = run('analyze', '--source-only', '--no-config', '--build-cmd', cmd, '--test-cmd', 'true',
+                '--rule', 'comparison-boundary', '--format=json', 'a.c', rc=status)
+        finding, = json.loads(p.stdout)['findings']
+        assert finding['verdict'] == expected and message in finding['detail'], finding
