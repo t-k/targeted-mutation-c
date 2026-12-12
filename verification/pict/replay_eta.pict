@@ -1,0 +1,3 @@
+Target: source, header
+Jobs: 1, 2
+Progress: normal, quiet, disabled

@@ -1,0 +1,8 @@
+Target	Jobs	Progress
+source	1	normal
+source	2	normal
+header	2	normal
+header	1	disabled
+source	2	quiet
+header	1	quiet
+source	2	disabled

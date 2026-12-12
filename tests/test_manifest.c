@@ -359,7 +359,24 @@ static void test_margin_source_form(void) {
   }
 }
 
+static void test_replay_eta(void) {
+  worker_pool wp = { .progress_total = 15, .source_total = 14, .jobs = 2 };
+  char line[512];
+  wp_format_progress_line_locked(&wp, 0, line, sizeof(line));
+  assert(!strstr(line, "source ETA"));
+  wp_record_progress_locked(&wp, TMT_V_KILLED); /* probe */
+  wp_record_replay_locked(&wp, 100, 90, 5);
+  for (int i = 0; i < 8; i++) wp_record_replay_locked(&wp, 4, 3, 0.5);
+  wp_format_progress_line_locked(&wp, 20, line, sizeof(line));
+  assert(strstr(line, "source ETA ~12.0s")); /* five remain, three batches */
+  assert(strstr(line, "last 8") && strstr(line, "build=3.00s") && strstr(line, "test=0.50s"));
+  for (int i = 0; i < 5; i++) wp_record_replay_locked(&wp, 2, 1, 0.5);
+  wp_format_progress_line_locked(&wp, 30, line, sizeof(line));
+  assert(!strstr(line, "source ETA"));
+}
+
 int main(int argc, char **argv) {
+  test_replay_eta();
   test_multiline_source_mutant();
   test_margin_source_form();
   assert(argc == 2);

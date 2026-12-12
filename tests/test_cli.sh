@@ -360,7 +360,7 @@ for idx, row in enumerate(rows, 1):
         assert s["sites"] == 1 + ret_sites and s["source_replays"] >= 3, (idx, row, s)
         assert s["killed"] >= 1 and s["survived"] >= 1 and s["incomplete"] == 0, (idx, row, s)
         if quiet == "NO":
-            assert "rough upper estimate assuming full rebuilds: ~" in proc.stderr and "baseline build=" in proc.stderr, (idx, row, proc.stderr)
+            assert "baseline may be incremental" in proc.stderr and "baseline build=" in proc.stderr, (idx, row, proc.stderr)
         else:
             assert "[tmtc] evaluating" not in proc.stderr, (idx, row, proc.stderr)
     elif tk == "C_ONLY":
@@ -372,7 +372,7 @@ for idx, row in enumerate(rows, 1):
         if prof == "SOURCE_ONLY":
             assert s["source_replays"] >= 3 and s["probe_replays"] == 0, (idx, row, s)
             if quiet == "NO":
-                assert "rough upper estimate assuming full rebuilds: ~" in proc.stderr, (idx, row, proc.stderr)
+                assert "baseline may be incremental" in proc.stderr, (idx, row, proc.stderr)
             else:
                 assert "[tmtc] evaluating" not in proc.stderr, (idx, row, proc.stderr)
     elif tk == "MIXED_C_AND_H":
@@ -382,7 +382,7 @@ for idx, row in enumerate(rows, 1):
         if prof == "TARGETED" and bcc == "USES_CC":
             assert s["probe_replays"] >= 1, (idx, row, s)
         if quiet == "NO":
-            assert "rough upper estimate assuming full rebuilds: ~" in proc.stderr, (idx, row, proc.stderr)
+            assert "baseline may be incremental" in proc.stderr, (idx, row, proc.stderr)
         else:
             assert "[tmtc] evaluating" not in proc.stderr, (idx, row, proc.stderr)
 
@@ -1962,6 +1962,7 @@ python3 tests/cli_clone_exclude.py "$TMTC" "$TMPDIR_TEST/s19_clone_exclude" \
   "$(pwd)/verification/pict/clone_exclude.tsv"
 
 # S20: tmt-cc hands libclang every flag that can change parsing, and falls back when libclang rejects one
+python3 tests/cli_replay_eta.py "$TMTC" verification/pict/replay_eta.tsv
 python3 tests/cli_lines_direct.py "$TMTC" verification/pict/lines_direct.tsv
 
 mkdir -p "$TMPDIR_TEST/source_context"
