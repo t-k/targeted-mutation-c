@@ -1,0 +1,7 @@
+Match	List	Column	Path
+exact	single	implicit	analyze
+exact	multiple	explicit	list
+unterminated	multiple	explicit	analyze
+unterminated	single	implicit	list
+miss	multiple	implicit	list
+miss	single	explicit	analyze
