@@ -51,6 +51,18 @@ bool tmt_target_looks_like_range(const char *t, char first[32], char last[32]) {
   return true;
 }
 
+static int set_min_score(tmt_config *cfg, const char *value, const char *source, char *err, size_t err_cap) {
+  char *end;
+  errno = 0;
+  double score = strtod(value, &end);
+  if (end == value || *end || errno == ERANGE || !isfinite(score) || score < 0 || score > 100) {
+    snprintf(err, err_cap, "%s expects a percentage from 0 to 100", source);
+    return -1;
+  }
+  cfg->min_score = score;
+  return 0;
+}
+
 static int set_sanitizer_baseline_timeout(tmt_config *cfg, const char *value, const char *source,
                                           char *err, size_t err_cap) {
   char *end;
@@ -359,7 +371,12 @@ int tmt_config_load_file(tmt_config *cfg, const char *path, char *err, size_t er
     }
     else if (strcmp(k, "build_timeout") == 0) cfg->build_timeout_sec = atof(v);
     else if (strcmp(k, "kill_grace") == 0) cfg->kill_grace_sec = atof(v);
-    else if (strcmp(k, "min_score") == 0) cfg->min_score = atof(v);
+    else if (strcmp(k, "min_score") == 0) {
+      if (set_min_score(cfg, v, "min_score", err, err_cap) != 0) {
+        free(buf);
+        return -1;
+      }
+    }
     else if (strcmp(k, "deterministic") == 0) cfg->deterministic = (strcmp(v, "true") == 0);
     else if (strcmp(k, "timeout_as_killed") == 0) cfg->timeout_as_killed = (strcmp(v, "true") == 0);
     else if (strcmp(k, "network") == 0) cfg->network_none = (strcmp(v, "none") == 0);
@@ -703,7 +720,7 @@ int tmt_cli_parse(int argc, char **argv, tmt_config *cfg, char *err, size_t err_
       note_noop_option(cfg, a);
       cfg->ignore_likely_equivalent = true;
     } else if (strcmp(a, "--min-score") == 0 && i + 1 < argc) {
-      cfg->min_score = atof(argv[++i]);
+      if (set_min_score(cfg, argv[++i], a, err, err_cap) != 0) return -1;
     } else if (strcmp(a, "--fail-on-empty") == 0) {
       cfg->fail_on_empty = true;
     } else if (strcmp(a, "--require-reached") == 0) {

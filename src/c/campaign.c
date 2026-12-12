@@ -2083,6 +2083,10 @@ static void compute_project_content_digest(const tmt_config *cfg, const char *ab
         fst.st_ino == log_st.st_ino) {
       continue;
     }
+    /* A script may be selected by test -x even when its contents did not change. */
+    if (stat(files.items[i].abs_path, &fst) == 0 && S_ISREG(fst.st_mode)) {
+      sb_appendf(&sb, "X:%s=%o\n", files.items[i].rel_path, (unsigned)(fst.st_mode & (S_IXUSR | S_IXGRP | S_IXOTH)));
+    }
     if (lstat(files.items[i].abs_path, &lst) == 0 && S_ISLNK(lst.st_mode)) {
       char link_target[PATH_MAX];
       ssize_t ln = readlink(files.items[i].abs_path, link_target, sizeof(link_target) - 1);

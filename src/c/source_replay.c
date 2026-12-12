@@ -365,7 +365,7 @@ int tmt_git_apply_since(tmt_config *cfg, const char *abs_proj,
 
   /* Fixed prefixes and no external diff, whatever the user's Git configuration (diff.noprefix,
      diff.mnemonicPrefix, diff.external) */
-  char *diff_argv[] = { "git", "-C", (char *)abs_proj, "-c", "core.quotepath=false", "diff", "-U0", "--no-color",
+  char *diff_argv[] = { "git", "-C", (char *)abs_proj, "-c", "core.quotepath=false", "diff", "--relative", "-U0", "--no-color",
                         "--no-ext-diff", "--src-prefix=a/", "--dst-prefix=b/", cfg->since_rev, "--", "*.c", "*.h", NULL };
   size_t dlen = 0;
   char *diff_out = exec_capture_argv(diff_argv, &dlen, &ec);
@@ -594,7 +594,7 @@ static int apply_mutant_in_copy(const tmt_config *cfg, const char *abs_proj, con
   int patch_rc = -1;
   if (m->rule == TMT_RULE_PR_REVERT) {
     char spec[768];
-    snprintf(spec, sizeof(spec), "%s:%s", cfg->since_rev, m->file);
+    snprintf(spec, sizeof(spec), "%s:./%s", cfg->since_rev, m->file);
     char *show_argv[] = { "git", "-C", (char *)abs_proj, "show", spec, NULL };
     size_t old_len = 0;
     int ec = 0;
