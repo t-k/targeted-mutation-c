@@ -80,11 +80,11 @@ with tempfile.TemporaryDirectory() as tmp:
         ids.add(int(site[1]))
         records = [json.loads(row) for row in table.with_suffix('.jsonl').read_text().splitlines()]
         assert records and all(m['site_id'] == int(site[1]) for m in records), records
-    alias.unlink()
     assert len(ids) == 2, ids
     (root / 'second.c').write_text('int second(int a){return a;}\n')
     subprocess.run([cli.parent / 'tmt-cc', '-c', 'second.c'], env=env, cwd=root, check=True)
     assert len(list((work / 'objs').glob('*.sites.jsonl'))) == 1
+    alias.unlink()
     old = root / 'old'
     old.write_text('BLV1\t0123456789abcdef\n')
     run('analyze', *base, '--no-config', '--parse-arg=-DBAD', '--fail-on-parse-error',
