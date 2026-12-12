@@ -225,8 +225,8 @@ def section_d3():
                              "t.c": "int all3(int a, int b, int c);\nint any3(int a, int b, int c);\n"
                                     "int main(void) { return all3(1, 0, 0) == 0 && all3(1, 1, 1) == 1 && all3(0, 0, 1) == 0"
                                     " && any3(0, 0, 0) == 0 && any3(1, 0, 0) == 1 ? 0 : 1; }\n"})
-    expect = {(2, "a&&b"): ("(a || b)", False), (2, "a&&b&&c"): ("(a && b || c)", True),
-              (5, "a||b"): ("(a) && (b)", True), (5, "a||b||c"): ("(a || b) && (c)", True)}
+    expect = {(2, "a&&b"): ("(a || b)", False), (2, "a&&b&&c"): ("((a && b) || (c))", True),
+              (5, "a||b"): ("((a) && (b))", True), (5, "a||b||c"): ("((a || b) && (c))", True)}
     seen = {}
     for prof in ("--full", "--source-only"):
         res = run([tmtc, "analyze", "--dir", root, "--no-config", "--format", "json", prof, "--rule", "logical-op",
@@ -455,14 +455,14 @@ def section_d5():
     assert not os.path.exists(os.path.join(root, "app")), res.stderr[-400:]
     # The same link again under -### writes nothing: the program keeps its manifest, every mutant
     # judged as without it
-    def verdicts(build):
-        root = project("outs-relink-" + str(abs(hash(build)) % 1000), lib_files)
+    def verdicts(case, build):
+        root = project("outs-relink-" + case, lib_files)
         res = run([tmtc, "analyze", "--dir", root, "--no-config", "--format", "json", "--timeout-as-killed",
                    "--build-cmd", build, "--test-cmd", "./app", "lib.c"])
         assert res.returncode in (0, 2), res.stderr[-600:]
         return sorted((f["replacement"], f["verdict"]) for f in json.loads(res.stdout)["findings"]), res
-    plain, _ = verdicts("$CC -std=c11 main.c lib.c -o app")
-    dry, res = verdicts("$CC -std=c11 main.c lib.c -o app && $CC -### -std=c11 main.c lib.c -o app 2>/dev/null")
+    plain, _ = verdicts("plain", "$CC -std=c11 main.c lib.c -o app")
+    dry, res = verdicts("dry", "$CC -std=c11 main.c lib.c -o app && $CC -### -std=c11 main.c lib.c -o app 2>/dev/null")
     assert dry == plain and not any(v == "unreached" for _, v in dry), (plain, dry, res.stderr[-400:])
     # -object-file-name= is a debug option, not -o: the object is still lib.o and recorded (where
     # the compiler takes the option)
@@ -1927,16 +1927,33 @@ def section_d35():
     with open(os.path.join(root, "deps", "foo.d")) as f:
         text = f.read()
     assert "foo.c" in text and "tu_" not in text, text
+    # A driver may follow the symlink or replace it. Match the plain compiler either way.
+    same_depfiles("dep-follow", "touch regular.d && ln -s regular.d link.d && "
+                  "$CC -isystem sys -MMD -MF link.d -c foo.c -o foo.o && $CC main.c bar.c foo.o -o app")
+    def link_state(case):
+        path = os.path.join(scratch, case, "link.d")
+        return os.readlink(path) if os.path.islink(path) else None
+    assert link_state("dep-follow") == link_state("dep-follow-plain")
     # Objects named .obj, and bitcode in a linker response file
     root = project("obj-link", lib)
     res, rp = analyze(root, "$CC -isystem sys -c foo.c -o foo.obj && $CC main.c bar.c foo.obj -o app", "./app")
     ok("obj-link", rp, res)
     assert not os.path.exists(os.path.join(root, "app")), os.listdir(root)
     if not cc_is_gcc():
-        root = project("bc-rsp", lib)
-        res, rp = analyze(root, "$CC -isystem sys -c -emit-llvm foo.c -o foo.bc && echo foo.bc > objs.rsp && "
-                                "$CC main.c bar.c -Wl,@objs.rsp -o app", "./app")
-        ok("bc-rsp", rp, res)
+        # A compiler that can emit bitcode may use a linker that cannot read it.
+        probe = project("bc-rsp-plain", lib)
+        subprocess.run([real_cc(), "-isystem", "sys", "-c", "-emit-llvm", "foo.c", "-o", "foo.bc"],
+                       cwd=probe, check=True)
+        with open(os.path.join(probe, "objs.rsp"), "w") as f:
+            f.write("foo.bc\n")
+        link = run([real_cc(), "main.c", "bar.c", "-Wl,@objs.rsp", "-o", "app"], cwd=probe)
+        if link.returncode == 0:
+            root = project("bc-rsp", lib)
+            res, rp = analyze(root, "$CC -isystem sys -c -emit-llvm foo.c -o foo.bc && echo foo.bc > objs.rsp && "
+                                    "$CC main.c bar.c -Wl,@objs.rsp -o app", "./app")
+            ok("bc-rsp", rp, res)
+        else:
+            print("[cli] bc-rsp skipped, plain bitcode link failed:", link.stderr[:300])
     # Dependency files as the plain build writes them: a link that compiles a source outside the
     # targets, a shared library output, and -MD with -MMD in a -c batch
     same_depfiles("dep-link-other", "$CC -isystem sys -c foo.c -o foo.o && $CC -MMD main.c bar.c foo.o -o app")
@@ -1950,6 +1967,18 @@ def section_d35():
     res, rp = analyze(root, "$CC -isystem sys -c main.c foo.c bar.c && $CC -Wl,@link.rsp", "./app")
     ok("big-rsp", rp, res)
     assert not os.path.exists(os.path.join(root, "app")), os.listdir(root)
+    # The limit applies after expanding the response file, including the driver's own flags.
+    root = project("link-cap", {})
+    env = dict(os.environ, TMT_WORK_DIR=root, TMT_PROJECT_ROOT=root, TMT_RUNTIME_DIR=root,
+               TMT_REAL_CC="/usr/bin/true")
+    for count, flag in ((262145, "-###"), (262144, "-L."), (262145, "-L.")):
+        with open(os.path.join(root, "limit.rsp"), "w") as f:
+            f.write("-L.\n" * (count - 1))
+        res = run([os.path.join(os.path.dirname(tmtc), "tmt-cc"), flag, "-Wl,@limit.rsp"], cwd=root, env=env)
+        assert res.returncode == 0, res.stderr
+        overflow = count > 262144 and flag != "-###"
+        assert ("more than 262144 linker arguments" in res.stderr) == overflow, res.stderr
+        assert os.path.isfile(os.path.join(root, "link-args-limit")) == overflow, count
     print("[cli] S26 linked and device dependency files, .obj and bitcode links, plain-matching dependency files, big response files.")
 
 
@@ -2010,6 +2039,13 @@ def section_d36():
     # -MMD and -MD in both orders on a split compile
     same_as_plain("dep-mmd-md", "$CC -c -MMD -MD -isystem sys foo.c bar.c helper.c && $CC main.c foo.o bar.o helper.o -o app")
     same_as_plain("dep-md-mmd2", "$CC -c -MD -MMD -isystem sys foo.c bar.c helper.c && $CC main.c foo.o bar.o helper.o -o app")
+    for i, row in enumerate(rows("link_dep.tsv")):
+        flags = "-MMD" if row["Flags"] == "user" else "-MD -MMD"
+        output = {"implicit": "", "app": "-o app", "shared_name": "-o app.x"}[row["Output"]]
+        test = {"implicit": "./a.out", "app": "./app", "shared_name": "./app.x"}[row["Output"]]
+        sources = "main.c bar.c helper.c"
+        sources = "foo.c " + sources if row["Position"] == "first" else sources + " foo.c"
+        same_as_plain(f"link-dep-{i}", f"$CC -isystem sys {flags} {sources} {output}", test)
     # An archive member the link leaves out is not expected to run
     root = project("ar-unused", {"used.c": "int used(void) { return 1; }\n",
                                  "unused.c": "int unused_lt(int a, int b) { return a < b; }\n",
