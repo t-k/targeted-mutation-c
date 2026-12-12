@@ -1,6 +1,7 @@
 """CLI scan gates, build diagnostics and replay limits."""
 import csv
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -39,7 +40,7 @@ with tempfile.TemporaryDirectory() as tmp:
             p = run(mode, *args, rc=int(strict == 'on' and parse == 'partial'))
             record, = json.loads(p.stdout)['findings']
             assert record['probe_eligible'] and record['mut_op_or_mode'] and record['param_u64'] == 0
-            assert isinstance(record['site_id'], int)
+            assert (record['site_id'] is None) == (mode == 'list')
     (root / 'tmt.toml').write_text('test_files = "*.suite"\ntest_file_cmd = "exit 42 # {}"\n')
     (root / 'a.suite').touch()
     run('analyze', *base, '--no-test-files')
@@ -54,3 +55,33 @@ with tempfile.TemporaryDirectory() as tmp:
     assert json.loads(p.stdout)['link_args_limit']
     p = run('analyze', '--no-config', *base, '--progress', '--test-files', '*.suite', '--test-file-cmd', './app {}')
     assert 'selected test limit' in p.stderr, p.stderr
+
+    work = root / 'objects'
+    work.mkdir()
+    env = dict(os.environ, TMT_WORK_DIR=str(work), TMT_PROJECT_ROOT=str(root),
+               TMT_RUNTIME_DIR=str(Path('src/runtime').resolve()), TMT_EXPORT_MUTANTS='1')
+    for name in ['first', 'second']:
+        (root / (name+'.c')).write_text(f'int {name}(int a) {{return a < 5;}}\n')
+        subprocess.run([cli.parent / 'tmt-cc', '-c', name+'.c'], env=env, cwd=root, check=True)
+    ids = set()
+    for table in (work / 'objs').glob('*.sites.tsv'):
+        site, = [row.split('\t') for row in table.read_text().splitlines() if row.startswith('SITE2\t')]
+        ids.add(int(site[1]))
+        records = [json.loads(row) for row in table.with_suffix('.jsonl').read_text().splitlines()]
+        assert records and all(m['site_id'] == int(site[1]) for m in records), records
+    assert len(ids) == 2, ids
+    old = root / 'old'
+    old.write_text('BLV1\t0123456789abcdef\n')
+    run('analyze', *base, '--no-config', '--parse-arg=-DBAD', '--fail-on-parse-error',
+        '--write-baseline', 'old', '--replace-baseline', rc=1)
+    assert old.read_text() == 'BLV1\t0123456789abcdef\n'
+    source.write_text('#include <stddef.h>\n'
+                      'size_t f(long wanted){return wanted > 1000 ? 1000U : (size_t)wanted;}\n'
+                      'size_t g(long wanted){return wanted > 1000 ? 999U : (size_t)wanted;}\n'
+                      'int main(void){return f(1000)!=1000 || g(1000)>1001;}\n')
+    p = run('analyze', '--no-config', '--build-cmd', build, '--test-cmd', './app', '--format=json',
+            '--lines', 'a.c:2-3', '--rule', 'comparison-boundary', '--rule', 'integer-threshold', rc=2)
+    rows = json.loads(p.stdout)['findings']
+    hints = [m for m in rows if m.get('likely_equivalent')]
+    assert len(hints) == 2 and all(m['line'] == 2 for m in hints), rows
+    assert any(m.get('witness_feasibility') == 'unknown' for m in rows), rows
