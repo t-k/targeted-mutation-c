@@ -28,4 +28,5 @@ fi
   -config verification/tla/HeaderBuildContext.cfg \
   verification/tla/HeaderBuildContext.tla
 "$tla" -deadlock -workers auto -cleanup -config verification/tla/SharedTmpdir.cfg verification/tla/SharedTmpdir.tla
-echo "TLA+ CampaignState, RuntimePublish, RunnerLifecycle, ForkTraceSoundness, RunOutcome, ProjectLock, HeaderBuildContext, and SharedTmpdir verified successfully."
+"$tla" -deadlock -workers auto -cleanup -config verification/tla/ReplayEta.cfg verification/tla/ReplayEta.tla
+echo "TLA+ CampaignState, RuntimePublish, RunnerLifecycle, ForkTraceSoundness, RunOutcome, ProjectLock, HeaderBuildContext, SharedTmpdir, and ReplayEta verified successfully."

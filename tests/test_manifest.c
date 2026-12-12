@@ -370,7 +370,10 @@ static void test_replay_eta(void) {
   wp_format_progress_line_locked(&wp, 20, line, sizeof(line));
   assert(strstr(line, "source ETA ~12.0s")); /* five remain, three batches */
   assert(strstr(line, "last 8") && strstr(line, "build=3.00s") && strstr(line, "test=0.50s"));
-  for (int i = 0; i < 5; i++) wp_record_replay_locked(&wp, 2, 1, 0.5);
+  wp_record_replay_locked(&wp, 4, 3, 0.5);
+  wp_format_progress_line_locked(&wp, 22, line, sizeof(line));
+  assert(strstr(line, "source ETA ~8.0s")); /* four remain, two batches */
+  for (int i = 0; i < 4; i++) wp_record_replay_locked(&wp, 2, 1, 0.5);
   wp_format_progress_line_locked(&wp, 30, line, sizeof(line));
   assert(!strstr(line, "source ETA"));
 }

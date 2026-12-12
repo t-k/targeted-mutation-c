@@ -687,7 +687,7 @@ static void *sanitizer_worker(void *arg) {
     char detail[256] = "";
     uint32_t v = TMT_V_ERROR;
     tmt_source_replay_mutant(p->cfg, p->abs_proj, p->workdir, 200000 + p->todo[k], p->timeout, m, &v,
-                             p->evidence[k], detail, NULL);
+                             p->evidence[k], detail, NULL, NULL);
     if (tmt_runner_interrupted(&sig)) return NULL; /* a test killed by the signal proves nothing */
     p->verdicts[k] = v;
     p->done[k] = true;
@@ -2124,6 +2124,11 @@ static void compute_project_content_digest(const tmt_config *cfg, const char *ab
   g_digest_built_shas = NULL;
 }
 
+enum { REPLAY_WINDOW = 8 };
+typedef struct {
+  double elapsed, build, test;
+} replay_sample;
+
 typedef struct worker_pool_s {
   const tmt_config *cfg;
   const char *abs_proj;
@@ -2148,6 +2153,9 @@ typedef struct worker_pool_s {
   double progress_last_sec;
   double progress_interval_sec;
   size_t progress_total;
+  size_t source_total, source_done;
+  int jobs;
+  replay_sample recent[REPLAY_WINDOW];
   size_t progress_completed;
   size_t progress_killed;
   size_t progress_survived;
@@ -2173,6 +2181,33 @@ static void wp_record_progress_locked(worker_pool *wp, uint32_t verdict) {
   }
 }
 
+static void wp_record_replay_locked(worker_pool *wp, double elapsed, double build, double test) {
+  wp->recent[wp->source_done % REPLAY_WINDOW] = (replay_sample){elapsed, build, test};
+  wp->source_done++;
+}
+
+/* Source work only. The baseline might have nothing to build, and probes do not rebuild. */
+static void wp_replay_estimate_locked(const worker_pool *wp, char *out, size_t cap) {
+  size_t count = wp->source_done < REPLAY_WINDOW ? wp->source_done : REPLAY_WINDOW;
+  if (!count) return;
+  replay_sample sum = {0};
+  for (size_t i = 0; i < count; i++) {
+    sum.elapsed += wp->recent[i].elapsed;
+    sum.build += wp->recent[i].build;
+    sum.test += wp->recent[i].test;
+  }
+  char eta[96] = "";
+  if (wp->source_done < wp->source_total && wp->jobs > 0) {
+    size_t remaining = wp->source_total - wp->source_done;
+    size_t batches = 1 + (remaining - 1) / (size_t)wp->jobs;
+    char duration[64];
+    format_duration_eta(sum.elapsed / count * batches, duration, sizeof(duration));
+    snprintf(eta, sizeof(eta), " source ETA ~%s", duration);
+  }
+  snprintf(out, cap, "%s (last %zu source replays: mean=%.2fs build=%.2fs test=%.2fs)",
+           eta, count, sum.elapsed / count, sum.build / count, sum.test / count);
+}
+
 static void wp_format_progress_line_locked(worker_pool *wp, double now,
                                            char *out_line, size_t out_cap) {
   double elapsed = now - wp->progress_start_sec;
@@ -2184,11 +2219,13 @@ static void wp_format_progress_line_locked(worker_pool *wp, double now,
                : 100.0;
   if (pct > 100.0) pct = 100.0;
   const char *label = (wp->progress_label && wp->progress_label[0]) ? wp->progress_label : "progress";
+  char estimate[256] = "";
+  wp_replay_estimate_locked(wp, estimate, sizeof(estimate));
   snprintf(out_line, out_cap,
-           "[tmtc] %s: %zu/%zu (%.1f%%) killed=%zu survived=%zu unreached=%zu other=%zu elapsed=%s\n",
+           "[tmtc] %s: %zu/%zu (%.1f%%) killed=%zu survived=%zu unreached=%zu other=%zu elapsed=%s%s\n",
            label, wp->progress_completed, wp->progress_total, pct,
            wp->progress_killed, wp->progress_survived,
-           wp->progress_unreached, wp->progress_other, elapsed_buf);
+           wp->progress_unreached, wp->progress_other, elapsed_buf, estimate);
   wp->progress_last_sec = now;
   wp->progress_last_emitted_completed = wp->progress_completed;
   wp->progress_emitted++;
@@ -2214,7 +2251,7 @@ static void wp_init_progress_cond(pthread_cond_t *cond, bool *out_monotonic) {
 static void *progress_monitor_fn(void *arg) {
   worker_pool *wp = (worker_pool *)arg;
   for (;;) {
-    char line[256];
+    char line[512];
     bool emit = false;
     bool done = false;
 
@@ -2308,7 +2345,9 @@ static void *eval_worker_fn(void *arg) {
       double t0 = tmt_now_sec();
       uint32_t sv = TMT_V_ERROR;
       char sev[32] = {0}, sdet[256] = {0};
-      tmt_source_replay_mutant(wp->cfg, wp->abs_proj, wp->workdir, i, wp->mutant_timeout, m, &sv, sev, sdet, NULL);
+      double build_sec = 0, test_sec = 0;
+      tmt_source_replay_mutant(wp->cfg, wp->abs_proj, wp->workdir, i, wp->mutant_timeout, m, &sv, sev, sdet,
+                               &test_sec, &build_sec);
       if (tmt_runner_interrupted(&sig_code)) {
         pthread_mutex_lock(&wp->mu);
         wp->stats->interrupted = true;
@@ -2323,6 +2362,7 @@ static void *eval_worker_fn(void *arg) {
       if (sdet[0]) snprintf(m->detail, sizeof(m->detail), "%s", sdet);
       pthread_mutex_lock(&wp->mu);
       wp->stats->source_replays++;
+      wp_record_replay_locked(wp, m->duration_sec, build_sec, test_sec);
       record_checkpoint(wp->cfg->checkpoint_path, wp->ckpt_fp, m);
       wp_record_progress_locked(wp, m->verdict);
       pthread_mutex_unlock(&wp->mu);
@@ -4456,18 +4496,18 @@ static int run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_s
     wp.progress_interval_sec = tmt_progress_resolve_interval_sec(
         getenv("TMT_PROGRESS_INTERVAL_SEC"), cfg->progress);
     wp.progress_total = pending_total;
+    wp.source_total = pending_source;
+    wp.jobs = njobs;
     wp.progress_is_tty = (isatty(STDERR_FILENO) != 0);
     if (pending_total > 0 && !cfg->quiet && (pending_source > 0 || cfg->progress)) {
-      double est_sec = ((double)pending_source * (stats->baseline_build_sec + stats->baseline_sec) +
-                        (double)pending_probe * stats->baseline_sec) / (double)njobs;
-      char eta_buf[64];
-      format_duration_eta(est_sec, eta_buf, sizeof(eta_buf));
       if (pending_source > 0) {
         fprintf(stderr,
-                "[tmtc] evaluating %zu mutant(s) (%zu source-replay, %zu probe, jobs=%d, baseline build=%.2fs, test=%.2fs, rough upper estimate assuming full rebuilds: ~%s)...\n",
+                "[tmtc] evaluating %zu mutant(s) (%zu source-replay, %zu probe, jobs=%d, baseline build=%.2fs, test=%.2fs, baseline may be incremental, source ETA pending measurements)...\n",
                 pending_total, pending_source, pending_probe, njobs,
-                stats->baseline_build_sec, stats->baseline_sec, eta_buf);
+                stats->baseline_build_sec, stats->baseline_sec);
       } else {
+        char eta_buf[64];
+        format_duration_eta((double)pending_probe * stats->baseline_sec / njobs, eta_buf, sizeof(eta_buf));
         fprintf(stderr,
                 "[tmtc] evaluating %zu mutant(s) (%zu probe, jobs=%d, baseline build=%.2fs, test=%.2fs, est. ~%s)...\n",
                 pending_total, pending_probe, njobs,
@@ -4547,6 +4587,8 @@ static int run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_s
       wp.progress_start_sec = fb_start;
       wp.progress_last_sec = fb_start;
       wp.progress_total = fb_total;
+      wp.source_total = wp.source_done = 0;
+      wp.jobs = 1;
       wp.progress_completed = 0;
       wp.progress_killed = 0;
       wp.progress_survived = 0;
@@ -4612,7 +4654,7 @@ static int run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_s
 
       uint32_t sv = TMT_V_ERROR;
       char sev[32] = {0}, sdet[256] = {0};
-      tmt_source_replay_mutant(cfg, abs_proj, workdir, 100000 + i, mutant_timeout, rebuilt, &sv, sev, sdet, NULL);
+      tmt_source_replay_mutant(cfg, abs_proj, workdir, 100000 + i, mutant_timeout, rebuilt, &sv, sev, sdet, NULL, NULL);
       if (tmt_runner_interrupted(&sig_code)) {
         stats->interrupted = true;
         stats->interrupted_code = sig_code;

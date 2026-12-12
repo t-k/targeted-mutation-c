@@ -611,7 +611,7 @@ bool tmt_source_replay_excluded(const tmt_config *cfg, const char *abs_proj, con
                                 const char *rel_file);
 int tmt_source_replay_mutant(const tmt_config *cfg, const char *abs_proj, const char *workdir,
                              size_t trial_idx, double timeout_sec, const tmt_mutant *m,
-                             uint32_t *out_verdict, char out_evidence[32], char out_detail[256], double *test_sec);
+                             uint32_t *out_verdict, char out_evidence[32], char out_detail[256], double *test_sec, double *build_sec);
 
 /* campaign.c */
 int tmt_run_analyze(const tmt_config *cfg, tmt_mutant_list *mutants, tmt_stats *stats);

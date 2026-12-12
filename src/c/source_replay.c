@@ -663,7 +663,7 @@ int tmt_source_replay_check_copy(const tmt_config *cfg, const char *abs_proj, co
   g_touch_files = touch_files;
   g_touch_count = touch_count;
   g_check_tail[0] = '\0';
-  int rc = tmt_source_replay_mutant(cfg, abs_proj, workdir, 0, timeout_sec, NULL, &verdict, evidence, detail, test_sec);
+  int rc = tmt_source_replay_mutant(cfg, abs_proj, workdir, 0, timeout_sec, NULL, &verdict, evidence, detail, test_sec, NULL);
   g_touch_files = NULL;
   g_touch_count = 0;
   if (rc == 0 && verdict == TMT_V_SOURCE_SURVIVOR) return 0;
@@ -693,7 +693,7 @@ int tmt_source_replay_check_copy(const tmt_config *cfg, const char *abs_proj, co
 
 int tmt_source_replay_mutant(const tmt_config *cfg, const char *abs_proj, const char *workdir,
                              size_t trial_idx, double timeout_sec, const tmt_mutant *m,
-                             uint32_t *out_verdict, char out_evidence[32], char out_detail[256], double *test_sec) {
+                             uint32_t *out_verdict, char out_evidence[32], char out_detail[256], double *test_sec, double *build_sec) {
   (void)trial_idx;
   char iso_dir[1280];
   int in = snprintf(iso_dir, sizeof(iso_dir), "%s/iso-XXXXXX", workdir);
@@ -779,6 +779,7 @@ int tmt_source_replay_mutant(const tmt_config *cfg, const char *abs_proj, const 
     snprintf(out_detail, 256, "failed to spawn isolated build");
     return -1;
   }
+  if (build_sec) *build_sec = bres.elapsed_sec;
   if (bres.exit_code != 0 || bres.timed_out) keep_check_tail(m, &bres);
   if (bres.timed_out) {
     /* Out of time is not a compiler that rejected the mutant: no verdict, and the run is incomplete
@@ -867,6 +868,7 @@ int tmt_source_replay_mutant(const tmt_config *cfg, const char *abs_proj, const 
   if (tres.exit_code != 0 || tres.term_sig != 0 || tres.timed_out) keep_check_tail(m, &tres);
 
   if (tres.timed_out) {
+    snprintf(out_detail, 256, "the isolated tests ran past their time limit of %g s (raise it with --timeout <SEC>)", timeout_sec);
     if (cfg->timeout_as_killed && m) {
       *out_verdict = TMT_V_KILLED;
       snprintf(out_evidence, 32, "timeout-killed");
