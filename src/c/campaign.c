@@ -2988,6 +2988,55 @@ static size_t pick_copy_to_evaluate(const tmt_mutant_list *mutants, const size_t
   return 0;
 }
 
+static void require_source_copy(tmt_mutant *m) {
+  if (m->rule == TMT_RULE_CMP_MARGIN) {
+    /* The probe refuses a margin at the type's limit at run time; rewritten source would wrap
+       or overflow there instead, so this rule cannot be judged by a rebuild */
+    m->verdict = TMT_V_NON_VIABLE;
+    snprintf(m->evidence, sizeof(m->evidence), "static");
+    snprintf(m->detail, sizeof(m->detail),
+             "variable-margin mutants need a probe; not evaluated for a source that runs in several executables");
+  } else {
+    m->probe_eligible = 0;
+    m->uses_source_replay = 1;
+  }
+}
+
+/* A translation unit including the original C file has no probe for that
+   copy. No trace can establish that the copy was unused. Mutants have
+   already been sorted by file, so check the include graph once per file. */
+static void check_included_sources(tmt_mutant_list *mutants, const char *abs_proj,
+                                   const char *workdir, uint64_t build_id, bool quiet) {
+  size_t count = 0;
+  tmt_header_context *contexts = tmt_header_contexts_load(workdir, build_id, &count);
+  const char *previous = NULL;
+  bool included = false;
+  for (size_t i = 0; i < mutants->count; i++) {
+    tmt_mutant *m = &mutants->items[i];
+    if (m->verdict || !m->probe_eligible) continue;
+    if (!previous || strcmp(previous, m->file) != 0) {
+      previous = m->file;
+      included = false;
+      char path[PATH_MAX], resolved[PATH_MAX];
+      int n = snprintf(path, sizeof(path), "%s/%s", abs_proj, m->file);
+      if (n < 0 || (size_t)n >= sizeof(path) || !realpath(path, resolved)) continue;
+      for (size_t k = 0; k < count; k++) {
+        if (strcmp(contexts[k].source, resolved) == 0) continue;
+        if (!tmt_header_context_find(&contexts[k], 1, resolved)) continue;
+        included = true;
+        if (!quiet) {
+          char clean[512];
+          tmt_sanitize_terminal(m->file, clean, sizeof(clean));
+          fprintf(stderr, "[tmtc] %s is also included by another translation unit; using source replay for shared mutations\n", clean);
+        }
+        break;
+      }
+    }
+    if (included) require_source_copy(m);
+  }
+  tmt_header_contexts_free(contexts, count);
+}
+
 /* One source compiled into several objects yields several copies of each mutant: keep exactly one
    per source mutant, so it is evaluated, check-pointed and reported once. */
 static int collapse_build_copies(tmt_mutant_list *mutants, const trace_summary *base_ts,
@@ -3007,17 +3056,7 @@ static int collapse_build_copies(tmt_mutant_list *mutants, const trace_summary *
       for (size_t k = 0; k < n; k++) dropped[order[begin + k]] = (k != pick);
       tmt_mutant *kept = &mutants->items[order[begin + pick]];
       kept->build_copies = (uint32_t)n;
-      if (force_source && kept->rule == TMT_RULE_CMP_MARGIN) {
-        /* The probe refuses a margin at the type's limit at run time; rewritten source would wrap
-           or overflow there instead, so this rule cannot be judged by a rebuild */
-        kept->verdict = TMT_V_NON_VIABLE;
-        snprintf(kept->evidence, sizeof(kept->evidence), "static");
-        snprintf(kept->detail, sizeof(kept->detail),
-                 "variable-margin mutants need a probe; not evaluated for a source that runs in several executables");
-      } else if (force_source) {
-        kept->probe_eligible = 0;
-        kept->uses_source_replay = 1;
-      }
+      if (force_source) require_source_copy(kept);
       stats->merged_build_copies += (uint32_t)(n - 1);
     }
     begin = end;
@@ -3674,7 +3713,7 @@ static int run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_s
   snprintf(env_outlog, sizeof(env_outlog), "TMT_OUTPUTS_LOG=%s", cfg->outputs_log);
   const char *build_env_inst[] = {
     env_cc, env_cxx, env_wd, env_pr, env_rt, env_bid, env_prof, env_targets,
-    scan_headers ? "TMT_HEADER_CONTEXTS=1" : "TMT_HEADER_CONTEXTS=0",
+    "TMT_HEADER_CONTEXTS=1",
     cfg->outputs_log[0] ? env_outlog : NULL, NULL
   };
   const char *build_env_plain[] = {
@@ -4064,6 +4103,9 @@ static int run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_s
   }
 
   /* Reject source-replay mutants when --test-cmd is omitted (would run empty shell command) */
+  if (!is_source_only && mutants->count) {
+    check_included_sources(mutants, abs_proj, workdir, build_id, cfg->quiet);
+  }
   bool any_source_replay_needed = false;
   bool has_probe_sites = false;
   for (size_t i = 0; i < mutants->count; i++) {

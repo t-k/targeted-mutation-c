@@ -103,6 +103,8 @@ When one source is compiled into several objects (for example a test binary and 
 
 A runtime probe switches one compiled copy, which equals the source mutation only while no other copy runs. tmtc therefore probes the copy the baseline reached when there is exactly one, and rebuilds the mutated source (as `--source-only` does) when the tests run several copies, when `--verify-unreached` is set, or when the baseline's reachability cannot be trusted. Expect those mutants to take one build each.
 
+When the current wrapped build compiles a source separately and another C translation unit includes it directly or indirectly, the included copy has no probe of its own. tmtc checks the include graph and uses source replay for those mutations even if only one runtime copy was observed. Variable-margin mutations that require a probe are non-viable in this case. Make sure incremental builds track included C files as dependencies. For compiles outside the wrapper, use `--source-only` with a build command that recompiles every affected translation unit.
+
 Mutants are ordered by source position, and `--shard` splits source mutants, not compiled copies.
 
 Consequences and limits:
