@@ -1,0 +1,9 @@
+Mode	Parse	Strict
+analyze	clean	off
+analyze	partial	on
+analyze	partial	off
+list	partial	on
+list	clean	on
+list	clean	off
+analyze	clean	on
+list	partial	off
