@@ -30,4 +30,7 @@ fi
 "$tla" -deadlock -workers auto -cleanup -config verification/tla/SharedTmpdir.cfg verification/tla/SharedTmpdir.tla
 "$tla" -deadlock -workers auto -cleanup -config verification/tla/ReplayEta.cfg verification/tla/ReplayEta.tla
 "$tla" -workers auto -cleanup -config verification/tla/CheckpointMode.cfg verification/tla/CheckpointMode.tla
-echo "TLA+ CampaignState, RuntimePublish, RunnerLifecycle, ForkTraceSoundness, RunOutcome, ProjectLock, HeaderBuildContext, SharedTmpdir, ReplayEta, and CheckpointMode verified successfully."
+for model in EmptyGate SanConfirm LinkWarning; do
+  "$tla" -workers auto -cleanup -config "verification/tla/$model.cfg" "verification/tla/$model.tla"
+done
+echo "TLA+ EmptyGate, SanConfirm, LinkWarning, CampaignState, RuntimePublish, RunnerLifecycle, ForkTraceSoundness, RunOutcome, ProjectLock, HeaderBuildContext, SharedTmpdir, ReplayEta, and CheckpointMode verified successfully."
