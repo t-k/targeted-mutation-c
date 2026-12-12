@@ -138,7 +138,7 @@ int tmt_scan_record_write(const char *workdir, uint64_t build_id, const char *ab
 }
 
 /* Parse one record; ignores records from other builds and malformed input */
-static void load_one_record(char *buf, uint64_t build_id, tmt_scan_summary *sum) {
+static void load_one_record(char *buf, uint64_t build_id, tmt_scan_summary *sum, tmt_strbuf *paths) {
   bool accepted = false;
   bool counted = false;
   char rel[512] = {0};
@@ -169,6 +169,7 @@ static void load_one_record(char *buf, uint64_t build_id, tmt_scan_summary *sum)
     line = eol ? eol + 1 : NULL;
   }
   if (!counted) return; /* COUNTS is only read after an accepted SCAN line */
+  if (paths) sb_append(paths, rel, strlen(rel) + 1);
   summary_add_counts(sum, rel, args, parse_errors, out_of_range, prof, macro, constctx, unsup);
   for (uint32_t i = 0; i < n_diags; i++) summary_add_diag(sum, diags[i]);
 }
@@ -178,6 +179,10 @@ static int cmp_name(const void *a, const void *b) {
 }
 
 void tmt_scan_records_load(const char *workdir, uint64_t build_id, tmt_scan_summary *sum) {
+  tmt_scan_records_load_paths(workdir, build_id, sum, NULL);
+}
+
+void tmt_scan_records_load_paths(const char *workdir, uint64_t build_id, tmt_scan_summary *sum, tmt_strbuf *paths) {
   char dir[1024];
   snprintf(dir, sizeof(dir), "%s/scan", workdir);
   DIR *d = opendir(dir);
@@ -215,7 +220,7 @@ void tmt_scan_records_load(const char *workdir, uint64_t build_id, tmt_scan_summ
       buf = tmt_read_file(path, &len);
     }
     if (buf) {
-      load_one_record(buf, build_id, sum);
+      load_one_record(buf, build_id, sum, paths);
       free(buf);
     }
     free(names[i]);
@@ -240,11 +245,17 @@ void tmt_scan_summary_warn(const tmt_scan_summary *sum, FILE *fp) {
 }
 
 bool tmt_scan_summary_notable(const tmt_scan_summary *sum, uint32_t total_mutants) {
-  return sum->parse_error_files > 0 || (total_mutants == 0 && sum->files_scanned > 0);
+  return sum->unscanned_count || sum->parse_error_files > 0 || (total_mutants == 0 && sum->files_scanned > 0);
 }
 
 void tmt_scan_summary_text(const tmt_scan_summary *sum, uint32_t total_mutants, tmt_strbuf *out) {
   if (!tmt_scan_summary_notable(sum, total_mutants)) return;
+  if (sum->unscanned_count) {
+    sb_appendf(out, "  %u explicit C target(s) without a scan record. Rebuild through CC or use --source-only with --parse-arg.\n",
+               sum->unscanned_count);
+    for (uint32_t i = 0; i < sum->unscanned_count && i < 16; i++)
+      sb_appendf(out, "  not scanned: %s\n", sum->unscanned_files[i]);
+  }
   sb_appendf(out, "scan: %u file(s) parsed, %u with libclang parse errors (%u error(s))\n",
              sum->files_scanned, sum->parse_error_files, sum->parse_errors);
   for (uint32_t i = 0; i < sum->diag_count; i++) {
@@ -293,5 +304,13 @@ void tmt_scan_summary_json(const tmt_scan_summary *sum, tmt_strbuf *out) {
   sb_append_json_escaped(out, sum->args_file);
   sb_append_str(out, ",\"parser_args\":");
   sb_append_json_escaped(out, sum->parser_args);
+  if (sum->unscanned_count) {
+    sb_appendf(out, ",\"unscanned_count\":%u,\"unscanned_files\":[", sum->unscanned_count);
+    for (uint32_t i = 0; i < sum->unscanned_count && i < 16; i++) {
+      if (i) sb_append_str(out, ",");
+      sb_append_json_escaped(out, sum->unscanned_files[i]);
+    }
+    sb_append_str(out, "]");
+  }
   sb_append_str(out, "}");
 }

@@ -313,6 +313,8 @@ typedef struct tmt_config_s {
 /* Why a scan produced (or failed to produce) mutation sites; shown for zero-site and parse-error runs */
 typedef struct tmt_scan_summary_s {
   uint32_t files_scanned;
+  uint32_t unscanned_count;
+  char unscanned_files[16][512];
   uint32_t parse_error_files;
   uint32_t parse_errors;
   uint32_t out_of_range;
@@ -502,6 +504,7 @@ void tmt_scan_summary_add(tmt_scan_summary *sum, const char *rel_path, const tmt
                           const char *const *cc_args, int cc_argc);
 int tmt_scan_record_write(const char *workdir, uint64_t build_id, const char *abs_path, const char *rel_path,
                           const tmt_site_list *sites, const char *const *cc_args, int cc_argc);
+void tmt_scan_records_load_paths(const char *workdir, uint64_t build_id, tmt_scan_summary *sum, tmt_strbuf *paths);
 void tmt_scan_records_load(const char *workdir, uint64_t build_id, tmt_scan_summary *sum);
 void tmt_scan_summary_warn(const tmt_scan_summary *sum, FILE *fp);
 bool tmt_scan_summary_notable(const tmt_scan_summary *sum, uint32_t total_mutants);

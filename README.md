@@ -79,6 +79,8 @@ tmtc analyze \
 
 ### When a Run Finds Nothing
 
+An instrumented build may scan a header while missing a C file included by a harness. For existing C files explicitly named by path or line range, tmtc warns when the current build has no direct scan record. JSON then includes `scan.unscanned_count` and the first 16 paths in `scan.unscanned_files`, even with `--quiet`. Force a rebuild through `CC` or use `--source-only` with `--parse-arg` as needed. This warning leaves the exit status unchanged. `--fail-on-empty` still checks the entire selection.
+
 A zero-mutant run says why. Every report (`text`, `markdown`, `html`, and the `scan` object in `json`) lists the libclang diagnostics, the compiler arguments handed to the parser, and how many candidates were left out (outside `--lines`, needing `--full`, macro-generated, constant context, unsupported type, rule filters).
 
 - **Parsed cleanly, nothing in scope**: exit `0` with the counts above.

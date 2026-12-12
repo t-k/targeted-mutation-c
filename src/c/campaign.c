@@ -1434,6 +1434,44 @@ static int collect_target_files(const tmt_config *cfg, const char *abs_proj,
   return 0;
 }
 
+/* A clean scan without any sites still produces a record. Check only
+   literal C targets, never infer a missing scan from an empty finding set. */
+static void check_explicit_scans(const tmt_config *cfg, const char *root, const tmt_strbuf *paths,
+                                 tmt_scan_summary *sum) {
+  const char *patterns[TMT_INCLUDE_MAX];
+  for (int i = 0; i < cfg->include_count; i++) patterns[i] = cfg->include_globs[i];
+  target_file_list missing = {0};
+  for (int i = 0; i < cfg->include_count + cfg->line_range_count; i++) {
+    const char *name = i < cfg->include_count ? patterns[i] : cfg->line_ranges[i - cfg->include_count].path;
+    if (!has_suffix(name, ".c")) continue;
+    char path[PATH_MAX], resolved[PATH_MAX], rel[512];
+    int n = snprintf(path, sizeof(path), "%s%s%s", name[0] == '/' ? "" : root, name[0] == '/' ? "" : "/", name);
+    struct stat st;
+    if (n < 0 || (size_t)n >= sizeof(path) || !realpath(path, resolved) ||
+        !path_under_proj(resolved, root, rel) || stat(resolved, &st) != 0 || !S_ISREG(st.st_mode) ||
+        matches_exclude(cfg, root, rel) || tfl_contains(&missing, rel)) continue;
+    if (i >= cfg->include_count && !matches_any_pattern(root, patterns, cfg->include_count, rel)) continue;
+    if (i < cfg->include_count && cfg->line_range_count) {
+      int j = 0;
+      while (j < cfg->line_range_count && !tmt_path_matches_pattern(root, cfg->line_ranges[j].path, rel)) j++;
+      if (j == cfg->line_range_count) continue;
+    }
+    char clean[512];
+    tmt_sanitize_terminal(rel, clean, sizeof(clean));
+    size_t off = 0;
+    while (off < paths->len && strcmp(paths->data + off, clean)) off += strlen(paths->data + off) + 1;
+    if (off < paths->len) continue;
+    tfl_push_raw(&missing, resolved, rel);
+    if (sum->unscanned_count < 16)
+      snprintf(sum->unscanned_files[sum->unscanned_count], 512, "%s", clean);
+    sum->unscanned_count++;
+    if (!cfg->quiet)
+      fprintf(stderr, "[tmtc] warning: not scanned: %s (no direct scan through CC in this build). "
+                      "Force a rebuild or use --source-only with --parse-arg for included C files.\n", clean);
+  }
+  tfl_free(&missing);
+}
+
 /* Search paths use first-match precedence; options such as -D/-U and -std use the last setting. */
 static bool explicit_include_path(const char *arg) {
   return strncmp(arg, "-I", 2) == 0 || strncmp(arg, "-iquote", 7) == 0 ||
@@ -3886,7 +3924,11 @@ static int run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_s
     }
   } else {
     load_manifests(workdir, build_id, &manifest_bid, &sites, &obj_mismatch, &manifest_count);
-    tmt_scan_records_load(workdir, build_id, &stats->scan);
+    tmt_strbuf scanned;
+    sb_init(&scanned);
+    tmt_scan_records_load_paths(workdir, build_id, &stats->scan, &scanned);
+    if (!empty_since) check_explicit_scans(cfg, abs_proj, &scanned, &stats->scan);
+    sb_free(&scanned);
     if (!cfg->quiet) tmt_scan_summary_warn(&stats->scan, stderr);
     /* Directly scan explicitly targeted headers (or all project headers with --include-headers) for source-replay */
     if (scan_headers) {
