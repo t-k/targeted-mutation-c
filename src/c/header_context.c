@@ -119,10 +119,14 @@ static void collect_include(const char *path, void *data) {
   char relative[PATH_MAX], resolved[PATH_MAX];
   if (path[0] != '/') {
     int n = snprintf(relative, sizeof(relative), "%s/%s", ctx->directory, path);
-    if (n < 0 || (size_t)n >= sizeof(relative)) return;
+    if (n < 0 || (size_t)n >= sizeof(relative)) {
+      ctx->incomplete = true;
+      return;
+    }
     path = relative;
   }
-  if (realpath(path, resolved)) sb_append(&ctx->includes, resolved, strlen(resolved) + 1);
+  if (!realpath(path, resolved) || sb_append(&ctx->includes, resolved, strlen(resolved) + 1) != 0)
+    ctx->incomplete = true;
 }
 
 const tmt_header_context *tmt_header_context_find(tmt_header_context *contexts, size_t count,
@@ -131,8 +135,9 @@ const tmt_header_context *tmt_header_context_find(tmt_header_context *contexts, 
     tmt_header_context *ctx = &contexts[i];
     if (!ctx->scanned) {
       tmt_scan_opts opts = { .visit_include = collect_include, .include_data = ctx };
-      tmt_site_list ignored;
-      (void)tmt_ast_scan_file(ctx->input_path, ctx->source, ctx->args, ctx->argc, &opts, &ignored);
+      tmt_site_list scan;
+      if (tmt_ast_scan_file(ctx->input_path, ctx->source, ctx->args, ctx->argc, &opts, &scan) != 0 ||
+          scan.parse_errors) ctx->incomplete = true;
       ctx->scanned = true;
     }
     for (size_t off = 0; off < ctx->includes.len;) {

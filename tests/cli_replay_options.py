@@ -107,6 +107,20 @@ class Replay(unittest.TestCase):
                     self.assertEqual(report["summary"]["source_replays"], int(included))
                     self.assertEqual(report["summary"]["probe_replays"], int(not included))
 
+    def test_removed_harness(self):
+        self.src.write_text("int f(int n) { return n > 3; }\n")
+        (self.root / "main.c").write_text("int f(int); int main(void) { return !f(4); }\n")
+        (self.root / "template").write_text('#include "sample.c"\nint main(void) { return f(3); }\n')
+        compile = ('"$CC" sample.c main.c -o app && cp template generated.c && '
+                   '"$CC" generated.c -o replay && rm generated.c')
+        p = subprocess.run([binary, "analyze", "--no-config", "--lines", "sample.c:1",
+                            "--rule", "comparison-boundary", "--build-cmd", compile,
+                            "--test-cmd", "./replay && ./app"], cwd=self.root, capture_output=True, text=True)
+        self.assertEqual(p.returncode, 2, p)
+        self.assertIn("include graph", p.stderr)
+        self.assertIn("--source-only", p.stderr)
+        self.check("--source-only", "--rule", "comparison-boundary", compile=compile, test="./replay && ./app")
+
     def test_missing_env(self):
         rows = self.check(test="env -i ./app", rc=3)["findings"]
         self.assertTrue(rows)

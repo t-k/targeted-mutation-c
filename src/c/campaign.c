@@ -3034,6 +3034,14 @@ static void check_included_sources(tmt_mutant_list *mutants, const char *abs_pro
     }
     if (included) require_source_copy(m);
   }
+  for (size_t k = 0; !quiet && k < count; k++) {
+    if (!contexts[k].incomplete) continue;
+    char clean[512];
+    tmt_sanitize_terminal(contexts[k].source, clean, sizeof(clean));
+    fprintf(stderr, "[tmtc] warning: incomplete include graph for %s. Probes may miss uninstrumented copies. "
+                    "Rebuild all affected files with --source-only to confirm.\n", clean);
+    break;
+  }
   tmt_header_contexts_free(contexts, count);
 }
 

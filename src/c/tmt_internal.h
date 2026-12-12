@@ -486,6 +486,7 @@ typedef struct tmt_header_context_s {
   const char **args;
   int argc;
   bool scanned;
+  bool incomplete;
   tmt_strbuf includes;
 } tmt_header_context;
 

@@ -1591,13 +1591,6 @@ int tmt_ast_scan_file(const char *abs_path, const char *rel_path,
     return -1;
   }
 
-  if (opts->visit_include) {
-    g_lc.getInclusions(tu, visit_inclusion, (void *)opts);
-    g_lc.disposeTranslationUnit(tu);
-    g_lc.disposeIndex(idx);
-    return 0;
-  }
-
   unsigned ndiag = g_lc.getNumDiagnostics(tu);
   for (unsigned i = 0; i < ndiag; i++) {
     CXDiagnostic d = g_lc.getDiagnostic(tu, i);
@@ -1607,6 +1600,13 @@ int tmt_ast_scan_file(const char *abs_path, const char *rel_path,
       if (out->parse_diag_count < TMT_SCAN_DIAG_MAX) capture_diagnostic(d, out);
     }
     g_lc.disposeDiagnostic(d);
+  }
+
+  if (opts->visit_include) {
+    g_lc.getInclusions(tu, visit_inclusion, (void *)opts);
+    g_lc.disposeTranslationUnit(tu);
+    g_lc.disposeIndex(idx);
+    return 0;
   }
 
   scan_ctx ctx;
