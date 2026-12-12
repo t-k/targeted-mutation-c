@@ -46,8 +46,10 @@ with tempfile.TemporaryDirectory() as tmp:
     (Path(tmp) / "x.c").write_text("int main(int argc, char **argv) { return argc >= 2; }\n")
     cmd = [tmtc, "analyze", "--dir", tmp, "--no-config", "--format", "json", "--source-only",
            "--rule", "comparison-boundary", "--timeout", "1", "--build-cmd", "$CC x.c -o app",
-           "--test-cmd", 'case $PWD in */iso-*) sleep 5;; esac; ./app', "x.c"]
+           "--test-cmd", 'case $PWD in */iso-*) sleep 20;; esac; ./app', "x.c"]
     res = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
     findings = json.loads(res.stdout)["findings"]
-    assert findings and all("test" in m["detail"] and "--timeout" in m["detail"] for m in findings), res
+    assert len(findings) == 1 and findings[0]["verdict"] == "timeout", res
+    detail = findings[0]["detail"]
+    assert "tests ran past their time limit of 5 s" in detail and "--timeout" in detail, res
 print("[cli] Measured source replay ETA and test timeout verified.")
