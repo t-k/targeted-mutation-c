@@ -9,7 +9,7 @@
 #include "Custard.h"
 #include "tmt_c_rt.h"
 
-#define TMT_VERSION "0.10.0"
+#define TMT_VERSION "0.11.0"
 
 /* A struct stat's modification time as a struct timespec */
 #ifdef __APPLE__
@@ -542,6 +542,8 @@ typedef struct tmt_proc_result_s {
   bool grace_exited;
   bool forced_kill;
   bool spawn_failed;
+  int failure_errno;
+  const char *failure_step;
   bool saw_rt_err;
   /* stderr said a process was stopped by a signal (make's "*** [t] Killed", a driver's "failed due to
      signal"), read over the whole stream: a parallel build's later output cannot push it out */
@@ -551,6 +553,8 @@ typedef struct tmt_proc_result_s {
   char stderr_tail[1024];
 } tmt_proc_result;
 
+void tmt_process_failure(char detail[256], const char *where, const tmt_proc_result *r);
+void tmt_append_trial_stderr(char detail[256], const tmt_proc_result *r);
 void tmt_runner_install_signal_handlers(void);
 /* Each command gets a TMPDIR of its own under the inherited one, removed once it ends (the default),
    or the inherited TMPDIR itself */

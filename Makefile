@@ -80,6 +80,8 @@ test: build $(BUILD)/test_core $(BUILD)/test_scan_diag $(BUILD)/test_manifest
 	./$(BUILD)/test_manifest "$$(mktemp -d $(BUILD)/manifest-XXXXXX)"
 	TMT_BUILD_DIR=$(BUILD) sh tests/test_semantics.sh
 	TMT_BUILD_DIR=$(BUILD) sh tests/test_cli.sh
+	python3 tests/cli_bounds.py "$(abspath $(BUILD))/tmtc"
+	python3 tests/cli_replay_options.py "$(abspath $(BUILD))/tmtc"
 	python3 tests/cli_gates.py "$(abspath $(BUILD))/tmtc"
 	python3 tests/cli_scan_cases.py "$(abspath $(BUILD))/tmtc"
 	python3 tests/cli_selector_cases.py "$(abspath $(BUILD))/tmtc"

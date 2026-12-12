@@ -52,14 +52,25 @@ class Replay(unittest.TestCase):
                         self.assertEqual("exit=17 signal=0" in str(m), verbose)
 
     def test_ids(self):
-        self.src.write_text("int f(int n) { while (n && n) { break; }\nreturn n > 3; }\n")
+        self.src.write_text("int f(int n) { while (n && n) { break; }\nreturn (n > 3) + (n > 3); }\n")
         def ids(profile):
             rows = self.check("--mutators", profile, "--rule", "comparison-boundary",
                               line="sample.c:2", mode="list")["findings"]
-            self.assertTrue(rows)
+            self.assertEqual(len({m["id"] for m in rows}), 2)
             return [m["id"] for m in rows]
         for profile in ("full", "source-only"):
             self.assertEqual(ids(profile), ids("targeted"))
+
+    def test_baseline_upgrade(self):
+        old = self.root / "old.tsv"
+        original = "BLV1\t5c613244de2960fc\tsample.c\n"
+        old.write_text(original)
+        for flag in ("--baseline", "--write-baseline"):
+            self.check("--source-only", flag, old, rc=1)
+            self.assertEqual(old.read_text(), original)
+        self.check("--source-only", "--write-baseline", old, "--replace-baseline", test="true", rc=2)
+        self.assertIn("BLV2\t", old.read_text())
+        self.check("--source-only", "--baseline", old, test="true")
 
     def test_include(self):
         (self.root / "inc").mkdir()
@@ -86,6 +97,22 @@ class Replay(unittest.TestCase):
             self.assertEqual(rows[0]["verdict"], "unstable")
             self.assertIn("exit=19 signal=0 reached=1", rows[0]["detail"])
             self.assertEqual("marker-473" in str(rows), bool(options))
+
+    def test_recheck(self):
+        self.src.write_text("int f(int n) { return n && n; }\nint main(void) { return !f(3); }\n")
+        test = ('case "$TMT_C_TRACE_DIR" in */recheck-*) exit 21;; esac; '
+                './app && if test -n "$TMT_C_MUTANT"; then exit 18; fi')
+        rows = self.check("--full", "--rule", "logical-op", test=test, rc=3)["findings"]
+        self.assertIn("trace integrity failure during serial recheck", rows[0]["detail"])
+        self.assertIn("recheck exit=21 signal=0", rows[0]["detail"])
+
+    def test_signal(self):
+        test = './app || { echo %s >&2; kill -TERM $$; }' % ("discard" + "x"*1500 + "tail-end")
+        rows = self.check("--source-only", "--trial-stderr", "--rule", "comparison-boundary",
+                          test=test)["findings"]
+        self.assertIn("signal=15", rows[0]["detail"])
+        self.assertTrue(rows[0]["detail"].endswith("tail-end"))
+        self.assertNotIn("discard", rows[0]["detail"])
 
     def test_timeouts(self):
         for options in ([], ["--timeout-as-killed"]):

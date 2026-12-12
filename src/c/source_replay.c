@@ -779,7 +779,7 @@ int tmt_source_replay_mutant(const tmt_config *cfg, const char *abs_proj, const 
     iso_rm_rf(iso_dir);
     *out_verdict = TMT_V_ERROR;
     snprintf(out_evidence, 32, "source-replay");
-    snprintf(out_detail, 256, "failed to spawn isolated build");
+    tmt_process_failure(out_detail, "isolated build", &bres);
     return -1;
   }
   if (build_sec) *build_sec = bres.elapsed_sec;
@@ -872,7 +872,7 @@ int tmt_source_replay_mutant(const tmt_config *cfg, const char *abs_proj, const 
     iso_rm_rf(iso_dir);
     *out_verdict = TMT_V_ERROR;
     snprintf(out_evidence, 32, "source-replay");
-    snprintf(out_detail, 256, "failed to spawn isolated test");
+    tmt_process_failure(out_detail, "isolated test", &tres);
     return -1;
   }
   iso_rm_rf(iso_dir);
@@ -895,7 +895,10 @@ int tmt_source_replay_mutant(const tmt_config *cfg, const char *abs_proj, const 
   } else if (tres.exit_code != 0 || tres.term_sig != 0) {
     *out_verdict = TMT_V_KILLED;
     snprintf(out_evidence, 32, tres.term_sig != 0 ? "replayed-crash" : "source-replay");
-    if (cfg->sanitizer_replay) {
+    if (cfg->trial_stderr && !cfg->sanitizer_replay) {
+      snprintf(out_detail, 256, "test exit=%d signal=%d", tres.exit_code, tres.term_sig);
+      tmt_append_trial_stderr(out_detail, &tres);
+    } else if (cfg->sanitizer_replay) {
       char tail[200];
       output_tail(&tres, tail);
       snprintf(out_detail, 256, "test %s=%d%s%s", tres.term_sig ? "signal" : "exit",

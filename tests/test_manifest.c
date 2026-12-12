@@ -379,6 +379,11 @@ static void test_replay_eta(void) {
 }
 
 int main(int argc, char **argv) {
+  tmt_proc_result child;
+  assert(tmt_runner_exec("true", "/dev/null/missing", NULL, 5, 1, false, &child) != 0);
+  assert(child.spawn_failed && child.failure_errno == ENOTDIR && strcmp(child.failure_step, "chdir") == 0);
+  assert(tmt_runner_exec("exit 126", ".", NULL, 5, 1, false, &child) == 0);
+  assert(!child.spawn_failed && child.exit_code == 126);
   test_replay_eta();
   test_multiline_source_mutant();
   test_margin_source_form();

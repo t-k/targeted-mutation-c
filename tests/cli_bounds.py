@@ -39,6 +39,11 @@ source += """static int percent(const struct names *p) {
   int n = snprintf(dst, sizeof(dst), "P%%/%s", p->a);
   return n > 0;
 }
+static int plain(const struct names *p) {
+  char dst[80];
+  int n = snprintf(dst, sizeof(dst), "%s", p->a);
+  return n < 64;
+}
 static int upper(const struct names *p) {
   char dst[80];
   int n = snprintf(dst, sizeof(dst), "P%%/%s", p->a);
@@ -46,8 +51,9 @@ static int upper(const struct names *p) {
 }
 """
 expected[source.split('return n >')[0].count("\n") + 1] = "[3, 66]"
-expected[source.split('return n <')[0].count("\n") + 1] = "inside"
-source += 'int main(void) { struct names n = {"a", "b", "c"}; return !(percent(&n) && upper(&n) && '
+expected[source.split('return n < 64')[0].count("\n") + 1] = "[0, 63]"
+expected[source.split('return n < 66')[0].count("\n") + 1] = "inside"
+source += 'int main(void) { struct names n = {"a", "b", "c"}; return !(percent(&n) && plain(&n) && upper(&n) && '
 source += ' && '.join(f'f{i}(&n)' for i in range(len(cases))) + '); }\n'
 
 with tempfile.TemporaryDirectory() as tmp:

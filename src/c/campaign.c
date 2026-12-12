@@ -1126,10 +1126,13 @@ static void compute_stats(const tmt_mutant_list *mutants, tmt_stats *stats) {
   stats->non_viable = 0;
   stats->ignored = 0;
   stats->incomplete = 0;
+  stats->timed_out = 0;
   stats->unevaluated = 0;
 
   for (size_t i = 0; i < mutants->count; i++) {
     const tmt_mutant *m = &mutants->items[i];
+    /* Count final findings, including resumed results and merged copies. */
+    if (m->verdict == TMT_V_TIMEOUT || strcmp(m->evidence, "timeout-killed") == 0) stats->timed_out++;
     switch (m->verdict) {
       case TMT_V_KILLED:
         stats->killed++;
@@ -2500,7 +2503,6 @@ static void *eval_worker_fn(void *arg) {
       if (sdet[0]) snprintf(m->detail, sizeof(m->detail), "%s", sdet);
       pthread_mutex_lock(&wp->mu);
       wp->stats->source_replays++;
-      if (sv == TMT_V_TIMEOUT || strcmp(sev, "timeout-killed") == 0) wp->stats->timed_out++;
       wp_record_replay_locked(wp, m->duration_sec, build_sec, test_sec);
       record_checkpoint(wp->cfg->checkpoint_path, wp->ckpt_fp, m);
       wp_record_progress_locked(wp, m->verdict);
@@ -2637,7 +2639,7 @@ static void *eval_worker_fn(void *arg) {
     bool any_slot_diverged = false;
     bool any_slot_reached = false;
     bool any_missing_done = false;
-    bool inc_to = false, inc_grace = false, inc_force = false;
+    bool inc_grace = false, inc_force = false;
     double total_dur = 0.0;
     bool finalized = false;
 
@@ -2689,7 +2691,7 @@ static void *eval_worker_fn(void *arg) {
         rm_rf_dir(trial_dir);
         m->verdict = TMT_V_ERROR;
         snprintf(m->evidence, sizeof(m->evidence), "replayed");
-        snprintf(m->detail, sizeof(m->detail), "failed to spawn test command during trial");
+        tmt_process_failure(m->detail, "trial", &r);
         finalized = true;
         break;
       }
@@ -2726,7 +2728,6 @@ static void *eval_worker_fn(void *arg) {
         snprintf(m->detail, sizeof(m->detail), "variable RHS reached domain endpoint");
         finalized = true;
       } else if (r.timed_out) {
-        inc_to = true;
         inc_grace = r.grace_exited;
         inc_force = r.forced_kill;
         if (wp->cfg->timeout_as_killed && (slot_diverged || (!is_cmp_rule && slot_reached))) {
@@ -2757,6 +2758,10 @@ static void *eval_worker_fn(void *arg) {
           snprintf(m->evidence, sizeof(m->evidence), r.term_sig != 0 ? "replayed-crash" : "replayed");
           snprintf(m->killed_by, sizeof(m->killed_by), "%s", run_label);
           finalized = true;
+          if (wp->cfg->trial_stderr) {
+            snprintf(m->detail, sizeof(m->detail), "test exit=%d signal=%d reached=%d", r.exit_code, r.term_sig, slot_reached);
+            tmt_append_trial_stderr(m->detail, &r);
+          }
         } else if (!is_cmp_rule && slot_reached) {
           char recheck_dir[1280];
           snprintf(recheck_dir, sizeof(recheck_dir), "%s/recheck-%zu-%zu", wp->workdir, i, ri);
@@ -2780,15 +2785,22 @@ static void *eval_worker_fn(void *arg) {
                             ts2.any_error_marker || ts2.any_corrupt_done ||
                             ts2.any_overflow_or_reentrant || ts2.expected_build_starts == 0;
           bool r2_reached = !r2_corrupt && ((ts2.target_slot.reached != 0) || ts2.any_reached_event);
-          trace_summary_free(&ts2);
           rm_rf_dir(recheck_dir);
 
           if (r2_corrupt) {
             m->verdict = TMT_V_ERROR;
             snprintf(m->evidence, sizeof(m->evidence), "replayed");
-            snprintf(m->detail, sizeof(m->detail), "trace integrity or spawn failure during serial recheck");
+            if (crc != 0 || ctrl_r.spawn_failed) {
+              tmt_process_failure(m->detail, "serial recheck control", &ctrl_r);
+            } else if (mrc != 0 || mut_r2.spawn_failed) {
+              tmt_process_failure(m->detail, "serial recheck mutant", &mut_r2);
+            } else {
+              snprintf(m->detail, sizeof(m->detail),
+                       "trace integrity failure during serial recheck (starts=%d expected_build=%d corrupt=%d err=%d ovf=%d)",
+                       ts2.start_count, ts2.expected_build_starts, ts2.any_corrupt_done,
+                       ts2.any_error_marker, ts2.any_overflow_or_reentrant);
+            }
           } else if (mut_r2.timed_out) {
-            inc_to = true;
             inc_grace = mut_r2.grace_exited;
             inc_force = mut_r2.forced_kill;
             if (wp->cfg->timeout_as_killed && ctrl_r.exit_code == 0 && !ctrl_r.timed_out && r2_reached) {
@@ -2809,11 +2821,23 @@ static void *eval_worker_fn(void *arg) {
             snprintf(m->evidence, sizeof(m->evidence), "replayed");
             snprintf(m->detail, sizeof(m->detail), "failure did not reproduce cleanly against control");
           }
+          if (!crc && !mrc && !ctrl_r.spawn_failed && !mut_r2.spawn_failed &&
+              (m->verdict == TMT_V_ERROR || m->verdict == TMT_V_UNSTABLE || wp->cfg->trial_stderr)) {
+            size_t used = strlen(m->detail);
+            snprintf(m->detail + used, sizeof(m->detail) - used,
+                     "%scontrol exit=%d signal=%d; recheck exit=%d signal=%d reached=%d",
+                     used ? "; " : "", ctrl_r.exit_code, ctrl_r.term_sig, mut_r2.exit_code, mut_r2.term_sig,
+                     !!(ts2.target_slot.reached || ts2.any_reached_event));
+            if (wp->cfg->trial_stderr) tmt_append_trial_stderr(m->detail, ctrl_r.exit_code ? &ctrl_r : &mut_r2);
+          }
+          trace_summary_free(&ts2);
           finalized = true;
         } else {
           m->verdict = TMT_V_UNSTABLE;
           snprintf(m->evidence, sizeof(m->evidence), "replayed");
-          snprintf(m->detail, sizeof(m->detail), "abnormal exit without proven divergence");
+          snprintf(m->detail, sizeof(m->detail), "abnormal exit without proven divergence; exit=%d signal=%d reached=%d",
+                   r.exit_code, r.term_sig, slot_reached);
+          if (wp->cfg->trial_stderr) tmt_append_trial_stderr(m->detail, &r);
           finalized = true;
         }
       } else if (ts.any_missing_done || ts.done_count == 0 || ts.any_alive_fork_child) {
@@ -2854,7 +2878,6 @@ static void *eval_worker_fn(void *arg) {
 
     pthread_mutex_lock(&wp->mu);
     wp->stats->probe_replays++;
-    if (inc_to) wp->stats->timed_out++;
     if (inc_grace) wp->stats->grace_exited++;
     if (inc_force) wp->stats->forced_kills++;
     record_checkpoint(wp->cfg->checkpoint_path, wp->ckpt_fp, m);

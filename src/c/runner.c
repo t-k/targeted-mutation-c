@@ -733,6 +733,23 @@ int tmt_runner_exec_build(const char *cmd, const char *cwd, const char *const *e
   return rc;
 }
 
+void tmt_process_failure(char detail[256], const char *where, const tmt_proc_result *r) {
+  snprintf(detail, 256, "%s during %s (%s, errno=%d: %s)",
+           r->failure_step && strcmp(r->failure_step, "wait") == 0 ? "wait failure" : "spawn failure",
+           where, r->failure_step ? r->failure_step : "unknown", r->failure_errno, strerror(r->failure_errno));
+}
+
+void tmt_append_trial_stderr(char detail[256], const tmt_proc_result *r) {
+  char clean[sizeof(r->stderr_tail)];
+  tmt_sanitize_terminal(r->stderr_tail, clean, sizeof(clean));
+  size_t used = strlen(detail), n = strlen(clean);
+  if (!n || used + 10 >= 256) return;
+  size_t room = 255 - used - 9; /* "; stderr=" */
+  size_t from = n > room ? n - room : 0;
+  while (from < n && ((unsigned char)clean[from] & 0xc0) == 0x80) from++;
+  snprintf(detail + used, 256 - used, "; stderr=%s", clean + from);
+}
+
 int tmt_runner_exec(const char *cmd, const char *cwd, const char *const *extra_env,
                     double timeout_sec, double kill_grace_sec, bool network_none,
                     tmt_proc_result *out) {
@@ -817,6 +834,8 @@ static int runner_exec(const char *cmd, const char *cwd, const char *const *extr
   }
   char **child_envp = build_child_envp(extra_env);
   if (!child_envp) {
+    out->failure_errno = errno;
+    out->failure_step = "environment";
     out->spawn_failed = true;
     return -1;
   }
@@ -835,6 +854,8 @@ static int runner_exec(const char *cmd, const char *cwd, const char *const *extr
   }
   int err_pipe[2];
   if (pipe(err_pipe) != 0) {
+    out->failure_errno = errno;
+    out->failure_step = "pipe";
     pthread_mutex_unlock(&g_spawn_mu);
     free(child_envp);
     out->spawn_failed = true;
@@ -850,6 +871,8 @@ static int runner_exec(const char *cmd, const char *cwd, const char *const *extr
 
   pid_t pid = fork();
   if (pid < 0) {
+    out->failure_errno = errno;
+    out->failure_step = "fork";
     pthread_mutex_unlock(&g_spawn_mu);
     free(child_envp);
     close(err_pipe[0]);
@@ -968,10 +991,12 @@ static int runner_exec(const char *cmd, const char *cwd, const char *const *extr
       pid_t wr;
       while ((wr = waitpid(pid, &status, 0)) < 0 && errno == EINTR) {}
       status_valid = (wr == pid);
+      if (!status_valid) out->failure_errno = errno;
       reaped = true;
       break;
     } else if (wid < 0 && errno == ECHILD) {
       /* Child was already reaped externally; exit status is unknown, do not signal PGID */
+      out->failure_errno = errno;
       status_valid = false;
       reaped = true;
       break;
@@ -990,6 +1015,7 @@ static int runner_exec(const char *cmd, const char *cwd, const char *const *extr
       pid_t wr;
       while ((wr = waitpid(pid, &status, 0)) < 0 && errno == EINTR) {}
       status_valid = (wr == pid);
+      if (!status_valid) out->failure_errno = errno;
       reaped = true;
       break;
     }
@@ -1053,6 +1079,7 @@ static int runner_exec(const char *cmd, const char *cwd, const char *const *extr
 
   out->elapsed_sec = tmt_now_sec() - t0;
   if (!status_valid) {
+    out->failure_step = "wait";
     out->spawn_failed = true;
     out->exit_code = -1;
     return -1;
