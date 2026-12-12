@@ -60,6 +60,14 @@ int main(void) { int a[] = {1, 0}; return f(a, 0, 1, 1) || f(a, 1, 1, 1); }
             found = run_case(body, "", "list", "comparison-boundary")
             self.assertEqual([m["verdict"] for m in found], ["ignored"], found)
 
+    def test_or_chain(self):
+        body = "int f(int a, int b, int c) { return a || b || c; }\n"
+        test = "int f(int, int, int); int main(void) { return !f(0, 1, 0); }\n"
+        found = run_case(body, test, "analyze", "logical-op", "--source-only", flags="-Wall -Werror -Wparentheses")
+        self.assertEqual({"((a) && (b))", "((a || b) && (c))"}, {m["replacement"] for m in found})
+        for m in found:
+            self.assertEqual((m["verdict"], m["evidence"]), ("killed", "source-replay"), m)
+
     def test_chain(self):
         body = "int f(int a, int b, long long c) { return a && b && c == 0LL; }\n"
         test = """int f(int, int, long long);
