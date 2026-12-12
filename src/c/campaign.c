@@ -570,6 +570,14 @@ static int load_manifests(const char *workdir, uint64_t expected_build_id,
   return 0;
 }
 
+static bool candidate_matches(const tmt_config *cfg, const char *id) {
+  for (unsigned i = 0; i < cfg->candidate_count; i++) {
+    const char *prefix = cfg->candidate_filters[i];
+    if (strncmp(id, prefix, strlen(prefix)) == 0) return true;
+  }
+  return cfg->candidate_count == 0;
+}
+
 static bool rule_filtered(const tmt_config *cfg, uint32_t rule) {
   const char *rn = tmt_rule_name(rule);
   if (cfg->only_rule_count > 0) {
@@ -2479,6 +2487,7 @@ static void *eval_worker_fn(void *arg) {
       if (sdet[0]) snprintf(m->detail, sizeof(m->detail), "%s", sdet);
       pthread_mutex_lock(&wp->mu);
       wp->stats->source_replays++;
+      if (sv == TMT_V_TIMEOUT || strcmp(sev, "timeout-killed") == 0) wp->stats->timed_out++;
       wp_record_replay_locked(wp, m->duration_sec, build_sec, test_sec);
       record_checkpoint(wp->cfg->checkpoint_path, wp->ckpt_fp, m);
       wp_record_progress_locked(wp, m->verdict);
@@ -3748,6 +3757,7 @@ static int run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_s
             }
           }
         }
+        if (!context && !is_header_ext(path)) context = tmt_header_context_find(contexts, context_count, path);
         int scan_rc = scan_single_file_direct(cfg, abs_proj, path, tfiles.items[i].rel_path,
                                               &direct_sopts, &fsites, &stats->scan, context);
         if (!context && fsites.parse_errors && !cfg->quiet) {
@@ -3890,7 +3900,7 @@ static int run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_s
     tmt_mutant *m = &all_mutants.items[i];
     if (rule_filtered(cfg, m->rule)) { stats->scan.filtered_by_rule++; continue; }
     size_t shard_key = source_ordinal[i];
-    if ((cfg->candidate_filter[0] && strncmp(m->id, cfg->candidate_filter, strlen(cfg->candidate_filter)) != 0) ||
+    if (!candidate_matches(cfg, m->id) ||
         (cfg->shard_count > 0 && ((int)(shard_key % (size_t)cfg->shard_count) + 1) != cfg->shard_index)) {
       stats->scan.filtered_by_selection++;
       continue;
@@ -4274,6 +4284,10 @@ static int run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_s
       mutants->items[i].verdict = TMT_V_ERROR;
       snprintf(mutants->items[i].evidence, sizeof(mutants->items[i].evidence), "static");
       char who[96] = "";
+      if (!base_ts.start_count && !base_ts.any_corrupt_done && !base_ts.any_error_marker &&
+          !base_ts.any_overflow_or_reentrant) {
+        snprintf(who, sizeof(who), "; check that child processes inherit TMT_C_TRACE_DIR and TMT_C_MUTANT");
+      }
       if (base_ts.any_missing_done && base_ts.missing_done_pid > 0) {
         snprintf(who, sizeof(who), "; no .done from %s (pid %ld), stopped before it exited?",
                  base_ts.missing_done_prog[0] ? base_ts.missing_done_prog : "a program", base_ts.missing_done_pid);

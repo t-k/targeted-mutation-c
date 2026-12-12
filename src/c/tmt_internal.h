@@ -240,7 +240,9 @@ typedef struct tmt_config_s {
   char explain_from[512];
   char after_abnormal_exit[512];
   char after_failed_trial[512];
-  char candidate_filter[64];
+  char candidate_filters[256][17];
+  unsigned candidate_count;
+  bool trial_stderr;
   char include_globs[TMT_INCLUDE_MAX][256];
   int include_count;
   char exclude_globs[TMT_EXCLUDE_MAX][256];

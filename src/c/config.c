@@ -95,7 +95,7 @@ static const char *known_flags[] = {
   "--skip-killed-from", "--sample-prior-killed",
   "--format", "--out", "--json-out", "--jsonl-out", "--sarif-out",
   "--markdown-out", "--html-out", "--markdown-summary", "--emit-todos",
-  "--from", "--show-unreached", "--show-killed", "--show-non-viable",
+  "--from", "--trial-stderr", "--show-unreached", "--show-killed", "--show-non-viable",
   "--ignore-likely-equivalent", "--min-score", "--fail-on-empty", "--fail-on-parse-error", "--no-test-files",
   "--require-reached", "--quiet", "-q", "--verbose", "-v", "--progress",
   "--list", "--list-rules", "--version", "--help", "-h",
@@ -497,6 +497,11 @@ int tmt_cli_parse(int argc, char **argv, tmt_config *cfg, char *err, size_t err_
     const char *a = argv[i];
     const char *eq = strncmp(a, "--", 2) == 0 ? strchr(a, '=') : NULL;
     /* The word after `--build-cmd` and the like is its value even when it looks like `--x=y`. */
+    if (!value_next && strncmp(a, "-j", 2) == 0 && a[2] && strspn(a + 2, "0123456789") == strlen(a + 2)) {
+      split[n++] = "-j";
+      split[n++] = argv[i] + 2;
+      continue;
+    }
     if (value_next || !eq) {
       value_next = !value_next && (is_value_flag(a, strlen(a)) || strcmp(a, "-j") == 0);
       split[n++] = argv[i];
@@ -684,7 +689,13 @@ static int parse_split_args(int argc, char **argv, tmt_config *cfg, char *err, s
       snprintf(only ? cfg->only_rules[*count] : cfg->exclude_rules[*count], 64, "%s", v);
       (*count)++;
     } else if (strcmp(a, "--candidate") == 0 && i + 1 < argc) {
-      snprintf(cfg->candidate_filter, sizeof(cfg->candidate_filter), "%s", argv[++i]);
+      const char *prefix = argv[++i];
+      size_t len = strlen(prefix);
+      if (!len || len > 16 || cfg->candidate_count >= 256) {
+        snprintf(err, err_cap, "--candidate requires 1-16 characters (up to 256 prefixes)");
+        return -1;
+      }
+      memcpy(cfg->candidate_filters[cfg->candidate_count++], prefix, len + 1);
     } else if (strcmp(a, "--deterministic") == 0) {
       cfg->deterministic = true;
     } else if (strcmp(a, "--verify-survivors") == 0) {
@@ -803,6 +814,8 @@ static int parse_split_args(int argc, char **argv, tmt_config *cfg, char *err, s
       snprintf(cfg->explain_from, sizeof(cfg->explain_from), "%s", argv[++i]);
     } else if (strcmp(a, "--show-unreached") == 0) {
       cfg->show_unreached = true;
+    } else if (strcmp(a, "--trial-stderr") == 0) {
+      cfg->trial_stderr = true;
     } else if (strcmp(a, "--show-killed") == 0) {
       cfg->show_killed = true;
     } else if (strcmp(a, "--show-non-viable") == 0) {

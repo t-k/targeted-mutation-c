@@ -247,6 +247,7 @@ typedef struct scan_ctx_s {
   tmt_site_list *out;
   char current_fn[128];
   int in_const_ctx;
+  uint32_t fn_occ_cmp; /* Keep the targeted numbering in every profile. */
   uint32_t fn_occ_counter;
   /* Occurrences of the rules judged by rebuilding the source (arithmetic, bitwise, unary, conditions,
      return values, statements, compound assignments, increments): counted apart, so that the
@@ -1076,6 +1077,7 @@ static enum CXChildVisitResult ast_visit_node(CXCursor cursor, CXClientData data
     CXString name = g_lc.getCursorSpelling(cursor);
     const char *s = g_lc.getCString(name);
     snprintf(ctx->current_fn, sizeof(ctx->current_fn), "%s", s ? s : "");
+    ctx->fn_occ_cmp = 0;
     ctx->fn_occ_counter = 0;
     ctx->fn_occ_src = 0;
     ctx->n_src_seen = 0;
@@ -1273,6 +1275,7 @@ static enum CXChildVisitResult ast_visit_node(CXCursor cursor, CXClientData data
               return CXChildVisit_Recurse;
             }
             uint32_t occ = (is_arith || is_bit) ? ++ctx->fn_occ_src : ++ctx->fn_occ_counter;
+            if (cmp_op) occ = ++ctx->fn_occ_cmp;
             if (!in_scope) {
               ctx->out->skipped_out_of_range++;
               return CXChildVisit_Recurse;
