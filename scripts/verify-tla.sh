@@ -34,3 +34,6 @@ for model in EmptyGate SanConfirm LinkWarning; do
   "$tla" -workers auto -cleanup -config "verification/tla/$model.cfg" "verification/tla/$model.tla"
 done
 echo "TLA+ EmptyGate, SanConfirm, LinkWarning, CampaignState, RuntimePublish, RunnerLifecycle, ForkTraceSoundness, RunOutcome, ProjectLock, HeaderBuildContext, SharedTmpdir, ReplayEta, and CheckpointMode verified successfully."
+"$tla" -deadlock -workers auto -cleanup \
+  -config verification/tla/ReplayAccounting.cfg \
+  verification/tla/ReplayAccounting.tla

@@ -1,0 +1,102 @@
+"""Replay selection, diagnostic privacy and accounting across both execution modes."""
+import csv
+import json
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import unittest
+
+binary = str(Path(sys.argv.pop(1)).resolve())
+build = '"$CC" sample.c -o app'
+failure = './app || { echo marker-473 >&2; exit 17; }'
+
+
+class Replay(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.src = self.root / "sample.c"
+        self.src.write_text('int f(int n) { return n > 3; }\nint main(void) { return !f(4) || f(3); }\n')
+
+    def check(self, *args, test=failure, compile=build, line="sample.c:1", rc=0, mode="analyze"):
+        cmd = [binary, mode, "--no-config", "--format", "json", "--lines", line, *args]
+        if mode == "analyze":
+            cmd += ["--build-cmd", compile, "--test-cmd", test]
+        else:
+            cmd += ["sample.c"]
+        p = subprocess.run(cmd, cwd=self.root, text=True, capture_output=True)
+        self.assertEqual(p.returncode, rc, p.stderr + p.stdout[:800])
+        return json.loads(p.stdout)
+
+    def test_union(self):
+        rows = self.check("--source-only")["findings"]
+        ids = [m["id"] for m in rows if m["verdict"] == "killed"]
+        self.assertGreaterEqual(len(ids), 2)
+        a, b = ids[:2]
+        with open("verification/pict/replay_options.tsv") as table:
+            for row in csv.DictReader(table, delimiter="\t"):
+                with self.subTest(row=row):
+                    opts = ["-j", "2"] if row["Jobs"] == "split" else ["-j2"]
+                    verbose = row["Details"] == "on"
+                    if verbose:
+                        opts.append("--trial-stderr")
+                    order = {"forward": [a, b], "reverse": [b, a], "overlap": [a[:12], b, a, b]}
+                    for key in order[row["Order"]]:
+                        opts.append("--candidate=" + key)
+                    found = self.check("--source-only", *opts)["findings"]
+                    self.assertCountEqual([m["id"] for m in found], [a, b])
+                    for m in found:
+                        self.assertEqual("marker-473" in str(m), verbose)
+                        self.assertEqual("exit=17 signal=0" in str(m), verbose)
+
+    def test_ids(self):
+        self.src.write_text("int f(int n) { while (n && n) { break; }\nreturn n > 3; }\n")
+        def ids(profile):
+            rows = self.check("--mutators", profile, "--rule", "comparison-boundary",
+                              line="sample.c:2", mode="list")["findings"]
+            self.assertTrue(rows)
+            return [m["id"] for m in rows]
+        for profile in ("full", "source-only"):
+            self.assertEqual(ids(profile), ids("targeted"))
+
+    def test_include(self):
+        (self.root / "inc").mkdir()
+        (self.root / "inc/limit.h").write_text("#define LIMIT 3\n")
+        (self.root / "included.c").write_text('#include <limit.h>\nint f(int n) { return n > LIMIT; }\n')
+        self.src.write_text('#include "included.c"\nint main(void) { return !f(4) || f(3); }\n')
+        (self.root / "a.c").write_text("int unrelated;\n")
+        result = self.check("--source-only", "--fail-on-parse-error", line="included.c:2",
+                            compile='"$CC" -c a.c && "$CC" -Iinc sample.c -o app')
+        self.assertGreater(result["summary"]["killed"], 0)
+
+    def test_missing_env(self):
+        rows = self.check(test="env -i ./app", rc=3)["findings"]
+        self.assertTrue(rows)
+        for name in ("TMT_C_TRACE_DIR", "TMT_C_MUTANT"):
+            self.assertIn(name, rows[0]["detail"])
+
+    def test_unstable(self):
+        self.src.write_text(self.src.read_text().replace(" || f(3)", ""))
+        test = './app && if test -n "$TMT_C_MUTANT"; then echo marker-473 >&2; exit 19; fi'
+        for options in ([], ["--trial-stderr"]):
+            rows = self.check("--rule", "comparison-boundary", "--verify-survivors", *options,
+                              test=test, rc=3)["findings"]
+            self.assertEqual(rows[0]["verdict"], "unstable")
+            self.assertIn("exit=19 signal=0 reached=1", rows[0]["detail"])
+            self.assertEqual("marker-473" in str(rows), bool(options))
+
+    def test_timeouts(self):
+        for options in ([], ["--timeout-as-killed"]):
+            report = self.root / "summary.jsonl"
+            result = self.check("--source-only", "--rule", "comparison-boundary", "--timeout", "1",
+                                "--jsonl-out", str(report), *options, test="./app || sleep 20", rc=0 if options else 3)
+            self.assertEqual(result["findings"][0]["verdict"], "killed" if options else "timeout")
+            for summary in (result["summary"], json.loads(report.read_text().splitlines()[0])):
+                self.assertEqual(summary["timed_out"], 1)
+                self.assertEqual(summary["incomplete"], 0 if options else 1)
+
+
+if __name__ == "__main__":
+    unittest.main()

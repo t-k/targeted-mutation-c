@@ -1,0 +1,4 @@
+Order	Details	Jobs
+forward	off	split
+overlap	on	compact
+reverse	on	split

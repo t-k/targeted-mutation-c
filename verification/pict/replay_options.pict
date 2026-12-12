@@ -1,0 +1,3 @@
+Order: forward, reverse, overlap
+Details: off, on
+Jobs: split, compact
