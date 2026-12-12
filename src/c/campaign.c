@@ -617,14 +617,19 @@ static void find_self_dirs(char bin_dir[1024], char rt_dir[1024]) {
     *sl = '\0';
     snprintf(bin_dir, 1024, "%s", exe);
     if (!rt_dir[0]) {
-      /* Check ../src/runtime (dev build) and ../include/targeted-mutation-c (installed) */
+      /* Prefer the packaged runtime for an installed binary. */
       char cand[1280];
       struct stat st;
+      snprintf(cand, sizeof(cand), "%s/../share/targeted-mutation-c/runtime/tmt_c_rt.h", bin_dir);
+      if (stat(cand, &st) == 0) {
+        snprintf(rt_dir, 1024, "%s/../share/targeted-mutation-c/runtime", bin_dir);
+        return;
+      }
       snprintf(cand, sizeof(cand), "%s/../src/runtime/tmt_c_rt.h", bin_dir);
       if (stat(cand, &st) == 0) {
         snprintf(rt_dir, 1024, "%s/../src/runtime", bin_dir);
       } else {
-        snprintf(rt_dir, 1024, "%s/../share/targeted-mutation-c/runtime", bin_dir);
+        snprintf(rt_dir, 1024, "%s/runtime", bin_dir);
       }
     }
   }
@@ -1542,6 +1547,7 @@ int tmt_run_list(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_stats *
 
 typedef struct test_file_cov_s {
   char rel_path[512];
+  double baseline_sec;
   bool has_missing_fork_done;
   uint8_t reached_bits[(TMT_RT_MAX_SITES + 7u) / 8u];
 } test_file_cov;
@@ -2488,6 +2494,16 @@ static void *eval_worker_fn(void *arg) {
       }
     }
 
+    double trial_limit = wp->mutant_timeout;
+    if (use_tf) {
+      double selected_sec = 0;
+      for (size_t k = 0; k < n_runs; k++) selected_sec += wp->test_files[tf_indices[k]].baseline_sec;
+      trial_limit = replay_timeout(wp->cfg->timeout_sec, selected_sec);
+      if (wp->cfg->progress && !wp->cfg->quiet) {
+        fprintf(stderr, "[tmtc] %s selected test limit %.3fs per command (%zu files, baseline %.3fs)\n",
+                m->id, trial_limit, n_runs, selected_sec);
+      }
+    }
     bool is_cmp_rule = (m->rule >= TMT_RULE_CMP_BOUNDARY && m->rule <= TMT_RULE_CMP_MARGIN);
     bool any_slot_diverged = false;
     bool any_slot_reached = false;
@@ -2526,7 +2542,7 @@ static void *eval_worker_fn(void *arg) {
       trial_env[tenv_n] = NULL;
 
       tmt_proc_result r;
-      int exec_rc = tmt_runner_exec(cmd_str, wp->abs_proj, trial_env, wp->mutant_timeout, wp->cfg->kill_grace_sec, wp->cfg->network_none, &r);
+      int exec_rc = tmt_runner_exec(cmd_str, wp->abs_proj, trial_env, trial_limit, wp->cfg->kill_grace_sec, wp->cfg->network_none, &r);
       total_dur += r.elapsed_sec;
 
       if (tmt_runner_interrupted(&sig_code)) {
@@ -2589,7 +2605,7 @@ static void *eval_worker_fn(void *arg) {
           if (!ok_kill) {
             tmt_proc_result ctrl_r;
             const char *ctrl_env[2] = { env_tf[0] ? env_tf : NULL, NULL };
-            int crc = tmt_runner_exec(cmd_str, wp->abs_proj, ctrl_env, wp->mutant_timeout, wp->cfg->kill_grace_sec, wp->cfg->network_none, &ctrl_r);
+            int crc = tmt_runner_exec(cmd_str, wp->abs_proj, ctrl_env, trial_limit, wp->cfg->kill_grace_sec, wp->cfg->network_none, &ctrl_r);
             ok_kill = (crc == 0 && !ctrl_r.spawn_failed && ctrl_r.exit_code == 0 && !ctrl_r.timed_out);
           }
           if (ok_kill) {
@@ -2626,8 +2642,8 @@ static void *eval_worker_fn(void *arg) {
           recheck_env[renv_n] = NULL;
           tmt_proc_result ctrl_r, mut_r2;
           const char *ctrl_env[2] = { env_tf[0] ? env_tf : NULL, NULL };
-          int crc = tmt_runner_exec(cmd_str, wp->abs_proj, ctrl_env, wp->mutant_timeout, wp->cfg->kill_grace_sec, wp->cfg->network_none, &ctrl_r);
-          int mrc = tmt_runner_exec(cmd_str, wp->abs_proj, recheck_env, wp->mutant_timeout, wp->cfg->kill_grace_sec, wp->cfg->network_none, &mut_r2);
+          int crc = tmt_runner_exec(cmd_str, wp->abs_proj, ctrl_env, trial_limit, wp->cfg->kill_grace_sec, wp->cfg->network_none, &ctrl_r);
+          int mrc = tmt_runner_exec(cmd_str, wp->abs_proj, recheck_env, trial_limit, wp->cfg->kill_grace_sec, wp->cfg->network_none, &mut_r2);
           trace_summary ts2;
           trace_summary_init_target(&ts2, m->site_id);
           collect_trace_dir(recheck_dir, wp->manifest_bid, mut_r2.stderr_tail, mut_r2.saw_rt_err, &ts2);
@@ -3415,6 +3431,9 @@ static int run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_s
     temp_workdir = true;
   }
 
+  char link_warning[1280];
+  snprintf(link_warning, sizeof(link_warning), "%s/link-args-limit", workdir);
+  unlink(link_warning);
   /* A reused --work-dir must not carry an earlier build's instrumentation failures into this one */
   {
     char stale_failures[1280];
@@ -3517,6 +3536,7 @@ static int run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_s
   int brc = tmt_runner_exec(cfg->build_cmd, abs_proj, is_source_only ? build_env_plain : build_env_inst,
                             cfg->build_timeout_sec, cfg->kill_grace_sec, false, &bres);
   stats->baseline_build_sec = bres.elapsed_sec;
+  stats->link_args_limit = access(link_warning, F_OK) == 0;
   /* Only this build reads the target list: a kept --work-dir does not collect one per run */
   bool targets_changed = false;
   if (env_targets[0]) {
@@ -3835,7 +3855,7 @@ static int run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_s
                             cfg->include_count == 0 && cfg->line_range_count == 0)) {
         stats->baseline_failed = true;
         snprintf(stats->baseline_error, sizeof(stats->baseline_error),
-                 "no instrumented build artifacts recorded by tmt-cc (build command may ignore CC/CXX or skipped rebuild; try a clean build or --source-only)");
+                 "no instrumented build artifacts recorded by tmt-cc (build command may ignore CC/CXX or reuse stale objects after a previous run; remove only the target object or use make -W path/to/target.c before trying a clean build or --source-only)");
         if (temp_workdir) rm_rf_dir(workdir);
         tmt_site_list_free(&sites);
         return 1;
@@ -3877,6 +3897,14 @@ static int run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_s
     stats->baseline_failed = true;
     format_unparsed_zero_sites(stats->baseline_error, sizeof(stats->baseline_error), &stats->scan,
                                "check that the build passes the needed -I/-D/-std flags to $CC");
+    if (temp_workdir) rm_rf_dir(workdir);
+    tmt_site_list_free(&sites);
+    return 1;
+  }
+
+  if (cfg->fail_on_empty && !cfg->report_only && mutants->count == 0) {
+    fprintf(stderr, "targeted-mutation-c: --fail-on-empty: 0 mutants selected%s\n",
+            stats->scan.skipped_profile ? ", try --mutators logic or --full" : ", check targets and filters");
     if (temp_workdir) rm_rf_dir(workdir);
     tmt_site_list_free(&sites);
     return 1;
@@ -4001,6 +4029,7 @@ static int run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_s
 
       tmt_proc_result tres;
       int trc = tmt_runner_exec(formatted_tf_cmd.data, abs_proj, f_env, cfg->baseline_timeout_sec, cfg->kill_grace_sec, cfg->network_none, &tres);
+      tf_cov[ti].baseline_sec = tres.elapsed_sec;
       total_bsec += tres.elapsed_sec;
       if (trc != 0 || tres.spawn_failed || tres.exit_code != 0 || tres.timed_out) {
         sb_free(&formatted_tf_cmd);
@@ -4255,7 +4284,7 @@ static int run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_s
     }
     /* Sanitizer kills are kept in the checkpoint: they hold only for the same sanitizer build */
     if (cfg->sanitizer_build_cmd[0]) {
-      sb_appendf(&fp_in, "|SBL%.6g", sanitizer_baseline_limit);
+      sb_appendf(&fp_in, "|SBL%.6g|SJ%d", sanitizer_baseline_limit, cfg->sanitizer_jobs);
       const char *stest = cfg->sanitizer_test_cmd[0] ? cfg->sanitizer_test_cmd : cfg->test_cmd;
       sb_appendf(&fp_in, "|SB%zu:%s|ST%zu:%s", strlen(cfg->sanitizer_build_cmd), cfg->sanitizer_build_cmd,
                  strlen(stest), stest);
@@ -4302,6 +4331,9 @@ static int run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_s
   }
 
   double mutant_timeout = replay_timeout(cfg->timeout_sec, stats->baseline_sec);
+  if (cfg->progress && !cfg->quiet && !cfg->report_only)
+    fprintf(stderr, "[tmtc] full test limit %.3fs%s\n", mutant_timeout,
+            use_test_files && cfg->timeout_sec <= 0 ? " (probe limits use selected files)" : "");
   double sanitizer_replay_timeout = 0.0;
 
   /* The baseline build and test have written every output the replays will clone */

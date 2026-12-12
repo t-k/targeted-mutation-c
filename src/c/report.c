@@ -90,6 +90,7 @@ static void interrupted_line(const tmt_stats *stats, char *out, size_t cap) {
 
 static void emit_text(const tmt_config *cfg, const tmt_mutant_list *mutants,
                       const tmt_stats *stats, FILE *fp) {
+  if (stats->link_args_limit) fprintf(fp, "warning: linker input tracking exceeded 262144 arguments\n");
   if (stats->baseline_failed) {
     char clean[512];
     tmt_sanitize_terminal(stats->baseline_error, clean, sizeof(clean));
@@ -276,6 +277,7 @@ static void emit_json(const tmt_config *cfg, const tmt_mutant_list *mutants, con
   uint32_t denom = stats->killed + stats->survived;
   sb_appendf(&sb, "{\"schema\":1,\"tool\":\"targeted-mutation-c\",\"version\":\"%s\",", TMT_VERSION);
   append_evaluation(&sb, cfg, stats);
+  if (stats->link_args_limit) sb_append_str(&sb, "\"link_args_limit\":true,");
   if (stats->baseline_failed) {
     sb_append_str(&sb, "\"error\":");
     sb_append_json_escaped(&sb, stats->baseline_error);
@@ -320,6 +322,7 @@ static void emit_jsonl(const tmt_config *cfg, const tmt_mutant_list *mutants, co
   sb_init(&sb);
   sb_append_str(&sb, "{\"type\":\"summary\",\"schema\":1,");
   append_evaluation(&sb, cfg, stats);
+  if (stats->link_args_limit) sb_append_str(&sb, "\"link_args_limit\":true,");
   sb_appendf(&sb, "\"killed\":%u,\"survived\":%u,\"incomplete\":%u,\"timed_out\":%u,\"kill_grace_exited\":%u,\"forced_kills\":%u}\n",
              stats->killed, stats->survived, stats->incomplete,
              stats->timed_out, stats->grace_exited, stats->forced_kills);

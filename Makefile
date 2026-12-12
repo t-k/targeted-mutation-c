@@ -19,7 +19,12 @@ RT_OBJS = $(BUILD)/tmt_c_rt_core.o
 
 all: build
 
-build: $(BUILD)/targeted-mutation-c $(BUILD)/tmtc $(BUILD)/tmt-cc $(BUILD)/tmt-source-cc $(BUILD)/tmt-cxx
+build: $(BUILD)/runtime/tmt_c_rt.h $(BUILD)/targeted-mutation-c $(BUILD)/tmtc $(BUILD)/tmt-cc $(BUILD)/tmt-source-cc $(BUILD)/tmt-cxx
+
+# Development builds can live several directories below the source tree.
+$(BUILD)/runtime/tmt_c_rt.h: src/runtime/tmt_c_rt.h src/runtime/tmt_c_rt_core.c src/runtime/tmt_c_rt.c src/runtime/pal.h
+	@mkdir -p $(BUILD)/runtime
+	cp $^ $(BUILD)/runtime/
 
 $(BUILD)/Custard.o: src/generated/Custard.c src/generated/Custard.h
 	@mkdir -p $(BUILD)
