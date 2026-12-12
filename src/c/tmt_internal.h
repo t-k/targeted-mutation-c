@@ -235,7 +235,7 @@ typedef struct tmt_config_s {
   char markdown_out[512];
   char html_out[512];
   char emit_todos_path[512];
-  char explain_target[256];
+  char explain_target[528];
   char explain_from[512];
   char after_abnormal_exit[512];
   char after_failed_trial[512];

@@ -549,6 +549,84 @@ int tmt_report_emit_todos(const char *path, const tmt_mutant_list *mutants,
   return 0;
 }
 
+/* Follow the report writer's JSON strings, including escaped quotes in C fragments. */
+static const char *after_string(const char *p) {
+  for (p++; *p; p++) {
+    if (*p == '"') return p + 1;
+    if (*p == '\\' && p[1]) p++;
+  }
+  return p;
+}
+
+static const char *skip_space(const char *p) {
+  return p + strspn(p, " \t\r\n");
+}
+
+/* JSONL has one finding per top-level object after the summary. JSON puts the
+   same objects in findings. Ignore scan diagnostics and fields of nested objects. */
+static bool print_finding(const char *buf, const char *target) {
+  char path[sizeof(((tmt_config *)0)->explain_target)];
+  snprintf(path, sizeof(path), "%s", target);
+  char *colon = strrchr(path, ':');
+  const char *line = NULL;
+  if (colon && colon[1] && !colon[1 + strspn(colon + 1, "0123456789")]) {
+    *colon = '\0';
+    line = colon + 1;
+  }
+  tmt_strbuf quoted;
+  sb_init(&quoted);
+  sb_append_json_escaped(&quoted, path);
+  size_t depth = 0;
+  bool findings = false, id = false, file = false, number = false, found = false;
+  const char *start = NULL;
+  for (const char *p = buf; *p;) {
+    size_t object_depth = findings ? 3 : 1;
+    if (*p == '{' || *p == '[') {
+      depth++;
+      if (*p == '{' && depth == object_depth) {
+        start = p;
+        id = file = number = false;
+      }
+    } else if (*p == '}' || *p == ']') {
+      if (!depth) break;
+      if (*p == '}' && depth == object_depth && start) {
+        if (id || (file && (!line || number))) {
+          fwrite(start, 1, (size_t)(p + 1 - start), stdout);
+          fputc('\n', stdout);
+          found = true;
+          break;
+        }
+        start = NULL;
+      }
+      if (depth == 2 && findings) findings = false;
+      depth--;
+    } else if (*p == '"') {
+      const char *key = p;
+      p = skip_space(after_string(p));
+      if (*p != ':' || depth != object_depth) continue;
+      p = skip_space(p + 1);
+      if (depth == 1 && strncmp(key, "\"findings\"", 10) == 0 && *p == '[') {
+        findings = true;
+        start = NULL;
+      } else if (start && *p == '"') {
+        const char *end = after_string(p);
+        if (quoted.len == (size_t)(end - p) && memcmp(p, quoted.data, quoted.len) == 0) {
+          if (!line && strncmp(key, "\"id\"", 4) == 0) id = true;
+          if (strncmp(key, "\"file\"", 6) == 0) file = true;
+        }
+        p = end;
+      } else if (line && strncmp(key, "\"line\"", 6) == 0) {
+        size_t n = strspn(p, "0123456789");
+        number = n == strlen(line) && memcmp(line, p, n) == 0;
+      }
+      continue;
+    }
+    p++;
+  }
+  sb_free(&quoted);
+  return found;
+}
+
 int tmt_run_explain(const tmt_config *cfg) {
   if (!cfg->explain_target[0]) {
     fprintf(stderr, "targeted-mutation-c explain: missing <id|file:line> argument\n");
@@ -573,20 +651,8 @@ int tmt_run_explain(const tmt_config *cfg) {
     free(buf);
     return 1;
   }
-  const char *hit = strstr(buf, cfg->explain_target);
-  if (!hit) {
-    fprintf(stderr, "targeted-mutation-c explain: no finding matching '%s'\n", cfg->explain_target);
-    free(buf);
-    return 1;
-  }
-  /* Find enclosing JSON object */
-  const char *start = hit;
-  while (start > buf && *start != '{') start--;
-  const char *end = hit;
-  while (*end && *end != '}') end++;
-  if (*end == '}') end++;
-  fwrite(start, 1, (size_t)(end - start), stdout);
-  fputc('\n', stdout);
+  bool found = print_finding(buf, cfg->explain_target);
   free(buf);
-  return 0;
+  if (!found) fprintf(stderr, "targeted-mutation-c explain: no finding matching '%s'\n", cfg->explain_target);
+  return found ? 0 : 1;
 }
