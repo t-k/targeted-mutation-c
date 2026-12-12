@@ -848,7 +848,17 @@ static void record_plain_compile(const char *workdir, const arg_vec *args, const
   av_free(&srcs);
 }
 
+/* A new object at the same path supersedes even an export from an earlier build. */
+static void clear_probe_export(const char *workdir, const char *obj) {
+  char abs_obj[PATH_MAX], key[65], path[PATH_MAX];
+  const char *name = realpath(obj, abs_obj) ? abs_obj : obj;
+  tmt_sha256_hex((const uint8_t *)name, strlen(name), key);
+  int n = snprintf(path, sizeof(path), "%s/objs/%s.sites.jsonl", workdir, key);
+  if (n > 0 && (size_t)n < sizeof(path)) unlink(path);
+}
+
 static void record_plain_object(const char *workdir, const char *obj) {
+  clear_probe_export(workdir, obj);
   size_t len = 0;
   char *data = tmt_read_file(obj, &len);
   if (!data) return;
@@ -896,6 +906,7 @@ static void record_compile_failure(const char *workdir, const char *rel_src, con
 
 static void write_obj_sidecar(const char *workdir, const char *obj_path, int profile,
                               const tmt_site_list *sites) {
+  clear_probe_export(workdir, obj_path);
   char obj_sha[65];
   size_t obj_len = 0;
   char *obj_data = tmt_read_file(obj_path, &obj_len);
@@ -945,7 +956,6 @@ static void write_obj_sidecar(const char *workdir, const char *obj_path, int pro
   const char *export_mutants = getenv("TMT_EXPORT_MUTANTS");
   if (export_mutants && strcmp(export_mutants, "1") == 0) {
     snprintf(sc_path, sizeof(sc_path), "%s/%s.sites.jsonl", dir, key_sha);
-    unlink(sc_path);
     sb_init(&sb);
     uint64_t bid = current_build_id(workdir);
     tmt_mutant_list expanded = {0};

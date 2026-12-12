@@ -542,6 +542,7 @@ typedef struct tmt_proc_result_s {
   /* stderr said a process was stopped by a signal (make's "*** [t] Killed", a driver's "failed due to
      signal"), read over the whole stream: a parallel build's later output cannot push it out */
   bool saw_signal_msg;
+  const char *resource_error;
   double elapsed_sec;
   char stderr_tail[1024];
 } tmt_proc_result;

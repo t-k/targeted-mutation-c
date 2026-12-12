@@ -639,9 +639,13 @@ static bool says_stopped_by_signal(const char *text) {
 
 /* Sticky streaming scan for the signal messages across chunk boundaries: the last bytes of the
    previous chunk are kept in carry (shorter than the longest mark) */
-static void scan_stderr_signal(const char *buf, size_t n, char *carry, size_t *carry_len, bool *saw) {
-  enum { KEEP = 31, STEP = 512 };
-  if (*saw) return;
+static void scan_build_messages(const char *buf, size_t n, char *carry, size_t *carry_len, tmt_proc_result *out) {
+  enum { KEEP = 63, STEP = 512 };
+  static const char *const failures[] = {
+    "Too many open files", "Resource temporarily unavailable", "Cannot allocate memory",
+    "No space left on device", "Rename failed: No such file or directory"
+  };
+  if (out->saw_signal_msg) return;
   char joined[KEEP + STEP + 1];
   for (size_t off = 0; off < n; off += STEP) {
     size_t c = n - off < STEP ? n - off : STEP;
@@ -652,8 +656,11 @@ static void scan_stderr_signal(const char *buf, size_t n, char *carry, size_t *c
     for (size_t i = 0; i < jl; i++) {
       if (joined[i] == '\0') joined[i] = ' '; /* a NUL in the output would end what strstr reads */
     }
+    for (size_t i = 0; !out->resource_error && i < sizeof(failures) / sizeof(failures[0]); i++) {
+      if (strstr(joined, failures[i])) out->resource_error = failures[i];
+    }
     if (says_stopped_by_signal(joined)) {
-      *saw = true;
+      out->saw_signal_msg = true;
       return;
     }
     size_t keep = jl < KEEP ? jl : KEEP;
@@ -698,18 +705,18 @@ static int open_scratch_file(void) {
 }
 
 /* Reads what a child wrote to fd (up to 64 MiB) for the signal messages */
-static void scan_file_for_signals(int fd, bool *saw) {
+static void scan_file_for_signals(int fd, tmt_proc_result *out) {
   if (lseek(fd, 0, SEEK_SET) != 0) return;
-  char carry[32];
+  char carry[64];
   size_t carry_len = 0;
   char buf[4096];
-  for (size_t total = 0; total < (64u << 20) && !*saw;) {
+  for (size_t total = 0; total < (64u << 20) && !out->saw_signal_msg;) {
     ssize_t r = read(fd, buf, sizeof(buf));
     if (r < 0 && errno == EINTR) continue;
     if (r <= 0) break;
     for (ssize_t o = 0; o < r; o += 512) {
       size_t c = (size_t)(r - o) < 512 ? (size_t)(r - o) : 512;
-      scan_stderr_signal(buf + o, c, carry, &carry_len, saw);
+      scan_build_messages(buf + o, c, carry, &carry_len, out);
     }
     total += (size_t)r;
   }
@@ -909,7 +916,7 @@ static int runner_exec(const char *cmd, const char *cwd, const char *const *extr
 
   size_t err_len = 0;
   size_t rt_err_pos = 0;
-  char sig_carry[32];
+  char sig_carry[64];
   size_t sig_carry_len = 0;
   bool err_eof = false;
   bool sent_term = false;
@@ -925,7 +932,7 @@ static int runner_exec(const char *cmd, const char *cwd, const char *const *extr
       ssize_t r = read(err_pipe[0], buf, sizeof(buf));
       if (r > 0) {
         scan_stderr_rt_err(buf, (size_t)r, &rt_err_pos, &out->saw_rt_err);
-        scan_stderr_signal(buf, (size_t)r, sig_carry, &sig_carry_len, &out->saw_signal_msg);
+        scan_build_messages(buf, (size_t)r, sig_carry, &sig_carry_len, out);
         if (err_len + (size_t)r < sizeof(out->stderr_tail)) {
           memcpy(out->stderr_tail + err_len, buf, (size_t)r);
           err_len += (size_t)r;
@@ -1019,7 +1026,7 @@ static int runner_exec(const char *cmd, const char *cwd, const char *const *extr
       }
       if (r == 0) break;
       scan_stderr_rt_err(buf, (size_t)r, &rt_err_pos, &out->saw_rt_err);
-        scan_stderr_signal(buf, (size_t)r, sig_carry, &sig_carry_len, &out->saw_signal_msg);
+        scan_build_messages(buf, (size_t)r, sig_carry, &sig_carry_len, out);
       if (err_len + (size_t)r < sizeof(out->stderr_tail)) {
         memcpy(out->stderr_tail + err_len, buf, (size_t)r);
         err_len += (size_t)r;
@@ -1036,7 +1043,7 @@ static int runner_exec(const char *cmd, const char *cwd, const char *const *extr
     close(err_pipe[0]);
   }
   if (out_fd >= 0) {
-    scan_file_for_signals(out_fd, &out->saw_signal_msg);
+    scan_file_for_signals(out_fd, out);
     /* emptied: a program the build left running writes on at its own offset, but what came
        before is not kept */
     if (ftruncate(out_fd, 0) != 0) { /* nothing more to do */ }

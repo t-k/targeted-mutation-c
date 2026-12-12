@@ -827,11 +827,13 @@ int tmt_source_replay_mutant(const tmt_config *cfg, const char *abs_proj, const 
   if (bres.exit_code != 0) {
     iso_rm_rf(iso_dir);
     /* Resource failures do not show that the compiler rejected this mutation. */
-    const char *tail = bres.stderr_tail;
-    bool resource_failure = strstr(tail, "Too many open files") || strstr(tail, "Resource temporarily unavailable") ||
-                            strstr(tail, "Cannot allocate memory") || strstr(tail, "No space left on device") ||
-                            strstr(tail, "Rename failed: No such file or directory");
-    *out_verdict = resource_failure ? TMT_V_ERROR : TMT_V_NON_VIABLE;
+    if (bres.resource_error) {
+      *out_verdict = TMT_V_ERROR;
+      snprintf(out_evidence, 32, "source-replay");
+      snprintf(out_detail, 256, "isolated build resource failure (exit=%d): %s", bres.exit_code, bres.resource_error);
+      return 0;
+    }
+    *out_verdict = TMT_V_NON_VIABLE;
     snprintf(out_evidence, 32, "source-replay");
     /* with the build's first line that says "error:" (the compiler's diagnostic, not the "1 error
        generated." after it), or else its last line that says error */
@@ -859,8 +861,7 @@ int tmt_source_replay_mutant(const tmt_config *cfg, const char *abs_proj, const 
       tmt_sanitize_terminal(raw, line, sizeof(line));
     }
     if (!line[0]) output_tail(&bres, line);
-    snprintf(out_detail, 256, "%s (exit=%d)%s%s",
-             resource_failure ? "isolated build resource failure" : "source mutant did not compile",
+    snprintf(out_detail, 256, "source mutant did not compile (exit=%d)%s%s",
              bres.exit_code, line[0] ? ": " : "", line);
     return 0;
   }
