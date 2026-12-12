@@ -1,0 +1,4 @@
+Match: exact, miss, unterminated
+List: single, multiple
+Column: implicit, explicit
+Path: list, analyze

@@ -231,7 +231,7 @@ assert killed and not any(fd.get("ignore_unmatched") for fd in killed), found
 res = subprocess.run([tmtc, "list", "--dir", proj, "--no-config", "--format", "json", "f.c"],
                      capture_output=True, text=True, timeout=600)
 assert res.returncode == 0 and not any(fd.get("ignore_unmatched") for fd in json.loads(res.stdout)["findings"]), res.stdout[:800]
-# A replacement that holds "]" cannot be named in a directive: only the rule and column are suggested
+# A literal closing bracket must be escaped in the suggested exact selector.
 with open(os.path.join(proj, "f.c"), "w") as f:
     f.write("int f(const int *a) {\n  return a[0] <= 17; // tmt:ignore[comparison-boundary] checked by the caller\n}\n")
 with open(os.path.join(proj, "t.c"), "w") as f:
@@ -239,7 +239,7 @@ with open(os.path.join(proj, "t.c"), "w") as f:
 res = subprocess.run([tmtc, "analyze", "--dir", proj, "--no-config", "--format", "text", "--quiet",
                       "--build-cmd", "$CC -std=c11 f.c t.c -o app", "--test-cmd", "./app", "f.c"],
                      capture_output=True, text=True, timeout=600)
-assert "it would need tmt:ignore[integer-threshold] or [integer-threshold@" in res.stdout and \
-    "[integer-threshold:a[0]" not in res.stdout, res.stdout[-1500:]
+assert "it would need tmt:ignore[integer-threshold], [integer-threshold@" in res.stdout and \
+    r"[integer-threshold:a[0\] <= 1" in res.stdout, res.stdout[-1500:]
 print(f"[cli] S21 tmt:ignore PICT matrix: {len(rows)}/{len(rows)} rows and {len(CASES)} comment cases verified.")
 print("[cli] S21 a survivor the tmt:ignore on its line does not name is marked, with the entries that would.")
