@@ -427,6 +427,11 @@ int main(int argc, char **argv) {
   snprintf(ro, sizeof(ro), "%s/missing-dir/ck.jsonl", dir);
   assert(tmt_checkpoint_append(ro, "fp1", &ml.items[0]) != 0);
   assert(tmt_checkpoint_append(ck, "fp1", &ml.items[0]) == 0);
+  strcpy(ml.items[0].sanitizer_detail, "test exit=1: second failure");
+  assert(tmt_checkpoint_append(ck, "fp1", &ml.items[0]) == 0);
+  ml.items[0].sanitizer_detail[0] = 0;
+  assert(tmt_checkpoint_load(ck, "fp1", &ml, false) == 0);
+  assert(strcmp(ml.items[0].sanitizer_detail, "test exit=1: second failure") == 0);
   /* A record cut short by a failed write counts for nothing, and the next record starts on a line
      of its own: here the cut one would have made the mutant a survivor again */
   cf = fopen(ck, "w");

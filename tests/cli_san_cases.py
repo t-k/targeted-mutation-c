@@ -35,7 +35,7 @@ case {result}-$attempt in
     timeout-*) sleep 10;;
     exec-*|retry_error-retry) exit 127;;
     pass-*|flaky-retry) exit 0;;
-    *) echo "failed $id $attempt" >&2; exit 1;;
+    *) printf '%1010sfailed %s %s' x "$id" "$attempt" >&2; exit 1;;
 esac
 """
         args = [binary, "analyze", "--dir", str(root), "--source-only", "--no-config", "--jobs", "2",
