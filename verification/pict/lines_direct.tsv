@@ -1,0 +1,12 @@
+Mode	Targets	Ranges
+analyze	dir	mixed
+source	files	header
+analyze	dir	fragment
+analyze	glob	header
+source	glob	mixed
+source	dir	fragment
+list	files	fragment
+list	glob	fragment
+list	dir	header
+analyze	files	mixed
+list	glob	mixed

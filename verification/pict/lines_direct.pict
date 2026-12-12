@@ -1,0 +1,3 @@
+Mode: analyze, source, list
+Targets: dir, files, glob
+Ranges: mixed, header, fragment

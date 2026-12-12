@@ -1962,6 +1962,8 @@ python3 tests/cli_clone_exclude.py "$TMTC" "$TMPDIR_TEST/s19_clone_exclude" \
   "$(pwd)/verification/pict/clone_exclude.tsv"
 
 # S20: tmt-cc hands libclang every flag that can change parsing, and falls back when libclang rejects one
+python3 tests/cli_lines_direct.py "$TMTC" verification/pict/lines_direct.tsv
+
 mkdir -p "$TMPDIR_TEST/source_context"
 python3 tests/cli_source_context.py "$TMTC" "$TMPDIR_TEST/source_context" "$(pwd)/verification/pict/source_context.tsv"
 

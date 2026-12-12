@@ -1,0 +1,4 @@
+Mode	Targets	Ranges
+analyze	dir	mixed
+source	files	header
+analyze	dir	fragment
