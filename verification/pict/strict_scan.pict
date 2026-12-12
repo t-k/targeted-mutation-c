@@ -1,0 +1,3 @@
+Mode: list, analyze
+Parse: clean, partial
+Strict: off, on

@@ -17,15 +17,15 @@ static void print_help(void) {
     "  targeted-mutation-c list [options] [files...]\n"
     "  targeted-mutation-c explain <ID|FILE:LINE|FILE> [--from <REPORT>]\n"
     "  targeted-mutation-c --list-rules | --version | --help (-h)\n\n"
-    "Key options:\n"
+    "Key options (an option that takes a value also accepts it after =, as in --format=json):\n"
     "  --dir <DIR>                   Project root directory (default: .)\n"
     "  --build-cmd <CMD>             Build command (instrumented CC=tmt-cc, CXX=tmt-cxx; max 8191 bytes)\n"
-    "  --test-cmd <CMD>              Test command (max 8191 bytes)\n"
+    "  --test-cmd <CMD>              Test command (max 8191 bytes). Keeps configured test_files unless --no-test-files is set\n"
     "  --test-file-cmd <CMD>         Per-file test command template (max 8191 bytes)\n"
     "  --include <GLOB>              Include C source glob (repeatable, max 256; overrides tmt.toml include)\n"
     "  [paths...]                    Target files/globs (max 256; overrides tmt.toml include)\n"
     "  --exclude <GLOB>              Exclude C source glob (repeatable, max 64)\n"
-    "  --lines <PATH:FIRST[-LAST]>   Restrict to line range (repeatable, max 1024)\n"
+    "  --lines <PATH:FIRST[-LAST]>   Restrict to line range (repeatable, max 1024, incompatible with --since)\n"
     "  --parse-arg <ARG>             Extra argument for the libclang parser only, e.g. -Iinclude (repeatable, max 256;\n"
     "                                tmt.toml: parse_arg). list and header scans otherwise know only the file's\n"
     "                                directory and the project root\n"
@@ -64,9 +64,12 @@ static void print_help(void) {
     "  --config <FILE> / --no-config Read this tmt.toml / none (default: tmt.toml, .tmt.toml or .config/tmt.toml in --dir)\n"
     "  --work-dir <DIR>              Keep the work directory here (default: a temporary one, removed)\n"
     "  -j, --jobs <N|auto>           Mutants judged at once (auto: one per CPU, up to 32)\n"
-    "  --since <REV>                 Only lines changed since the git revision (with --undo-changes: one mutant per\n"
-    "                                changed file that reverts it)\n"
-    "  --undo-changes                With --since: check that reverting each changed C file fails a test\n"
+    "  --since <REV>                 Only changed lines (incompatible with --lines)\n"
+    "  --undo-changes                With --since, add a revert mutant per changed C file to regular mutants\n"
+    "                                Reverts only: --since HEAD~1 --undo-changes --rule pr-revert\n"
+    "  --no-test-files               Clear the test file selection, keeping other configuration\n"
+    "  --sanitizer-jobs <N>          Parallel sanitizer replays (1-64, defaults to --jobs)\n"
+    "  --fail-on-parse-error         Exit 1 on partial libclang scans, keeping the report\n"
     "  --test-files <GLOB>           Test files for --test-file-cmd (selective per-file replay)\n"
     "                                 Regular campaigns also baseline --test-cmd for source replay or audit.\n"
     "  --candidate <ID-PREFIX>       Only mutants whose ID starts so (analyze)\n"
@@ -217,6 +220,10 @@ int main(int argc, char **argv) {
       fprintf(stderr, "targeted-mutation-c: error: no mutant could be judged (%u incomplete)%s%s\n", stats.incomplete,
               clean[0] ? ": " : "", clean);
     }
+  }
+  if (cfg.fail_on_parse_error && stats.scan.parse_errors && !stats.interrupted) {
+    fprintf(stderr, "targeted-mutation-c: --fail-on-parse-error: %u libclang errors\n", stats.scan.parse_errors);
+    rc = 1;
   }
   if (!cfg.quiet && stats.scan.parse_error_files > 0) {
     /* Said again last: the scan's own warning scrolls away in a long run */

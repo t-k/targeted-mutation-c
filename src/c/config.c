@@ -86,7 +86,7 @@ static const char *known_flags[] = {
   "--rule", "--exclude-rule", "--candidate",
   "--deterministic", "--verify-survivors", "--verify-unreached",
   "--audit", "--audit-ignores", "--sanitizer-build-cmd", "--sanitizer-test-cmd",
-  "--jobs", "-j", "--timeout", "--baseline-timeout", "--sanitizer-baseline-timeout", "--build-timeout",
+  "--sanitizer-jobs", "--jobs", "-j", "--timeout", "--baseline-timeout", "--sanitizer-baseline-timeout", "--build-timeout",
   "--kill-grace", "--timeout-as-killed", "--timeout-recheck",
   "--after-abnormal-exit", "--after-failed-trial", "--network", "--shared-tmpdir",
   "--keep-instrumented-outputs", "--allow-concurrent-runs",
@@ -96,7 +96,7 @@ static const char *known_flags[] = {
   "--format", "--out", "--json-out", "--jsonl-out", "--sarif-out",
   "--markdown-out", "--html-out", "--markdown-summary", "--emit-todos",
   "--from", "--show-unreached", "--show-killed", "--show-non-viable",
-  "--ignore-likely-equivalent", "--min-score", "--fail-on-empty",
+  "--ignore-likely-equivalent", "--min-score", "--fail-on-empty", "--fail-on-parse-error", "--no-test-files",
   "--require-reached", "--quiet", "-q", "--verbose", "-v", "--progress",
   "--list", "--list-rules", "--version", "--help", "-h",
   NULL
@@ -116,6 +116,13 @@ static bool is_known_flag(const char *s) {
   if (!s || s[0] != '-') return false;
   for (int i = 0; known_flags[i]; i++) {
     if (strcmp(s, known_flags[i]) == 0) return true;
+  }
+  return false;
+}
+
+static bool is_known_flag_n(const char *s, size_t len) {
+  for (int i = 0; known_flags[i]; i++) {
+    if (strlen(known_flags[i]) == len && strncmp(s, known_flags[i], len) == 0) return true;
   }
   return false;
 }
@@ -443,7 +450,78 @@ static void note_noop_option(tmt_config *cfg, const char *opt) {
   snprintf(cfg->noop_options + len, sizeof(cfg->noop_options) - len, "%s%s", len ? ", " : "", opt);
 }
 
+/* Long options that take a value; `--name=value` is accepted for exactly these (split at the
+ * first `=`, so the value may itself contain `=` or start with `-`). Keep in sync with the
+ * branches of parse_split_args below; tests/cli_long_option_equals.py checks every entry. */
+static const char *value_flags[] = {
+  "--dir", "--work-dir", "--config",
+  "--build-cmd", "--test-cmd", "--test-file-cmd", "--test-files",
+  "--include", "--exclude", "--lines", "--since", "--parse-arg", "--clone-exclude",
+  "--mutators", "--rule", "--exclude-rule", "--candidate",
+  "--audit", "--sanitizer-build-cmd", "--sanitizer-test-cmd",
+  "--sanitizer-jobs", "--jobs", "--timeout", "--baseline-timeout", "--sanitizer-baseline-timeout", "--build-timeout",
+  "--kill-grace", "--timeout-recheck", "--after-abnormal-exit", "--after-failed-trial", "--network",
+  "--shard", "--checkpoint", "--baseline", "--write-baseline",
+  "--skip-killed-from", "--sample-prior-killed",
+  "--format", "--out", "--json-out", "--jsonl-out", "--sarif-out", "--markdown-out", "--html-out",
+  "--emit-todos", "--from", "--min-score",
+  NULL
+};
+
+static bool is_value_flag(const char *s, size_t len) {
+  for (int i = 0; value_flags[i]; i++) {
+    if (strlen(value_flags[i]) == len && strncmp(s, value_flags[i], len) == 0) return true;
+  }
+  return false;
+}
+
+static int parse_split_args(int argc, char **argv, tmt_config *cfg, char *err, size_t err_cap);
+
 int tmt_cli_parse(int argc, char **argv, tmt_config *cfg, char *err, size_t err_cap) {
+  if (argc < 1) return parse_split_args(argc, argv, cfg, err, err_cap);
+  /* Each `--name=value` becomes two arguments, so the array grows to at most 2 * argc. The
+   * names are copied; the values point into the caller's strings. The parser copies everything
+   * it keeps into cfg, so both are released before returning. */
+  char **split = calloc((size_t)argc * 2U + 1U, sizeof(*split));
+  char **names = calloc((size_t)argc + 1U, sizeof(*names));
+  if (!split || !names) {
+    free(split);
+    free(names);
+    snprintf(err, err_cap, "out of memory");
+    return -1;
+  }
+  int n = 0, named = 0, rc = 0;
+  split[n++] = argv[0];
+  bool value_next = false; /* the previous argument was a value option written as two words */
+  for (int i = 1; i < argc; i++) {
+    const char *a = argv[i];
+    const char *eq = strncmp(a, "--", 2) == 0 ? strchr(a, '=') : NULL;
+    /* The word after `--build-cmd` and the like is its value even when it looks like `--x=y`. */
+    if (value_next || !eq) {
+      value_next = !value_next && (is_value_flag(a, strlen(a)) || strcmp(a, "-j") == 0);
+      split[n++] = argv[i];
+      continue;
+    }
+    const size_t len = (size_t)(eq - a);
+    if (!is_value_flag(a, len)) {
+      /* Left whole: the parser reports it where it stands, after any --help before it */
+      split[n++] = argv[i];
+      continue;
+    }
+    char *name = strndup(a, len);
+    if (!name) { snprintf(err, err_cap, "out of memory"); rc = -1; break; }
+    names[named++] = name;
+    split[n++] = name;
+    split[n++] = (char *)(eq + 1);
+  }
+  if (rc == 0) rc = parse_split_args(n, split, cfg, err, err_cap);
+  for (int k = 0; k < named; k++) free(names[k]);
+  free(names);
+  free(split);
+  return rc;
+}
+
+static int parse_split_args(int argc, char **argv, tmt_config *cfg, char *err, size_t err_cap) {
   int i = 1;
   bool cli_has_include = false;
   if (i < argc && argv[i][0] != '-') {
@@ -628,6 +706,19 @@ int tmt_cli_parse(int argc, char **argv, tmt_config *cfg, char *err, size_t err_
         cfg->jobs = atoi(jv);
       }
       if (cfg->jobs < 1) cfg->jobs = 1;
+    } else if (strcmp(a, "--sanitizer-jobs") == 0 && i + 1 < argc) {
+      const char *value = argv[++i];
+      char *end;
+      long n = strtol(value, &end, 10);
+      if (*end || n < 1 || n > 64) {
+        snprintf(err, err_cap, "--sanitizer-jobs requires an integer from 1 to 64");
+        return -1;
+      }
+      cfg->sanitizer_jobs = (int)n;
+    } else if (strcmp(a, "--no-test-files") == 0) {
+      cfg->test_files_glob[0] = 0;
+    } else if (strcmp(a, "--fail-on-parse-error") == 0) {
+      cfg->fail_on_parse_error = true;
     } else if (strcmp(a, "--timeout") == 0 && i + 1 < argc) {
       cfg->timeout_sec = atof(argv[++i]);
     } else if (strcmp(a, "--baseline-timeout") == 0 && i + 1 < argc) {
@@ -732,7 +823,15 @@ int tmt_cli_parse(int argc, char **argv, tmt_config *cfg, char *err, size_t err_
     } else if (strcmp(a, "--progress") == 0) {
       cfg->progress = true;
     } else if (a[0] == '-') {
-      const char *sug = suggest_flag(a);
+      /* `--full=1`: a known option that takes no value; `--formatt=json` suggests from the name */
+      char name[128];
+      const char *eq = strncmp(a, "--", 2) == 0 ? strchr(a, '=') : NULL;
+      snprintf(name, sizeof(name), "%.*s", eq ? (int)(eq - a) : (int)strlen(a), a);
+      if (eq && is_known_flag_n(a, (size_t)(eq - a))) {
+        snprintf(err, err_cap, "option '%s' does not take a value", name);
+        return -1;
+      }
+      const char *sug = suggest_flag(name);
       if (sug) snprintf(err, err_cap, "unknown option '%s'. Did you mean '%s'?", a, sug);
       else snprintf(err, err_cap, "unknown option '%s'", a);
       return -1;

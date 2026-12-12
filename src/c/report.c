@@ -108,6 +108,7 @@ static void emit_text(const tmt_config *cfg, const tmt_mutant_list *mutants,
     if (m->verdict == TMT_V_TIMEOUT || m->verdict == TMT_V_UNSTABLE ||
         m->verdict == TMT_V_ERROR || m->verdict == TMT_V_AUDIT_DISAGREEMENT) show = true;
     if (cfg->verbose && m->suppressed) show = true;
+    if (m->sanitizer_result == TMT_SAN_INCONCLUSIVE || m->sanitizer_result == TMT_SAN_SKIPPED) show = true;
     if (!show) continue;
 
     char f_c[512], o_c[256], r_c[256], d_c[256], w_c[128], iv_c[128];
@@ -124,6 +125,11 @@ static void emit_text(const tmt_config *cfg, const tmt_mutant_list *mutants,
     if (iv_c[0]) fprintf(fp, "  undistinguished threshold interval: %s\n", iv_c);
     if (w_c[0]) fprintf(fp, "  %s\n", w_c);
     if (d_c[0]) fprintf(fp, "  note: %s\n", d_c);
+    if (m->sanitizer_detail[0]) {
+      char reason[256];
+      tmt_sanitize_terminal(m->sanitizer_detail, reason, sizeof(reason));
+      fprintf(fp, "  sanitizer: %s\n", reason);
+    }
     if (m->build_copies > 1) {
       fprintf(fp, "  note: source compiled into %u objects; reported once\n", m->build_copies);
     }
@@ -199,6 +205,12 @@ static void append_mutant_json(tmt_strbuf *sb, const tmt_mutant *m) {
   sb_append_json_escaped(sb, m->file);
   sb_appendf(sb, ",\"line\":%u,\"col\":%u,\"fn\":", m->line, m->col);
   sb_append_json_escaped(sb, m->enclosing_fn);
+  sb_appendf(sb, ",\"site_id\":%u,\"mut_op_or_mode\":%u,\"param_u64\":%" PRIu64 ",\"probe_eligible\":%s",
+             m->site_id, m->mut_op_or_mode, m->param_u64, m->probe_eligible ? "true" : "false");
+  if (m->sanitizer_detail[0]) {
+    sb_append_str(sb, ",\"sanitizer_detail\":");
+    sb_append_json_escaped(sb, m->sanitizer_detail);
+  }
   sb_append_str(sb, ",\"rule\":");
   sb_append_json_escaped(sb, tmt_rule_name(m->rule));
   sb_append_str(sb, ",\"domain\":");

@@ -298,6 +298,7 @@ typedef struct tmt_config_s {
   bool show_non_viable;
   bool ignore_likely_equivalent;
   bool fail_on_empty;
+  bool fail_on_parse_error;
   bool require_reached;
   bool audit_ignores;
   bool quiet;
@@ -350,6 +351,7 @@ typedef struct tmt_stats_s {
   uint32_t skipped_prior_killed;
   bool interrupted;
   uint32_t interrupted_code;
+  bool link_args_limit;
   bool baseline_failed;
   bool diagnostic_complete;
   char baseline_error[512];
