@@ -1741,6 +1741,10 @@ int tmt_cc_main(int argc, char **argv, bool is_cxx, bool record_only) {
     return rc;
   }
 
+  /* Compare the root and source files in the same physical path namespace. */
+  char resolved_root[PATH_MAX];
+  if (realpath(proj_root, resolved_root)) proj_root = resolved_root;
+
   arg_vec args = {0};
   expand_args(argc - 1, argv + 1, &args, 0);
 

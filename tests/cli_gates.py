@@ -66,7 +66,10 @@ with tempfile.TemporaryDirectory() as tmp:
 
     work = root / 'objects'
     work.mkdir()
-    env = dict(os.environ, TMT_WORK_DIR=str(work), TMT_PROJECT_ROOT=str(root),
+    # A logical root can differ from realpath, as with /var on macOS.
+    alias = work / 'project'
+    alias.symlink_to(root, target_is_directory=True)
+    env = dict(os.environ, TMT_WORK_DIR=str(work), TMT_PROJECT_ROOT=str(alias),
                TMT_RUNTIME_DIR=str(Path('src/runtime').resolve()), TMT_EXPORT_MUTANTS='1')
     for name in ['first', 'second']:
         (root / (name+'.c')).write_text(f'int {name}(int a) {{return a < 5;}}\n')
@@ -77,6 +80,7 @@ with tempfile.TemporaryDirectory() as tmp:
         ids.add(int(site[1]))
         records = [json.loads(row) for row in table.with_suffix('.jsonl').read_text().splitlines()]
         assert records and all(m['site_id'] == int(site[1]) for m in records), records
+    alias.unlink()
     assert len(ids) == 2, ids
     (root / 'second.c').write_text('int second(int a){return a;}\n')
     subprocess.run([cli.parent / 'tmt-cc', '-c', 'second.c'], env=env, cwd=root, check=True)
