@@ -1,0 +1,7 @@
+Include	Order	Scope
+direct	first	lines
+indirect	last	all
+unrelated	first	all
+indirect	first	lines
+unrelated	last	lines
+direct	last	all

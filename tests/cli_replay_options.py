@@ -21,7 +21,9 @@ class Replay(unittest.TestCase):
         self.src.write_text('int f(int n) { return n > 3; }\nint main(void) { return !f(4) || f(3); }\n')
 
     def check(self, *args, test=failure, compile=build, line="sample.c:1", rc=0, mode="analyze"):
-        cmd = [binary, mode, "--no-config", "--format", "json", "--lines", line, *args]
+        cmd = [binary, mode, "--no-config", "--format", "json", *args]
+        if line:
+            cmd += ["--lines", line]
         if mode == "analyze":
             cmd += ["--build-cmd", compile, "--test-cmd", test]
         else:
@@ -81,6 +83,29 @@ class Replay(unittest.TestCase):
         result = self.check("--source-only", "--fail-on-parse-error", line="included.c:2",
                             compile='"$CC" -c a.c && "$CC" -Iinc sample.c -o app')
         self.assertGreater(result["summary"]["killed"], 0)
+
+    def test_mixed_include(self):
+        self.src.write_text("int f(int x, int y) { return x && y; }\n")
+        (self.root / "main.c").write_text("int f(int,int); int main(void) { return !f(1,1); }\n")
+        (self.root / "bridge.h").write_text('#include "sample.c"\n')
+        direct = '"$CC" sample.c main.c -o app'
+        other = '"$CC" harness.c -o replay'
+        with open("verification/pict/mixed_include.tsv") as table:
+            for row in csv.DictReader(table, delimiter="\t"):
+                with self.subTest(row=row):
+                    included = row["Include"] != "unrelated"
+                    header = "sample.c" if row["Include"] == "direct" else "bridge.h"
+                    harness = (f'#include "{header}"\nint main(void) {{ return f(0,1); }}\n'
+                               if included else "int main(void) { return 0; }\n")
+                    (self.root / "harness.c").write_text(harness)
+                    commands = (direct, other) if row["Order"] == "first" else (other, direct)
+                    report = self.check("--full", "--rule", "logical-op",
+                                        line="sample.c:1" if row["Scope"] == "lines" else None,
+                                        compile=" && ".join(commands), test="./replay && ./app",
+                                        rc=0 if included else 2)
+                    self.assertEqual(report["summary"]["killed"], int(included))
+                    self.assertEqual(report["summary"]["source_replays"], int(included))
+                    self.assertEqual(report["summary"]["probe_replays"], int(not included))
 
     def test_missing_env(self):
         rows = self.check(test="env -i ./app", rc=3)["findings"]

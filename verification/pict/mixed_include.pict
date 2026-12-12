@@ -1,0 +1,3 @@
+Include: direct, indirect, unrelated
+Order: first, last
+Scope: lines, all
