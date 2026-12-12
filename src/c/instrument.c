@@ -1041,15 +1041,11 @@ void tmt_expand_site_mutants(const tmt_site *s, uint64_t build_id, int profile,
         snprintf(repl, sizeof(repl), "%s", wrapped);
       }
     }
-    if (s->op == 1u) {
-      /* "a && b" of "a && b && c" written as "a || b" would read a || (b && c): as the probe
-         flips this operator alone, the source gets (a || b) */
-      /* when "(...)" does not fit, the cut-off text fills the record and the source rewrite refuses
-         it: never the unparenthesized form, which reads another expression */
-      char wrapped[sizeof(repl) + 2];
-      snprintf(wrapped, sizeof(wrapped), "(%s)", repl);
-      snprintf(repl, sizeof(repl), "%s", wrapped);
-    }
+    /* Group the entire flip inside a longer chain. An inner || needs it for precedence,
+       an inner && for -Wlogical-op-parentheses. A full record is refused at rewrite time. */
+    char grouped[sizeof(repl) + 2];
+    snprintf(grouped, sizeof(grouped), "(%s)", repl);
+    snprintf(repl, sizeof(repl), "%s", grouped);
     snprintf(desc, sizeof(desc), "replace %s with %s", s->op == 1u ? "&&" : "||", flip);
     push_mutant(out, s, build_id, TMT_RULE_LOGICAL_OP, 1u, 0, repl, desc, probe);
 
