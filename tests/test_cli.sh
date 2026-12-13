@@ -1970,6 +1970,7 @@ python3 tests/cli_source_context.py "$TMTC" "$TMPDIR_TEST/source_context" "$(pwd
 
 mkdir -p "$TMPDIR_TEST/header_build_context"
 python3 tests/cli_report_only.py "$TMTC"
+python3 tests/cli_cxx.py "$TMTC"
 python3 tests/cli_header_build_context.py "$TMTC" "$TMPDIR_TEST/header_build_context" \
   "$(pwd)/verification/pict/header_build_context.tsv"
 
