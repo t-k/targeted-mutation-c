@@ -170,6 +170,19 @@ class Replay(unittest.TestCase):
         self.assertIn("trace integrity failure during serial recheck", rows[0]["detail"])
         self.assertIn("recheck exit=21 signal=0", rows[0]["detail"])
 
+    def test_failed_recheck_control_stderr(self):
+        self.src.write_text("int f(int n) { return n && n; }\nint main(void) { return !f(3); }\n")
+        test = ('case "$TMT_C_TRACE_DIR" in '
+                '"") echo control-marker >&2; exit 20;; '
+                '*/recheck-*) echo replay-marker >&2; exit 21;; esac; '
+                './app && if test -n "$TMT_C_MUTANT"; then exit 18; fi')
+        for options in ([], ["--trial-stderr"]):
+            row = self.check("--full", "--rule", "logical-op", *options, test=test, rc=3)["findings"][0]
+            detail = row["detail"]
+            self.assertIn("control exit=20 signal=0", detail)
+            self.assertIn("recheck exit=21 signal=0", detail)
+            self.assertEqual("control stderr=control-marker" in detail, bool(options))
+
     def test_signal(self):
         test = './app || { echo %s >&2; kill -TERM $$; }' % ("discard" + "x"*1500 + "tail-end")
         rows = self.check("--source-only", "--trial-stderr", "--rule", "comparison-boundary",

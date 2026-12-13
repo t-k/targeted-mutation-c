@@ -1488,7 +1488,12 @@ static void show_header_context(const char *abs_proj, const char *rel_path,
   }
   tmt_sanitize_terminal(rel_path, file, sizeof(file));
   tmt_sanitize_terminal(source_path, source, sizeof(source));
-  fprintf(stderr, "[tmtc] %s inherits build arguments from %s (libclang argv", file, source);
+  const char *ext = strrchr(rel_path, '.');
+  if (ext && strcmp(ext, ".inc") == 0) {
+    fprintf(stderr, "[tmtc] %s scans in translation unit %s (libclang argv", file, source);
+  } else {
+    fprintf(stderr, "[tmtc] %s inherits build arguments from %s (libclang argv", file, source);
+  }
   for (int i = 0; i < argc; i++) {
     tmt_sanitize_terminal(args[i], clean, sizeof(clean));
     fprintf(stderr, " [%s]", clean);
@@ -1509,9 +1514,14 @@ static int scan_single_file_direct(const tmt_config *cfg, const char *abs_proj,
   const char **cc_args = context ? malloc((4 + TMT_PARSE_ARG_MAX + (size_t)context->argc) * sizeof(*cc_args))
                                  : default_args;
   if (!cc_args) return -1;
+  tmt_scan_opts scan_opts = *sopts;
+  const char *ext = strrchr(rel_path, '.');
+  if (context && ext && strcmp(ext, ".inc") == 0) scan_opts.translation_unit = context->input_path;
   int cc_argc = 0;
-  cc_args[cc_argc++] = "-iquote";
-  cc_args[cc_argc++] = orig_dir;
+  if (!scan_opts.translation_unit) {
+    cc_args[cc_argc++] = "-iquote";
+    cc_args[cc_argc++] = orig_dir;
+  }
   int nparse = cfg->parse_arg_count < TMT_PARSE_ARG_MAX ? cfg->parse_arg_count : TMT_PARSE_ARG_MAX;
   char (*resolved)[TMT_PARSE_ARG_RESOLVED_LEN] =
       nparse > 0 ? malloc((size_t)nparse * sizeof(*resolved)) : NULL;
@@ -1547,7 +1557,7 @@ static int scan_single_file_direct(const tmt_config *cfg, const char *abs_proj,
   for (int i = 0; i < nparse; i++) {
     if (!used[i]) cc_args[cc_argc++] = resolved[i];
   }
-  int rc = tmt_ast_scan_file(abs_path, rel_path, cc_args, cc_argc, sopts, out);
+  int rc = tmt_ast_scan_file(abs_path, rel_path, cc_args, cc_argc, &scan_opts, out);
   /* Only prune compiler flags. Preserve the working directory pair and explicit parser arguments. */
   int end = context ? inherited + context->argc : 0;
   for (int round = 0; context && rc == 0 && out->parse_errors && round < 32; round++) {
@@ -1572,7 +1582,7 @@ static int scan_single_file_direct(const tmt_config *cfg, const char *abs_proj,
     memcpy(retry + n, cc_args + end, (size_t)(cc_argc - end) * sizeof(*retry));
     int count = n + cc_argc - end;
     tmt_site_list alt;
-    if (tmt_ast_scan_file(abs_path, rel_path, retry, count, sopts, &alt) != 0 || alt.parse_errors >= out->parse_errors) {
+    if (tmt_ast_scan_file(abs_path, rel_path, retry, count, &scan_opts, &alt) != 0 || alt.parse_errors >= out->parse_errors) {
       tmt_site_list_free(&alt);
       free(retry);
       break;
@@ -2754,6 +2764,7 @@ static void *eval_worker_fn(void *arg) {
         m->verdict = TMT_V_ERROR;
         snprintf(m->evidence, sizeof(m->evidence), "replayed");
         snprintf(m->detail, sizeof(m->detail), "trace integrity failure during trial (another build or test in this tree?)");
+        if (wp->cfg->trial_stderr) tmt_append_labeled_stderr(m->detail, &r, "trial ");
         finalized = true;
       } else if (pre == TMT_RPRE_MISSING_DONE_PASS) {
         m->verdict = TMT_V_ERROR;
@@ -2866,7 +2877,15 @@ static void *eval_worker_fn(void *arg) {
                      "%scontrol exit=%d signal=%d; recheck exit=%d signal=%d reached=%d",
                      used ? "; " : "", ctrl_r.exit_code, ctrl_r.term_sig, mut_r2.exit_code, mut_r2.term_sig,
                      !!(ts2.target_slot.reached || ts2.any_reached_event));
-            if (wp->cfg->trial_stderr) tmt_append_trial_stderr(m->detail, ctrl_r.exit_code ? &ctrl_r : &mut_r2);
+          }
+          if (wp->cfg->trial_stderr) {
+            bool control_failed = crc != 0 || ctrl_r.spawn_failed || ctrl_r.exit_code != 0 ||
+                                  ctrl_r.term_sig != 0 || ctrl_r.timed_out;
+            if (control_failed && ctrl_r.stderr_tail[0]) {
+              tmt_append_labeled_stderr(m->detail, &ctrl_r, "control ");
+            } else {
+              tmt_append_labeled_stderr(m->detail, &mut_r2, "recheck ");
+            }
           }
           trace_summary_free(&ts2);
           finalized = true;
@@ -3247,16 +3266,24 @@ static uint32_t count_unique_sites(const tmt_site_list *sites) {
   return unique;
 }
 
-static int run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_stats *stats);
-static int run_analyze_locked(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_stats *stats);
+static int run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_stats *stats, bool owns_tree_lock);
+static int run_analyze_locked(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_stats *stats, bool owns_tree_lock);
 
 typedef struct {
   unsigned long long dev, ino;
   long long size, sec;
   long nsec;
-  bool keep; /* an archive that also holds objects the build did not compile: never removed */
+  bool keep, stale, retry_link;
   const char *path;
 } out_entry;
+
+static bool logged_output_matches(const out_entry *entry) {
+  struct stat st;
+  return lstat(entry->path, &st) == 0 && S_ISREG(st.st_mode) &&
+         (unsigned long long)st.st_dev == entry->dev && (unsigned long long)st.st_ino == entry->ino &&
+         (long long)st.st_size == entry->size && (long long)TMT_STAT_MTIME(st).tv_sec == entry->sec &&
+         (long)TMT_STAT_MTIME(st).tv_nsec == entry->nsec;
+}
 
 /* Up to five names of a list, relative to the project, for a message */
 static void name_some(const char *abs_proj, const out_entry *const *items, size_t n, char *out, size_t cap) {
@@ -3276,17 +3303,18 @@ static void name_some(const char *abs_proj, const out_entry *const *items, size_
    would not remake them (they are newer than their sources) and a test run on them measures the
    instrumented code. Each one nothing has rewritten since (same file, size and time) is removed,
    unless the run keeps them; either way the user is told. */
-static void settle_instrumented_outputs(const tmt_config *cfg, const char *log_path) {
+static size_t settle_instrumented_outputs(const tmt_config *cfg, const char *log_path, bool stale_only, bool owns_tree_lock) {
   size_t len = 0;
   char *buf = tmt_read_file(log_path, &len);
   char abs_proj[PATH_MAX];
   if (!buf || !realpath(cfg->project_dir, abs_proj)) {
     free(buf);
-    return;
+    return 0;
   }
   size_t plen = strlen(abs_proj);
   size_t n = 0, cap = 0;
   out_entry *entries = NULL;
+  bool has_stale = false;
   for (char *line = buf, *nl; line && *line; line = nl ? nl + 1 : NULL) {
     nl = strchr(line, '\n');
     if (!nl) break; /* a line still being written */
@@ -3294,12 +3322,14 @@ static void settle_instrumented_outputs(const tmt_config *cfg, const char *log_p
     out_entry e;
     int off = 0;
     if (sscanf(line, "%llu\t%llu\t%lld\t%lld\t%ld\t%n", &e.dev, &e.ino, &e.size, &e.sec, &e.nsec, &off) != 5 ||
-        off <= 0 || (line[off] != '/' && line[off] != 'K')) {
+        off <= 0 || (line[off] != '/' && line[off] != 'K' && line[off] != 'S' && line[off] != 'R')) {
       continue;
     }
-    e.keep = false;
-    if (line[off] == 'K' && line[off + 1] == '\t' && line[off + 2] == '/') {
-      e.keep = true; /* holds objects the build did not compile as well (tmt-cc) */
+    e.keep = line[off] == 'K';
+    e.stale = line[off] == 'S';
+    e.retry_link = line[off] == 'R';
+    if (e.keep || e.stale || e.retry_link) {
+      if (line[off + 1] != '\t' || line[off + 2] != '/') continue;
       off += 2;
     }
     e.path = line + off;
@@ -3311,6 +3341,12 @@ static void settle_instrumented_outputs(const tmt_config *cfg, const char *log_p
       cap = ncap;
     }
     entries[n++] = e;
+    has_stale |= e.stale;
+  }
+  if (stale_only && !has_stale) {
+    free(entries);
+    free(buf);
+    return 0;
   }
   const out_entry **removed = (const out_entry **)calloc(n ? n : 1, sizeof(*removed));
   const out_entry **kept = (const out_entry **)calloc(n ? n : 1, sizeof(*kept));
@@ -3320,7 +3356,8 @@ static void settle_instrumented_outputs(const tmt_config *cfg, const char *log_p
     const out_entry *e = &entries[i];
     bool later = false; /* the last record of a path is the one that counts */
     for (size_t j = i + 1; j < n && !later; j++) later = strcmp(entries[j].path, e->path) == 0;
-    if (later || strncmp(e->path, abs_proj, plen) != 0 || e->path[plen] != '/') continue;
+    if (later || (stale_only && !e->stale && !e->retry_link) ||
+        strncmp(e->path, abs_proj, plen) != 0 || e->path[plen] != '/') continue;
     /* The path was logged resolved: a directory on it that has become a link since (build/ moved
        away and linked back) would take the removal elsewhere */
     {
@@ -3331,40 +3368,53 @@ static void settle_instrumented_outputs(const tmt_config *cfg, const char *log_p
       memcpy(dir, e->path, dlen);
       dir[dlen] = '\0';
       if (!realpath(dir, real_dir)) {
-        if (errno == ENOENT) gone[ngone++] = e; /* its directory was moved (mv build release) */
+        if (errno == ENOENT && !e->stale) gone[ngone++] = e; /* its directory was moved (mv build release) */
         continue;
       }
       if (strcmp(real_dir, dir) != 0) continue;
     }
     struct stat st;
     if (lstat(e->path, &st) != 0 && errno == ENOENT) {
-      gone[ngone++] = e; /* removed, or renamed (built as app.tmp, then moved to app) */
+      if (!e->stale) gone[ngone++] = e; /* removed, or renamed (built as app.tmp, then moved to app) */
       continue;
     }
-    if (lstat(e->path, &st) != 0 || !S_ISREG(st.st_mode) || (unsigned long long)st.st_dev != e->dev ||
-        (unsigned long long)st.st_ino != e->ino || (long long)st.st_size != e->size ||
-        (long long)TMT_STAT_MTIME(st).tv_sec != e->sec || (long)TMT_STAT_MTIME(st).tv_nsec != e->nsec) {
-      continue; /* gone, or rewritten since: not an instrumented output any more */
+    if (!logged_output_matches(e)) continue;
+    if (stale_only && e->retry_link) {
+      kept[nkept++] = e;
+      continue;
     }
-    if (!cfg->keep_instrumented_outputs && !e->keep && unlink(e->path) == 0) removed[nremoved++] = e;
+    if (!cfg->keep_instrumented_outputs && !e->keep && (!e->stale || owns_tree_lock) &&
+        unlink(e->path) == 0) removed[nremoved++] = e;
     else kept[nkept++] = e;
   }
   char names[1024];
-  if (nremoved > 0 && !cfg->quiet) {
+  if (stale_only && nremoved > 0) {
+    /* Recreated objects can share a timestamp with the first link on a Make
+       implementation that compares whole seconds. Force just those links again. */
+    for (size_t i = 0; i < nkept; i++) {
+      if (logged_output_matches(kept[i])) (void)unlink(kept[i]->path);
+    }
+    if (!cfg->quiet) {
+      name_some(abs_proj, removed, nremoved, names, sizeof(names));
+      fprintf(stderr, "[tmtc] removed %zu stale instrumented object(s) (%s); retrying the build once\n",
+              nremoved, names);
+    }
+  }
+  if (!stale_only && nremoved > 0 && !cfg->quiet) {
     name_some(abs_proj, removed, nremoved, names, sizeof(names));
     fprintf(stderr,
             "targeted-mutation-c: removed %zu instrumented build output%s from the project (%s); the next build "
             "makes %s again from the sources. --keep-instrumented-outputs keeps them\n",
             nremoved, nremoved == 1 ? "" : "s", names, nremoved == 1 ? "it" : "them");
   }
-  if (nkept > 0) {
+  if (!stale_only && nkept > 0) {
     name_some(abs_proj, kept, nkept, names, sizeof(names));
     fprintf(stderr,
             "targeted-mutation-c: note: %zu build output%s in the project %s still instrumented (%s); rebuild "
             "before using %s for anything else\n",
             nkept, nkept == 1 ? "" : "s", nkept == 1 ? "is" : "are", names, nkept == 1 ? "it" : "them");
   }
-  if (ngone > 0 && !cfg->quiet) {
+  if (!stale_only && ngone > 0 && !cfg->quiet) {
     name_some(abs_proj, gone, ngone, names, sizeof(names));
     fprintf(stderr,
             "targeted-mutation-c: note: %zu instrumented build output%s %s no longer where the build wrote %s (%s); "
@@ -3377,6 +3427,7 @@ static void settle_instrumented_outputs(const tmt_config *cfg, const char *log_p
   free(gone);
   free(entries);
   free(buf);
+  return nremoved;
 }
 
 /* One analyze at a time in a project: two runs in one tree rebuild the same outputs and run the
@@ -3474,12 +3525,12 @@ int tmt_run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_stat
                       "analyze started in it now would not be stopped\n");
     }
   }
-  int rc = run_analyze_locked(cfg_in, mutants, stats);
+  int rc = run_analyze_locked(cfg_in, mutants, stats, lock_fd >= 0);
   release_tree_lock(lock_fd);
   return rc;
 }
 
-static int run_analyze_locked(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_stats *stats) {
+static int run_analyze_locked(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_stats *stats, bool owns_tree_lock) {
   /* Large: kept off the stack; one run at a time */
   static tmt_config run_cfg;
   run_cfg = *cfg_in;
@@ -3508,14 +3559,14 @@ static int run_analyze_locked(const tmt_config *cfg_in, tmt_mutant_list *mutants
     }
   }
   double started = tmt_now_sec();
-  int rc = run_analyze(&run_cfg, mutants, stats);
+  int rc = run_analyze(&run_cfg, mutants, stats, owns_tree_lock);
   if (stats->total_sec == 0) {
     /* a run that stopped early (a failed or timed-out baseline): all of it before the mutants */
     stats->total_sec = tmt_now_sec() - started;
     stats->setup_sec = stats->total_sec;
   }
   if (run_cfg.outputs_log[0]) {
-    settle_instrumented_outputs(&run_cfg, run_cfg.outputs_log);
+    settle_instrumented_outputs(&run_cfg, run_cfg.outputs_log, false, owns_tree_lock);
     unlink(run_cfg.outputs_log);
   }
   uint32_t sig_code = 0;
@@ -3571,7 +3622,7 @@ static void note_machine_load(const tmt_config *cfg) {
           load, ncpu, limit);
 }
 
-static int run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_stats *stats) {
+static int run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_stats *stats, bool owns_tree_lock) {
   /* Large (the target lists): kept off the stack; one run at a time */
   static tmt_config eff_cfg;
   eff_cfg = *cfg_in;
@@ -3773,6 +3824,27 @@ static int run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_s
   int brc = tmt_runner_exec(cfg->build_cmd, abs_proj, is_source_only ? build_env_plain : build_env_inst,
                             cfg->build_timeout_sec, cfg->kill_grace_sec, false, &bres);
   stats->baseline_build_sec = bres.elapsed_sec;
+  uint32_t build_signal = 0;
+  if (!is_source_only && owns_tree_lock && !cfg->keep_instrumented_outputs &&
+      cfg->outputs_log[0] && brc == 0 && !bres.spawn_failed && bres.exit_code == 0 && !bres.timed_out &&
+      !tmt_runner_interrupted(&build_signal)) {
+    bool can_retry = true;
+    if (env_targets[0]) {
+      const char *path = env_targets + strlen("TMT_TARGETS_FILE=");
+      struct stat now;
+      size_t len = 0;
+      char *text = lstat(path, &now) == 0 && S_ISREG(now.st_mode) &&
+                   now.st_dev == targets_id.st_dev && now.st_ino == targets_id.st_ino
+                   ? tmt_read_file(path, &len) : NULL;
+      can_retry = text && len == targets_len && memcmp(text, targets_text, len) == 0;
+      free(text);
+    }
+    if (can_retry && settle_instrumented_outputs(cfg, cfg->outputs_log, true, owns_tree_lock) > 0) {
+      brc = tmt_runner_exec(cfg->build_cmd, abs_proj, build_env_inst, cfg->build_timeout_sec,
+                            cfg->kill_grace_sec, false, &bres);
+      stats->baseline_build_sec += bres.elapsed_sec;
+    }
+  }
   stats->link_args_limit = access(link_warning, F_OK) == 0;
   /* Only this build reads the target list: a kept --work-dir does not collect one per run */
   bool targets_changed = false;

@@ -1,0 +1,11 @@
+Feature: inc, memcpy
+Mode: wrapped, source, list
+Case: prefix, body, fallback, member, effect, indirect, direct, wrapper, zero
+Owners: none, one, two
+
+IF [Feature] = "inc" THEN [Case] IN {"prefix", "body", "fallback"};
+IF [Feature] = "memcpy" THEN [Case] IN {"member", "effect", "indirect", "direct", "wrapper", "zero"};
+IF [Feature] = "memcpy" THEN [Owners] = "none";
+IF [Mode] = "list" THEN [Owners] = "none";
+IF [Feature] = "inc" AND [Owners] = "none" THEN [Case] = "fallback";
+IF [Case] = "fallback" THEN [Owners] = "none";

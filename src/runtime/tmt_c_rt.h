@@ -70,6 +70,7 @@ extern "C" {
 #define TMT_RULE_COMPOUND_ASSIGN 15u
 #define TMT_RULE_INC_DEC         16u
 #define TMT_RULE_PR_REVERT       17u
+#define TMT_RULE_MEMCPY_LENGTH   18u
 
 #ifndef TMT_RT_NO_SYSTEM_HEADERS
 /* Order-class bitmask */

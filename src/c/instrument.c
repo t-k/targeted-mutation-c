@@ -891,6 +891,14 @@ static void expand_source_rule(const tmt_site *s, uint64_t build_id, tmt_mutant_
     else snprintf(repl, sizeof(repl), "(%.*s)", xl, x);
     snprintf(desc, sizeof(desc), "drop unary %s", s->op == 1u ? "-" : s->op == 2u ? "~" : "!");
     push_mutant(out, s, build_id, TMT_RULE_UNARY_OP, s->op, 0, repl, desc, false);
+  } else if (s->rule == TMT_RULE_MEMCPY_LENGTH) {
+    if (strstr(s->expr_text, "__tmt_copy_len")) return;
+    int n = snprintf(repl, sizeof(repl),
+                     "(__extension__ ({ __typeof__(sizeof(0)) __tmt_copy_len = (%s); "
+                     "__tmt_copy_len - (__tmt_copy_len != 0); }))", s->expr_text);
+    if (n < 0 || (size_t)n >= sizeof(repl) - 1) return;
+    push_mutant(out, s, build_id, TMT_RULE_MEMCPY_LENGTH, s->op, 0, repl,
+                "shorten a nonzero memcpy length by one byte", false);
   } else if (s->rule == TMT_RULE_INC_DEC) {
     replace_op_in_expr(s, s->op == 1u ? "--" : "++", repl, sizeof(repl));
     push_mutant(out, s, build_id, TMT_RULE_INC_DEC, s->op, 0, repl,

@@ -314,9 +314,9 @@ static bool holds_instrumented_code(const char *path, struct stat *checked) {
   memcpy(mark, part1, l1);
   memcpy(mark + l1, part2, l2);
   size_t ml = l1 + l2;
-  int fd = open(path, O_RDONLY | O_CLOEXEC);
+  int fd = open(path, O_RDONLY | O_CLOEXEC | O_NONBLOCK);
   if (fd < 0) return false;
-  if (fstat(fd, checked) != 0) {
+  if (fstat(fd, checked) != 0 || !S_ISREG(checked->st_mode)) {
     close(fd);
     return false;
   }
@@ -338,7 +338,7 @@ static bool holds_instrumented_code(const char *path, struct stat *checked) {
 }
 
 static void record_output(const char *path, const struct stat *checked);
-static void record_output_kept(const char *path, const struct stat *checked, bool keep);
+static void record_output_kind(const char *path, const struct stat *checked, const char *kind);
 
 /* The archive -lname (or -l:file) names in the search directories, into path ("" when none): a
    directory with a shared library of that name gives the shared one unless static is set */
@@ -567,7 +567,7 @@ static void record_instrumented_archives(const char *workdir, const arg_vec *arc
     struct stat checked;
     int foreign = 0;
     if (archive_instrumented(workdir, archives->items[i], &checked, &foreign)) {
-      record_output_kept(archives->items[i], &checked, foreign > 0);
+      record_output_kind(archives->items[i], &checked, foreign > 0 ? "K\t" : "");
     }
   }
 }
@@ -575,11 +575,11 @@ static void record_instrumented_archives(const char *workdir, const arg_vec *arc
 /* checked: the file that was looked at (holds_instrumented_code), or NULL; when the path now names
    another file (a build replaced it meanwhile), nothing is recorded */
 static void record_output(const char *path, const struct stat *checked) {
-  record_output_kept(path, checked, false);
+  record_output_kind(path, checked, "");
 }
 
-/* keep: the line says the file is to be kept at the end (only named as still instrumented) */
-static void record_output_kept(const char *path, const struct stat *checked, bool keep) {
+/* K keeps mixed archives, S marks stale inputs, and R marks the links that used them. */
+static void record_output_kind(const char *path, const struct stat *checked, const char *kind) {
   const char *log = getenv("TMT_OUTPUTS_LOG");
   if (!log || !log[0] || !path) return;
   char abs_path[PATH_MAX];
@@ -596,7 +596,7 @@ static void record_output_kept(const char *path, const struct stat *checked, boo
   char line[PATH_MAX + 160];
   int n = snprintf(line, sizeof(line), "%llu\t%llu\t%lld\t%lld\t%ld\t%s%s\n", (unsigned long long)st.st_dev,
                    (unsigned long long)st.st_ino, (long long)st.st_size, (long long)TMT_STAT_MTIME(st).tv_sec,
-                   (long)TMT_STAT_MTIME(st).tv_nsec, keep ? "K\t" : "", abs_path);
+                   (long)TMT_STAT_MTIME(st).tv_nsec, kind, abs_path);
   if (n > 0 && (size_t)n < sizeof(line)) {
     lock_fd(fd, true);
     ssize_t w = write(fd, line, (size_t)n);
@@ -905,7 +905,7 @@ static void record_compile_failure(const char *workdir, const char *rel_src, con
 }
 
 static void write_obj_sidecar(const char *workdir, const char *obj_path, int profile,
-                              const tmt_site_list *sites) {
+                              uint64_t build_id, const tmt_site_list *sites) {
   clear_probe_export(workdir, obj_path);
   char obj_sha[65];
   size_t obj_len = 0;
@@ -933,6 +933,7 @@ static void write_obj_sidecar(const char *workdir, const char *obj_path, int pro
   sb_appendf(&sb, "OBJ\t%s\t%s\t%u\t%u\t%u\t%u\t%u\n",
              key_path, obj_sha, sites->skipped_macro, sites->skipped_const_ctx,
              sites->skipped_unsupported_type, sites->skipped_side_effect, sites->parse_errors);
+  sb_appendf(&sb, "BUILD\t%016" PRIx64 "\n", build_id);
   for (int i = 0; i < nslices; i++) sb_appendf(&sb, "SLICE\t%s\n", slice_shas[i]);
   for (size_t i = 0; i < sites->count; i++) {
     const tmt_site *s = &sites->items[i];
@@ -1441,11 +1442,62 @@ static int add_archive_members(const char *workdir, const char *archive, tmt_str
   return found;
 }
 
+/* A marker can also occur in an application's data. Before removing a borrowed
+   object, require a real TU constructor symbol, and rule out current-build
+   relocatables (for example, cc -r) that have no compile sidecar of their own. */
+static bool has_only_old_registration(const char *path, uint64_t build_id) {
+  int fds[2];
+  if (pipe(fds) != 0) return false;
+  pid_t pid = fork();
+  if (pid == 0) {
+    close(fds[0]);
+    if (dup2(fds[1], STDOUT_FILENO) < 0) _exit(127);
+    close(fds[1]);
+    execlp("nm", "nm", path, (char *)NULL);
+    _exit(127);
+  }
+  close(fds[1]);
+  if (pid < 0) {
+    close(fds[0]);
+    return false;
+  }
+  FILE *symbols = fdopen(fds[0], "r");
+  bool old = false, current = false;
+  if (symbols) {
+    char *line = NULL;
+    size_t cap = 0;
+    while (getline(&line, &cap, symbols) >= 0) {
+      char *name = strrchr(line, ' ');
+      if (!name || name - line < 2 || name[-2] != ' ' || (name[-1] != 't' && name[-1] != 'T')) continue;
+      name++;
+      if (*name == '_') name++; /* Mach-O */
+      static const char prefix[] = "tmt_rt_tu_reg_";
+      if (strncmp(name, prefix, sizeof(prefix) - 1) != 0) continue;
+      const char *id = name + sizeof(prefix) - 1;
+      if (strspn(id, "0123456789abcdefABCDEF") != 16 || id[16] != '\n') continue;
+      if (strtoull(id, NULL, 16) == build_id) current = true;
+      else old = true;
+    }
+    free(line);
+    bool read_ok = !ferror(symbols);
+    fclose(symbols);
+    if (!read_ok) old = false;
+  } else {
+    close(fds[0]);
+  }
+  int status = 0;
+  pid_t waited;
+  do {
+    waited = waitpid(pid, &status, 0);
+  } while (waited < 0 && errno == EINTR);
+  return waited == pid && WIFEXITED(status) && WEXITSTATUS(status) == 0 && old && !current;
+}
+
 /* Finalize link-time manifest from verified .o sidecars, and those of the objects in the static
    archives the link takes */
 /* Returns the number of instrumented objects (with a matching sidecar) linked */
 static int finalize_link_manifest(const char *workdir, uint64_t build_id,
-                                  const arg_vec *linked_objs, const arg_vec *archives, const char *out_bin) {
+                                  const arg_vec *linked_objs, const arg_vec *archives, const char *out_bin, bool *stale_input) {
   char mdir[1024];
   snprintf(mdir, sizeof(mdir), "%s/manifests", workdir);
   tmt_mkdir_p(mdir);
@@ -1455,6 +1507,8 @@ static int finalize_link_manifest(const char *workdir, uint64_t build_id,
   sb_appendf(&manifest, "MANIFEST\t%016" PRIx64 "\t%s\n", build_id, out_bin ? out_bin : "a.out");
 
   int mismatched = 0, instrumented = 0;
+  char build_record[32];
+  snprintf(build_record, sizeof(build_record), "\nBUILD\t%016" PRIx64 "\n", build_id);
   arg_vec added = {0};
   for (int i = 0; i < linked_objs->count; i++) {
     char abs_obj[PATH_MAX];
@@ -1465,7 +1519,17 @@ static int finalize_link_manifest(const char *workdir, uint64_t build_id,
     snprintf(sc_path, sizeof(sc_path), "%s/objs/%s.sites.tsv", workdir, key_sha);
     size_t slen = 0;
     char *sc = tmt_read_file(sc_path, &slen);
-    if (!sc) continue;
+    if (!sc || !strstr(sc, build_record)) {
+      struct stat checked;
+      if (getenv("TMT_OUTPUTS_LOG") && holds_instrumented_code(key_path, &checked) &&
+          has_only_old_registration(key_path, build_id)) {
+        record_output_kind(key_path, &checked, "S\t");
+        *stale_input = true;
+        sb_appendf(&manifest, "MISMATCH\t%s (stale instrumented object)\n", key_path);
+      }
+      free(sc);
+      continue;
+    }
 
     /* Verify OBJ SHA-256 matches actual linked .o content */
     char actual_sha[65];
@@ -2004,7 +2068,7 @@ int tmt_cc_main(int argc, char **argv, bool is_cxx, bool record_only) {
              instrumented object, and gets no sidecar either */
           if (rc == 0) {
             if (output_written(&obj_before, obj_path)) {
-              write_obj_sidecar(workdir, obj_path, profile, &sites);
+              write_obj_sidecar(workdir, obj_path, profile, build_id, &sites);
               record_output(obj_path, NULL);
             }
             if (has_dep_gen) {
@@ -2178,7 +2242,7 @@ int tmt_cc_main(int argc, char **argv, bool is_cxx, bool record_only) {
             free(inst_src); free(src);
 
             if (crc == 0) {
-              write_obj_sidecar(workdir, tmp_o, profile, &sites);
+              write_obj_sidecar(workdir, tmp_o, profile, build_id, &sites);
               if (has_dep_gen && dep_path[0]) fix_depfile(dep_path, tmp_c, a, rt_dir);
               if (has_dep_gen && dep_path[0] && !compile_only && !dep_to_stdout && last_source &&
                   strcmp(a, last_source) == 0) {
@@ -2296,13 +2360,16 @@ int tmt_cc_main(int argc, char **argv, bool is_cxx, bool record_only) {
      written is recorded for removal */
   bool wrote = !compile_only && output_written(&link_before, link_out);
   /* a -c links nothing: the manifest of an earlier link (a.out) is kept */
-  if (rc == 0 && !compile_only) finalize_link_manifest(workdir, build_id, &linked_objs, &archives, out_path);
+  bool stale_input = false;
+  if (rc == 0 && !compile_only) {
+    finalize_link_manifest(workdir, build_id, &linked_objs, &archives, out_path, &stale_input);
+  }
   /* Only a program that holds instrumented code (from an object, or an archive member the link
      pulled in): one of plain sources, such as a generator, is left whatever it links. Also after
      a failed command: a launcher may link and then fail a later step (signing) */
   struct stat checked;
   if (!compile_only && wrote && holds_instrumented_code(link_out, &checked)) {
-    record_output(link_out, &checked);
+    record_output_kind(link_out, &checked, stale_input ? "R\t" : "");
   }
   /* Also after a failed link: the archive was made all the same, and its target depends on the
      sources alone, so the next plain build would take it */

@@ -9,7 +9,7 @@
 #include "Custard.h"
 #include "tmt_c_rt.h"
 
-#define TMT_VERSION "0.11.0"
+#define TMT_VERSION "0.12.0"
 
 /* A struct stat's modification time as a struct timespec */
 #ifdef __APPLE__
@@ -466,6 +466,7 @@ void tmt_compute_mutant_id(const char *file, const char *fn, const char *expr,
 /* ast_clang.c */
 typedef struct tmt_scan_opts_s {
   const char *project_root;
+  const char *translation_unit;
   int profile;
   bool include_headers;
   const tmt_line_range *line_ranges;
@@ -559,6 +560,7 @@ typedef struct tmt_proc_result_s {
 
 void tmt_process_failure(char detail[256], const char *where, const tmt_proc_result *r);
 void tmt_append_trial_stderr(char detail[256], const tmt_proc_result *r);
+void tmt_append_labeled_stderr(char detail[256], const tmt_proc_result *r, const char *label);
 void tmt_runner_install_signal_handlers(void);
 /* Each command gets a TMPDIR of its own under the inherited one, removed once it ends (the default),
    or the inherited TMPDIR itself */

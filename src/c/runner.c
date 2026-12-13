@@ -745,15 +745,20 @@ void tmt_process_failure(char detail[256], const char *where, const tmt_proc_res
 }
 
 void tmt_append_trial_stderr(char detail[256], const tmt_proc_result *r) {
+  tmt_append_labeled_stderr(detail, r, "");
+}
+
+void tmt_append_labeled_stderr(char detail[256], const tmt_proc_result *r, const char *label) {
   char clean[sizeof(r->stderr_tail)];
   tmt_sanitize_terminal(r->stderr_tail, clean, sizeof(clean));
   size_t used = strlen(detail), n = strlen(clean);
   while (n && clean[n-1] == ' ') clean[--n] = 0;
-  if (!n || used + 10 >= 256) return;
-  size_t room = 255 - used - 9; /* "; stderr=" */
+  size_t prefix = strlen(label) + sizeof("; stderr=") - 1;
+  if (!n || used + prefix >= 255) return;
+  size_t room = 255 - used - prefix;
   size_t from = n > room ? n - room : 0;
   while (from < n && ((unsigned char)clean[from] & 0xc0) == 0x80) from++;
-  snprintf(detail + used, 256 - used, "; stderr=%s", clean + from);
+  snprintf(detail + used, 256 - used, "; %sstderr=%s", label, clean + from);
 }
 
 int tmt_runner_exec(const char *cmd, const char *cwd, const char *const *extra_env,

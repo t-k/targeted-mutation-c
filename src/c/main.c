@@ -102,7 +102,7 @@ static void print_help(void) {
 }
 
 static void print_rules(void) {
-  for (uint32_t r = 1; r <= 17; r++) {
+  for (uint32_t r = 1; r <= TMT_RULE_MEMCPY_LENGTH; r++) {
     printf("%2u  %-22s  %s\n", r, tmt_rule_name(r), r <= 4 ? "targeted" : "full");
   }
 }
