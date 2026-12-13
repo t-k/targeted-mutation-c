@@ -11,7 +11,9 @@ def findings(root, mode, *args):
     p = subprocess.run([sys.argv[1], mode, "--dir", str(root), "--no-config", "--format=json",
                         "--rule", "comparison-boundary", *args], capture_output=True, text=True)
     assert p.returncode in (0, 2), (p.stdout, p.stderr)
-    return json.loads(p.stdout)["findings"]
+    report = json.loads(p.stdout)
+    assert not report["scan"]["parse_errors"], p.stderr
+    return report["findings"]
 
 
 with tempfile.TemporaryDirectory() as tmp:

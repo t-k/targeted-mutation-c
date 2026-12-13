@@ -804,7 +804,11 @@ static void record_header_contexts(const char *workdir, uint64_t build_id, const
     }
     const char *lang = lang_at(args, i);
     char source[PATH_MAX];
-    if (!(lang ? strcmp(lang, "c") == 0 : has_ext(arg, ".c")) || !realpath(arg, source)) continue;
+    bool cxx = lang ? strcmp(lang, "c++") == 0 :
+        has_ext(arg, ".cpp") || has_ext(arg, ".cc") || has_ext(arg, ".cxx") ||
+        has_ext(arg, ".C") || has_ext(arg, ".c++");
+    if (!cxx && !(lang ? strcmp(lang, "c") == 0 : has_ext(arg, ".c"))) continue;
+    if (!realpath(arg, source)) continue;
     char spelled[PATH_MAX];
     int len = arg[0] == '/' ? snprintf(spelled, sizeof(spelled), "%s", arg)
                             : snprintf(spelled, sizeof(spelled), "%s/%s", cwd, arg);
@@ -812,8 +816,9 @@ static void record_header_contexts(const char *workdir, uint64_t build_id, const
     arg_vec input = {0}, one_arch = {0};
     flags_for_input(parse_flags, args, i, &input);
     one_arch_flags(&input, &one_arch);
+    if (cxx && !lang) av_push(&one_arch, "-xc++");
     append_include_environment(&one_arch, "CPATH", "-I");
-    append_include_environment(&one_arch, "C_INCLUDE_PATH", "-isystem");
+    append_include_environment(&one_arch, cxx ? "CPLUS_INCLUDE_PATH" : "C_INCLUDE_PATH", "-isystem");
     tmt_header_context_record(workdir, build_id, source, cwd, spelled,
                               (const char *const *)one_arch.items, one_arch.count);
     av_free(&one_arch);
@@ -1889,7 +1894,7 @@ int tmt_cc_main(int argc, char **argv, bool is_cxx, bool record_only) {
     }
   }
 
-  if (record_only) {
+  if (record_only || (is_cxx && getenv("TMT_RECORD_CXX"))) {
     /* Keep the original command, including response files, for the actual build. */
     argv[0] = (char *)real_cc;
     int rc = run_argv_sync(argv);
@@ -1948,7 +1953,7 @@ int tmt_cc_main(int argc, char **argv, bool is_cxx, bool record_only) {
     av_free(&al);
   }
   const char *header_env = getenv("TMT_HEADER_CONTEXTS");
-  bool capture_headers = !passthrough && !is_cxx && header_env && strcmp(header_env, "1") == 0;
+  bool capture_headers = !passthrough && header_env && strcmp(header_env, "1") == 0;
   uint64_t build_id = current_build_id(workdir);
   if (passthrough || (c_inputs.count == 0 && o_inputs.count == 0 && !archive_link)) {
     arg_vec pass = {0};

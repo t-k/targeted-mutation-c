@@ -1,3 +1,4 @@
+#include <ctype.h>
 #define _POSIX_C_SOURCE 200809L
 #define _XOPEN_SOURCE 700
 #ifdef __APPLE__
@@ -1067,6 +1068,19 @@ static bool keep_sanitizer(const void *ctx, const tmt_mutant *m) {
 static bool clamp_hint(const tmt_mutant *m, const char *expr) {
   if (m->dom < TMT_DOM_I32 || m->dom > TMT_DOM_U64 ||
       (m->rule != TMT_RULE_CMP_BOUNDARY && m->rule != TMT_RULE_INT_THRESHOLD)) return false;
+  if (m->rule == TMT_RULE_CMP_BOUNDARY) {
+    char a[128], b[128], u[128], x[128], y[128], v[128], z[128], w[128], cmp;
+    int end = 0;
+#define IDENT "%127[a-zA-Z_0-9]"
+    if (sscanf(expr, " " IDENT " %c " IDENT " ? " IDENT " ? " IDENT " : " IDENT
+               " : " IDENT " ? " IDENT " : " IDENT " ;%n",
+               a, &cmp, b, u, x, y, v, z, w, &end) == 9 && end &&
+        (cmp == '<' || cmp == '>') && !isdigit((unsigned char)a[0]) &&
+        !isdigit((unsigned char)b[0]) && !isdigit((unsigned char)u[0]) &&
+        !strcmp(u, v) && !strcmp(a, y) && !strcmp(a, z) && !strcmp(b, x) && !strcmp(b, w))
+      return true;
+#undef IDENT
+  }
   char name[128], other[128], bound[11], arm[11], op;
   int offset = 0;
   if (sscanf(expr, " %127[a-zA-Z_0-9] %c %10[0-9] ? %10[0-9]%n", name, &op, bound, arm, &offset) != 4 ||
@@ -3730,19 +3744,12 @@ static int run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_s
   memset(&targets_id, 0, sizeof(targets_id));
   char *targets_text = NULL; /* ... and what it held, which the build must not change */
   size_t targets_len = 0;
-  const char *real_cxx = getenv("TMT_REAL_CXX");
-#ifdef __APPLE__
-  if (!real_cxx || !real_cxx[0]) real_cxx = "/usr/bin/clang++";
-#else
-  if (!real_cxx || !real_cxx[0]) real_cxx = "c++";
-#endif
+  snprintf(env_cxx, sizeof(env_cxx), "CXX=%s/tmt-cxx", bin_dir);
   if (is_source_only) {
     snprintf(eff_cfg.source_cc, sizeof(eff_cfg.source_cc), "%s/tmt-source-cc", bin_dir);
     snprintf(env_cc, sizeof(env_cc), "CC=%s", cfg->source_cc);
-    snprintf(env_cxx, sizeof(env_cxx), "CXX=%s", real_cxx);
   } else {
     snprintf(env_cc, sizeof(env_cc), "CC=%s/tmt-cc", bin_dir);
-    snprintf(env_cxx, sizeof(env_cxx), "CXX=%s/tmt-cxx", bin_dir);
   }
   snprintf(env_wd, sizeof(env_wd), "TMT_WORK_DIR=%s", workdir);
   snprintf(env_pr, sizeof(env_pr), "TMT_PROJECT_ROOT=%s", abs_proj);
@@ -3802,7 +3809,7 @@ static int run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_s
     cfg->outputs_log[0] ? env_outlog : NULL, NULL
   };
   const char *build_env_plain[] = {
-    env_cc, env_cxx, env_wd, env_pr, env_rt, env_bid, NULL
+    env_cc, env_cxx, env_wd, env_pr, env_rt, env_bid, "TMT_RECORD_CXX=1", NULL
   };
 
   if (cfg->progress && !cfg->quiet) {

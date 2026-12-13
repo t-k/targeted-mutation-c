@@ -92,7 +92,7 @@ static int g_lc_loaded = 0;
 #ifdef __APPLE__
 /* Compiler builtin headers (stdbool.h, stddef.h, ...) shipped next to the loaded libclang, and
    the macOS SDK; both empty when not found */
-static char g_builtin_include[PATH_MAX];
+static char g_resource_dir[PATH_MAX];
 static char g_macos_sdk[PATH_MAX];
 
 /* <libdir>/clang/<version>/include of the libclang that was loaded. A dlopen()ed libclang does
@@ -115,8 +115,9 @@ static void locate_builtin_include(const char *lib_path) {
     if (snprintf(inc, sizeof(inc), "%s/%s/include", clang_dir, de->d_name) >= (int)sizeof(inc)) continue;
     if (snprintf(probe, sizeof(probe), "%s/stddef.h", inc) >= (int)sizeof(probe)) continue;
     /* Several versions side by side: take the highest name */
-    if (access(probe, R_OK) == 0 && strcmp(inc, g_builtin_include) > 0) {
-      snprintf(g_builtin_include, sizeof(g_builtin_include), "%s", inc);
+    if (access(probe, R_OK) == 0 && strcmp(inc, g_resource_dir) > 0) {
+      *strrchr(inc, '/') = '\0';
+      snprintf(g_resource_dir, sizeof(g_resource_dir), "%s", inc);
     }
   }
   closedir(d);
@@ -1292,7 +1293,7 @@ static enum CXChildVisitResult ast_visit_node(CXCursor cursor, CXCursor parent, 
   }
 
   /* Track enclosing function name */
-  if (kind == CXCursor_FunctionDecl) {
+  if (kind == CXCursor_FunctionDecl || kind == CXCursor_CXXMethod) {
     CXString name = g_lc.getCursorSpelling(cursor);
     const char *s = g_lc.getCString(name);
     snprintf(ctx->current_fn, sizeof(ctx->current_fn), "%s", s ? s : "");
@@ -1700,9 +1701,9 @@ int tmt_ast_scan_file(const char *abs_path, const char *rel_path,
     eff_args[eff_argc++] = g_macos_sdk;
   }
   /* The build's own -resource-dir names the builtin headers (stdbool.h, ...) to use instead */
-  if (g_builtin_include[0] && !has_resource_dir) {
-    eff_args[eff_argc++] = "-isystem";
-    eff_args[eff_argc++] = g_builtin_include;
+  if (g_resource_dir[0] && !has_resource_dir) {
+    eff_args[eff_argc++] = "-resource-dir";
+    eff_args[eff_argc++] = g_resource_dir;
   }
 #endif
 
