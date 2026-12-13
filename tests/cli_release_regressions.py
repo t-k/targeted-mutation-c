@@ -122,7 +122,8 @@ def check_stale(root):
         "int main(void) { return marker[0] != 't' || !hit(6) || hit(5); }\n"
     )
     (root / "Makefile").write_text(
-        "app: driver.o target.o\n\t$(CC) driver.o target.o -o app\n.LOW_RESOLUTION_TIME: app\n"
+        "app: driver.o target.o\n\t$(CC) driver.o target.o -o app.tmp && mv app.tmp app && date +%s >> links\n"
+        ".LOW_RESOLUTION_TIME: app\n"
     )
     opts = ("--timeout", "1",)
     def run(*extra, test="./app"):
@@ -141,6 +142,8 @@ def check_stale(root):
     assert p.returncode == 0 and fixed["summary"]["killed"] == 1, (p, fixed)
     assert "retrying" in p.stderr and (root / "driver.o").stat().st_mtime_ns == before, p
     assert not (root / "target.o").exists(), p
+    first_link, retry_link = map(int, (root / "links").read_text().splitlines()[-2:])
+    assert first_link < retry_link, (first_link, retry_link, p)
 
 
 def check_current_relocatable(root):

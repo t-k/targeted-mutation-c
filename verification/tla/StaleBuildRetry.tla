@@ -1,9 +1,10 @@
 ------------------------- MODULE StaleBuildRetry -------------------------
 EXTENDS Naturals, FiniteSets
 
-Inputs == {"old", "rewritten", "plain", "external", "stale-link", "independent-link"}
-VARIABLES phase, files, removed, retries, keep, locked, valid
-vars == <<phase, files, removed, retries, keep, locked, valid>>
+ProtectedFiles == {"rewritten", "plain", "external", "independent-link"}
+Inputs == ProtectedFiles \cup {"old", "stale-link"}
+VARIABLES phase, files, removed, retries, keep, locked, valid, ticked
+vars == <<phase, files, removed, retries, keep, locked, valid, ticked>>
 
 Init == /\ phase = "first"
         /\ files = Inputs
@@ -12,30 +13,37 @@ Init == /\ phase = "first"
         /\ keep \in BOOLEAN
         /\ locked \in BOOLEAN
         /\ valid \in BOOLEAN
+        /\ ticked = FALSE
 
-\* The old object and its dependent link retain their logged identities and paths.
-Retry == /\ phase = "first" /\ valid /\ ~keep /\ locked
-         /\ retries = 0 /\ "old" \in files
-         /\ removed' = removed \cup {"old", "stale-link"}
-         /\ files' = files \ {"old", "stale-link"}
-         /\ retries' = retries + 1
-         /\ phase' = "retry"
-         /\ UNCHANGED <<keep, locked, valid>>
+\* The old object retains its identity. Make may compare seconds for the link.
+Prepare == /\ phase = "first" /\ valid /\ ~keep /\ locked
+           /\ retries = 0 /\ "old" \in files
+           /\ removed' = removed \cup {"old"}
+           /\ files' = files \ {"old"}
+           /\ phase' = "wait"
+           /\ UNCHANGED <<retries, keep, locked, valid, ticked>>
 
-Rebuild == /\ phase = "retry"
-           /\ files' \in {files, files \cup {"new"}}
+Tick == /\ phase = "wait"
+        /\ phase' = "retry"
+        /\ ticked' = TRUE
+        /\ UNCHANGED <<files, removed, retries, keep, locked, valid>>
+
+Rebuild == /\ phase = "retry" /\ ticked
+           /\ files' \in {files, (files \ {"stale-link"}) \cup {"new-object", "new-link"}}
            /\ phase' = "done"
-           /\ UNCHANGED <<removed, retries, keep, locked, valid>>
+           /\ retries' = retries + 1
+           /\ UNCHANGED <<removed, keep, locked, valid, ticked>>
 
 Finish == /\ phase = "first"
           /\ phase' = "done"
-          /\ UNCHANGED <<files, removed, retries, keep, locked, valid>>
+          /\ UNCHANGED <<files, removed, retries, keep, locked, valid, ticked>>
 
-Spec == Init /\ [][Retry \/ Rebuild \/ Finish]_vars
+Next == Prepare \/ Tick \/ Rebuild \/ Finish
+Spec == Init /\ [][Next]_vars
 
-Protected == /\ {"rewritten", "plain", "external", "independent-link"} \subseteq files
-             /\ removed \subseteq {"old", "stale-link"}
+Protected == /\ ProtectedFiles \subseteq files
+             /\ removed \subseteq {"old"}
 Bounded == /\ retries \in 0..1
-           /\ (retries = 1 => removed = {"old", "stale-link"} /\ valid /\ ~keep /\ locked)
-           /\ (files \notin {Inputs} => retries = 1)
+           /\ (retries = 1 => removed = {"old"} /\ valid /\ ~keep /\ locked /\ ticked)
+           /\ ("new-link" \in files => retries = 1)
 =============================================================================

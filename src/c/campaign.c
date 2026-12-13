@@ -3273,7 +3273,7 @@ typedef struct {
   unsigned long long dev, ino;
   long long size, sec;
   long nsec;
-  bool keep, stale, retry_link;
+  bool keep, stale;
   const char *path;
 } out_entry;
 
@@ -3322,13 +3322,12 @@ static size_t settle_instrumented_outputs(const tmt_config *cfg, const char *log
     out_entry e;
     int off = 0;
     if (sscanf(line, "%llu\t%llu\t%lld\t%lld\t%ld\t%n", &e.dev, &e.ino, &e.size, &e.sec, &e.nsec, &off) != 5 ||
-        off <= 0 || (line[off] != '/' && line[off] != 'K' && line[off] != 'S' && line[off] != 'R')) {
+        off <= 0 || (line[off] != '/' && line[off] != 'K' && line[off] != 'S')) {
       continue;
     }
     e.keep = line[off] == 'K';
     e.stale = line[off] == 'S';
-    e.retry_link = line[off] == 'R';
-    if (e.keep || e.stale || e.retry_link) {
+    if (e.keep || e.stale) {
       if (line[off + 1] != '\t' || line[off + 2] != '/') continue;
       off += 2;
     }
@@ -3356,7 +3355,7 @@ static size_t settle_instrumented_outputs(const tmt_config *cfg, const char *log
     const out_entry *e = &entries[i];
     bool later = false; /* the last record of a path is the one that counts */
     for (size_t j = i + 1; j < n && !later; j++) later = strcmp(entries[j].path, e->path) == 0;
-    if (later || (stale_only && !e->stale && !e->retry_link) ||
+    if (later || (stale_only && !e->stale) ||
         strncmp(e->path, abs_proj, plen) != 0 || e->path[plen] != '/') continue;
     /* The path was logged resolved: a directory on it that has become a link since (build/ moved
        away and linked back) would take the removal elsewhere */
@@ -3379,26 +3378,15 @@ static size_t settle_instrumented_outputs(const tmt_config *cfg, const char *log
       continue;
     }
     if (!logged_output_matches(e)) continue;
-    if (stale_only && e->retry_link) {
-      kept[nkept++] = e;
-      continue;
-    }
     if (!cfg->keep_instrumented_outputs && !e->keep && (!e->stale || owns_tree_lock) &&
         unlink(e->path) == 0) removed[nremoved++] = e;
     else kept[nkept++] = e;
   }
   char names[1024];
-  if (stale_only && nremoved > 0) {
-    /* Recreated objects can share a timestamp with the first link on a Make
-       implementation that compares whole seconds. Force just those links again. */
-    for (size_t i = 0; i < nkept; i++) {
-      if (logged_output_matches(kept[i])) (void)unlink(kept[i]->path);
-    }
-    if (!cfg->quiet) {
-      name_some(abs_proj, removed, nremoved, names, sizeof(names));
-      fprintf(stderr, "[tmtc] removed %zu stale instrumented object(s) (%s); retrying the build once\n",
-              nremoved, names);
-    }
+  if (stale_only && nremoved > 0 && !cfg->quiet) {
+    name_some(abs_proj, removed, nremoved, names, sizeof(names));
+    fprintf(stderr, "[tmtc] removed %zu stale instrumented object(s) (%s); retrying the build once\n",
+            nremoved, names);
   }
   if (!stale_only && nremoved > 0 && !cfg->quiet) {
     name_some(abs_proj, removed, nremoved, names, sizeof(names));
@@ -3823,6 +3811,7 @@ static int run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_s
   tmt_proc_result bres;
   int brc = tmt_runner_exec(cfg->build_cmd, abs_proj, is_source_only ? build_env_plain : build_env_inst,
                             cfg->build_timeout_sec, cfg->kill_grace_sec, false, &bres);
+  time_t first_build_end = time(NULL);
   stats->baseline_build_sec = bres.elapsed_sec;
   uint32_t build_signal = 0;
   if (!is_source_only && owns_tree_lock && !cfg->keep_instrumented_outputs &&
@@ -3840,6 +3829,14 @@ static int run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_s
       free(text);
     }
     if (can_retry && settle_instrumented_outputs(cfg, cfg->outputs_log, true, owns_tree_lock) > 0) {
+      /* Some Make builds compare timestamps in whole seconds. A recreated
+         object must be newer even when the build renamed the link output. */
+      struct timespec now;
+      if (clock_gettime(CLOCK_REALTIME, &now) == 0 && now.tv_sec == first_build_end) {
+        long ns = 1000000000L - now.tv_nsec;
+        struct timespec delay = {ns / 1000000000L, ns % 1000000000L};
+        while (nanosleep(&delay, &delay) != 0 && errno == EINTR && !tmt_runner_interrupted(&build_signal)) {}
+      }
       brc = tmt_runner_exec(cfg->build_cmd, abs_proj, build_env_inst, cfg->build_timeout_sec,
                             cfg->kill_grace_sec, false, &bres);
       stats->baseline_build_sec += bres.elapsed_sec;

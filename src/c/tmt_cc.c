@@ -578,7 +578,7 @@ static void record_output(const char *path, const struct stat *checked) {
   record_output_kind(path, checked, "");
 }
 
-/* K keeps mixed archives, S marks stale inputs, and R marks the links that used them. */
+/* K keeps mixed archives. S identifies a stale object seen as a link input. */
 static void record_output_kind(const char *path, const struct stat *checked, const char *kind) {
   const char *log = getenv("TMT_OUTPUTS_LOG");
   if (!log || !log[0] || !path) return;
@@ -1497,7 +1497,7 @@ static bool has_only_old_registration(const char *path, uint64_t build_id) {
    archives the link takes */
 /* Returns the number of instrumented objects (with a matching sidecar) linked */
 static int finalize_link_manifest(const char *workdir, uint64_t build_id,
-                                  const arg_vec *linked_objs, const arg_vec *archives, const char *out_bin, bool *stale_input) {
+                                  const arg_vec *linked_objs, const arg_vec *archives, const char *out_bin) {
   char mdir[1024];
   snprintf(mdir, sizeof(mdir), "%s/manifests", workdir);
   tmt_mkdir_p(mdir);
@@ -1524,7 +1524,6 @@ static int finalize_link_manifest(const char *workdir, uint64_t build_id,
       if (getenv("TMT_OUTPUTS_LOG") && holds_instrumented_code(key_path, &checked) &&
           has_only_old_registration(key_path, build_id)) {
         record_output_kind(key_path, &checked, "S\t");
-        *stale_input = true;
         sb_appendf(&manifest, "MISMATCH\t%s (stale instrumented object)\n", key_path);
       }
       free(sc);
@@ -2360,16 +2359,13 @@ int tmt_cc_main(int argc, char **argv, bool is_cxx, bool record_only) {
      written is recorded for removal */
   bool wrote = !compile_only && output_written(&link_before, link_out);
   /* a -c links nothing: the manifest of an earlier link (a.out) is kept */
-  bool stale_input = false;
-  if (rc == 0 && !compile_only) {
-    finalize_link_manifest(workdir, build_id, &linked_objs, &archives, out_path, &stale_input);
-  }
+  if (rc == 0 && !compile_only) finalize_link_manifest(workdir, build_id, &linked_objs, &archives, out_path);
   /* Only a program that holds instrumented code (from an object, or an archive member the link
      pulled in): one of plain sources, such as a generator, is left whatever it links. Also after
      a failed command: a launcher may link and then fail a later step (signing) */
   struct stat checked;
   if (!compile_only && wrote && holds_instrumented_code(link_out, &checked)) {
-    record_output_kind(link_out, &checked, stale_input ? "R\t" : "");
+    record_output(link_out, &checked);
   }
   /* Also after a failed link: the archive was made all the same, and its target depends on the
      sources alone, so the next plain build would take it */
