@@ -38,7 +38,11 @@ def check(root, row):
     report = json.loads(result.stdout)
     ctx = row, result.returncode, result.stderr, report
     if row["Ranges"] == "fragment":
-        assert result.returncode == 1 and "part.inc" in result.stderr, ctx
+        if mode == "list":
+            assert result.returncode == 1 and "part.inc" in result.stderr, ctx
+        else:
+            assert result.returncode == 0 and report["scan"]["parse_errors"] == 0, ctx
+            assert not report["findings"] and "src/part.inc scans in translation unit src/main.c" in result.stderr, ctx
         return
     assert result.returncode == 0 and report["scan"]["parse_errors"] == 0, ctx
     expected = {("src/predicate.h", 1)}

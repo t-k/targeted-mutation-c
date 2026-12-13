@@ -76,5 +76,9 @@ void f(void) {
     (root / "a.c").write_text('typedef int owner_type;\n#include "part.inc"\nint main(void) { return 0; }\n')
     (root / "part.inc").write_text("static owner_type item;\n")
     result = run(root, "analyze", "--include-headers", "--lines", "part.inc:1", "part.inc")
+    report = json.loads(result.stdout)
+    assert result.returncode == 0 and report["scan"]["parse_errors"] == 0, result
+    assert not report["findings"] and "part.inc scans in translation unit a.c" in result.stderr, result
+    result = run(root, "list", "--lines", "part.inc:1", "part.inc")
     assert result.returncode == 1 and "owner_type" in result.stderr and "part.inc:1" in result.stderr, result
 print("[cli] Boolean arguments, statement removal, wide comparisons and fragment diagnostics verified.")
