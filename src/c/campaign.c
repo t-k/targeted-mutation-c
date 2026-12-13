@@ -1,4 +1,3 @@
-#include <ctype.h>
 #define _POSIX_C_SOURCE 200809L
 #define _XOPEN_SOURCE 700
 #ifdef __APPLE__
@@ -11,6 +10,7 @@
 #include "tmt_merge_policy.h"
 #include "tmt_trace_policy.h"
 
+#include <ctype.h>
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
