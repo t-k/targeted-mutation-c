@@ -15,7 +15,7 @@ HOST_SRCS = src/c/main.c src/c/util.c src/c/config.c src/c/ast_clang.c src/c/ins
 HOST_OBJS = $(patsubst src/c/%.c,$(BUILD)/%.o,$(HOST_SRCS))
 RT_OBJS = $(BUILD)/tmt_c_rt_core.o
 
-.PHONY: all build test sanitize tsan fuzz-build fuzz-smoke verify-fstar verify-pal verify-tla verify-all install uninstall clean
+.PHONY: all build test sanitize tsan fuzz-build fuzz-smoke verify-fstar verify-pal verify-tla verify-tmc verify-all install uninstall clean
 
 all: build
 
@@ -67,6 +67,10 @@ verify-fstar:
 
 verify-pal:
 	sh scripts/verify-pal.sh
+
+TMC ?= tmc
+verify-tmc:
+	$(TMC) --engine independent verification/tmc/rank.c check_rank
 
 verify-tla:
 	sh scripts/verify-tla.sh

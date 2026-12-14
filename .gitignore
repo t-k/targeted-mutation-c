@@ -11,3 +11,5 @@ docs.local/
 *.dylib
 .DS_Store
 build-mt/
+
+/.tmc/

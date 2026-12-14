@@ -298,9 +298,12 @@ A compare or logical operator that a macro writes in part is not a site when the
 
 ```sh
 make verify-fstar   # F* + Pulse proofs (--report_assumes error) & KaRaMeL diff reproducibility
+make verify-tmc     # Optional signed 64-bit rank round trip and ordering check
 make verify-pal     # C-with-PAL proofs for all 9 runtime kernels
 make verify-tla     # TLA+ TLC model checking (campaign state, runtime publish, runner lifecycle, fork traces, run outcome, project lock, build contexts, shared TMPDIR, replay estimates, checkpoint permissions, empty selections, sanitizer confirmation, linker warnings, replay accounting)
 ```
+
+The optional [Targeted Model Checking](https://github.com/t-k/targeted-model-checking) target uses the independent engine without CBMC fallback. Install `tmc` on PATH or run `make verify-tmc TMC=../targeted-model-checking/tmc`. It checks the runtime implementation for arbitrary pairs of signed 64-bit inputs. To compare with CBMC, run `cbmc verification/tmc/rank.c --function check_rank`. The existing `verify-all` prerequisites are unchanged.
 
 ## Dynamic Analysis (Maintainers)
 
