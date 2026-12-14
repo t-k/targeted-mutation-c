@@ -679,7 +679,17 @@ static bool is_code_survivor(const tmt_mutant *m) {
          m->verdict == TMT_V_PROBED_SURVIVOR || m->verdict == TMT_V_SOURCE_SURVIVOR;
 }
 
+/* A mutant on a bound expression that could read or write out of bounds */
+static bool is_oob_suspect_candidate(const tmt_mutant *m) {
+  bool bound_rule = m->rule == TMT_RULE_CMP_BOUNDARY || m->rule == TMT_RULE_CMP_MARGIN ||
+                    m->rule == TMT_RULE_INT_THRESHOLD;
+  return bound_rule && tmt_expr_mentions_bound(m->original);
+}
+
 static void wp_init_progress_cond(pthread_cond_t *cond, bool *out_monotonic);
+static void format_duration_eta(double sec, char *out, size_t cap);
+
+enum { SANITIZER_REPLAY_WINDOW = 8 };
 
 static void progress_wait(pthread_cond_t *cond, pthread_mutex_t *mu, bool monotonic, double remain) {
   struct timespec ts;
@@ -723,7 +733,10 @@ typedef struct sanitizer_pool_s {
   pthread_cond_t progress_cond;
   bool monotonic, stop, confirming;
   double start, interval;
-  size_t completed, running, killed, inconclusive;
+  size_t completed, running, pending, killed, inconclusive;
+  int jobs;
+  double recent[SANITIZER_REPLAY_WINDOW];
+  size_t done_samples;
 } sanitizer_pool;
 
 static void *sanitizer_monitor(void *arg) {
@@ -738,12 +751,29 @@ static void *sanitizer_monitor(void *arg) {
       continue;
     }
     bool stop = p->stop;
-    char line[320] = "";
+    char line[384] = "";
     if (tmt_progress_should_emit(false, false, p->completed, p->todo_count, now - last, p->interval, emitted)) {
+      char elapsed_buf[64];
+      format_duration_eta(now - p->start, elapsed_buf, sizeof(elapsed_buf));
+      char eta_buf[96] = "";
+      size_t count = p->done_samples < SANITIZER_REPLAY_WINDOW ? p->done_samples : SANITIZER_REPLAY_WINDOW;
+      if (count > 0 && p->completed < p->todo_count) {
+        double sum = 0.0;
+        for (size_t i = 0; i < count; i++) sum += p->recent[i];
+        size_t remaining = p->todo_count - p->completed;
+        size_t serial_rem = p->confirming ? remaining : p->pending;
+        size_t parallel_rem = p->confirming ? 0 : (remaining > p->pending ? remaining - p->pending : 0);
+        int eff_jobs = p->jobs > 0 ? p->jobs : 1;
+        size_t parallel_batches = parallel_rem > 0 ? 1 + (parallel_rem - 1) / (size_t)eff_jobs : 0;
+        char dur[64];
+        format_duration_eta((sum / (double)count) * (double)(parallel_batches + serial_rem), dur, sizeof(dur));
+        snprintf(eta_buf, sizeof(eta_buf), " ETA ~%s", dur);
+      }
       snprintf(line, sizeof(line),
-               "[tmtc] sanitizer-progress %zu/%zu killed=%zu inconclusive=%zu running=%zu waiting=%zu elapsed=%.1fs%s\n",
+               "[tmtc] sanitizer-progress %zu/%zu killed=%zu inconclusive=%zu running=%zu waiting=%zu elapsed=%s%s%s\n",
                p->completed, p->todo_count, p->killed, p->inconclusive, p->running,
-               p->todo_count - p->completed - p->running, now - p->start, p->confirming ? " confirming" : "");
+               p->todo_count - p->completed - p->running, elapsed_buf, eta_buf,
+               p->confirming ? " confirming" : "");
       emitted++;
       last = now;
     }
@@ -773,8 +803,11 @@ static void sanitizer_trial(sanitizer_pool *p, size_t k, bool confirm) {
   pthread_mutex_unlock(&p->mu);
   char detail[256] = "";
   uint32_t v = TMT_V_ERROR;
+  double t0 = tmt_now_sec();
   tmt_source_replay_mutant(p->cfg, p->abs_proj, p->workdir, 200000 + p->todo[k], p->timeout, trial, &v,
                            p->evidence[k], detail, NULL, NULL);
+  double trial_sec = tmt_now_sec() - t0;
+  if (trial_sec < 0.0) trial_sec = 0.0;
   uint32_t sig = 0;
   bool interrupted = tmt_runner_interrupted(&sig);
   bool pending = !confirm && v == TMT_V_KILLED;
@@ -788,10 +821,17 @@ static void sanitizer_trial(sanitizer_pool *p, size_t k, bool confirm) {
   }
   pthread_mutex_lock(&p->mu);
   p->running--;
-  if (!interrupted && !pending) {
-    p->completed++;
-    if (v == TMT_V_KILLED) p->killed++;
-    else if (v != TMT_V_SOURCE_SURVIVOR) p->inconclusive++;
+  if (!interrupted) {
+    p->recent[p->done_samples % SANITIZER_REPLAY_WINDOW] = trial_sec;
+    p->done_samples++;
+    if (pending) {
+      p->pending++;
+    } else {
+      if (confirm && p->pending > 0) p->pending--;
+      p->completed++;
+      if (v == TMT_V_KILLED) p->killed++;
+      else if (v != TMT_V_SOURCE_SURVIVOR) p->inconclusive++;
+    }
   }
   pthread_mutex_unlock(&p->mu);
 }
@@ -840,6 +880,14 @@ static void run_sanitizer_replays(tmt_config *scfg, const char *abs_proj, const 
     tmt_mutant *m = &mutants->items[i];
     /* pr-revert mutants are untested-change, not survivors */
     if (!is_code_survivor(m)) continue;
+    stats->sanitizer_candidates++;
+    bool is_oob = is_oob_suspect_candidate(m);
+    if (is_oob) stats->sanitizer_oob_suspects++;
+    if (scfg->sanitizer_scope == TMT_SAN_SCOPE_OOB_SUSPECT && !is_oob) {
+      m->sanitizer_result = TMT_SAN_SKIPPED;
+      m->sanitizer_skip = TMT_SAN_SKIP_SCOPE;
+      continue;
+    }
     if (tmt_source_replay_excluded(scfg, abs_proj, workdir, m->file)) {
       /* a source left out of the copy cannot be rebuilt there */
       m->sanitizer_result = TMT_SAN_SKIPPED;
@@ -897,16 +945,17 @@ static void run_sanitizer_replays(tmt_config *scfg, const char *abs_proj, const 
     pthread_mutex_init(&p.mu, NULL);
     int jobs = scfg->sanitizer_jobs > 0 ? scfg->sanitizer_jobs : scfg->jobs;
     if (jobs < 1) jobs = 1;
+    if ((size_t)jobs > n) jobs = (int)n;
+    if (jobs > 64) jobs = 64;
+    if (tmt_runner_shared_tmpdir_in_project(abs_proj)) jobs = 1;
+    p.jobs = jobs;
     p.interval = tmt_progress_resolve_interval_sec(getenv("TMT_PROGRESS_INTERVAL_SEC"), scfg->progress);
     p.start = tmt_now_sec();
     wp_init_progress_cond(&p.progress_cond, &p.monotonic);
     pthread_t monitor;
-    bool monitoring = scfg->progress && !scfg->quiet && p.interval > 0 &&
+    bool monitoring = !scfg->quiet && p.interval > 0 &&
                       pthread_create(&monitor, NULL, sanitizer_monitor, &p) == 0;
-    if ((size_t)jobs > n) jobs = (int)n;
     pthread_t tids[64];
-    if (jobs > 64) jobs = 64;
-    if (tmt_runner_shared_tmpdir_in_project(abs_proj)) jobs = 1;
     int started = 0;
     for (int t = 1; t < jobs; t++) {
       if (pthread_create(&tids[started], NULL, sanitizer_worker, &p) == 0) started++;
@@ -989,6 +1038,7 @@ static bool sanitizer_may_rerun(const tmt_config *scfg, const char *abs_proj, co
                                 const tmt_mutant *m) {
   if (m->rule == TMT_RULE_PR_REVERT) return false;
   if (m->verdict != 0 && !is_code_survivor(m)) return false;
+  if (scfg->sanitizer_scope == TMT_SAN_SCOPE_OOB_SUSPECT && !is_oob_suspect_candidate(m)) return false;
   if (!tmt_mutant_texts_whole(m)) return false;
   char form[256];
   if (m->rule == TMT_RULE_CMP_MARGIN && tmt_margin_source_form(m, form, sizeof(form)) != 0) return false;
@@ -1117,7 +1167,7 @@ static void mark_out_of_bounds_suspects(const char *abs_proj, tmt_mutant_list *m
     tmt_mutant *m = &mutants->items[i];
     bool bound_rule = m->rule == TMT_RULE_CMP_BOUNDARY || m->rule == TMT_RULE_CMP_MARGIN ||
                       m->rule == TMT_RULE_INT_THRESHOLD;
-    m->oob_suspect = is_code_survivor(m) && bound_rule && tmt_expr_mentions_bound(m->original);
+    m->oob_suspect = is_code_survivor(m) && is_oob_suspect_candidate(m);
     /* A guard against a huge limit (SIZE_MAX - k, 1 TiB): only an input at the limit tells it apart */
     if (is_code_survivor(m) && bound_rule) {
       char text[1024];
@@ -1142,6 +1192,7 @@ static void compute_stats(const tmt_mutant_list *mutants, tmt_stats *stats) {
   stats->incomplete = 0;
   stats->timed_out = 0;
   stats->unevaluated = 0;
+  uint32_t total_san_kills = 0;
 
   for (size_t i = 0; i < mutants->count; i++) {
     const tmt_mutant *m = &mutants->items[i];
@@ -1150,6 +1201,7 @@ static void compute_stats(const tmt_mutant_list *mutants, tmt_stats *stats) {
     switch (m->verdict) {
       case TMT_V_KILLED:
         stats->killed++;
+        if (strcmp(m->evidence, "sanitizer") == 0) total_san_kills++;
         /* Source-replay timeout-killed has empty timeout_evidence (no proof target code was reached) */
         if (!(strcmp(m->evidence, "timeout-killed") == 0 && m->timeout_evidence[0] == '\0')) {
           stats->reached_evidence++;
@@ -1189,6 +1241,9 @@ static void compute_stats(const tmt_mutant_list *mutants, tmt_stats *stats) {
         break;
     }
   }
+  stats->sanitizer_prior_kills = total_san_kills > stats->sanitizer_kills
+                                     ? total_san_kills - stats->sanitizer_kills
+                                     : 0;
 }
 
 #define COLLECT_ALL_C_AND_H  1
@@ -4609,7 +4664,7 @@ static int run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_s
     }
     /* Sanitizer kills are kept in the checkpoint: they hold only for the same sanitizer build */
     if (cfg->sanitizer_build_cmd[0]) {
-      sb_appendf(&fp_in, "|SBL%.6g|SJ%d", sanitizer_baseline_limit, cfg->sanitizer_jobs);
+      sb_appendf(&fp_in, "|SBL%.6g|SJ%d|SS%d", sanitizer_baseline_limit, cfg->sanitizer_jobs, cfg->sanitizer_scope);
       const char *stest = cfg->sanitizer_test_cmd[0] ? cfg->sanitizer_test_cmd : cfg->test_cmd;
       sb_appendf(&fp_in, "|SB%zu:%s|ST%zu:%s", strlen(cfg->sanitizer_build_cmd), cfg->sanitizer_build_cmd,
                  strlen(stest), stest);
@@ -5045,8 +5100,11 @@ static int run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_s
     run_sanitizer_replays(sanitizer_cfg, abs_proj, workdir, mutants, sanitizer_replay_timeout, ckpt_fp, stats);
     stats->sanitizer_sec = tmt_now_sec() - san_start;
     if (!cfg->quiet) {
-      fprintf(stderr, "[tmtc] sanitizer replays: %.1fs, %u killed / %u re-run\n",
-              stats->sanitizer_sec, stats->sanitizer_kills, stats->sanitizer_replays);
+      fprintf(stderr,
+              "[tmtc] sanitizer replays: %.1fs, %u killed / %u re-run (%u out-of-bounds suspect / %u survivors, scope=%s)\n",
+              stats->sanitizer_sec, stats->sanitizer_kills, stats->sanitizer_replays,
+              stats->sanitizer_oob_suspects, stats->sanitizer_candidates,
+              cfg->sanitizer_scope == TMT_SAN_SCOPE_ALL ? "all" : "oob-suspect");
     }
   }
   free(sanitizer_cfg);

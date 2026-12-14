@@ -15,7 +15,8 @@ for i, row in enumerate(rows):
     (root / "f.c").write_text("int f(int x) { return x >= 3; }\n")
     args = [binary, "analyze", "--source-only", "--dir", str(root), "--format", "json",
             "--build-cmd", "true", "--test-cmd", "true", "--rule", "comparison-boundary",
-            "--sanitizer-build-cmd", "true", "--sanitizer-test-cmd", "sleep 0.2", "f.c"]
+            "--sanitizer-build-cmd", "true", "--sanitizer-test-cmd", "sleep 0.2",
+            "--sanitizer-scope", "all", "f.c"]
     limit, replay, suite = (row[k] for k in ("Limit", "Replay", "Suite"))
     value = "0.05" if suite == "slow" else "2"
     if limit == "default":

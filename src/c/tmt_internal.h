@@ -9,7 +9,7 @@
 #include "Custard.h"
 #include "tmt_c_rt.h"
 
-#define TMT_VERSION "0.13.0"
+#define TMT_VERSION "0.14.0"
 
 /* A struct stat's modification time as a struct timespec */
 #ifdef __APPLE__
@@ -69,6 +69,10 @@ typedef struct tmt_strbuf_s {
 #define TMT_SAN_SKIP_MULTILINE 3 /* a comparison-margin mutant on an expression over several lines */
 #define TMT_SAN_SKIP_LONG 4      /* its expression or replacement fills the record (may be cut there) */
 #define TMT_SAN_SKIP_REWRITE 5   /* the source rewrite is refused (it would move a __LINE__, ...) */
+#define TMT_SAN_SKIP_SCOPE 6     /* not an out-of-bounds suspect (--sanitizer-scope oob-suspect) */
+
+#define TMT_SAN_SCOPE_OOB_SUSPECT 0 /* default: re-run only out-of-bounds suspects */
+#define TMT_SAN_SCOPE_ALL         1 /* re-run every code survivor */
 
 /* For arithmetic, bitwise and compound-assignment sites, flags above the operator kind in op: what
    C allows in place of the operator */
@@ -265,6 +269,7 @@ typedef struct tmt_config_s {
   int format;                /* TMT_FMT_* */
   int jobs;
   int sanitizer_jobs;
+  int sanitizer_scope;       /* TMT_SAN_SCOPE_* (default: TMT_SAN_SCOPE_OOB_SUSPECT) */
   bool sanitizer_replay;
   int shard_index;           /* 1-based, 0 = disabled */
   int shard_count;
@@ -350,8 +355,11 @@ typedef struct tmt_stats_s {
   uint32_t probe_replays;
   uint32_t source_replays;
   uint32_t avoided_replays;
+  uint32_t sanitizer_candidates;   /* survivors before sanitizer filtering */
+  uint32_t sanitizer_oob_suspects; /* of those, the ones flagged as out-of-bounds suspects */
   uint32_t sanitizer_replays; /* survivors rebuilt with sanitizer_build_cmd */
   uint32_t sanitizer_kills;   /* of those, the ones the sanitizer build killed */
+  uint32_t sanitizer_prior_kills;  /* sanitizer kills restored from a checkpoint before this run */
   uint32_t sanitizer_inconclusive; /* of those, the ones it could not judge */
   uint32_t sanitizer_skipped;      /* survivors not re-run there (each with its reason) */
   uint32_t skipped_prior_killed;

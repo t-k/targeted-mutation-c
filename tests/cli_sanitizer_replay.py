@@ -155,12 +155,17 @@ for idx, row in enumerate(rows):
     summary = rep["summary"]
     sanitized = config != "none"
     if sanitized and not quiet:
-        match = re.search(r"^\[tmtc\] sanitizer replays: ([0-9.]+)s, (\d+) killed / (\d+) re-run$",
-                          res.stderr, re.MULTILINE)
+        match = re.search(
+            r"^\[tmtc\] sanitizer replays: ([0-9.]+)s, (\d+) killed / (\d+) re-run "
+            r"\((\d+) out-of-bounds suspect / (\d+) survivors, scope=(oob-suspect|all)\)$",
+            res.stderr, re.MULTILINE)
         assert match, ctx
         assert abs(float(match[1]) - summary["phases"]["sanitizer_sec"]) <= 0.051, ctx
         assert int(match[2]) == summary["sanitizer_kills"], ctx
         assert int(match[3]) == summary["sanitizer_replays"], ctx
+        assert int(match[4]) == summary["sanitizer_oob_suspects"], ctx
+        assert int(match[5]) == summary["sanitizer_candidates"], ctx
+        assert match[6] == summary["sanitizer_scope"] == "oob-suspect", ctx
     else:
         assert "[tmtc] sanitizer replays:" not in res.stderr, ctx
     survivors = {"input-gap", "assertion-gap", "probed-survivor", "source-survivor"}
@@ -197,15 +202,25 @@ for idx, row in enumerate(rows):
                 assert fd["line"] in (over_line, big_line), f"{ctx} unexpected survivor {key}"
                 if fd["line"] == big_line:
                     assert fd.get("out_of_bounds_suspect") is True, f"{ctx} {key}"
-                assert fd.get("sanitizer") == ("survived" if sanitized else None), f"{ctx} {key}"
+                    assert fd.get("sanitizer") == ("survived" if sanitized else None), f"{ctx} {key}"
+                else:
+                    if sanitized:
+                        assert fd.get("sanitizer") == "skipped", f"{ctx} {key}"
+                        assert "out-of-bounds suspect" in fd.get("sanitizer_skip_reason", ""), f"{ctx} {key}"
+                    else:
+                        assert fd.get("sanitizer") is None, f"{ctx} {key}"
     assert bound_survivors == 1, f"{ctx} the mutant that reads past the array"
-    over_survivors = sum(1 for fd in found if fd["line"] in (over_line, big_line) and fd["verdict"] in survivors)
+    big_survivors = sum(1 for fd in found if fd["line"] == big_line and fd["verdict"] in survivors)
+    over_survivors = sum(1 for fd in found if fd["line"] == over_line and fd["verdict"] in survivors)
     assert sum(1 for fd in found if fd["line"] == big_line and fd["rule"] == "integer-threshold"
                and fd["verdict"] in survivors) >= 1, f"{ctx} a threshold survivor on len"
     assert margin_survivors == (1 if profile == "targeted" else 0), f"{ctx} the margin mutant i < n + 1"
     if sanitized:
         assert summary["sanitizer_kills"] == bound_survivors + margin_survivors, ctx
-        assert summary["sanitizer_replays"] == bound_survivors + margin_survivors + over_survivors, ctx
+        assert summary["sanitizer_replays"] == bound_survivors + margin_survivors + big_survivors, ctx
+        assert summary["sanitizer_oob_suspects"] == bound_survivors + margin_survivors + big_survivors, ctx
+        assert summary["sanitizer_candidates"] == bound_survivors + margin_survivors + big_survivors + over_survivors, ctx
+        assert summary["sanitizer_skipped"] == over_survivors, ctx
         assert summary["sanitizer_inconclusive"] == 0, ctx
     else:
         assert summary["sanitizer_replays"] == 0 and summary["sanitizer_kills"] == 0, ctx
@@ -294,7 +309,8 @@ with open(os.path.join(excl, "t.c"), "w") as f:
     f.write(TEST)
 res = subprocess.run([tmtc, "analyze", "--dir", excl, "--no-config", "--format", "json", "--quiet",
                       "--build-cmd", PLAIN_BUILD, "--test-cmd", "./app", "--clone-exclude", "f.c",
-                      "--sanitizer-build-cmd", "false", "f.c"], capture_output=True, text=True, timeout=600)
+                      "--sanitizer-build-cmd", "false", "--sanitizer-scope", "all", "f.c"],
+                     capture_output=True, text=True, timeout=600)
 rep = json.loads(res.stdout)
 assert res.returncode == 2 and rep["evaluation"] == "complete" and rep["summary"]["sanitizer_replays"] == 0, \
     f"excluded source: rc={res.returncode} {res.stdout[:1500]} {res.stderr[-800:]}"
@@ -331,10 +347,11 @@ for fmt, want in (("text", "out-of-bounds suspect: a bound on an index or length
     assert res.returncode == 2 and want in res.stdout, f"{fmt}: {res.stdout[-2000:]} {res.stderr[-800:]}"
     # get(): i <= n and i < n + 1; big(): its boundary and threshold survivors
     assert res.stdout.count("out-of-bounds suspect") >= 4, f"{fmt}: {res.stdout[-2000:]}"
-# With a sanitizer build every survivor is re-run there, the margin one included
+# With --sanitizer-scope all every survivor is re-run there, the margin one included
 res = subprocess.run([tmtc, "analyze", "--dir", proj, "--no-config", "--format", "text", "--quiet",
                       "--build-cmd", PLAIN_BUILD, "--test-cmd", "./app",
                       "--sanitizer-build-cmd", f"$CC {SAN_FLAGS} f.c t.c -o app_san", "--sanitizer-test-cmd", "./app_san",
+                      "--sanitizer-scope", "all",
                       "f.c"], capture_output=True, text=True, timeout=600)
 assert "not re-run in the sanitizer build" not in res.stdout and "did not catch it either" in res.stdout, res.stdout[-2500:]
 print(f"[cli] S22 sanitizer replay PICT matrix: {len(rows)}/{len(rows)} rows verified.")

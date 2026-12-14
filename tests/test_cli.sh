@@ -1989,6 +1989,7 @@ python3 tests/cli_sanitizer_replay.py "$TMTC" "$TMPDIR_TEST/s22_sanitizer_replay
   "$(pwd)/verification/pict/sanitizer_replay.tsv"
 
 python3 tests/cli_sanitizer_timeouts.py "$TMTC" "$TMPDIR_TEST/sanitizer_timeouts" "$(pwd)/verification/pict/sanitizer_timeouts.tsv"
+python3 tests/cli_sanitizer_scope_progress.py "$TMTC" "$TMPDIR_TEST/sanitizer_scope_progress" "$(pwd)/verification/pict/sanitizer_scope_progress.tsv"
 
 # S24: a TMPDIR of its own per command; leftovers at fixed paths are named; early stops say why
 mkdir -p "$TMPDIR_TEST/s24_tmpdir"

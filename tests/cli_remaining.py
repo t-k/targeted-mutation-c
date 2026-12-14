@@ -1407,7 +1407,7 @@ def section_d27():
     root = project("san-refused", {"c.c": "int f(int a) {\n  return (a &&\n          __LINE__ > 0);\n}\n",
                                    "t.c": "int f(int);\nint main(void) { f(1); return 0; }\n"})
     res, rp = analyze(root, "$CC c.c t.c -o app", "./app", "--full", "--rule", "logical-operand",
-                      "--sanitizer-build-cmd", "$CC c.c t.c -o app", paths=("c.c",))
+                      "--sanitizer-build-cmd", "$CC c.c t.c -o app", "--sanitizer-scope", "all", paths=("c.c",))
     drop = [f for f in rp["findings"] if f["replacement"].startswith("(!!(__LINE__")]
     assert drop and all(f.get("sanitizer") == "skipped" and "rewritten" in f.get("sanitizer_skip_reason", "")
                         for f in drop) and rp["summary"]["sanitizer_inconclusive"] == 0, \
@@ -2106,7 +2106,8 @@ def section_d37():
                "}\n"})
     res = run([tmtc, "analyze", "--dir", root, "--no-config", "--format", "json", "--full",
                "--build-cmd", "$CC -std=c11 f.c t.c -o app", "--test-cmd", "./app",
-               "--sanitizer-build-cmd", f"$CC {san} f.c t.c -o app_san", "--sanitizer-test-cmd", "./app_san", "f.c"])
+               "--sanitizer-build-cmd", f"$CC {san} f.c t.c -o app_san", "--sanitizer-test-cmd", "./app_san",
+               "--sanitizer-scope", "all", "f.c"])
     rp = json.loads(res.stdout) if res.stdout.strip() else None
     assert rp and rp["evaluation"] == "complete", (res.returncode, rp and rp.get("error"), res.stderr[-600:])
     sm = rp["summary"]
@@ -2134,7 +2135,8 @@ def section_d37():
         [(f["line"], f["rule"], f["original"], f.get("sanitizer_skip_reason")) for f in skipped]
     text = run([tmtc, "analyze", "--dir", root, "--no-config", "--format", "text", "--full",
                 "--build-cmd", "$CC -std=c11 f.c t.c -o app", "--test-cmd", "./app",
-                "--sanitizer-build-cmd", f"$CC {san} f.c t.c -o app_san", "--sanitizer-test-cmd", "./app_san", "f.c"])
+                "--sanitizer-build-cmd", f"$CC {san} f.c t.c -o app_san", "--sanitizer-test-cmd", "./app_san",
+                "--sanitizer-scope", "all", "f.c"])
     assert f"{len(skipped)} not re-run" in text.stdout, text.stdout[-800:]
     print("[cli] S26 the sanitizer build re-runs a short allocation; skipped survivors are counted with reasons.")
 

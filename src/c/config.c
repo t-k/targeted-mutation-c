@@ -63,6 +63,20 @@ static int set_min_score(tmt_config *cfg, const char *value, const char *source,
   return 0;
 }
 
+static int set_sanitizer_scope(tmt_config *cfg, const char *value, const char *source,
+                               char *err, size_t err_cap) {
+  if (strcmp(value, "oob-suspect") == 0) {
+    cfg->sanitizer_scope = TMT_SAN_SCOPE_OOB_SUSPECT;
+    return 0;
+  }
+  if (strcmp(value, "all") == 0) {
+    cfg->sanitizer_scope = TMT_SAN_SCOPE_ALL;
+    return 0;
+  }
+  snprintf(err, err_cap, "%s expects 'oob-suspect' or 'all' (got '%s')", source, value);
+  return -1;
+}
+
 static int set_sanitizer_baseline_timeout(tmt_config *cfg, const char *value, const char *source,
                                           char *err, size_t err_cap) {
   char *end;
@@ -86,7 +100,7 @@ static const char *known_flags[] = {
   "--rule", "--exclude-rule", "--candidate",
   "--deterministic", "--verify-survivors", "--verify-unreached",
   "--audit", "--audit-ignores", "--sanitizer-build-cmd", "--sanitizer-test-cmd",
-  "--sanitizer-jobs", "--jobs", "-j", "--timeout", "--baseline-timeout", "--sanitizer-baseline-timeout", "--build-timeout",
+  "--sanitizer-scope", "--sanitizer-jobs", "--jobs", "-j", "--timeout", "--baseline-timeout", "--sanitizer-baseline-timeout", "--build-timeout",
   "--kill-grace", "--timeout-as-killed", "--timeout-recheck",
   "--after-abnormal-exit", "--after-failed-trial", "--network", "--shared-tmpdir",
   "--keep-instrumented-outputs", "--allow-concurrent-runs",
@@ -326,6 +340,11 @@ int tmt_config_load_file(tmt_config *cfg, const char *path, char *err, size_t er
         free(buf);
         return -1;
       }
+    } else if (strcmp(k, "sanitizer_scope") == 0) {
+      if (set_sanitizer_scope(cfg, v, "sanitizer_scope in tmt.toml", err, err_cap) != 0) {
+        free(buf);
+        return -1;
+      }
     }
     else if (strcmp(k, "test_files") == 0) snprintf(cfg->test_files_glob, sizeof(cfg->test_files_glob), "%s", v);
     else if (strcmp(k, "include") == 0) {
@@ -459,7 +478,7 @@ static const char *value_flags[] = {
   "--include", "--exclude", "--lines", "--since", "--parse-arg", "--clone-exclude",
   "--mutators", "--rule", "--exclude-rule", "--candidate",
   "--audit", "--sanitizer-build-cmd", "--sanitizer-test-cmd",
-  "--sanitizer-jobs", "--jobs", "--timeout", "--baseline-timeout", "--sanitizer-baseline-timeout", "--build-timeout",
+  "--sanitizer-scope", "--sanitizer-jobs", "--jobs", "--timeout", "--baseline-timeout", "--sanitizer-baseline-timeout", "--build-timeout",
   "--kill-grace", "--timeout-recheck", "--after-abnormal-exit", "--after-failed-trial", "--network",
   "--shard", "--checkpoint", "--baseline", "--write-baseline",
   "--skip-killed-from", "--sample-prior-killed",
@@ -717,6 +736,8 @@ static int parse_split_args(int argc, char **argv, tmt_config *cfg, char *err, s
         cfg->jobs = atoi(jv);
       }
       if (cfg->jobs < 1) cfg->jobs = 1;
+    } else if (strcmp(a, "--sanitizer-scope") == 0 && i + 1 < argc) {
+      if (set_sanitizer_scope(cfg, argv[++i], "--sanitizer-scope", err, err_cap) != 0) return -1;
     } else if (strcmp(a, "--sanitizer-jobs") == 0 && i + 1 < argc) {
       const char *value = argv[++i];
       char *end;

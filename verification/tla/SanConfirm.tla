@@ -28,4 +28,18 @@ Isolated == /\ Cardinality(At("running")) <= 2
             /\ Cardinality(At("retry")) <= 1
             /\ At("retry") # {} => At("running") \cup At("queued") = {}
 Confirmed == \A i \in Ids : (phase[i] = "killed") <=> (failures[i] = 2)
+CompletedCount == Cardinality(At("preserved") \cup At("killed"))
+RunningCount == Cardinality(At("running") \cup At("retry"))
+PendingCount == Cardinality(At("pending") \cup At("retry"))
+WaitingCount == Cardinality(Ids) - CompletedCount - RunningCount
+RemainingCount == Cardinality(Ids) - CompletedCount
+Confirming == At("retry") # {}
+SerialRem == IF Confirming THEN RemainingCount ELSE PendingCount
+ParallelRem == IF Confirming THEN 0 ELSE RemainingCount - PendingCount
+ProgressAccounting ==
+  /\ CompletedCount + RunningCount <= Cardinality(Ids)
+  /\ WaitingCount = Cardinality(At("queued") \cup At("pending"))
+  /\ PendingCount <= RemainingCount
+  /\ ParallelRem + SerialRem = RemainingCount
+  /\ (~Confirming) => ParallelRem = Cardinality(At("queued") \cup At("running"))
 ===============================================================

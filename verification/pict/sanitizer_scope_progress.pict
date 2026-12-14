@@ -1,0 +1,4 @@
+Scope: default, oob_suspect_cli, all_cli, oob_suspect_toml, all_toml, cli_overrides_toml
+Survivors: mixed, oob_only, non_oob_only
+ProgressMode: default, explicit, quiet, disabled
+Format: json, text, markdown

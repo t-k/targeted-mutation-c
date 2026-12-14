@@ -58,6 +58,8 @@ static const char *sanitizer_skip_reason(const tmt_mutant *m) {
     case TMT_SAN_SKIP_MULTILINE:
       return "a comparison-margin mutant on an expression over several lines: rebuilt on one line, what it "
              "reads of __LINE__ would change";
+    case TMT_SAN_SKIP_SCOPE:
+      return "not an out-of-bounds suspect (--sanitizer-scope oob-suspect; use --sanitizer-scope all to re-run all survivors)";
     default:
       return "a comparison-margin mutant whose expression holds a comment or is too long to rebuild without "
              "the overflow its probe avoids";
@@ -114,7 +116,8 @@ static void emit_text(const tmt_config *cfg, const tmt_mutant_list *mutants,
     if (m->verdict == TMT_V_TIMEOUT || m->verdict == TMT_V_UNSTABLE ||
         m->verdict == TMT_V_ERROR || m->verdict == TMT_V_AUDIT_DISAGREEMENT) show = true;
     if (cfg->verbose && m->suppressed) show = true;
-    if (m->sanitizer_result == TMT_SAN_INCONCLUSIVE || m->sanitizer_result == TMT_SAN_SKIPPED) show = true;
+    if (m->sanitizer_result == TMT_SAN_INCONCLUSIVE ||
+        (m->sanitizer_result == TMT_SAN_SKIPPED && m->sanitizer_skip != TMT_SAN_SKIP_SCOPE)) show = true;
     if (!show) continue;
 
     char f_c[512], o_c[256], r_c[256], d_c[256], w_c[128], iv_c[128];
@@ -195,8 +198,20 @@ static void emit_text(const tmt_config *cfg, const tmt_mutant_list *mutants,
   interrupted_line(stats, stopped, sizeof(stopped));
   if (stopped[0]) fprintf(fp, "%s: " TMT_INTERRUPTED_NOTE "\n", stopped);
   if (cfg->sanitizer_build_cmd[0]) {
-    fprintf(fp, "sanitizer build: %u survivors re-run, %u killed there, %u not judged, %u not re-run (reasons above)\n",
-            stats->sanitizer_replays, stats->sanitizer_kills, stats->sanitizer_inconclusive, stats->sanitizer_skipped);
+    const char *scope = cfg->sanitizer_scope == TMT_SAN_SCOPE_ALL ? "all" : "oob-suspect";
+    if (cfg->report_only) {
+      fprintf(fp, "sanitizer build (scope=%s): not run (--report-only; %u prior sanitizer kills from checkpoint)\n",
+              scope, stats->sanitizer_prior_kills);
+    } else {
+      fprintf(fp,
+              "sanitizer build (scope=%s): %u survivors (%u out-of-bounds suspect), %u re-run, %u killed there, %u not judged, %u not re-run",
+              scope, stats->sanitizer_candidates, stats->sanitizer_oob_suspects,
+              stats->sanitizer_replays, stats->sanitizer_kills, stats->sanitizer_inconclusive, stats->sanitizer_skipped);
+      if (stats->sanitizer_prior_kills > 0) {
+        fprintf(fp, ", %u prior sanitizer kills from checkpoint", stats->sanitizer_prior_kills);
+      }
+      fprintf(fp, "\n");
+    }
   }
   if (stats->setup_sec > 0) {
     fprintf(fp, "time: %.1fs before the mutants (baseline build %.1fs, tests %.1fs), %.1fs on the mutants", stats->setup_sec,
@@ -304,14 +319,17 @@ static void emit_json(const tmt_config *cfg, const tmt_mutant_list *mutants, con
     "\"unreached\":%u,\"non_viable\":%u,\"ignored\":%u,\"incomplete\":%u,"
     "\"timed_out\":%u,\"kill_grace_exited\":%u,\"forced_kills\":%u,\"unevaluated\":%u,"
     "\"probe_replays\":%u,\"source_replays\":%u,\"avoided_replays\":%u,"
-    "\"sanitizer_replays\":%u,\"sanitizer_kills\":%u,\"sanitizer_inconclusive\":%u,\"sanitizer_skipped\":%u,"
+    "\"sanitizer_scope\":\"%s\",\"sanitizer_candidates\":%u,\"sanitizer_oob_suspects\":%u,"
+    "\"sanitizer_replays\":%u,\"sanitizer_kills\":%u,\"sanitizer_prior_kills\":%u,\"sanitizer_inconclusive\":%u,\"sanitizer_skipped\":%u,"
     "\"merged_build_copies\":%u,\"interrupted\":%s,\"score\":",
     stats->total_sites, stats->total_mutants, stats->killed + stats->survived,
     stats->killed, stats->survived, stats->reported_gaps, stats->suppressed_gaps,
     stats->unreached, stats->non_viable, stats->ignored, stats->incomplete,
     stats->timed_out, stats->grace_exited, stats->forced_kills, stats->unevaluated,
     stats->probe_replays, stats->source_replays, stats->avoided_replays,
-    stats->sanitizer_replays, stats->sanitizer_kills, stats->sanitizer_inconclusive, stats->sanitizer_skipped,
+    cfg->sanitizer_scope == TMT_SAN_SCOPE_ALL ? "all" : "oob-suspect",
+    stats->sanitizer_candidates, stats->sanitizer_oob_suspects,
+    stats->sanitizer_replays, stats->sanitizer_kills, stats->sanitizer_prior_kills, stats->sanitizer_inconclusive, stats->sanitizer_skipped,
     stats->merged_build_copies, stats->interrupted ? "true" : "false");
   if (denom > 0) sb_appendf(&sb, "%.2f", 100.0 * (double)stats->killed / (double)denom);
   else sb_append_str(&sb, "null");
@@ -414,8 +432,25 @@ static void emit_markdown(const tmt_config *cfg, const tmt_mutant_list *mutants,
   fprintf(fp, "| Sites | %u |\n| Killed | %u |\n| Survived (reported / suppressed) | %u (%u / %u) |\n",
           stats->total_sites, stats->killed, stats->survived, stats->reported_gaps, stats->suppressed_gaps);
   fprintf(fp, "| Unreached | %u |\n| Incomplete | %u |\n", stats->unreached, stats->incomplete);
-  if (denom > 0) fprintf(fp, "| Score | %.1f%% |\n\n", 100.0 * (double)stats->killed / (double)denom);
-  else fprintf(fp, "| Score | N/A |\n\n");
+  if (denom > 0) fprintf(fp, "| Score | %.1f%% |\n", 100.0 * (double)stats->killed / (double)denom);
+  else fprintf(fp, "| Score | N/A |\n");
+  if (cfg->sanitizer_build_cmd[0]) {
+    const char *scope = cfg->sanitizer_scope == TMT_SAN_SCOPE_ALL ? "all" : "oob-suspect";
+    if (cfg->report_only) {
+      fprintf(fp, "| Sanitizer replays (scope=%s) | not run (--report-only; %u prior sanitizer kills) |\n",
+              scope, stats->sanitizer_prior_kills);
+    } else if (stats->sanitizer_prior_kills > 0) {
+      fprintf(fp, "| Sanitizer replays (scope=%s) | %u re-run, %u killed (+%u prior), %u not judged, %u skipped (%u out-of-bounds suspect / %u survivors, %.1fs) |\n",
+              scope, stats->sanitizer_replays, stats->sanitizer_kills, stats->sanitizer_prior_kills,
+              stats->sanitizer_inconclusive, stats->sanitizer_skipped,
+              stats->sanitizer_oob_suspects, stats->sanitizer_candidates, stats->sanitizer_sec);
+    } else {
+      fprintf(fp, "| Sanitizer replays (scope=%s) | %u re-run, %u killed, %u not judged, %u skipped (%u out-of-bounds suspect / %u survivors, %.1fs) |\n",
+              scope, stats->sanitizer_replays, stats->sanitizer_kills, stats->sanitizer_inconclusive, stats->sanitizer_skipped,
+              stats->sanitizer_oob_suspects, stats->sanitizer_candidates, stats->sanitizer_sec);
+    }
+  }
+  fprintf(fp, "\n");
 
   if (cfg->markdown_summary) fprintf(fp, "<details>\n<summary>Surviving Gaps (%u)</summary>\n\n", stats->reported_gaps);
   fprintf(fp, "| Verdict | Location | Rule | Mutation | Witness |\n|---|---|---|---|---|\n");

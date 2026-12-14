@@ -1,0 +1,7 @@
+Scope	Survivors	ProgressMode	Format
+default	mixed	default	json
+default	mixed	default	markdown
+default	non_oob_only	default	json
+all_cli	non_oob_only	explicit	text
+cli_overrides_toml	mixed	quiet	json
+all_toml	mixed	disabled	markdown

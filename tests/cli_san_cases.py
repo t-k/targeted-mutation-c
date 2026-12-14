@@ -40,7 +40,8 @@ esac
 """
         args = [binary, "analyze", "--dir", str(root), "--source-only", "--no-config", "--jobs", "2",
                 "--format", "json", "--build-cmd", "true", "--test-cmd", "true",
-                "--sanitizer-build-cmd", build, "--sanitizer-test-cmd", test, "--progress",
+                "--sanitizer-build-cmd", build, "--sanitizer-test-cmd", test,
+                "--sanitizer-scope", "all", "--progress",
                 "--rule", "comparison-boundary", "f.c"]
         if slots == "single":
             args.extend(["--sanitizer-jobs", "1"])

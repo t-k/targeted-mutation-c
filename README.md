@@ -40,7 +40,7 @@ From the target checkout on an arm64 Mac, stage the verified Linux package befor
 
 ```sh
 mkdir -p .tmt-tools
-gh release download v0.13.0 -R t-k/targeted-mutation-c -D .tmt-tools -p SHA256SUMS.txt -p targeted-mutation-c-linux-arm64.tar.gz
+gh release download v0.14.0 -R t-k/targeted-mutation-c -D .tmt-tools -p SHA256SUMS.txt -p targeted-mutation-c-linux-arm64.tar.gz
 (cd .tmt-tools && grep 'targeted-mutation-c-linux-arm64.tar.gz$' SHA256SUMS.txt | shasum -a 256 -c -) &&
 sbx vault --image targeted-fuzzing-dev:latest --cpus 4 --memory 6G -- sh -ec '
   tar -xzf .tmt-tools/targeted-mutation-c-linux-arm64.tar.gz -C /tmp
@@ -149,14 +149,15 @@ On macOS the copy is an APFS clone, which gives each directory it creates the ti
 
 ### Survivors That Read Out of Bounds (`sanitizer_build_cmd`)
 
-A mutant that moves a bound on an index (`i < n` to `i <= n`) often survives because the extra element it reads goes unnoticed. Set a sanitizer build to re-run every survivor in it:
+A mutant that moves a bound on an index (`i < n` to `i <= n`) often survives because the extra element it reads goes unnoticed. Set a sanitizer build to re-run surviving out-of-bounds suspects (or every survivor with `--sanitizer-scope all`) in it:
 
 ```toml
 sanitizer_build_cmd = "make -B CFLAGS='-g -fsanitize=address,undefined -fno-sanitize-recover=all' test_bin"
 sanitizer_test_cmd = "./test_bin"   # default: test_cmd
+sanitizer_scope = "oob-suspect"     # default: "oob-suspect"; "all" re-runs every code survivor
 ```
 
-(or `--sanitizer-build-cmd` / `--sanitizer-test-cmd`). Use `--sanitizer-jobs N` (1–64, defaults to `--jobs`) to match the number of available slots. `--progress` shows elapsed time, waiting, running, completed, killed and inconclusive counts. The JSON finding and text report give the reason for an inconclusive replay in `sanitizer_detail`. A retry that passes is marked flaky. After the normal evaluation, each survivor is rebuilt with that command in a copy of the project and tested again. A test failure is retried alone after the parallel pass. Only a second failure kills it, reported with evidence `sanitizer`. The summary counts `sanitizer_replays` and `sanitizer_kills`. The JSON summary records the wall time in `phases.sanitizer_sec`. Unless `--quiet` is set, stderr reports that time, the number of kills, and the number of replays together.
+(or `--sanitizer-build-cmd` / `--sanitizer-test-cmd` / `--sanitizer-scope`). Use `--sanitizer-jobs N` (1–64, defaults to `--jobs`) to match the number of available slots. Unless `--quiet` is set (or `TMT_PROGRESS_INTERVAL_SEC=0`), periodic progress lines (`sanitizer-progress`) appear on stderr at the same interval as the main phase (default 15 s, or 5 s with `--progress`), showing completed/total counts, killed, inconclusive, running, waiting, elapsed time, and ETA. The JSON finding and text report give the reason for an inconclusive replay in `sanitizer_detail`. A retry that passes is marked flaky. After the normal evaluation, each selected survivor is rebuilt with that command in a copy of the project and tested again. A test failure is retried alone after the parallel pass. Only a second failure kills it, reported with evidence `sanitizer`. The summary counts `sanitizer_candidates`, `sanitizer_oob_suspects`, `sanitizer_replays`, `sanitizer_kills`, `sanitizer_prior_kills`, `sanitizer_inconclusive`, and `sanitizer_skipped` along with `sanitizer_scope`. The JSON summary records the wall time in `phases.sanitizer_sec`. Text reports show the sanitizer scope and suspect/survivor breakdown on the `sanitizer build` line and the wall time on the `time:` line; Markdown reports include them on the sanitizer summary row; unless `--quiet` is set, stderr reports them together too.
 
 - Before any mutant (also when resuming from a checkpoint), the unmutated project is built and tested the same way. If that fails, the run stops with exit 1, since a failure would not be the mutant's.
 - Each survivor runs the full sanitizer test command, even when ordinary probe replays use `--test-files`. A sanitizer build or test command can take different paths. Set `sanitizer_test_cmd` to a dedicated sanitizer suite if that suite provides the coverage you need.
@@ -164,8 +165,8 @@ sanitizer_test_cmd = "./test_bin"   # default: test_cmd
 - The copy starts from the project's own build outputs, so the command has to rebuild what the sanitizer must instrument (`make -B`, or a separate build directory).
 - The unmutated sanitizer test uses `--baseline-timeout` (default 120 seconds). Override it separately with `--sanitizer-baseline-timeout <SEC>` or `sanitizer_baseline_timeout` in `tmt.toml`; zero disables the limit. Unless `--quiet` is set, stderr names the effective limit and its source before the sanitizer build. The survivor tests get 5 seconds plus 5 times the measured duration of the unmutated sanitizer test, excluding the build. An explicit positive `--timeout` keeps the existing survivor limit of three times the per-mutant timeout (minimum 15 seconds). A timeout, or a build that fails, keeps the mutant a survivor (counted in `sanitizer_inconclusive`).
 - `comparison-margin` survivors (`i < n + 1`) are rebuilt in a form that does what their probe does: a GNU statement expression (under `__extension__`) that keeps the original result where `n + 1` or `n - 1` would leave the type, so the sanitizer never kills them on an overflow the probe avoids.
-- Every survivor is re-run unless one of these holds, and then it carries `"sanitizer": "skipped"` and `sanitizer_skip_reason` in JSON, and a note in the text report: its source is left out of the copy, its text or replacement is too long for the record, the rewrite is refused, or it is a margin mutant whose expression holds a comment, spans several lines or is too long for that form. The summary counts them in `sanitizer_skipped`, and the text report's sanitizer line gives the number.
-- Sanitizer kills are written to the checkpoint. A checkpoint is only reused with the same sanitizer commands.
+- By default (`--sanitizer-scope oob-suspect`), only survivors flagged as out-of-bounds suspects are re-run (use `--sanitizer-scope all` to re-run every code survivor). When no candidate mutant matches the selected scope or can be re-run, the sanitizer baseline build is skipped. Any survivor not re-run carries `"sanitizer": "skipped"` and `sanitizer_skip_reason` in JSON, and a note in the text report: outside the selected scope, its source is left out of the copy, its text or replacement is too long for the record, the rewrite is refused, or it is a margin mutant whose expression holds a comment, spans several lines or is too long for that form. The summary counts them in `sanitizer_skipped`, and the text and Markdown reports include the counts.
+- Sanitizer kills are written to the checkpoint. A checkpoint is only reused with the same sanitizer commands and sanitizer scope.
 
 Survivors that move a bound on something named like an index or a length (`i`, `idx`, `len`, `n_items`, `buf->size`, `sizeof ...`) are flagged as out-of-bounds suspects (`out_of_bounds_suspect` in JSON, a note in the text and Markdown reports). Without a sanitizer run, the note suggests one.
 
