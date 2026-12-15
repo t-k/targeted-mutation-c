@@ -18,7 +18,8 @@ for mode, files, extra in rows:
         (root / "a.suite").touch()
         (root / "b.suite").touch()
         pause = "echo HIDDEN_VALUE; sleep .25; "
-        build = pause + "set -e; "
+        # A distinct path before the common one must neither match nor stop the search.
+        build = pause + "set -e; echo cc -c unique-$$.c; "
         if extra == "yes":
             build += "echo cc -c other.c -o other.o; $CC -c other.c -o other.o; "
         build += "echo cc -c a.c; $CC a.c main.c -o one; $CC a.c main.c -o two"
@@ -46,5 +47,11 @@ for mode, files, extra in rows:
                 expected.add("test-files")
                 assert any("test-files 1/2" in line for line in lines), lines
             assert {line.split()[2] for line in lines} == expected, lines
-            assert all("elapsed=" in line and "/" in line for line in lines), lines
+            previous = {}
+            for line in lines:
+                stage = line.split()[2]
+                elapsed = float(line.split("elapsed=")[1].removesuffix("s"))
+                # Reported times are rounded to hundredths of a second.
+                assert "/" in line and elapsed - previous.get(stage, 0) >= .039, lines
+                previous[stage] = elapsed
         assert p.stderr.count("prebuild") == int(extra == "yes" and mode != "quiet"), p.stderr
