@@ -3204,11 +3204,12 @@ static void check_included_sources(tmt_mutant_list *mutants, const char *abs_pro
    per source mutant, so it is evaluated, check-pointed and reported once. */
 static int collapse_build_copies(tmt_mutant_list *mutants, const trace_summary *base_ts,
                                  bool reach_trusted, bool verify_unreached, bool is_source_only,
-                                 tmt_stats *stats) {
+                                 bool quiet, tmt_stats *stats) {
   if (mutants->count < 2) return 0;
   size_t *order = sorted_copy_indices(mutants);
   bool *dropped = (bool *)calloc(mutants->count, sizeof(bool));
   if (!order || !dropped) { free(order); free(dropped); return -1; }
+  size_t rebuilds = 0;
   for (size_t begin = 0; begin < mutants->count; ) {
     size_t end = copy_group_end(mutants, order, begin);
     size_t n = end - begin;
@@ -3219,10 +3220,21 @@ static int collapse_build_copies(tmt_mutant_list *mutants, const trace_summary *
       for (size_t k = 0; k < n; k++) dropped[order[begin + k]] = (k != pick);
       tmt_mutant *kept = &mutants->items[order[begin + pick]];
       kept->build_copies = (uint32_t)n;
-      if (force_source) require_source_copy(kept);
+      if (force_source) {
+        require_source_copy(kept);
+        if (kept->uses_source_replay) rebuilds++;
+      }
       stats->merged_build_copies += (uint32_t)(n - 1);
     }
     begin = end;
+  }
+  if (rebuilds && !quiet) {
+    const char *reason = verify_unreached ? "--verify-unreached requires checking all copies" :
+                         !reach_trusted ? "baseline reachability is uncertain" :
+                         "baseline reached multiple copies";
+    fprintf(stderr, "[tmtc] %zu mutants need source replay because %s. A probe changes only one copy. "
+                    "If compile flags are interchangeable, compile the source once with $CC -c and link the same object into each binary.\n",
+            rebuilds, reason);
   }
   remove_dropped_mutants(mutants, dropped);
   free(order);
@@ -4224,7 +4236,7 @@ static int run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_s
         snprintf(mutants->items[i].detail, sizeof(mutants->items[i].detail),
                  "%s", obj_mismatch ? "linked object SHA-256 mismatch with sidecar" : "instrumentation failed for target source");
       }
-      (void)collapse_build_copies(mutants, NULL, false, false, is_source_only, stats);
+      (void)collapse_build_copies(mutants, NULL, false, false, is_source_only, true, stats);
       compute_stats(mutants, stats);
     }
     if (temp_workdir) rm_rf_dir(workdir);
@@ -4587,7 +4599,7 @@ static int run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_s
                base_ts.any_missing_done ? 1 : 0, base_ts.any_corrupt_done ? 1 : 0,
                base_ts.any_error_marker ? 1 : 0, base_ts.any_overflow_or_reentrant ? 1 : 0, who);
     }
-    (void)collapse_build_copies(mutants, NULL, false, false, is_source_only, stats);
+    (void)collapse_build_copies(mutants, NULL, false, false, is_source_only, true, stats);
     compute_stats(mutants, stats);
     stats->total_sec = tmt_now_sec() - t_start;
     stats->setup_sec = stats->total_sec; /* no mutant ran */
@@ -4622,7 +4634,7 @@ static int run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_s
   /* 3b. One source compiled into several objects yields several copies of each mutant: evaluate
      one per source mutant (see tmt_merge_policy.h) */
   if (collapse_build_copies(mutants, &base_ts, tmt_baseline_shortcuts_allowed(false, any_fork_incomplete),
-                            cfg->verify_unreached, is_source_only, stats) != 0) {
+                            cfg->verify_unreached, is_source_only, cfg->quiet, stats) != 0) {
     stats->baseline_failed = true;
     snprintf(stats->baseline_error, sizeof(stats->baseline_error), "out of memory grouping build copies");
     trace_summary_free(&base_ts);

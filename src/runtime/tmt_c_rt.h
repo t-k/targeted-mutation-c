@@ -10,7 +10,6 @@
  * predefined macros, which match <stdint.h> on GCC and clang. */
 #if defined(TMT_RT_INSTRUMENTED_TU) && defined(__INT32_TYPE__) && defined(__UINT32_TYPE__) && \
     defined(__INT64_TYPE__) && defined(__UINT64_TYPE__)
-#define TMT_RT_NO_SYSTEM_HEADERS 1
 typedef __INT32_TYPE__ tmt_rt_i32;
 typedef __UINT32_TYPE__ tmt_rt_u32;
 typedef __INT64_TYPE__ tmt_rt_i64;
@@ -72,57 +71,6 @@ extern "C" {
 #define TMT_RULE_PR_REVERT       17u
 #define TMT_RULE_MEMCPY_LENGTH   18u
 
-#ifndef TMT_RT_NO_SYSTEM_HEADERS
-/* Order-class bitmask */
-#define TMT_MASK_BELOW     1u
-#define TMT_MASK_EQ        2u
-#define TMT_MASK_ABOVE     4u
-#define TMT_MASK_UNORDERED 8u
-
-typedef struct tmt_rt_slot_s {
-  uint64_t count;
-  uint64_t max_below;
-  uint64_t min_above;
-  uint64_t last_rhs;
-  uint32_t order_mask;
-  uint32_t dom;
-  uint32_t op;
-  uint8_t has_below;
-  uint8_t has_eq;
-  uint8_t has_above;
-  uint8_t rhs_init;
-  uint8_t rhs_const;
-  uint8_t overflow_hit;
-  uint8_t reached;
-  uint8_t diverged;
-} tmt_rt_slot;
-
-typedef struct tmt_rt_mutant_spec_s {
-  uint64_t build_id;
-  uint64_t param_u64;
-  uint32_t site_id;
-  uint32_t rule;
-  uint32_t op_or_mode;
-  uint8_t active;
-  uint8_t is_signed;
-  uint8_t invalid;
-} tmt_rt_mutant_spec;
-
-/* PAL-verified pure/sequential core kernels (tmt_c_rt_core.c) */
-#ifndef C2PULSE
-uint64_t tmt_rt_rank_i64(int64_t v);
-int64_t tmt_rt_unrank_i64(uint64_t r);
-int tmt_rt_parse_hex_u64(const uint8_t *buf, uint32_t len, uint64_t *out);
-void tmt_rt_slot_record_u64(tmt_rt_slot *s, uint32_t dom, uint32_t op, uint64_t lhs_rank, uint64_t rhs_rank);
-void tmt_rt_slot_merge(tmt_rt_slot *dst, const tmt_rt_slot *src);
-int tmt_rt_eval_cmp_i32_op(uint32_t op, int32_t lhs, int32_t rhs);
-int tmt_rt_eval_cmp_u32_op(uint32_t op, uint32_t lhs, uint32_t rhs);
-int tmt_rt_eval_cmp_i64_op(uint32_t op, int64_t lhs, int64_t rhs);
-int tmt_rt_eval_cmp_u64_op(uint32_t op, uint64_t lhs, uint64_t rhs);
-#endif
-
-#endif /* !TMT_RT_NO_SYSTEM_HEADERS */
-
 /* Runtime probe entry points called from instrumented C code */
 void tmt_rt_register_build(tmt_rt_u64 build_id, tmt_rt_u32 site_count);
 int tmt_rt_cmp_i32(tmt_rt_u32 site_id, tmt_rt_i32 lhs, tmt_rt_i32 rhs, tmt_rt_u32 op);
@@ -133,11 +81,6 @@ int tmt_rt_cmp_f64(tmt_rt_u32 site_id, double lhs, double rhs, tmt_rt_u32 op);
 int tmt_rt_cmp_ptr(tmt_rt_u32 site_id, const void *lhs, const void *rhs, tmt_rt_u32 op);
 tmt_rt_u32 tmt_rt_logic_mode(tmt_rt_u32 site_id);
 void tmt_rt_mark_reached(tmt_rt_u32 site_id);
-
-#ifndef TMT_RT_NO_SYSTEM_HEADERS
-/* Mutant spec parser (also exposed for unit tests) */
-int tmt_rt_parse_mutant_spec(const char *env, tmt_rt_mutant_spec *out);
-#endif
 
 #ifndef C2PULSE
 /*
@@ -254,4 +197,69 @@ static inline tmt_rt_u32 tmt_rt_gate_logic_mode(tmt_rt_u32 site_id) {
 }
 #endif
 
+#endif
+
+/* An explicit include after the probe preamble still needs the full API. */
+#if !defined(TMT_RT_INSTRUMENTED_TU) && !defined(TMT_C_RT_FULL_API_INCLUDED_)
+#define TMT_C_RT_FULL_API_INCLUDED_
+#include <stdbool.h>
+#include <stdint.h>
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/* Order-class bitmask */
+#define TMT_MASK_BELOW     1u
+#define TMT_MASK_EQ        2u
+#define TMT_MASK_ABOVE     4u
+#define TMT_MASK_UNORDERED 8u
+
+typedef struct tmt_rt_slot_s {
+  uint64_t count;
+  uint64_t max_below;
+  uint64_t min_above;
+  uint64_t last_rhs;
+  uint32_t order_mask;
+  uint32_t dom;
+  uint32_t op;
+  uint8_t has_below;
+  uint8_t has_eq;
+  uint8_t has_above;
+  uint8_t rhs_init;
+  uint8_t rhs_const;
+  uint8_t overflow_hit;
+  uint8_t reached;
+  uint8_t diverged;
+} tmt_rt_slot;
+
+typedef struct tmt_rt_mutant_spec_s {
+  uint64_t build_id;
+  uint64_t param_u64;
+  uint32_t site_id;
+  uint32_t rule;
+  uint32_t op_or_mode;
+  uint8_t active;
+  uint8_t is_signed;
+  uint8_t invalid;
+} tmt_rt_mutant_spec;
+
+/* PAL-verified pure/sequential core kernels (tmt_c_rt_core.c) */
+#ifndef C2PULSE
+uint64_t tmt_rt_rank_i64(int64_t v);
+int64_t tmt_rt_unrank_i64(uint64_t r);
+int tmt_rt_parse_hex_u64(const uint8_t *buf, uint32_t len, uint64_t *out);
+void tmt_rt_slot_record_u64(tmt_rt_slot *s, uint32_t dom, uint32_t op, uint64_t lhs_rank, uint64_t rhs_rank);
+void tmt_rt_slot_merge(tmt_rt_slot *dst, const tmt_rt_slot *src);
+int tmt_rt_eval_cmp_i32_op(uint32_t op, int32_t lhs, int32_t rhs);
+int tmt_rt_eval_cmp_u32_op(uint32_t op, uint32_t lhs, uint32_t rhs);
+int tmt_rt_eval_cmp_i64_op(uint32_t op, int64_t lhs, int64_t rhs);
+int tmt_rt_eval_cmp_u64_op(uint32_t op, uint64_t lhs, uint64_t rhs);
+#endif
+
+/* Mutant spec parser (also exposed for unit tests) */
+int tmt_rt_parse_mutant_spec(const char *env, tmt_rt_mutant_spec *out);
+
+#ifdef __cplusplus
+}
+#endif
 #endif

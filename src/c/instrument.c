@@ -253,7 +253,7 @@ int tmt_instrument_source(const char *src, size_t src_len,
   tmt_strbuf final_src;
   sb_init(&final_src);
   /* The runtime header then includes no system header (see tmt_c_rt.h) */
-  sb_append_str(&final_src, "#define TMT_RT_INSTRUMENTED_TU 1\n#include \"tmt_c_rt.h\"\n");
+  sb_append_str(&final_src, "#define TMT_RT_INSTRUMENTED_TU 1\n#include \"tmt_c_rt.h\"\n#undef TMT_RT_INSTRUMENTED_TU\n");
   if (sites->count > 0 && sites->items[0].file[0]) {
     sb_appendf(&final_src, "#line 1 \"%s\"\n", sites->items[0].file);
   } else {
