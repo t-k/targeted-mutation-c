@@ -1,0 +1,12 @@
+Config	Scope	Result
+cli	bound	fail
+toml	bound	fail
+cli	bound	baseline
+cli	bound	flaky
+cli	other	fail
+toml	other	error
+cli	bound	error
+toml	other	pass
+toml	other	baseline
+cli	bound	pass
+toml	other	flaky

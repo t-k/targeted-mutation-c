@@ -41,3 +41,4 @@ echo "TLA+ EmptyGate, SanConfirm, LinkWarning, CampaignState, RuntimePublish, Ru
   -config verification/tla/StaleBuildRetry.cfg verification/tla/StaleBuildRetry.tla
 "$tla" -workers auto -cleanup -config verification/tla/SetupProgress.cfg verification/tla/SetupProgress.tla
 "$tla" -deadlock -workers auto -cleanup -config verification/tla/SourceMargin.cfg verification/tla/SourceMargin.tla
+"$tla" -deadlock -workers auto -cleanup -config verification/tla/Proof.cfg verification/tla/Proof.tla

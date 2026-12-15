@@ -1945,6 +1945,7 @@ python3 tests/cli_zero_site_diagnostics.py "$TMTC" "$TMPDIR_TEST/s15_zero_site" 
 
 # S16: one source compiled into several executables yields one finding per source mutant
 mkdir -p "$TMPDIR_TEST/s16_build_copies"
+python3 tests/cli_proof.py "$TMTC"
 python3 tests/cli_source_margin.py "$TMTC"
 python3 tests/cli_build_copy_merge.py "$TMTC" "$TMPDIR_TEST/s16_build_copies" \
   "$(pwd)/verification/pict/build_copy_merge.tsv"
