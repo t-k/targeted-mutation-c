@@ -1970,6 +1970,15 @@ python3 tests/cli_lines_direct.py "$TMTC" verification/pict/lines_direct.tsv
 mkdir -p "$TMPDIR_TEST/source_context"
 python3 tests/cli_source_context.py "$TMTC" "$TMPDIR_TEST/source_context" "$(pwd)/verification/pict/source_context.tsv"
 
+mkdir -p "$TMPDIR_TEST/header_unit"
+python3 tests/cli_header_unit.py "$TMTC" "$TMPDIR_TEST/header_unit" "$(pwd)/verification/pict/header_unit.tsv"
+
+mkdir -p "$TMPDIR_TEST/context_reuse"
+python3 tests/cli_context_reuse.py "$TMTC" "$TMPDIR_TEST/context_reuse" "$(pwd)/verification/pict/context_reuse.tsv"
+
+mkdir -p "$TMPDIR_TEST/restore_outputs"
+python3 tests/cli_restore_outputs.py "$TMTC" "$TMPDIR_TEST/restore_outputs" "$(pwd)/verification/pict/restore_outputs.tsv"
+
 mkdir -p "$TMPDIR_TEST/header_build_context"
 python3 tests/cli_report_only.py "$TMTC"
 python3 tests/cli_cxx.py "$TMTC"

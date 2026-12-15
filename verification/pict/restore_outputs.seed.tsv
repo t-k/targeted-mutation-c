@@ -1,0 +1,7 @@
+Existing	Option	After	Baseline
+program	off	untouched	pass
+program	flag	untouched	pass
+program	flag	untouched	fail
+program	flag	rewritten	pass
+none	flag	untouched	pass
+instrumented	flag	untouched	pass

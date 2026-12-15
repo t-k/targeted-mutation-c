@@ -1,5 +1,8 @@
 #define _POSIX_C_SOURCE 200809L
 #define _XOPEN_SOURCE 700
+#ifdef __APPLE__
+#define _DARWIN_C_SOURCE
+#endif
 
 #include "tmt_internal.h"
 
@@ -173,6 +176,44 @@ int tmt_write_file_atomic(const char *path, const void *data, size_t len) {
   if (close(fd) != 0) { unlink(tmp); return -1; }
   if (rename(tmp, path) != 0) { unlink(tmp); return -1; }
   return 0;
+}
+
+int tmt_copy_file(const char *src, const char *dst) {
+  int in = open(src, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+  if (in < 0) return -1;
+  struct stat st;
+  int out = fstat(in, &st) == 0 && S_ISREG(st.st_mode) ? open(dst, O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC, 0600) : -1;
+  if (out < 0) {
+    close(in);
+    return -1;
+  }
+  char buf[65536];
+  ssize_t got = 0;
+  bool ok = true;
+  while (ok && (got = read(in, buf, sizeof(buf))) != 0) {
+    if (got < 0) {
+      ok = errno == EINTR;
+      continue;
+    }
+    for (ssize_t off = 0, w; ok && off < got; off += w > 0 ? w : 0) {
+      w = write(out, buf + off, (size_t)(got - off));
+      ok = w >= 0 || errno == EINTR;
+    }
+  }
+#ifdef __APPLE__
+  struct timespec times[2] = { st.st_atimespec, st.st_mtimespec };
+#else
+  struct timespec times[2] = { st.st_atim, st.st_mtim };
+#endif
+  ok = ok && fchmod(out, st.st_mode & 07777) == 0 && futimens(out, times) == 0;
+  close(in);
+  ok = close(out) == 0 && ok;
+  if (!ok) {
+    int saved = errno;
+    unlink(dst);
+    errno = saved;
+  }
+  return ok ? 0 : -1;
 }
 
 #ifdef __APPLE__

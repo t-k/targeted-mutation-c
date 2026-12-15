@@ -1,0 +1,5 @@
+Needs: type, macro, nothing
+Mode: wrapped, source
+Owner: clean, broken
+Prelude: no, yes
+IF [Prelude] = "yes" THEN [Owner] = "clean";

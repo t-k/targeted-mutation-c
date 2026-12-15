@@ -73,7 +73,8 @@ def check(root, row):
         assert "--parse-arg" in result.stderr, ctx
         return
     assert result.returncode in (0, 2) and report["evaluation"] == "complete", ctx
-    assert ("inherits build arguments from server.c" in result.stderr) == (row["Build"] != "bypass"), ctx
+    place = "scans in translation unit" if target == "server.h" else "inherits build arguments from"
+    assert (place + " server.c" in result.stderr) == (row["Build"] != "bypass"), ctx
     assert report["scan"]["parse_errors"] == 0, ctx
     assert "-DMODE=3" not in result.stderr, ctx
     assert report["summary"]["source_replays"] == report["summary"]["mutants_total"], ctx
@@ -81,10 +82,10 @@ def check(root, row):
     expected = "x > LIMIT - 1" if override else "x >= LIMIT"
     assert any(f["original"] == expected for f in report["findings"]), ctx
     if row == {"Target": "source", "Build": "make", "Override": "no"}:
-        # An up-to-date Make target supplies no new compile arguments.
+        # An up-to-date Make target supplies no new compile. The recorded one describes its output.
         warm = subprocess.run(cmd, cwd=root.parent, env=env, capture_output=True, text=True, timeout=120)
-        assert warm.returncode != 0 and "pal.h" in warm.stdout, warm
-        assert "inherits build arguments" not in warm.stderr and "--parse-arg" in warm.stderr, warm
+        assert json.loads(warm.stdout)["scan"]["parse_errors"] == 0, warm
+        assert "compiled by an earlier build" in warm.stderr, warm
 
 
 with open(table) as cases:

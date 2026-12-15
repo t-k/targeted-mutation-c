@@ -115,7 +115,7 @@ static const char *known_flags[] = {
   "--proof-cmd", "--proof-failure-exit", "--sanitizer-scope", "--sanitizer-jobs", "--jobs", "-j", "--timeout", "--baseline-timeout", "--sanitizer-baseline-timeout", "--build-timeout",
   "--kill-grace", "--timeout-as-killed", "--timeout-recheck",
   "--after-abnormal-exit", "--after-failed-trial", "--network", "--shared-tmpdir",
-  "--keep-instrumented-outputs", "--allow-concurrent-runs",
+  "--keep-instrumented-outputs", "--restore-outputs", "--allow-concurrent-runs",
   "--shard", "--checkpoint", "--checkpoint-reset-on-mismatch", "--report-only",
   "--baseline", "--write-baseline", "--replace-baseline",
   "--skip-killed-from", "--sample-prior-killed",
@@ -429,6 +429,7 @@ int tmt_config_load_file(tmt_config *cfg, const char *path, char *err, size_t er
     else if (strcmp(k, "timeout_as_killed") == 0) cfg->timeout_as_killed = (strcmp(v, "true") == 0);
     else if (strcmp(k, "network") == 0) cfg->network_none = (strcmp(v, "none") == 0);
     else if (strcmp(k, "isolate_tmpdir") == 0) cfg->shared_tmpdir = (strcmp(v, "false") == 0);
+    else if (strcmp(k, "restore_outputs") == 0) cfg->restore_outputs = (strcmp(v, "true") == 0);
     else if (strcmp(k, "keep_instrumented_outputs") == 0) cfg->keep_instrumented_outputs = (strcmp(v, "true") == 0);
     else if (strcmp(k, "profile") == 0) {
       if (strcmp(v, "full") == 0) cfg->profile = TMT_PROFILE_FULL;
@@ -823,6 +824,8 @@ static int parse_split_args(int argc, char **argv, tmt_config *cfg, char *err, s
       cfg->shared_tmpdir = true;
     } else if (strcmp(a, "--keep-instrumented-outputs") == 0) {
       cfg->keep_instrumented_outputs = true;
+    } else if (strcmp(a, "--restore-outputs") == 0) {
+      cfg->restore_outputs = true;
     } else if (strcmp(a, "--allow-concurrent-runs") == 0) {
       cfg->allow_concurrent_runs = true;
     } else if (strcmp(a, "--shard") == 0 && i + 1 < argc) {
@@ -946,6 +949,10 @@ static int parse_split_args(int argc, char **argv, tmt_config *cfg, char *err, s
     return -1;
   }
 
+  if (cfg->restore_outputs && cfg->keep_instrumented_outputs) {
+    snprintf(err, err_cap, "--restore-outputs cannot be combined with --keep-instrumented-outputs");
+    return -1;
+  }
   if (cfg->undo_changes && !cfg->since_rev[0]) {
     snprintf(err, err_cap, "--undo-changes requires --since <REV>");
     return -1;

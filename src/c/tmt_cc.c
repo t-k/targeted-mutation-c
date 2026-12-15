@@ -606,6 +606,61 @@ static void record_output_kind(const char *path, const struct stat *checked, con
   close(fd);
 }
 
+/* A program of the project's own that a link is about to write over (R in the log). With
+   --restore-outputs (TMT_SAVED_OUTPUTS) it is first copied there, under the name
+   restore_output (campaign.c) looks for */
+typedef struct {
+  char path[PATH_MAX]; /* empty when the link replaces nothing to speak of */
+  struct stat checked;
+} replaced_output;
+
+static int note_replaced_output(const char *link_out, replaced_output *r) {
+  r->path[0] = '\0';
+  const char *log = getenv("TMT_OUTPUTS_LOG"), *dir = getenv("TMT_SAVED_OUTPUTS");
+  char path[PATH_MAX];
+  struct stat st;
+  if (!log || !log[0] || !realpath(link_out, path) || strpbrk(path, "\t\n\r") || lstat(path, &st) != 0 ||
+      !S_ISREG(st.st_mode) || st.st_size == 0 || holds_instrumented_code(path, &r->checked)) {
+    return 0;
+  }
+  if (dir && dir[0]) {
+    char key[65], saved[PATH_MAX + 80];
+    tmt_sha256_hex((const uint8_t *)path, strlen(path), key);
+    snprintf(saved, sizeof(saved), "%s/%s", dir, key);
+    /* The first one saved is what stood there before the run */
+    if (tmt_copy_file(path, saved) != 0 && errno != EEXIST) {
+      fprintf(stderr, "tmt-cc: --restore-outputs: cannot save %s (%s); not linking over it\n", path, strerror(errno));
+      return -1;
+    }
+  }
+  r->checked = st;
+  snprintf(r->path, sizeof(r->path), "%s", path);
+  return 0;
+}
+
+/* After the link: logged once the program is gone, whether instrumented, replaced or deleted by a
+   link that failed */
+static void record_replaced_output(const replaced_output *r) {
+  struct stat now;
+  const char *log = getenv("TMT_OUTPUTS_LOG");
+  if (!r->path[0] || !log) return;
+  if (lstat(r->path, &now) == 0 && now.st_dev == r->checked.st_dev && now.st_ino == r->checked.st_ino &&
+      now.st_size == r->checked.st_size &&
+      TMT_STAT_MTIME(now).tv_sec == TMT_STAT_MTIME(r->checked).tv_sec &&
+      TMT_STAT_MTIME(now).tv_nsec == TMT_STAT_MTIME(r->checked).tv_nsec) {
+    return;
+  }
+  int fd = open(log, O_WRONLY | O_APPEND | O_NOFOLLOW);
+  if (fd < 0) return;
+  char line[PATH_MAX + 32];
+  int n = snprintf(line, sizeof(line), "0\t0\t0\t0\t0\tR\t%s\n", r->path);
+  lock_fd(fd, true);
+  ssize_t w = write(fd, line, (size_t)n);
+  (void)w;
+  lock_fd(fd, false);
+  close(fd);
+}
+
 /* The object a -c compile of src writes: out_path, or the source's name with .o in the working
    directory */
 /* The dependency file -MD writes beside an object: its name with the extension replaced by .d
@@ -789,9 +844,31 @@ static void append_include_environment(arg_vec *flags, const char *name, const c
   }
 }
 
+/* The files a command writes, as they were before it ran */
+typedef struct {
+  bool compile_only;
+  const char *out_path;
+  out_state *before; /* by argument */
+} compile_outputs;
+
+static void compile_output_path(const compile_outputs *o, const char *input, char *out, size_t cap) {
+  if (o->compile_only) plain_object_path(o->out_path, input, out, cap);
+  else snprintf(out, cap, "%s", o->out_path ? o->out_path : "a.out");
+}
+
+static void note_compile_outputs(const arg_vec *args, compile_outputs *o) {
+  o->before = (out_state *)calloc(args->count ? (size_t)args->count : 1, sizeof(*o->before));
+  for (int i = 0; o->before && i < args->count; i++) {
+    char path[PATH_MAX];
+    if (args->items[i][0] == '-') continue;
+    compile_output_path(o, args->items[i], path, sizeof(path));
+    o->before[i] = output_state(path);
+  }
+}
+
 /* Save even out-of-scope C inputs: a header may be the campaign's only target. */
 static void record_header_contexts(const char *workdir, uint64_t build_id, const arg_vec *args,
-                                   const arg_vec *parse_flags) {
+                                   const arg_vec *parse_flags, const compile_outputs *outputs) {
   char cwd[PATH_MAX];
   if (!getcwd(cwd, sizeof(cwd))) return;
   for (int i = 0; i < args->count; i++) {
@@ -821,6 +898,13 @@ static void record_header_contexts(const char *workdir, uint64_t build_id, const
     append_include_environment(&one_arch, cxx ? "CPLUS_INCLUDE_PATH" : "C_INCLUDE_PATH", "-isystem");
     tmt_header_context_record(workdir, build_id, source, cwd, spelled,
                               (const char *const *)one_arch.items, one_arch.count);
+    if (outputs && outputs->before) {
+      char output[PATH_MAX];
+      compile_output_path(outputs, arg, output, sizeof(output));
+      if (output_written(&outputs->before[i], output)) {
+        tmt_compile_record_save(source, cwd, spelled, (const char *const *)one_arch.items, one_arch.count, output);
+      }
+    }
     av_free(&one_arch);
     av_free(&input);
   }
@@ -1897,8 +1981,11 @@ int tmt_cc_main(int argc, char **argv, bool is_cxx, bool record_only) {
   if (record_only || (is_cxx && getenv("TMT_RECORD_CXX"))) {
     /* Keep the original command, including response files, for the actual build. */
     argv[0] = (char *)real_cc;
+    compile_outputs outputs = { .compile_only = compile_only, .out_path = out_path };
+    if (!passthrough && getenv("TMT_COMPILE_RECORDS")) note_compile_outputs(&args, &outputs);
     int rc = run_argv_sync(argv);
-    if (!passthrough && rc == 0) record_header_contexts(workdir, current_build_id(workdir), &args, &clang_parse_flags);
+    if (!passthrough && rc == 0) record_header_contexts(workdir, current_build_id(workdir), &args, &clang_parse_flags, &outputs);
+    free(outputs.before);
     av_free(&args); av_free(&c_inputs); av_free(&o_inputs);
     av_free(&abi_flags); av_free(&clang_parse_flags); av_free(&narrow_parse_flags); av_free(&compile_flags);
     return rc;
@@ -1962,7 +2049,7 @@ int tmt_cc_main(int argc, char **argv, bool is_cxx, bool record_only) {
     int rc = 0;
     if (compile_only) record_plain_compile(workdir, &args, out_path, pass.items, &rc); /* assembly, C++ */
     else rc = run_argv_sync(pass.items);
-    if (capture_headers && rc == 0) record_header_contexts(workdir, build_id, &args, &clang_parse_flags);
+    if (capture_headers && rc == 0) record_header_contexts(workdir, build_id, &args, &clang_parse_flags, NULL);
     av_free(&pass); av_free(&args); av_free(&c_inputs); av_free(&o_inputs);
     av_free(&abi_flags); av_free(&clang_parse_flags); av_free(&narrow_parse_flags); av_free(&compile_flags);
     return rc;
@@ -2092,7 +2179,7 @@ int tmt_cc_main(int argc, char **argv, bool is_cxx, bool record_only) {
                 unlink(dep_path);
               }
             }
-            if (capture_headers) record_header_contexts(workdir, build_id, &args, &clang_parse_flags);
+            if (capture_headers) record_header_contexts(workdir, build_id, &args, &clang_parse_flags, NULL);
             free(inst_src); free(src); tmt_site_list_free(&sites);
             targets_free(&targets); av_free(&final_cmd); av_free(&linked_objs); av_free(&args);
             av_free(&c_inputs); av_free(&o_inputs); av_free(&abi_flags); av_free(&clang_parse_flags); av_free(&narrow_parse_flags); av_free(&compile_flags);
@@ -2114,7 +2201,7 @@ int tmt_cc_main(int argc, char **argv, bool is_cxx, bool record_only) {
     for (int i = 0; i < args.count; i++) av_push(&final_cmd, args.items[i]);
     int rc = 0;
     record_plain_compile(workdir, &args, out_path, final_cmd.items, &rc);
-    if (capture_headers && rc == 0) record_header_contexts(workdir, build_id, &args, &clang_parse_flags);
+    if (capture_headers && rc == 0) record_header_contexts(workdir, build_id, &args, &clang_parse_flags, NULL);
     targets_free(&targets); av_free(&final_cmd); av_free(&linked_objs); av_free(&args);
     av_free(&c_inputs); av_free(&o_inputs); av_free(&abi_flags); av_free(&clang_parse_flags); av_free(&narrow_parse_flags); av_free(&compile_flags);
     return rc;
@@ -2353,7 +2440,9 @@ int tmt_cc_main(int argc, char **argv, bool is_cxx, bool record_only) {
   if (compile_only) {
     if (n_compiled_here < n_compile_sources) record_plain_compile(workdir, &args, out_path, final_cmd.items, &rc);
   } else {
-    rc = run_argv_sync(final_cmd.items);
+    replaced_output replaced;
+    rc = note_replaced_output(link_out, &replaced) == 0 ? run_argv_sync(final_cmd.items) : 1;
+    record_replaced_output(&replaced);
     /* the command's last source was split out, yet the link compiled others after it into the
        same dependency file: the last source's dependencies are what the plain build leaves */
     if (last_dep_text && final_keeps_dep_flags) tmt_write_file_atomic(last_dep_path, last_dep_text, last_dep_len);
@@ -2377,7 +2466,7 @@ int tmt_cc_main(int argc, char **argv, bool is_cxx, bool record_only) {
   if (!compile_only) record_instrumented_archives(workdir, &archives);
   av_free(&archives);
 
-  if (capture_headers && rc == 0) record_header_contexts(workdir, build_id, &args, &clang_parse_flags);
+  if (capture_headers && rc == 0) record_header_contexts(workdir, build_id, &args, &clang_parse_flags, NULL);
   targets_free(&targets); av_free(&final_cmd); av_free(&linked_objs); av_free(&args);
   av_free(&c_inputs); av_free(&o_inputs); av_free(&abi_flags); av_free(&clang_parse_flags); av_free(&narrow_parse_flags); av_free(&compile_flags);
   return rc;

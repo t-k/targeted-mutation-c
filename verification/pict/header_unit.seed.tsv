@@ -1,0 +1,6 @@
+Needs	Mode	Owner	Prelude
+type	source	clean	no
+type	source	clean	yes
+macro	wrapped	clean	no
+nothing	source	broken	no
+type	wrapped	broken	no

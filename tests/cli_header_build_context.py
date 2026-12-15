@@ -75,7 +75,7 @@ def run_case(root, row):
     ctx = (row, result.returncode, result.stderr, report)
     if owners == "unused" and row["Override"] == "absent":
         assert result.returncode != 0 and "settings.h" in str(report), ctx
-        assert "inherits build arguments from" not in result.stderr, ctx
+        assert "scans in translation unit" not in result.stderr, ctx
         return
     assert result.returncode in (0, 2) and report["evaluation"] == "complete", ctx
     assert report["summary"]["mutants_total"] > 0, ctx
@@ -86,13 +86,13 @@ def run_case(root, row):
     elif owners != "unused":
         assert report["summary"]["killed"] > 0, ctx
     if owners != "unused":
-        assert "target.h inherits build arguments from a.c" in result.stderr, ctx
+        assert "target.h scans in translation unit a.c" in result.stderr, ctx
         assert "right includes" in result.stderr, ctx
         assert "wrong includes" not in result.stderr or row["Build"] == "link", ctx
         if row["Override"] == "present":
             assert "override includes" in result.stderr and "-DBUILD_CHOICE=2" in result.stderr, ctx
     else:
-        assert "inherits build arguments from" not in result.stderr, ctx
+        assert "scans in translation unit" not in result.stderr, ctx
 
 
 def check_reused_workdir(root):
@@ -110,7 +110,7 @@ def check_reused_workdir(root):
     first = subprocess.run(args + ["--build-cmd", "$CC -Iinc a.c -o app"],
                            capture_output=True, text=True, timeout=120)
     assert json.loads(first.stdout)["evaluation"] == "complete", first
-    assert "inherits build arguments from" not in first.stderr, first
+    assert "scans in translation unit" not in first.stderr, first
 
     # The second build bypasses the wrapper, leaving an old record for a source that still includes
     # the header. The new run must use only records published for its own build.
@@ -146,7 +146,7 @@ def check_successful_compiles(root):
         result = subprocess.run(args, capture_output=True, text=True, timeout=120)
         report = json.loads(result.stdout)
         assert report["evaluation"] == "complete" and report["scan"]["parse_errors"] == 0, result
-        assert f"target.h inherits build arguments from {selected}" in result.stderr, result
+        assert f"target.h scans in translation unit {selected}" in result.stderr, result
         assert "[-DREJECT]" not in result.stderr, result
 
 

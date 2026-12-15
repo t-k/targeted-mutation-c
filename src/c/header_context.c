@@ -1,5 +1,8 @@
 #define _POSIX_C_SOURCE 200809L
 #define _XOPEN_SOURCE 700
+#ifdef __APPLE__
+#define _DARWIN_C_SOURCE
+#endif
 
 #include "tmt_internal.h"
 
@@ -9,6 +12,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <unistd.h>
 
 #define HEADER_RECORD_MAX (4 * 1024 * 1024)
 
@@ -39,11 +43,14 @@ void tmt_header_context_record(const char *workdir, uint64_t build_id, const cha
   sb_free(&record);
 }
 
-static bool read_context(const char *path, tmt_header_context *ctx) {
+static char *read_record(const char *path, size_t *len) {
   struct stat st;
-  if (lstat(path, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size > HEADER_RECORD_MAX) return false;
-  size_t len = 0;
-  char *record = tmt_read_file(path, &len);
+  if (lstat(path, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size > HEADER_RECORD_MAX) return NULL;
+  return tmt_read_file(path, len);
+}
+
+/* Takes ownership of record, also when it is refused */
+static bool parse_context(char *record, size_t len, tmt_header_context *ctx) {
   if (!record) return false;
   if (len < 4 || len > HEADER_RECORD_MAX || record[len - 1] != '\0' || record[0] != '/') {
     free(record);
@@ -107,7 +114,134 @@ tmt_header_context *tmt_header_contexts_load(const char *workdir, uint64_t build
     }
     char path[1120];
     snprintf(path, sizeof(path), "%s/%.81s", dir, entry->d_name);
-    if (read_context(path, &contexts[*count])) (*count)++;
+    size_t len = 0;
+    char *record = read_record(path, &len);
+    if (parse_context(record, len, &contexts[*count])) (*count)++;
+  }
+  closedir(d);
+  if (*count > 1) qsort(contexts, *count, sizeof(*contexts), compare_context);
+  return contexts;
+}
+
+#define COMPILE_RECORDS ".tmt-c-work/compiles"
+
+/* <project>/.tmt-c-work/compiles as real directories, never through a link; false when there is
+   none (create makes it, ignored by Git) */
+static bool compile_records_dir(const char *abs_proj, bool create, char dir[PATH_MAX]) {
+  static const char *const names[] = { ".tmt-c-work", COMPILE_RECORDS };
+  for (int i = 0; i < 2; i++) {
+    struct stat st;
+    int n = snprintf(dir, PATH_MAX, "%s/%s", abs_proj, names[i]);
+    if (n < 0 || n >= PATH_MAX) return false;
+    if (create) (void)mkdir(dir, 0700);
+    if (lstat(dir, &st) != 0 || !S_ISDIR(st.st_mode)) return false;
+    if (create && i == 0) {
+      char ignore[PATH_MAX];
+      n = snprintf(ignore, sizeof(ignore), "%s/.gitignore", dir);
+      if (n > 0 && (size_t)n < sizeof(ignore) && lstat(ignore, &st) != 0) tmt_write_file_atomic(ignore, "*\n", 2);
+    }
+  }
+  return true;
+}
+
+/* The file now at path, to tell whether anything wrote it since the compile */
+static bool output_identity(const char *path, char out[160]) {
+  struct stat st;
+  if (lstat(path, &st) != 0 || !S_ISREG(st.st_mode)) return false;
+  snprintf(out, 160, "%llu %llu %lld %lld %ld", (unsigned long long)st.st_dev, (unsigned long long)st.st_ino,
+           (long long)st.st_size, (long long)TMT_STAT_MTIME(st).tv_sec, (long)TMT_STAT_MTIME(st).tv_nsec);
+  return true;
+}
+
+void tmt_compile_record_save(const char *source, const char *directory, const char *input_path,
+                             const char *const *args, int argc, const char *output) {
+  const char *env = getenv("TMT_COMPILE_RECORDS"); /* <64 hex digits>:<project> */
+  char abs_out[PATH_MAX], identity[160], dir[PATH_MAX], key[65];
+  if (!env || strlen(env) < 67 || env[64] != ':' || env[65] != '/') return;
+  const char *proj = env + 65;
+  size_t plen = strlen(proj);
+  /* A replay of a nested run inherits this environment: its outputs lie in another tree */
+  if (!realpath(output, abs_out) || strncmp(abs_out, proj, plen) != 0 || abs_out[plen] != '/') return;
+  if (!output_identity(abs_out, identity) || !compile_records_dir(proj, true, dir)) return;
+  snprintf(key, sizeof(key), "%.64s", env);
+  tmt_strbuf record;
+  sb_init(&record);
+  bool ok = sb_append(&record, abs_out, strlen(abs_out) + 1) == 0 &&
+            sb_append(&record, input_path, strlen(input_path) + 1) == 0;
+  char name[65], path[PATH_MAX + 80];
+  if (ok) tmt_sha256_hex((const uint8_t *)record.data, record.len, name);
+  sb_free(&record);
+  sb_init(&record);
+  const char *fields[] = { key, abs_out, identity, source, directory, input_path };
+  for (size_t i = 0; i < sizeof(fields) / sizeof(fields[0]) && ok; i++) {
+    ok = sb_append(&record, fields[i], strlen(fields[i]) + 1) == 0;
+  }
+  for (int i = 0; i < argc && ok; i++) ok = sb_append(&record, args[i], strlen(args[i]) + 1) == 0;
+  if (ok && record.len <= HEADER_RECORD_MAX) {
+    snprintf(path, sizeof(path), "%s/%s", dir, name);
+    tmt_write_file_atomic(path, record.data, record.len);
+  }
+  sb_free(&record);
+}
+
+/* The compile a stored record describes, if key is the one it was made with and its output is still
+   the file that compile wrote. *dead: the output is gone or rewritten, so it never will be again */
+static char *live_compile(const char *path, const char *key, size_t *len, bool *dead) {
+  char *record = read_record(path, len);
+  *dead = true;
+  if (!record) return NULL;
+  const char *fields[3];
+  size_t off = 0;
+  for (int i = 0; i < 3; i++) {
+    const char *end = off < *len ? memchr(record + off, '\0', *len - off) : NULL;
+    if (!end) {
+      free(record);
+      return NULL;
+    }
+    fields[i] = record + off;
+    off = (size_t)(end - record) + 1;
+  }
+  char now[160];
+  *dead = !output_identity(fields[1], now) || strcmp(now, fields[2]) != 0;
+  if (*dead || strcmp(fields[0], key) != 0) {
+    free(record);
+    return NULL;
+  }
+  *len -= off;
+  memmove(record, record + off, *len);
+  return record;
+}
+
+tmt_header_context *tmt_compile_records_merge(const char *abs_proj, const char *key, tmt_header_context *contexts,
+                                              size_t *count) {
+  char dir[PATH_MAX];
+  DIR *d = compile_records_dir(abs_proj, false, dir) ? opendir(dir) : NULL;
+  if (!d) return contexts;
+  size_t current = *count;
+  struct dirent *entry;
+  while ((entry = readdir(d)) != NULL) {
+    if (strlen(entry->d_name) != 64 || strspn(entry->d_name, "0123456789abcdef") != 64) continue;
+    char path[PATH_MAX + 80];
+    snprintf(path, sizeof(path), "%s/%.64s", dir, entry->d_name);
+    size_t len = 0;
+    bool dead = false;
+    char *record = live_compile(path, key, &len, &dead);
+    if (dead) unlink(path);
+    bool known = false; /* this build's own records are stored as well */
+    for (size_t i = 0; record && i < current && !known; i++) {
+      known = contexts[i].record_len == len && memcmp(contexts[i].record, record, len) == 0;
+    }
+    if (!record || known) {
+      free(record);
+      continue;
+    }
+    tmt_header_context *grown = realloc(contexts, (*count + 1) * sizeof(*grown));
+    if (!grown) {
+      free(record);
+      break;
+    }
+    contexts = grown;
+    if (parse_context(record, len, &contexts[*count])) contexts[(*count)++].reused = true;
   }
   closedir(d);
   if (*count > 1) qsort(contexts, *count, sizeof(*contexts), compare_context);

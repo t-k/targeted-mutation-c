@@ -301,6 +301,7 @@ typedef struct tmt_config_s {
   bool report_only;
   bool network_none;
   bool shared_tmpdir; /* run commands with the inherited TMPDIR, not one of their own */
+  bool restore_outputs; /* put back the programs the instrumented build replaced */
   bool keep_instrumented_outputs; /* leave the build outputs tmt-cc wrote in the project */
   bool allow_concurrent_runs;     /* take no lock on the project (take_tree_lock in campaign.c) */
   char source_cc[1100]; /* same CC name for the source-only baseline and its incremental replays */
@@ -408,6 +409,8 @@ size_t tmt_utf8_seq_len(const unsigned char *p);
 char *tmt_read_file(const char *path, size_t *out_len);
 int tmt_write_file_atomic(const char *path, const void *data, size_t len);
 int tmt_mkdir_p(const char *path);
+/* A copy of a regular file with its mode and times, at a path that must not exist yet */
+int tmt_copy_file(const char *src, const char *dst);
 void tmt_sha256(const uint8_t *data, size_t len, uint8_t out[32]);
 void tmt_sha256_hex(const uint8_t *data, size_t len, char out[65]);
 int tmt_sha256_file_hex(const char *path, char out[65]);
@@ -504,8 +507,17 @@ typedef struct tmt_header_context_s {
   int argc;
   bool scanned;
   bool incomplete;
+  bool reused; /* recorded by an earlier build whose output is still in place */
   tmt_strbuf includes;
 } tmt_header_context;
+
+/* Compiles a --source-only baseline remembers in the project for later incremental builds
+   (TMT_COMPILE_RECORDS=<key>:<project>). Each is good only while the output it wrote is the same
+   file, unwritten since. */
+void tmt_compile_record_save(const char *source, const char *directory, const char *input_path,
+                             const char *const *args, int argc, const char *output);
+tmt_header_context *tmt_compile_records_merge(const char *abs_proj, const char *key, tmt_header_context *contexts,
+                                              size_t *count);
 
 void tmt_header_context_record(const char *workdir, uint64_t build_id, const char *source,
                                const char *directory, const char *input_path, const char *const *args, int argc);
