@@ -611,43 +611,43 @@ static void record_output_kind(const char *path, const struct stat *checked, con
    restore_output (campaign.c) looks for */
 typedef struct {
   char path[PATH_MAX]; /* empty when the link replaces nothing to speak of */
-  struct stat checked;
+  char saved[PATH_MAX + 80]; /* the copy this link made of it, if any */
 } replaced_output;
 
 static int note_replaced_output(const char *link_out, replaced_output *r) {
-  r->path[0] = '\0';
+  r->path[0] = r->saved[0] = '\0';
   const char *log = getenv("TMT_OUTPUTS_LOG"), *dir = getenv("TMT_SAVED_OUTPUTS");
   char path[PATH_MAX];
   struct stat st;
   if (!log || !log[0] || !realpath(link_out, path) || strpbrk(path, "\t\n\r") || lstat(path, &st) != 0 ||
-      !S_ISREG(st.st_mode) || st.st_size == 0 || holds_instrumented_code(path, &r->checked)) {
+      !S_ISREG(st.st_mode) || st.st_size == 0 || holds_instrumented_code(path, &st)) {
     return 0;
   }
   if (dir && dir[0]) {
-    char key[65], saved[PATH_MAX + 80];
+    char key[65];
     tmt_sha256_hex((const uint8_t *)path, strlen(path), key);
-    snprintf(saved, sizeof(saved), "%s/%s", dir, key);
+    snprintf(r->saved, sizeof(r->saved), "%s/%s", dir, key);
     /* The first one saved is what stood there before the run */
-    if (tmt_copy_file(path, saved) != 0 && errno != EEXIST) {
-      fprintf(stderr, "tmt-cc: --restore-outputs: cannot save %s (%s); not linking over it\n", path, strerror(errno));
-      return -1;
+    if (tmt_copy_file(path, r->saved) != 0) {
+      r->saved[0] = '\0';
+      if (errno != EEXIST) {
+        fprintf(stderr, "tmt-cc: --restore-outputs: cannot save %s (%s); not linking over it\n", path, strerror(errno));
+        return -1;
+      }
     }
   }
-  r->checked = st;
   snprintf(r->path, sizeof(r->path), "%s", path);
   return 0;
 }
 
-/* After the link: logged once the program is gone, whether instrumented, replaced or deleted by a
-   link that failed */
+/* After the link: logged when instrumented code stands in the program's place, or nothing does (a
+   linker may delete the output of a link it cannot finish) */
 static void record_replaced_output(const replaced_output *r) {
   struct stat now;
   const char *log = getenv("TMT_OUTPUTS_LOG");
   if (!r->path[0] || !log) return;
-  if (lstat(r->path, &now) == 0 && now.st_dev == r->checked.st_dev && now.st_ino == r->checked.st_ino &&
-      now.st_size == r->checked.st_size &&
-      TMT_STAT_MTIME(now).tv_sec == TMT_STAT_MTIME(r->checked).tv_sec &&
-      TMT_STAT_MTIME(now).tv_nsec == TMT_STAT_MTIME(r->checked).tv_nsec) {
+  if (lstat(r->path, &now) == 0 && !holds_instrumented_code(r->path, &now)) {
+    if (r->saved[0]) unlink(r->saved); /* untouched, or a program of plain sources: it stays */
     return;
   }
   int fd = open(log, O_WRONLY | O_APPEND | O_NOFOLLOW);

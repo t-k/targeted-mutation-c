@@ -3,8 +3,10 @@ import csv
 import json
 import os
 from pathlib import Path
+import signal
 import subprocess
 import sys
+import time
 
 tmtc, scratch, table = sys.argv[1:]
 CC = os.environ.get("TMT_REAL_CC") or ("/usr/bin/clang" if sys.platform == "darwin" else "cc")
@@ -99,6 +101,40 @@ def check_edges(root):
     assert source.returncode == 0 and app.exists() and "replaced" not in source.stderr, source
 
 
+def check_links(root):
+    """Links that fail, or that write a program without instrumented code."""
+    app, tmp = project(root)
+    original = plain_program(root, app)
+    (root / "gen.c").write_text("int main(void) { return 0; }\n")
+    (root / "gen").write_bytes(original)
+    (root / "gen").chmod(0o755)
+    bad = "$CC -c a.c -o a.o && $CC -c gen.c -o gen.o && $CC gen.o -o gen && $CC -Wl,--no-such-option a.o -o bin/app"
+    failed, _ = analyze(root, tmp, "--no-config", "--restore-outputs", build=bad)
+    assert failed.returncode == 1 and app.read_bytes() == original, failed
+    # (clang deletes the output of a failed link, other drivers leave it)
+    assert "(gen" not in failed.stderr and "kept in" not in failed.stderr and not list(tmp.iterdir()), failed
+    plain, _ = analyze(root, tmp, "--no-config", "--restore-outputs",
+                       build="$CC -c gen.c -o gen.o && $CC gen.o -o gen && " + BUILD)
+    assert plain.returncode == 0 and (root / "gen").exists(), plain
+    assert "replaced 1 existing program (bin/app)" in plain.stderr and not list(tmp.iterdir()), plain
+    undefined, _ = analyze(root, tmp, "--no-config", "--restore-outputs", build=BUILD + " && $CC a.o -o bin/app")
+    assert undefined.returncode == 1 and app.read_bytes() == original and not list(tmp.iterdir()), undefined
+
+
+def check_interrupt(root):
+    app, tmp = project(root)
+    original = plain_program(root, app)
+    args = [tmtc, "analyze", "--dir", str(root), "--no-config", "--restore-outputs", "--build-cmd", BUILD,
+            "--test-cmd", "touch started; sleep 30", "a.c"]
+    run = subprocess.Popen(args, env=dict(os.environ, TMPDIR=str(tmp)), stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    deadline = time.time() + 60
+    while not (root / "started").exists() and run.poll() is None and time.time() < deadline:
+        time.sleep(.02)
+    run.send_signal(signal.SIGINT)
+    _, err = run.communicate(timeout=60)
+    assert run.returncode == 130 and app.read_bytes() == original, (run.returncode, err)
+
+
 def check_several(root):
     """Two programs, and one linked through a symbolic link (some linkers replace the link, others write
     through it): what the link names has its own contents again either way."""
@@ -121,5 +157,7 @@ with open(table) as cases:
 for i, row in enumerate(rows):
     check(Path(scratch).resolve() / str(i), row)
 check_edges(Path(scratch).resolve() / "edges")
+check_links(Path(scratch).resolve() / "links")
+check_interrupt(Path(scratch).resolve() / "interrupt")
 check_several(Path(scratch).resolve() / "several")
 print(f"[cli] Replaced program notice and --restore-outputs verified ({len(rows)} cases).")
