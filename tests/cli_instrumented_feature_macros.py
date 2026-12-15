@@ -15,6 +15,7 @@ Usage: cli_instrumented_feature_macros.py <tmtc> <scratch dir>
 """
 import json
 import os
+import shutil
 import subprocess
 import sys
 
@@ -25,6 +26,9 @@ PROG = r"""#if defined(INT32_MAX) || defined(UINT64_C) || defined(EXIT_SUCCESS) 
 #endif
 #define _POSIX_C_SOURCE 200809L
 #include <time.h>
+#include "tmt_c_rt.h"
+#include "tmt_c_rt.h"
+_Static_assert(sizeof(tmt_rt_slot) > 0, "missing runtime slot");
 
 int at_least(int x, int k) { return x >= k; }
 
@@ -46,6 +50,7 @@ BUILDS = {
 for name, build in BUILDS.items():
     proj = os.path.join(scratch, name)
     os.makedirs(proj)
+    shutil.copyfile(os.path.join(os.path.dirname(__file__), "../src/runtime/tmt_c_rt.h"), os.path.join(proj, "tmt_c_rt.h"))
     with open(os.path.join(proj, "prog.c"), "w") as f:
         f.write(PROG)
     res = subprocess.run([tmtc, "analyze", "--dir", proj, "--no-config", "--build-cmd", build,

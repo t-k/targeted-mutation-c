@@ -314,6 +314,15 @@ def test_text_report_names_copies():
     assert "source compiled into 2 objects" in res.stdout, ctx
     assert " 0 unreached" in res.stdout, ctx
     assert "duplicate mutant copie(s)" in res.stderr, ctx
+    assert "link the same object" not in res.stderr, ctx
+    for command, flags, reason in [
+        ("./bin1 && ./bin2", [], "baseline reached multiple copies"),
+        ("./bin1", ["--verify-unreached"], "--verify-unreached requires"),
+    ]:
+        result = subprocess.run([tmtc, "analyze", "--dir", proj, "--no-config", "--build-cmd", build_cmd,
+                                 "--test-cmd", command, *flags, "lib.c"], capture_output=True, text=True, timeout=300)
+        assert result.returncode == 2, result.stderr
+        assert reason in result.stderr and "link the same object" in result.stderr, result.stderr
 
 
 with open(pict_tsv, newline="") as f:
