@@ -803,11 +803,13 @@ int tmt_margin_source_form(const tmt_mutant *m, char *out, size_t cap) {
   if (m->uses_source_replay) {
     /* Each translation unit can give the operands different types. Addition has the same
        usual arithmetic conversions as comparison, and typeof does not evaluate the sum. */
+    /* Capture before checking the type so even __COUNTER__ expands only once.
+       Unary plus promotes bit-fields, which __auto_type cannot capture directly. */
+    if (strstr(orig, "__tm_")) return -1;
     int n = snprintf(out, cap,
-                     "__extension__ ({ __typeof__((%.*s)+(%.*s)) __tmt_margin_l=(%.*s),"
-                     "__tmt_margin_r=(%.*s),__tmt_margin_v; __tmt_margin_l %s "
-                     "(__builtin_%s_overflow(__tmt_margin_r,1,&__tmt_margin_v)?__tmt_margin_r:__tmt_margin_v); })",
-                     (int)lhs_len, orig, (int)rhs_len, repl + plen + mlen,
+                     "__extension__ ({ __auto_type __tm_l=+(%.*s); __auto_type __tm_r=+(%.*s); "
+                     "__typeof__(__tm_l+__tm_r) __tm_b=__tm_r,__tm_v; __tm_l %s "
+                     "(__builtin_%s_overflow(__tm_b,1,&__tm_v)?__tm_b:__tm_v); })",
                      (int)lhs_len, orig, (int)rhs_len, repl + plen + mlen, op, minus ? "sub" : "add");
     return n > 0 && (size_t)n < cap && (size_t)n < sizeof(m->replacement) - 1 ? 0 : -1;
   }

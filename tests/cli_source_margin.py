@@ -52,6 +52,11 @@ with tempfile.TemporaryDirectory() as tmp:
                             capture_output=True, text=True)
     findings = json.loads(result.stdout)["findings"]
     assert len(findings) == 2 and all(f["verdict"] == "non-viable" for f in findings), result
+    (root / "lib.c").write_text("int f(int n) { return (__COUNTER__ + 0) < n; }\n")
+    (root / "main.c").write_text("int f(int); int main(void){return !f(2);}\n")
+    result = subprocess.run(args + ["--build-cmd", "$CC lib.c main.c -o a", "--test-cmd", "./a", "lib.c"],
+                            capture_output=True, text=True)
+    assert json.loads(result.stdout)["summary"]["survived"] == 2, result
     for data in [b"", b"true\0false", b"x" * 65536, None]:
         if data is None:
             command.unlink()
