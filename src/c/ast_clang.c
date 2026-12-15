@@ -1744,6 +1744,7 @@ int tmt_ast_scan_file(const char *abs_path, const char *rel_path,
   ctx.main_file = g_lc.getFile(tu, abs_path);
   if (!ctx.main_file && opts->translation_unit) {
     out->parse_errors++;
+    out->fragment_absent = true;
     if (out->parse_diag_count < TMT_SCAN_DIAG_MAX) {
       snprintf(out->parse_diags[out->parse_diag_count++], TMT_SCAN_DIAG_LEN,
                "selected fragment is absent from the translation unit");

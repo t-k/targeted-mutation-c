@@ -9,14 +9,19 @@ Init == /\ path \in {"none", "plain", "instrumented-before"} /\ first = path
         /\ saved = "none" /\ log = "none" /\ instr = FALSE /\ linking = FALSE /\ done = FALSE /\ base = path
 Begin == /\ ~done /\ ~linking /\ linking' = TRUE
          /\ saved' = IF saved = "none" /\ path \in {"plain", "foreign"} THEN path ELSE saved
-         /\ log' = IF path = "none" THEN log ELSE "begin"
+         /\ log' = IF path = "none" /\ saved = "none" THEN log ELSE "begin"
          /\ base' = path
          /\ UNCHANGED <<path, first, instr, done>>
 \* The linker deletes its output, then writes it piece by piece
 Work == /\ ~done /\ linking /\ path' \in {"none", "partial"} /\ UNCHANGED <<first, saved, log, instr, linking, done, base>>
-Succeed == /\ ~done /\ linking /\ linking' = FALSE /\ path' = "instrumented" /\ instr' = TRUE
-           /\ log' = "ok" /\ UNCHANGED <<first, saved, done, base>>
-Fail == /\ ~done /\ linking /\ linking' = FALSE /\ log' = (IF path = "partial" THEN "failed" ELSE "ok")
+Linked == /\ ~done /\ linking /\ path' = "instrumented" /\ UNCHANGED <<first, saved, log, instr, linking, done, base>>
+\* The output is recorded first, the end of the link after it
+Record == /\ ~done /\ linking /\ path = "instrumented" /\ instr' = TRUE
+          /\ UNCHANGED <<path, first, saved, log, linking, done, base>>
+Succeed == /\ ~done /\ linking /\ path = "instrumented" /\ instr /\ linking' = FALSE /\ log' = "ok"
+           /\ UNCHANGED <<path, first, saved, instr, done, base>>
+\* Also recorded first: a command may link and then fail a later step (signing)
+Fail == /\ ~done /\ linking /\ (path = "instrumented" => instr) /\ linking' = FALSE /\ log' = (IF path = "partial" THEN "failed" ELSE "ok")
         /\ UNCHANGED <<path, first, saved, instr, done, base>>
 Rewrite == /\ ~done /\ ~linking /\ path' = "foreign" /\ UNCHANGED <<first, saved, log, instr, linking, done, base>>
 \* Also while a link runs: an interrupt stops the build
@@ -26,9 +31,10 @@ Settle ==
   IN /\ ~done /\ done' = TRUE
      /\ path' = IF saved # "none" /\ (left = "none" \/ ours) THEN saved ELSE left
      /\ UNCHANGED <<first, saved, log, instr, linking, base>>
-Next == Begin \/ Work \/ Succeed \/ Fail \/ Rewrite \/ Settle
+Next == Begin \/ Work \/ Linked \/ Record \/ Succeed \/ Fail \/ Rewrite \/ Settle
 Safe == /\ saved \notin {"instrumented", "instrumented-before", "partial"}
-        /\ done => path # "instrumented"
+        \* An interrupt before the record leaves the output only where no program stood
+        /\ (done /\ path = "instrumented") => (linking /\ saved = "none")
         \* The user's program is there again unless something else wrote the path
         /\ (done /\ first = "plain") => path \in {"plain", "foreign"}
 \* What something else wrote stays

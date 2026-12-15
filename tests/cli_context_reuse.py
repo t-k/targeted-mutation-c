@@ -21,7 +21,9 @@ def project(root, output):
                               "int low(int x) { return x >= 3; }\nint in(int x) { return inside(x); }\nint pl(int x) { return plain(x); }\n")
     (root / "main.c").write_text("int hit(int), low(int), in(int), pl(int);\n"
                                  "int main(void) { return !(hit(6) && !hit(5) && low(3) && !low(2) && in(6) && !in(5) && pl(3) && !pl(2)); }\n")
-    if output == "program":
+    if output == "linker":
+        rules = "app: a.c main.c part.h\n\t$(CC) -Iinc a.c main.c -o driver.out -Wl,-o,app\n"
+    elif output == "program":
         rules = "app: a.c main.c part.h\n\t$(CC) -Iinc a.c main.c -o app\n"
     else:
         name = " -o a.o" if output == "named" else ""
@@ -54,12 +56,12 @@ def check(root, row):
     assert REUSED not in first.stderr, (row, first.stderr)
     status = subprocess.run(["git", "status", "--porcelain", "-uall"], cwd=root, capture_output=True, text=True).stdout
     assert ".tmt-c-work" not in status, status
-    output = root / ("app" if row["Output"] == "program" else "a.o")
+    output = root / ("app" if row["Output"] in ("program", "linker") else "a.o")
     change, command, env = row["Change"], "make app", dict(os.environ)
     if change == "sibling":
         (root / "main.c").write_text((root / "main.c").read_text() + "/* changed */\n")
     elif change == "rewritten":
-        build = [CC, "-Iinc", "a.c"] + (["main.c"] if row["Output"] == "program" else ["-c"]) + ["-o", output.name]
+        build = [CC, "-Iinc", "a.c"] + (["main.c"] if output.name == "app" else ["-c"]) + ["-o", output.name]
         subprocess.run(build, cwd=root, check=True)
     elif change == "deleted":
         output.unlink()
@@ -72,7 +74,7 @@ def check(root, row):
         env["TMT_REAL_CC"] = str(driver)
     again, report = analyze(root, target, command, env)
     ctx = row, again.returncode, again.stderr, report
-    rebuilt = change == "deleted" or (change == "sibling" and row["Output"] == "program")
+    rebuilt = change == "deleted" or (change == "sibling" and output.name == "app")
     if change in ("none", "sibling", "deleted"):
         assert again.returncode == 0 and report["scan"]["parse_errors"] == 0, ctx
         assert [f["id"] for f in report["findings"]] == [f["id"] for f in full["findings"]], ctx
@@ -99,7 +101,43 @@ def check_configurations(root):
     assert [f["line"] for f in second["findings"]] == [2], (current.stderr, second)
     assert REUSED not in current.stderr and "different flags" not in current.stderr, current.stderr
     again, _ = analyze(root, "a.c")
-    assert REUSED in again.stderr and "2 earlier compiles with different flags" in again.stderr, again.stderr
+    assert REUSED in again.stderr and "1 other earlier compile with different flags" in again.stderr, again.stderr
+
+
+def check_owners(root):
+    """Only recorded compiles left, of two sources that include the header with different flags."""
+    root.mkdir()
+    (root / "part.h").write_text("#ifdef B\nstatic inline int hit(int x) { return x >= 6; }\n#else\n"
+                                 "static inline int hit(int x) { return x >= 9; }\n#endif\n")
+    for name in "AB":
+        (root / f"{name.lower()}.c").write_text(f'#include "part.h"\nint f{name}(int x) {{ return hit(x); }}\n')
+    (root / "main.c").write_text("int main(void) { return 0; }\n")
+    (root / "Makefile").write_text("app: a.o b.o main.c\n\t$(CC) main.c a.o b.o -o app\n"
+                                   "a.o: a.c part.h\n\t$(CC) -DA -c a.c -o a.o\nb.o: b.c part.h\n\t$(CC) -DB -c b.c -o b.o\n")
+    full, _ = analyze(root, "part.h")
+    again, _ = analyze(root, "part.h")
+    assert "different flags" not in full.stderr, full.stderr
+    assert REUSED in again.stderr and "1 other earlier compile with different flags" in again.stderr, again.stderr
+
+
+def check_renamed_input(root):
+    """A recorded path that now names another source neither hides a good record nor lends it its flags."""
+    root.mkdir()
+    (root / "a.c").write_text("#ifndef NEW\n#error old flags\n#endif\nint hit(int x) { return x >= 6; }\n")
+    (root / "part.h").write_text("static inline int in(int x) { return x >= 3; }\n")
+    (root / "other.c").write_text('#include "part.h"\nint other(int x) { return in(x); }\n')
+    (root / "main.c").write_text("int main(void) { return 0; }\n")
+    (root / "a-alias.c").symlink_to("a.c")
+    (root / "Makefile").write_text("app: alias.o a.o main.c\n\t$(CC) main.c a.o -o app\n"
+                                   "alias.o:\n\t$(CC) -DOLD -DNEW -c a-alias.c -o alias.o\na.o:\n\t$(CC) -DNEW -c a.c -o a.o\n")
+    analyze(root, "a.c")
+    (root / "a-alias.c").unlink()
+    (root / "a-alias.c").symlink_to("other.c")
+    source, report = analyze(root, "a.c")
+    assert REUSED in source.stderr and report["scan"]["parse_errors"] == 0, (source.stderr, report)
+    assert "-DOLD" not in source.stderr, source.stderr
+    header, _ = analyze(root, "part.h")
+    assert "-DOLD" not in header.stderr and REUSED not in header.stderr, header.stderr
 
 
 def check_unsafe_store(root):
@@ -127,5 +165,7 @@ with open(table) as cases:
 for i, row in enumerate(rows):
     check(Path(scratch).resolve() / str(i), row)
 check_configurations(Path(scratch).resolve() / "configurations")
+check_owners(Path(scratch).resolve() / "owners")
+check_renamed_input(Path(scratch).resolve() / "renamed")
 check_unsafe_store(Path(scratch).resolve() / "unsafe")
 print(f"[cli] Incremental compile records verified ({len(rows)} cases).")

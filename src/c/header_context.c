@@ -212,6 +212,11 @@ static char *live_compile(const char *path, const char *key, size_t *len) {
   return record;
 }
 
+static bool names_its_source(const tmt_header_context *ctx) {
+  char resolved[PATH_MAX];
+  return realpath(ctx->input_path, resolved) && strcmp(resolved, ctx->source) == 0;
+}
+
 tmt_header_context *tmt_compile_records_merge(const char *abs_proj, const char *key, tmt_header_context *contexts,
                                               size_t *count) {
   char dir[PATH_MAX];
@@ -238,26 +243,41 @@ tmt_header_context *tmt_compile_records_merge(const char *abs_proj, const char *
       break;
     }
     contexts = grown;
-    if (parse_context(record, len, &contexts[*count])) contexts[(*count)++].reused = true;
+    if (!parse_context(record, len, &contexts[*count])) continue;
+    if (!names_its_source(&contexts[*count])) { /* a link that names another source by now */
+      free(contexts[*count].args);
+      free(contexts[*count].record);
+      continue;
+    }
+    contexts[(*count)++].reused = true;
   }
   closedir(d);
   if (*count > 1) qsort(contexts, *count, sizeof(*contexts), compare_context);
-  for (size_t i = 0; i < *count; i++) {
-    for (size_t j = 0; contexts[i].reused && j < *count; j++) {
-      contexts[i].alternatives += contexts[j].reused && strcmp(contexts[i].source, contexts[j].source) == 0;
-    }
-  }
   return contexts;
 }
 
-const tmt_header_context *tmt_source_context_find(const tmt_header_context *contexts, size_t count, const char *source) {
-  /* Sorted records give the same choice regardless of parallel compile order. */
-  for (size_t i = 0; i < count; i++) {
-    char resolved[PATH_MAX];
-    if (strcmp(contexts[i].source, source) != 0) continue;
-    return realpath(contexts[i].input_path, resolved) && strcmp(resolved, source) == 0 ? &contexts[i] : NULL;
+static bool same_args(const tmt_header_context *a, const tmt_header_context *b) {
+  if (a->argc != b->argc) return false;
+  for (int i = 0; i < a->argc; i++) {
+    if (strcmp(a->args[i], b->args[i]) != 0) return false;
   }
-  return NULL;
+  return true;
+}
+
+const tmt_header_context *tmt_source_context_find(tmt_header_context *contexts, size_t count, const char *source) {
+  /* Sorted records give the same choice regardless of parallel compile order. */
+  tmt_header_context *found = NULL;
+  for (size_t i = 0; i < count; i++) {
+    if (strcmp(contexts[i].source, source) != 0 || !names_its_source(&contexts[i])) continue;
+    if (!found) {
+      found = &contexts[i];
+      if (!found->reused) break;
+      found->alternatives = 0;
+    } else {
+      found->alternatives += !same_args(found, &contexts[i]);
+    }
+  }
+  return found;
 }
 
 static void collect_include(const char *path, void *data) {
@@ -275,22 +295,32 @@ static void collect_include(const char *path, void *data) {
     ctx->incomplete = true;
 }
 
+static bool context_includes(tmt_header_context *ctx, const char *header) {
+  if (!ctx->scanned) {
+    tmt_scan_opts opts = { .visit_include = collect_include, .include_data = ctx };
+    tmt_site_list scan;
+    if (tmt_ast_scan_file(ctx->input_path, ctx->source, ctx->args, ctx->argc, &opts, &scan) != 0 ||
+        scan.parse_errors) ctx->incomplete = true;
+    ctx->scanned = true;
+  }
+  for (size_t off = 0; off < ctx->includes.len;) {
+    const char *included = ctx->includes.data + off;
+    if (strcmp(included, header) == 0) return true;
+    off += strlen(included) + 1;
+  }
+  return false;
+}
+
 const tmt_header_context *tmt_header_context_find(tmt_header_context *contexts, size_t count,
                                                   const char *header) {
   for (size_t i = 0; i < count; i++) {
     tmt_header_context *ctx = &contexts[i];
-    if (!ctx->scanned) {
-      tmt_scan_opts opts = { .visit_include = collect_include, .include_data = ctx };
-      tmt_site_list scan;
-      if (tmt_ast_scan_file(ctx->input_path, ctx->source, ctx->args, ctx->argc, &opts, &scan) != 0 ||
-          scan.parse_errors) ctx->incomplete = true;
-      ctx->scanned = true;
+    if (!context_includes(ctx, header)) continue;
+    ctx->alternatives = 0;
+    for (size_t j = i + 1; ctx->reused && j < count; j++) {
+      ctx->alternatives += !same_args(ctx, &contexts[j]) && context_includes(&contexts[j], header);
     }
-    for (size_t off = 0; off < ctx->includes.len;) {
-      const char *included = ctx->includes.data + off;
-      if (strcmp(included, header) == 0) return ctx;
-      off += strlen(included) + 1;
-    }
+    return ctx;
   }
   return NULL;
 }

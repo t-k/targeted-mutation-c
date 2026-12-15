@@ -1740,17 +1740,21 @@ static void direct_scan_run(const tmt_config *cfg, const char *abs_proj, const c
   d->argc = cc_argc;
 }
 
-/* Whether every mutation site of a is one of b as well */
-static bool sites_within(const tmt_site_list *a, const tmt_site_list *b) {
+static bool same_site(const tmt_site *x, const tmt_site *y) {
+  return x->start_off == y->start_off && x->end_off == y->end_off && x->rule == y->rule && x->op == y->op &&
+         x->op_start_off == y->op_start_off && x->op_end_off == y->op_end_off &&
+         x->lhs_start_off == y->lhs_start_off && x->lhs_end_off == y->lhs_end_off &&
+         x->rhs_start_off == y->rhs_start_off && x->rhs_end_off == y->rhs_end_off && x->dom == y->dom &&
+         x->is_unsigned == y->is_unsigned && x->rhs_is_const == y->rhs_is_const &&
+         x->rhs_const_u64 == y->rhs_const_u64 && x->occurrence == y->occurrence &&
+         strcmp(x->enclosing_fn, y->enclosing_fn) == 0;
+}
+
+/* Whether two scans of a file found the same sites, with the same limits (so the same mutants) */
+static bool same_sites(const tmt_site_list *a, const tmt_site_list *b) {
+  if (a->count != b->count) return false;
   for (size_t i = 0; i < a->count; i++) {
-    const tmt_site *x = &a->items[i];
-    bool found = false;
-    for (size_t j = 0; j < b->count && !found; j++) {
-      const tmt_site *y = &b->items[j];
-      found = x->start_off == y->start_off && x->end_off == y->end_off && x->rule == y->rule && x->op == y->op &&
-              x->op_start_off == y->op_start_off && x->dom == y->dom && x->is_unsigned == y->is_unsigned;
-    }
-    if (!found) return false;
+    if (!same_site(&a->items[i], &b->items[i])) return false;
   }
   return true;
 }
@@ -1767,12 +1771,13 @@ static int scan_single_file_direct(const tmt_config *cfg, const char *abs_proj,
   const char *ext = strrchr(rel_path, '.');
   if (in_unit && strcmp(ext, ".inc") != 0 && (best.rc != 0 || best.sites.parse_errors)) {
     /* Errors elsewhere in the unit, or --parse-arg -include giving it the same definitions twice,
-       say nothing about a header that parses better on its own. A site the unit has and
-       the header alone lacks means that its code depends on the owner's macros: the unit is kept */
+       say nothing about a header that parses better on its own. Any difference in
+       the sites means that its code depends on the owner, and only the unit has what the build
+       compiles. A unit that stops before the header tells nothing about it */
     direct_scan alone;
     direct_scan_run(cfg, abs_proj, abs_path, rel_path, sopts, context, false, &alone);
     if (alone.rc == 0 && (best.rc != 0 || (alone.sites.parse_errors < best.sites.parse_errors &&
-                                           sites_within(&best.sites, &alone.sites)))) {
+                                           (best.sites.fragment_absent || same_sites(&best.sites, &alone.sites))))) {
       direct_scan_free(&best);
       best = alone;
       in_unit = false;
@@ -1782,9 +1787,9 @@ static int scan_single_file_direct(const tmt_config *cfg, const char *abs_proj,
   }
   if (context && !cfg->quiet) {
     show_header_context(abs_proj, rel_path, context, in_unit, best.args, best.argc);
-    if (context->alternatives > 1) {
-      fprintf(stderr, "[tmtc] warning: %zu earlier compiles with different flags could apply and the first was used. "
-                      "Force a rebuild to use this build's own\n", context->alternatives);
+    if (context->alternatives > 0) {
+      fprintf(stderr, "[tmtc] warning: %zu other earlier compile%s with different flags could apply as well. Force a "
+                      "rebuild to use this build's own\n", context->alternatives, context->alternatives == 1 ? "" : "s");
     }
   }
   if (best.rc == 0) tmt_scan_summary_add(scan, rel_path, &best.sites, best.args, best.argc);
@@ -3559,7 +3564,7 @@ typedef struct {
   long long size, sec;
   long nsec;
   bool keep, stale;
-  char link; /* what a link did to the program at path (begin_link in tmt_cc.c): R, B, C or F */
+  char link; /* what a link did to the program at path (begin_link in tmt_cc.c): D, R, B, C or F */
   const char *path;
 } out_entry;
 
@@ -3596,8 +3601,8 @@ static void saved_output_path(const char *log_path, const char *path, char out[1
    still sees what is out of date. ours: what stands there is the remains of a link that did not
    finish, unless nothing has been there since. Written beside its place, then linked to its name,
    never over a file something else put there. The path was resolved when it was saved: when its
-   directory has become a link since, or is gone, nothing is written and the copy is kept */
-static bool restore_output(const char *log_path, const char *path, bool ours) {
+   directory is another one by now, a link, or gone, nothing is written and the copy is kept */
+static bool restore_output(const char *log_path, const char *path, const out_entry *parent, bool ours) {
   char saved[1200], dir[PATH_MAX], real_dir[PATH_MAX], temp[64];
   saved_output_path(log_path, path, saved);
   struct stat st;
@@ -3606,9 +3611,10 @@ static bool restore_output(const char *log_path, const char *path, bool ours) {
   snprintf(dir, sizeof(dir), "%.*s", name - path > 1 ? (int)(name - path - 1) : 1, path);
   int dirfd = open(dir, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
   bool ok = dirfd >= 0 && realpath(dir, real_dir) != NULL;
-  if (ok && strcmp(dir, real_dir) != 0) {
+  if (ok && (strcmp(dir, real_dir) != 0 || fstat(dirfd, &st) != 0 || (unsigned long long)st.st_dev != parent->dev ||
+             (unsigned long long)st.st_ino != parent->ino)) {
     ok = false;
-    errno = ELOOP;
+    errno = ESTALE; /* another directory took its place */
   }
   if (ok && fstatat(dirfd, name, &st, AT_SYMLINK_NOFOLLOW) == 0) {
     if (!ours || !S_ISREG(st.st_mode)) {
@@ -3642,6 +3648,7 @@ static bool restore_output(const char *log_path, const char *path, bool ours) {
 
 /* What became of each program of the project a link wrote over */
 typedef struct {
+  out_entry parent;   /* its directory */
   out_entry original; /* as it was before the first link */
   out_entry last;     /* the last thing a link logged about it */
   out_entry remains;  /* what the last failed link left, when link is F */
@@ -3652,6 +3659,7 @@ typedef struct {
 static replaced_output *replaced_outputs(const char *log_path, const char *abs_proj, char **buf, size_t *n) {
   size_t len = 0, cap = 0, plen = strlen(abs_proj);
   replaced_output *items = NULL;
+  out_entry parent = { .path = NULL };
   *n = 0;
   *buf = log_path[0] ? tmt_read_file(log_path, &len) : NULL;
   if (!*buf) return NULL;
@@ -3661,7 +3669,7 @@ static replaced_output *replaced_outputs(const char *log_path, const char *abs_p
     int off = 0;
     if (sscanf(line, "%llu\t%llu\t%lld\t%lld\t%ld\t%n", &e.dev, &e.ino, &e.size, &e.sec, &e.nsec, &off) != 5 ||
         off <= 0) continue;
-    if (line[off] && strchr("RBCF", line[off]) && line[off + 1] == '\t') {
+    if (line[off] && strchr("DRBCF", line[off]) && line[off + 1] == '\t') {
       e.link = line[off];
       off += 2;
     }
@@ -3669,8 +3677,12 @@ static replaced_output *replaced_outputs(const char *log_path, const char *abs_p
     if (strncmp(e.path, abs_proj, plen) != 0 || e.path[plen] != '/') continue;
     size_t i = 0;
     while (i < *n && strcmp(items[i].original.path, e.path) != 0) i++;
+    if (e.link == 'D') {
+      parent = e; /* written together with the R that follows */
+      continue;
+    }
     if (i == *n) {
-      if (e.link != 'R') continue;
+      if (e.link != 'R' || !parent.path || strcmp(parent.path, e.path) != 0) continue;
       if (*n == cap) {
         size_t ncap = cap ? cap * 2 : 8;
         replaced_output *grown = (replaced_output *)realloc(items, ncap * sizeof(*grown));
@@ -3679,6 +3691,7 @@ static replaced_output *replaced_outputs(const char *log_path, const char *abs_p
         cap = ncap;
       }
       memset(&items[*n], 0, sizeof(items[*n]));
+      items[*n].parent = parent;
       items[(*n)++].original = e;
     }
     if (e.link == 'F') items[i].remains = e;
@@ -3733,7 +3746,7 @@ static void restore_replaced_outputs(const tmt_config *cfg, const char *abs_proj
     /* Nothing logged after its start: stopped with the linker. A file still as it was then is not
        the link's */
     bool cut = (link == 'R' || link == 'B') && !logged_output_matches(&r->last);
-    restored += restore_output(cfg->outputs_log, r->original.path,
+    restored += restore_output(cfg->outputs_log, r->original.path, &r->parent,
                                cut || (r->remains.link == 'F' && logged_output_matches(&r->remains)));
   }
   if (restored > 0 && !cfg->quiet) {

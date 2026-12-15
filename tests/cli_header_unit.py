@@ -58,36 +58,47 @@ def check(root, row):
     assert "part.h " + place in result.stderr, ctx
 
 
-def check_branches(root):
-    """Alone, the header offers as many sites, but those of the branch the build leaves out."""
+def broken_owner(root, header, *extra, before="", owner='#define OWNER 1\n'):
+    """An owner whose unit has an error after the header. The header alone has none."""
     root.mkdir()
-    (root / "part.h").write_text("#ifdef OWNER\nstatic inline int hit(int x) { return x >= 6; }\n#else\n"
-                                 "static inline int hit(int x) { return x >= 9; }\n#endif\n")
-    (root / "owner.c").write_text('#define OWNER 1\n#include "part.h"\n#ifndef REAL_BUILD\n#error driver only\n#endif\n'
+    (root / "part.h").write_text(header)
+    (root / "owner.c").write_text(owner + before + '#include "part.h"\n#ifndef REAL_BUILD\n#error driver only\n#endif\n'
                                   "int main(void) { return !hit(6) || hit(5); }\n")
     driver = root / "driver.sh"
     driver.write_text('#!/bin/sh\nexec ' + CC + ' -DREAL_BUILD "$@"\n')
     driver.chmod(0o755)
-    args = [tmtc, "analyze", "--no-config", "--dir", str(root), "--format", "json", "--source-only",
-            "--rule", "comparison-boundary", "--build-cmd", "$CC owner.c -o app", "--test-cmd", "./app", "part.h"]
+    args = [tmtc, "analyze", "--no-config", "--dir", str(root), "--format", "json", "--source-only", *extra,
+            "--build-cmd", "$CC owner.c -o app", "--test-cmd", "./app", "part.h"]
     result = subprocess.run(args, env=dict(os.environ, TMT_REAL_CC=str(driver)), capture_output=True, text=True, timeout=120)
-    report = json.loads(result.stdout)
-    assert [(f["line"], f["verdict"]) for f in report["findings"]] == [(2, "killed")], (result.stderr, report)
+    return result, json.loads(result.stdout)
+
+
+def check_branches(root):
+    """What the header offers alone is taken only when it is exactly what the build compiles."""
+    hit = "static inline int hit(int x) { return x >= %s; }\n"
+    for name, header, line in (
+        # as many sites, but those of the branch the build leaves out
+        ("swapped", "#ifdef OWNER\n" + hit % 6 + "#else\n" + hit % 9 + "#endif\n", 2),
+        # the same site with another limit
+        ("limit", "#ifdef OWNER\nenum { LIMIT = 6 };\n#else\nenum { LIMIT = 9 };\n#endif\n" + hit % "LIMIT", 6),
+        # the same site, and another in text the build leaves out
+        ("extra", hit % 6 + "#ifndef OWNER\nstatic inline int dead(int x) { return x >= 9; }\n#endif\n", 1),
+    ):
+        result, report = broken_owner(root.parent / f"{root.name}-{name}", header, "--rule", "comparison-boundary")
+        ctx = name, result.stderr, report
+        assert [(f["line"], f["verdict"]) for f in report["findings"]] == [(line, "killed")], ctx
+        assert "scans in translation unit owner.c" in result.stderr, ctx
+    # The unit stops before it reaches the header: only the header alone is left to read
+    result, report = broken_owner(root, hit % 6, "--rule", "comparison-boundary",
+                                  before="#ifndef REAL_BUILD\n#include <no/such/header.h>\n#endif\n")
+    assert [f["verdict"] for f in report["findings"]] == ["killed"], (result.stderr, report)
+    assert "inherits build arguments from owner.c" in result.stderr, result.stderr
 
 
 def check_hidden(root):
     """On its own the header parses cleanly only because its code is left out: the unit is kept."""
-    root.mkdir()
-    (root / "part.h").write_text("#ifdef OWNER\nstatic inline int hit(int x) { return x >= 6; }\n#endif\n")
-    (root / "owner.c").write_text('#define OWNER 1\n#include "part.h"\n#ifndef REAL_BUILD\n#error driver only\n#endif\n'
-                                  "int main(void) { return !hit(6) || hit(5); }\n")
-    driver = root / "driver.sh"
-    driver.write_text('#!/bin/sh\nexec ' + CC + ' -DREAL_BUILD "$@"\n')
-    driver.chmod(0o755)
-    args = [tmtc, "analyze", "--no-config", "--dir", str(root), "--format", "json", "--source-only", "--fail-on-parse-error",
-            "--build-cmd", "$CC owner.c -o app", "--test-cmd", "./app", "part.h"]
-    result = subprocess.run(args, env=dict(os.environ, TMT_REAL_CC=str(driver)), capture_output=True, text=True, timeout=120)
-    report = json.loads(result.stdout)
+    result, report = broken_owner(root, "#ifdef OWNER\nstatic inline int hit(int x) { return x >= 6; }\n#endif\n",
+                                  "--fail-on-parse-error")
     assert report["findings"] and "scans in translation unit owner.c" in result.stderr, (result.stderr, report)
     assert result.returncode == 1 and report["scan"]["parse_errors"] == 1, (result.returncode, report)
 

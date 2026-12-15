@@ -144,6 +144,7 @@ typedef struct tmt_site_list_s {
   uint32_t skipped_profile;      /* in-range operators only mutable with a wider profile (--full) */
   uint32_t parse_errors;
   uint32_t parse_diag_count;
+  bool fragment_absent; /* the translation unit parsed did not reach the file asked for */
   char parse_diags[TMT_SCAN_DIAG_MAX][TMT_SCAN_DIAG_LEN];
 } tmt_site_list;
 
@@ -509,7 +510,7 @@ typedef struct tmt_header_context_s {
   bool scanned;
   bool incomplete;
   bool reused; /* recorded by an earlier build whose output is still in place */
-  size_t alternatives; /* reused: how many flag sets recorded for the same source are in place */
+  size_t alternatives; /* reused: other recorded compiles that would do, with different arguments */
   tmt_strbuf includes;
 } tmt_header_context;
 
@@ -526,7 +527,7 @@ void tmt_header_context_record(const char *workdir, uint64_t build_id, const cha
 tmt_header_context *tmt_header_contexts_load(const char *workdir, uint64_t build_id, size_t *count);
 const tmt_header_context *tmt_header_context_find(tmt_header_context *contexts, size_t count,
                                                   const char *header);
-const tmt_header_context *tmt_source_context_find(const tmt_header_context *contexts, size_t count, const char *source);
+const tmt_header_context *tmt_source_context_find(tmt_header_context *contexts, size_t count, const char *source);
 void tmt_header_contexts_free(tmt_header_context *contexts, size_t count);
 
 /* scan_diag.c */

@@ -4,3 +4,4 @@ named	header	none
 named	source	rewritten
 program	source	none
 named	source	command
+linker	source	none

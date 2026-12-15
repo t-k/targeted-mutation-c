@@ -130,12 +130,12 @@ def driver(root, body):
     return dict(TMT_REAL_CC=str(path))
 
 
-def check_cut_link(root, leaves):
+def check_cut_link(root, leaves, build=BUILD):
     """The run is interrupted while the linker has deleted, or half written, the program."""
     app, tmp = project(root)
     original = plain_program(root, app)
     env = driver(root, f'case "$target" in bin/app) rm -f bin/app; {leaves}; touch started; sleep 30;; esac')
-    args = [tmtc, "analyze", "--dir", str(root), "--no-config", "--restore-outputs", "--build-cmd", BUILD,
+    args = [tmtc, "analyze", "--dir", str(root), "--no-config", "--restore-outputs", "--build-cmd", build,
             "--test-cmd", "true", "a.c"]
     run = subprocess.Popen(args, env=dict(os.environ, TMPDIR=str(tmp), **env), stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     deadline = time.time() + 60
@@ -183,17 +183,26 @@ def check_driver(root):
     assert not list(tmp.iterdir()), list(tmp.iterdir())
 
 
-def check_moved_directory(root):
-    """A directory swapped for a link during the run: nothing is written through it, the copy is kept."""
+def check_moved_directory(root, swap):
+    """Another directory, or a link to one, stands where the program was: nothing is written there."""
     app, tmp = project(root)
     original = plain_program(root, app)
-    outside = root.parent / "outside-restore"
+    outside = root.parent / (root.name + "-outside")
     outside.mkdir()
     result, _ = analyze(root, tmp, "--no-config", "--restore-outputs", "--report-only",
-                        test=f"./bin/app && mv bin old-bin && ln -s {outside} bin")
-    assert not list(outside.iterdir()), (result, list(outside.iterdir()))
+                        test=f"./bin/app && mv bin old-bin && " + swap.format(outside=outside))
+    assert not list(outside.iterdir()) and not list((root / "bin").iterdir()), result
     kept = [p for p in tmp.rglob("*") if p.is_file()]
     assert len(kept) == 1 and kept[0].read_bytes() == original and str(kept[0].parent) in result.stderr, (kept, result)
+
+
+def check_unrecorded(root):
+    """A link that cannot be logged, and so could not be undone, is refused."""
+    app, tmp = project(root)
+    original = plain_program(root, app)
+    result, _ = analyze(root, tmp, "--no-config", "--restore-outputs", build='chmod 400 "$TMT_OUTPUTS_LOG"; ' + BUILD)
+    assert result.returncode == 1 and "not linking over it" in result.stderr, result
+    assert app.read_bytes() == original and app.stat().st_mtime_ns // 1000 == OLD // 1000, result
 
 
 def check_interrupt(root):
@@ -236,9 +245,16 @@ check_links(Path(scratch).resolve() / "links")
 check_interrupt(Path(scratch).resolve() / "interrupt")
 check_cut_link(Path(scratch).resolve() / "deleted", "true")
 check_cut_link(Path(scratch).resolve() / "half", "echo partial > bin/app")
+check_cut_link(Path(scratch).resolve() / "linked", CC + ' "$@"')
+# The first link deletes the program, or leaves an empty file, and fails. The build's second try is cut
+for name, left in ("retried", ":"), ("retried-empty", ": > bin/app"):
+    check_cut_link(Path(scratch).resolve() / name, f'[ -f second ] || {{ touch second; {left}; exit 1; }}; {CC} "$@"',
+                   build=BUILD + " || $CC main.c a.o -o bin/app")
 check_untouched(Path(scratch).resolve() / "untouched-cut", "sleep 30")
 check_untouched(Path(scratch).resolve() / "untouched-fail", "exit 1")
 check_driver(Path(scratch).resolve() / "driver")
-check_moved_directory(Path(scratch).resolve() / "moved")
+check_moved_directory(Path(scratch).resolve() / "moved-link", "ln -s {outside} bin")
+check_moved_directory(Path(scratch).resolve() / "moved-dir", "mkdir bin")
+check_unrecorded(Path(scratch).resolve() / "unrecorded")
 check_several(Path(scratch).resolve() / "several")
 print(f"[cli] Replaced program notice and --restore-outputs verified ({len(rows)} cases).")
