@@ -140,6 +140,29 @@ def check_renamed_input(root):
     assert "-DOLD" not in header.stderr and REUSED not in header.stderr, header.stderr
 
 
+def check_alias_in_build(root):
+    """One build compiles two sources by the same name, a link it points elsewhere in between."""
+    root.mkdir()
+    (root / "a.c").write_text("int a(void) { return 0; }\n")
+    (root / "b.c").write_text('#include "part.h"\nint b(int x) { return hit(x); }\n')
+    (root / "part.h").write_text("static inline int hit(int x) { return x >= 6; }\n")
+    (root / "main.c").write_text("int main(void) { return 0; }\n")
+    (root / "Makefile").write_text("app:\n\tln -sf a.c alias.c\n\t$(CC) -DFLAG_A -c alias.c -o a.o\n"
+                                   "\tln -sf b.c alias.c\n\t$(CC) -DFLAG_B -c alias.c -o b.o\n\t$(CC) main.c a.o b.o -o app\n")
+    result, _ = analyze(root, "part.h")
+    assert "-DFLAG_B" in result.stderr and "-DFLAG_A" not in result.stderr, result.stderr
+
+
+def check_linker_value(root):
+    """The value of a linker option is no output name, whatever it starts with (GNU ld)."""
+    root.mkdir()
+    (root / "a.c").write_text("#ifndef NEEDED\n#error flags\n#endif\nint main(void) { return 6 >= 7; }\n")
+    (root / "Makefile").write_text("app: a.c\n\t$(CC) -DNEEDED a.c -o app -Wl,-Map,-output.map\n")
+    analyze(root, "a.c")
+    again, report = analyze(root, "a.c")
+    assert REUSED in again.stderr and report["scan"]["parse_errors"] == 0, (again.stderr, report)
+
+
 def check_unsafe_store(root):
     """A linked store is neither written through nor read, and a damaged record is ignored."""
     project(root, "named")
@@ -167,5 +190,8 @@ for i, row in enumerate(rows):
 check_configurations(Path(scratch).resolve() / "configurations")
 check_owners(Path(scratch).resolve() / "owners")
 check_renamed_input(Path(scratch).resolve() / "renamed")
+check_alias_in_build(Path(scratch).resolve() / "alias")
+if sys.platform != "darwin":
+    check_linker_value(Path(scratch).resolve() / "linker-value")
 check_unsafe_store(Path(scratch).resolve() / "unsafe")
 print(f"[cli] Incremental compile records verified ({len(rows)} cases).")

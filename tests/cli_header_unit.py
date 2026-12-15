@@ -88,6 +88,12 @@ def check_branches(root):
         ctx = name, result.stderr, report
         assert [(f["line"], f["verdict"]) for f in report["findings"]] == [(line, "killed")], ctx
         assert "scans in translation unit owner.c" in result.stderr, ctx
+    # The same comparison, but the build's volatile operand allows no margin mutant
+    result, report = broken_owner(root.parent / f"{root.name}-volatile", "#ifndef QUAL\n#define QUAL\n#endif\n"
+                                  "static inline int hit_n(int x, QUAL int n) { return x >= n; }\n" + hit % 6,
+                                  "--rule", "comparison-margin", owner="#define QUAL volatile\n")
+    assert "scans in translation unit owner.c" in result.stderr, (result.stderr, report)
+    assert all(f["line"] != 4 for f in report["findings"]), report
     # The unit stops before it reaches the header: only the header alone is left to read
     result, report = broken_owner(root, hit % 6, "--rule", "comparison-boundary",
                                   before="#ifndef REAL_BUILD\n#include <no/such/header.h>\n#endif\n")

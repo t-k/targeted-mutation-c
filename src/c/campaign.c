@@ -1747,10 +1747,12 @@ static bool same_site(const tmt_site *x, const tmt_site *y) {
          x->rhs_start_off == y->rhs_start_off && x->rhs_end_off == y->rhs_end_off && x->dom == y->dom &&
          x->is_unsigned == y->is_unsigned && x->rhs_is_const == y->rhs_is_const &&
          x->rhs_const_u64 == y->rhs_const_u64 && x->occurrence == y->occurrence &&
+         x->format_min == y->format_min && x->format_max == y->format_max &&
+         x->probe_eligible == y->probe_eligible && strcmp(x->skip_reason, y->skip_reason) == 0 &&
          strcmp(x->enclosing_fn, y->enclosing_fn) == 0;
 }
 
-/* Whether two scans of a file found the same sites, with the same limits (so the same mutants) */
+/* Whether two scans of a file found the same sites, alike in all that mutants are made from */
 static bool same_sites(const tmt_site_list *a, const tmt_site_list *b) {
   if (a->count != b->count) return false;
   for (size_t i = 0; i < a->count; i++) {

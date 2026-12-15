@@ -1,6 +1,6 @@
 ---- MODULE OutputRestore ----
 \* One program path during a run: what --restore-outputs saves before a link and puts back at the end.
-\* "partial" is what a failed link left; with no program there before, it stays as after any build.
+\* "partial" is what a link left that failed, or whose output could not be recorded; with no program there before, it stays as after any build.
 \* A link is logged before it starts and after it ends; an interrupt can stop it in between.
 VARIABLES path, first, saved, log, instr, linking, done,
   base \* what stood at the path when the last link began
@@ -20,6 +20,8 @@ Record == /\ ~done /\ linking /\ path = "instrumented" /\ instr' = TRUE
           /\ UNCHANGED <<path, first, saved, log, linking, done, base>>
 Succeed == /\ ~done /\ linking /\ path = "instrumented" /\ instr /\ linking' = FALSE /\ log' = "ok"
            /\ UNCHANGED <<path, first, saved, instr, done, base>>
+Unrecorded == /\ ~done /\ linking /\ path = "instrumented" /\ ~instr /\ linking' = FALSE
+              /\ path' = "partial" /\ log' = "failed" /\ UNCHANGED <<first, saved, instr, done, base>>
 \* Also recorded first: a command may link and then fail a later step (signing)
 Fail == /\ ~done /\ linking /\ (path = "instrumented" => instr) /\ linking' = FALSE /\ log' = (IF path = "partial" THEN "failed" ELSE "ok")
         /\ UNCHANGED <<path, first, saved, instr, done, base>>
@@ -31,7 +33,7 @@ Settle ==
   IN /\ ~done /\ done' = TRUE
      /\ path' = IF saved # "none" /\ (left = "none" \/ ours) THEN saved ELSE left
      /\ UNCHANGED <<first, saved, log, instr, linking, base>>
-Next == Begin \/ Work \/ Linked \/ Record \/ Succeed \/ Fail \/ Rewrite \/ Settle
+Next == Begin \/ Work \/ Linked \/ Record \/ Succeed \/ Unrecorded \/ Fail \/ Rewrite \/ Settle
 Safe == /\ saved \notin {"instrumented", "instrumented-before", "partial"}
         \* An interrupt before the record leaves the output only where no program stood
         /\ (done /\ path = "instrumented") => (linking /\ saved = "none")

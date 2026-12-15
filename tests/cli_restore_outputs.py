@@ -181,6 +181,17 @@ def check_driver(root):
     assert through.returncode == 0 and report["summary"]["killed"] > 0, (through, report)
     assert (root / "link").is_symlink() and app.read_bytes() == original, through
     assert not list(tmp.iterdir()), list(tmp.iterdir())
+    # The same, when a first try deleted the program the link names
+    env = driver(root, 'if [ "$target" = link ]; then [ -f second ] || { touch second; rm -f bin/app; exit 1; }; '
+                       'set -- $(printf "%s\\n" "$@" | sed "s,^link$,bin/app,"); fi')
+    again, _ = analyze(root, tmp, "--no-config", "--restore-outputs", env=env,
+                       build=BUILD.replace("-o bin/app", "-o link") + " || $CC main.c a.o -o link")
+    assert again.returncode == 0 and (root / "link").is_symlink() and app.read_bytes() == original, again
+    assert not list(tmp.iterdir()), list(tmp.iterdir())
+    # A link whose end cannot be logged counts as unfinished
+    env = driver(root, f'case "$target" in bin/app) {CC} "$@"; r=$?; chmod 400 "$TMT_OUTPUTS_LOG"; exit $r;; esac')
+    unlogged, _ = analyze(root, tmp, "--no-config", "--restore-outputs", env=env)
+    assert app.read_bytes() == original and not list(tmp.iterdir()), (unlogged, list(tmp.iterdir()))
 
 
 def check_moved_directory(root, swap):

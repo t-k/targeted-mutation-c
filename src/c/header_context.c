@@ -315,10 +315,11 @@ const tmt_header_context *tmt_header_context_find(tmt_header_context *contexts, 
                                                   const char *header) {
   for (size_t i = 0; i < count; i++) {
     tmt_header_context *ctx = &contexts[i];
-    if (!context_includes(ctx, header)) continue;
+    if (!names_its_source(ctx) || !context_includes(ctx, header)) continue;
     ctx->alternatives = 0;
     for (size_t j = i + 1; ctx->reused && j < count; j++) {
-      ctx->alternatives += !same_args(ctx, &contexts[j]) && context_includes(&contexts[j], header);
+      ctx->alternatives += !same_args(ctx, &contexts[j]) && names_its_source(&contexts[j]) &&
+                           context_includes(&contexts[j], header);
     }
     return ctx;
   }

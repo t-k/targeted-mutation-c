@@ -217,12 +217,14 @@ static bool path_in_scope(const char *abs_path, const char *project_root,
   return true;
 }
 
-static void lock_fd(int fd, bool lock) {
+static bool lock_fd(int fd, bool lock) {
   struct flock fl;
   memset(&fl, 0, sizeof(fl));
   fl.l_type = lock ? F_WRLCK : F_UNLCK;
   fl.l_whence = SEEK_SET;
-  while (fcntl(fd, F_SETLKW, &fl) < 0 && errno == EINTR) {}
+  int rc;
+  while ((rc = fcntl(fd, F_SETLKW, &fl)) < 0 && errno == EINTR) {}
+  return rc == 0;
 }
 
 /* Atomically reserve [base, base + count) site IDs across parallel compiler invocations (counter:
@@ -337,8 +339,8 @@ static bool holds_instrumented_code(const char *path, struct stat *checked) {
   return found;
 }
 
-static void record_output(const char *path, const struct stat *checked);
-static void record_output_kind(const char *path, const struct stat *checked, const char *kind);
+static bool record_output(const char *path, const struct stat *checked);
+static bool record_output_kind(const char *path, const struct stat *checked, const char *kind);
 
 /* The archive -lname (or -l:file) names in the search directories, into path ("" when none): a
    directory with a shared library of that name gives the shared one unless static is set */
@@ -572,38 +574,62 @@ static void record_instrumented_archives(const char *workdir, const arg_vec *arc
   }
 }
 
-/* checked: the file that was looked at (holds_instrumented_code), or NULL; when the path now names
+/* False when the record could not be written.
+   checked: the file that was looked at (holds_instrumented_code), or NULL; when the path now names
    another file (a build replaced it meanwhile), nothing is recorded */
-static void record_output(const char *path, const struct stat *checked) {
-  record_output_kind(path, checked, "");
+static bool record_output(const char *path, const struct stat *checked) {
+  return record_output_kind(path, checked, "");
+}
+
+/* Add whole lines to the log of outputs (TMT_OUTPUTS_LOG), or nothing: half a line would spoil the
+   next one */
+static bool append_outputs_log(const char *data, size_t len) {
+  const char *log = getenv("TMT_OUTPUTS_LOG");
+  int fd = log && log[0] ? open(log, O_WRONLY | O_APPEND | O_NOFOLLOW) : -1;
+  if (fd < 0) return false;
+  struct stat st;
+  bool ok = lock_fd(fd, true) && fstat(fd, &st) == 0;
+  if (ok && write(fd, data, len) != (ssize_t)len) {
+    ok = false;
+    if (ftruncate(fd, st.st_size) != 0) fprintf(stderr, "tmt-cc: cannot undo a partial record in %s\n", log);
+  }
+  (void)lock_fd(fd, false);
+  return close(fd) == 0 && ok;
 }
 
 /* K keeps mixed archives. S identifies a stale object seen as a link input. */
-static void record_output_kind(const char *path, const struct stat *checked, const char *kind) {
+static bool record_output_kind(const char *path, const struct stat *checked, const char *kind) {
   const char *log = getenv("TMT_OUTPUTS_LOG");
-  if (!log || !log[0] || !path) return;
+  if (!log || !log[0] || !path) return false;
   char abs_path[PATH_MAX];
-  if (!realpath(path, abs_path) || strpbrk(abs_path, "\t\n\r")) return;
+  if (!realpath(path, abs_path) || strpbrk(abs_path, "\t\n\r")) return false;
   struct stat st;
-  if (lstat(abs_path, &st) != 0 || !S_ISREG(st.st_mode)) return;
+  if (lstat(abs_path, &st) != 0 || !S_ISREG(st.st_mode)) return false;
   if (checked && (st.st_dev != checked->st_dev || st.st_ino != checked->st_ino || st.st_size != checked->st_size ||
                   TMT_STAT_MTIME(st).tv_sec != TMT_STAT_MTIME(*checked).tv_sec ||
                   TMT_STAT_MTIME(st).tv_nsec != TMT_STAT_MTIME(*checked).tv_nsec)) {
-    return;
+    return true; /* another file by now: none of ours to record */
   }
-  int fd = open(log, O_WRONLY | O_APPEND | O_NOFOLLOW);
-  if (fd < 0) return;
   char line[PATH_MAX + 160];
   int n = snprintf(line, sizeof(line), "%llu\t%llu\t%lld\t%lld\t%ld\t%s%s\n", (unsigned long long)st.st_dev,
                    (unsigned long long)st.st_ino, (long long)st.st_size, (long long)TMT_STAT_MTIME(st).tv_sec,
                    (long)TMT_STAT_MTIME(st).tv_nsec, kind, abs_path);
-  if (n > 0 && (size_t)n < sizeof(line)) {
-    lock_fd(fd, true);
-    ssize_t w = write(fd, line, (size_t)n);
-    (void)w;
-    lock_fd(fd, false);
+  return n > 0 && (size_t)n < sizeof(line) && append_outputs_log(line, (size_t)n);
+}
+
+/* Linker options (GNU ld, lld, ld64) whose value is the next argument, -o aside */
+static bool linker_option_takes_value(const char *arg) {
+  static const char *const names[] = {
+    "Map", "T", "L", "l", "e", "u", "z", "m", "h", "y", "R", "rpath", "rpath-link", "soname", "entry", "undefined",
+    "dynamic-linker", "script", "version-script", "dynamic-list", "defsym", "section-start", "Ttext", "Tdata", "Tbss",
+    "wrap", "init", "fini", "plugin", "plugin-opt", "map", "install_name", "framework", "exported_symbols_list", "order_file",
+  };
+  if (arg[0] != '-') return false;
+  const char *name = arg + (arg[1] == '-' ? 2 : 1);
+  for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
+    if (strcmp(name, names[i]) == 0) return true;
   }
-  close(fd);
+  return false;
 }
 
 /* What a link does to the file that stands at its output, logged for tmtc:
@@ -612,7 +638,7 @@ static void record_output_kind(const char *path, const struct stat *checked, con
         looks for
      B  about to link over an instrumented one, an empty file, or the place of a saved program
      C  the link ended, and what it wrote is recorded: it succeeded, or failed without writing there
-     F  the link failed and left what it had written
+     F  what the link left is to be undone: it failed part way, or its output could not be recorded
    each with the identity of the file then at the path (zeros for none). It is written before the
    link too: an interrupt stops the wrapper together with the linker. */
 typedef struct {
@@ -622,8 +648,7 @@ typedef struct {
 
 /* False when the whole record could not be written */
 static bool log_link_target(const link_target *t, char kind) {
-  const char *log = getenv("TMT_OUTPUTS_LOG");
-  if (!t->path[0] || !log || !log[0]) return true;
+  if (!t->path[0]) return true;
   out_state o = output_state(t->path);
   if (!o.exists) memset(&o.st, 0, sizeof(o.st));
   tmt_strbuf line;
@@ -641,15 +666,7 @@ static bool log_link_target(const link_target *t, char kind) {
   ok = ok && sb_appendf(&line, "%llu\t%llu\t%lld\t%lld\t%ld\t%c\t%s\n", (unsigned long long)o.st.st_dev,
                         (unsigned long long)o.st.st_ino, (long long)o.st.st_size,
                         (long long)TMT_STAT_MTIME(o.st).tv_sec, (long)TMT_STAT_MTIME(o.st).tv_nsec, kind, t->path) == 0;
-  int fd = ok ? open(log, O_WRONLY | O_APPEND | O_NOFOLLOW) : -1;
-  if (fd >= 0) {
-    lock_fd(fd, true);
-    ok = write(fd, line.data, line.len) == (ssize_t)line.len;
-    lock_fd(fd, false);
-    ok = close(fd) == 0 && ok;
-  } else {
-    ok = false;
-  }
+  ok = ok && append_outputs_log(line.data, line.len);
   sb_free(&line);
   return ok;
 }
@@ -664,18 +681,29 @@ static bool saved_output_path(const char *path, char out[PATH_MAX + 80]) {
   return true;
 }
 
-/* The path of an output that does not exist (yet), its directory resolved */
+/* The path of an output that does not exist (yet), its directory resolved, and links to it followed */
 static bool absent_output_path(const char *link_out, char out[PATH_MAX]) {
   char copy[PATH_MAX], dir[PATH_MAX];
   struct stat st;
-  if (strlen(link_out) >= sizeof(copy) || lstat(link_out, &st) == 0 || errno != ENOENT) return false;
+  if (strlen(link_out) >= sizeof(copy)) return false;
   strcpy(copy, link_out);
-  char *slash = strrchr(copy, '/');
-  const char *name = slash ? slash + 1 : copy;
-  if (slash) *slash = '\0';
-  if (!realpath(!slash ? "." : copy[0] ? copy : "/", dir)) return false;
-  int n = snprintf(out, PATH_MAX, "%s/%s", strcmp(dir, "/") == 0 ? "" : dir, name);
-  return n > 0 && n < PATH_MAX;
+  for (int hops = 0; hops < 32; hops++) {
+    char *slash = strrchr(copy, '/');
+    const char *name = slash ? slash + 1 : copy;
+    if (slash) *slash = '\0';
+    if (!realpath(!slash ? "." : copy[0] ? copy : "/", dir)) return false;
+    const char *base = strcmp(dir, "/") == 0 ? "" : dir;
+    int n = snprintf(out, PATH_MAX, "%s/%s", base, name);
+    if (n <= 0 || n >= PATH_MAX) return false;
+    if (lstat(out, &st) != 0) return errno == ENOENT;
+    char to[PATH_MAX];
+    ssize_t len = S_ISLNK(st.st_mode) ? readlink(out, to, sizeof(to) - 1) : -1;
+    if (len <= 0) return false;
+    to[len] = '\0';
+    n = to[0] == '/' ? snprintf(copy, sizeof(copy), "%s", to) : snprintf(copy, sizeof(copy), "%s/%s", base, to);
+    if (n <= 0 || (size_t)n >= sizeof(copy)) return false;
+  }
+  return false;
 }
 
 static int begin_link(const char *link_out, link_target *t) {
@@ -2042,6 +2070,10 @@ int tmt_cc_main(int argc, char **argv, bool is_cxx, bool record_only) {
       if (!linker[t]) continue;
       const char *tk = seq.items[t];
       const char *v = NULL;
+      if (linker_option_takes_value(tk)) { /* -Map,-output.map names no output */
+        if (t + 1 < seq.count && linker[t + 1]) t++;
+        continue;
+      }
       if ((strcmp(tk, "-o") == 0 || strcmp(tk, "--output") == 0) && t + 1 < seq.count && linker[t + 1]) {
         v = seq.items[++t];
       } else if (strncmp(tk, "--output=", 9) == 0 && tk[9]) {
@@ -2511,7 +2543,7 @@ int tmt_cc_main(int argc, char **argv, bool is_cxx, bool record_only) {
      a failed command: a launcher may link and then fail a later step (signing) */
   struct stat checked;
   if (!compile_only && wrote && holds_instrumented_code(link_out, &checked)) {
-    record_output(link_out, &checked);
+    if (!record_output(link_out, &checked)) link_end = 'F';
   }
   /* Also after a failed link: the archive was made all the same, and its target depends on the
      sources alone, so the next plain build would take it */
