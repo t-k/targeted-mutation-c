@@ -25,11 +25,13 @@ with tempfile.TemporaryDirectory() as tmp:
             if limit != 'auto':
                 args += ['--timeout', '12' if limit == 'fixed' else '2']
             if output != 'default':
-                args += ['--progress' if output == 'verbose' else '--quiet']
+                args += ['--progress'] if output == 'verbose' else ['--progress', '--quiet']
             p = subprocess.run(args, cwd=root, text=True, capture_output=True,
                                env=dict(os.environ, TMT_PROGRESS_INTERVAL_SEC='0.05'))
             assert p.returncode == 2, p.stderr
             lines = [line for line in p.stderr.splitlines() if '[tmtc] progress:' in line]
+            if output != 'verbose':
+                assert 'selected test limit' not in p.stderr, p.stderr
             if output == 'quiet':
                 assert not lines, p.stderr
                 continue
@@ -42,6 +44,8 @@ with tempfile.TemporaryDirectory() as tmp:
             if output == 'verbose' and scope != 'full':
                 pairs = re.findall(r'selected test limit ([\d.]+)s .*baseline ([\d.]+)s', p.stderr)
                 assert len(pairs) == (2 if scope == 'both' else 1), p.stderr
+                for i in range(len(pairs)):
+                    assert f'(file {i+1}/{len(pairs)}, baseline ' in p.stderr, p.stderr
                 assert limits == {float(value) for value, _ in pairs}, p.stderr
                 if limit == 'auto':
                     assert all(abs(float(v)-5-5*float(b)) < .004 for v, b in pairs), p.stderr
@@ -51,7 +55,8 @@ with tempfile.TemporaryDirectory() as tmp:
     # Both workers fail without divergence, then run controls and confirmations.
     (root / 'a.c').write_text('int f(int n){return n && n;}\nint g(int n){return n && n;}\n'
                               'int main(void){return !f(3) || !g(3);}\n')
-    command = ('sleep .2; ./app || exit 1; '
+    command = ('case "$TMT_C_TRACE_DIR" in */trial-0-*) sleep .85;; '
+               '*/recheck-*) sleep .95;; *) sleep .2;; esac; ./app || exit 1; '
                'case "$TMT_C_TRACE_DIR" in */recheck-*) echo confirmed >> checks;; esac; '
                'if test -n "$TMT_C_MUTANT"; then exit 18; fi')
     p = subprocess.run([cli, 'analyze', '--no-config', '--build-cmd', '$CC a.c -o app',
@@ -64,3 +69,6 @@ with tempfile.TemporaryDirectory() as tmp:
     selected = set(re.findall(r'([0-9a-f]{16}) selected test limit ([\d.]+)s', p.stderr))
     shown = set(re.findall(r'active=([0-9a-f]{16}) [\d.]+s/([\d.]+)s', p.stderr))
     assert len(selected) == 2 and shown == selected, p.stderr
+    # While worker 1 switches commands, worker 0's original trial remains oldest.
+    ages = re.findall(r'progress: 0/2 .*active=[0-9a-f]{16} ([\d.]+)s/', p.stderr)
+    assert any(float(age) >= .65 for age in ages), p.stderr
