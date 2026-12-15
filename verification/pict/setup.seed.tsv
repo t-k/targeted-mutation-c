@@ -1,0 +1,5 @@
+Mode	Files	Extra
+default	multiple	yes
+explicit	single	no
+quiet	multiple	yes
+disabled	single	yes

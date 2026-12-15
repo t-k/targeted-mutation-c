@@ -39,3 +39,4 @@ echo "TLA+ EmptyGate, SanConfirm, LinkWarning, CampaignState, RuntimePublish, Ru
   verification/tla/ReplayAccounting.tla
 "$tla" -deadlock -workers auto -cleanup \
   -config verification/tla/StaleBuildRetry.cfg verification/tla/StaleBuildRetry.tla
+"$tla" -workers auto -cleanup -config verification/tla/SetupProgress.cfg verification/tla/SetupProgress.tla
