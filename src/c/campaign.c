@@ -3232,7 +3232,7 @@ static int collapse_build_copies(tmt_mutant_list *mutants, const trace_summary *
     const char *reason = verify_unreached ? "--verify-unreached requires checking all copies" :
                          !reach_trusted ? "baseline reachability is uncertain" :
                          "baseline reached multiple copies";
-    fprintf(stderr, "[tmtc] %zu mutants need source replay because %s. A probe changes only one copy. "
+    fprintf(stderr, "[tmtc] source replay required for %zu mutant(s) because %s. A probe changes only one copy. "
                     "If compile flags are interchangeable, compile the source once with $CC -c and link the same object into each binary.\n",
             rebuilds, reason);
   }

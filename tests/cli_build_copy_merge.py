@@ -320,9 +320,10 @@ def test_text_report_names_copies():
         ("./bin1", ["--verify-unreached"], "--verify-unreached requires"),
     ]:
         result = subprocess.run([tmtc, "analyze", "--dir", proj, "--no-config", "--build-cmd", build_cmd,
-                                 "--test-cmd", command, *flags, "lib.c"], capture_output=True, text=True, timeout=300)
+                                 "--test-cmd", command, "--rule", "comparison-boundary", *flags, "lib.c"], capture_output=True, text=True, timeout=300)
         assert result.returncode == 2, result.stderr
-        assert reason in result.stderr and "link the same object" in result.stderr, result.stderr
+        assert f"[tmtc] source replay required for 1 mutant(s) because {reason}" in result.stderr, result.stderr
+        assert "link the same object" in result.stderr, result.stderr
 
 
 with open(pict_tsv, newline="") as f:
