@@ -1,0 +1,13 @@
+scope	limit	output
+both	auto	default
+both	auto	verbose
+one	auto	verbose
+full	auto	default
+both	low	verbose
+one	fixed	default
+full	fixed	verbose
+full	low	quiet
+both	auto	quiet
+one	low	quiet
+both	fixed	quiet
+full	low	default

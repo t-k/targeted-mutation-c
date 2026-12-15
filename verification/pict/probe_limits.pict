@@ -1,0 +1,3 @@
+scope: both, one, full
+limit: auto, fixed, low
+output: default, verbose, quiet
