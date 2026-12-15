@@ -47,3 +47,20 @@ with tempfile.TemporaryDirectory() as tmp:
                     assert all(abs(float(v)-5-5*float(b)) < .004 for v, b in pairs), p.stderr
                     if scope == 'both':
                         assert len(limits) == 2, p.stderr
+
+    # Both workers fail without divergence, then run controls and confirmations.
+    (root / 'a.c').write_text('int f(int n){return n && n;}\nint g(int n){return n && n;}\n'
+                              'int main(void){return !f(3) || !g(3);}\n')
+    command = ('sleep .2; ./app || exit 1; '
+               'case "$TMT_C_TRACE_DIR" in */recheck-*) echo confirmed >> checks;; esac; '
+               'if test -n "$TMT_C_MUTANT"; then exit 18; fi')
+    p = subprocess.run([cli, 'analyze', '--no-config', '--build-cmd', '$CC a.c -o app',
+                        '--test-cmd', './app', '--lines', 'a.c:1-2', '--full', '--rule', 'logical-op',
+                        '--test-files', '*.suite', '--test-file-cmd', command+' # {file}',
+                        '-j', '2', '--progress'], cwd=root, text=True, capture_output=True,
+                       env=dict(os.environ, TMT_PROGRESS_INTERVAL_SEC='0.05'))
+    assert p.returncode == 0, p.stderr
+    assert (root / 'checks').read_text().splitlines() == ['confirmed'] * 2, p.stderr
+    selected = set(re.findall(r'([0-9a-f]{16}) selected test limit ([\d.]+)s', p.stderr))
+    shown = set(re.findall(r'active=([0-9a-f]{16}) [\d.]+s/([\d.]+)s', p.stderr))
+    assert len(selected) == 2 and shown == selected, p.stderr

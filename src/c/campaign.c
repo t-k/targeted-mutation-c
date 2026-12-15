@@ -2408,7 +2408,14 @@ typedef struct {
   double elapsed, build, test;
 } replay_sample;
 
+typedef struct active_probe_s {
+  const char *id;
+  double start, limit;
+  struct active_probe_s *next;
+} active_probe;
+
 typedef struct worker_pool_s {
+  active_probe *active;
   const tmt_config *cfg;
   const char *abs_proj;
   const char *workdir;
@@ -2444,6 +2451,25 @@ typedef struct worker_pool_s {
   uint64_t progress_emitted;
   bool progress_is_tty;
 } worker_pool;
+
+/* Entries live on worker stacks and are visible only under mu, newest first. */
+static int run_probe(worker_pool *wp, const char *id, const char *cmd, const char *const *env,
+                     double limit, tmt_proc_result *result) {
+  pthread_mutex_lock(&wp->mu);
+  active_probe current = {id, tmt_now_sec(), limit, wp->active};
+  wp->active = &current;
+  pthread_mutex_unlock(&wp->mu);
+
+  int rc = tmt_runner_exec(cmd, wp->abs_proj, env, limit, wp->cfg->kill_grace_sec,
+                           wp->cfg->network_none, result);
+
+  pthread_mutex_lock(&wp->mu);
+  active_probe **link = &wp->active;
+  while (*link != &current) link = &(*link)->next;
+  *link = current.next;
+  pthread_mutex_unlock(&wp->mu);
+  return rc;
+}
 
 static void wp_record_progress_locked(worker_pool *wp, uint32_t verdict) {
   wp->progress_completed++;
@@ -2500,11 +2526,18 @@ static void wp_format_progress_line_locked(worker_pool *wp, double now,
   const char *label = (wp->progress_label && wp->progress_label[0]) ? wp->progress_label : "progress";
   char estimate[256] = "";
   wp_replay_estimate_locked(wp, estimate, sizeof(estimate));
+  char active[128] = "";
+  const active_probe *oldest = wp->active;
+  if (oldest) {
+    while (oldest->next) oldest = oldest->next;
+    snprintf(active, sizeof(active), " active=%s %.2fs/%.3fs", oldest->id,
+             now - oldest->start, oldest->limit);
+  }
   snprintf(out_line, out_cap,
-           "[tmtc] %s: %zu/%zu (%.1f%%) killed=%zu survived=%zu unreached=%zu other=%zu elapsed=%s%s\n",
+           "[tmtc] %s: %zu/%zu (%.1f%%) killed=%zu survived=%zu unreached=%zu other=%zu elapsed=%s%s%s\n",
            label, wp->progress_completed, wp->progress_total, pct,
            wp->progress_killed, wp->progress_survived,
-           wp->progress_unreached, wp->progress_other, elapsed_buf, estimate);
+           wp->progress_unreached, wp->progress_other, elapsed_buf, estimate, active);
   wp->progress_last_sec = now;
   wp->progress_last_emitted_completed = wp->progress_completed;
   wp->progress_emitted++;
@@ -2530,7 +2563,7 @@ static void wp_init_progress_cond(pthread_cond_t *cond, bool *out_monotonic) {
 static void *progress_monitor_fn(void *arg) {
   worker_pool *wp = (worker_pool *)arg;
   for (;;) {
-    char line[512];
+    char line[768];
     bool emit = false;
     bool done = false;
 
@@ -2742,16 +2775,6 @@ static void *eval_worker_fn(void *arg) {
       }
     }
 
-    double trial_limit = wp->mutant_timeout;
-    if (use_tf) {
-      double selected_sec = 0;
-      for (size_t k = 0; k < n_runs; k++) selected_sec += wp->test_files[tf_indices[k]].baseline_sec;
-      trial_limit = replay_timeout(wp->cfg->timeout_sec, selected_sec);
-      if (wp->cfg->progress && !wp->cfg->quiet) {
-        fprintf(stderr, "[tmtc] %s selected test limit %.3fs per command (%zu files, baseline %.3fs)\n",
-                m->id, trial_limit, n_runs, selected_sec);
-      }
-    }
     bool is_cmp_rule = (m->rule >= TMT_RULE_CMP_BOUNDARY && m->rule <= TMT_RULE_CMP_MARGIN);
     bool any_slot_diverged = false;
     bool any_slot_reached = false;
@@ -2766,6 +2789,7 @@ static void *eval_worker_fn(void *arg) {
              m->mut_op_or_mode, m->is_unsigned ? 0u : 1u, m->param_u64);
 
     for (size_t ri = 0; ri < n_runs && !finalized; ri++) {
+      double trial_limit = wp->mutant_timeout;
       char env_tf[768] = {0};
       const char *cmd_str = wp->cfg->test_cmd;
       const char *run_label = wp->cfg->test_cmd;
@@ -2774,6 +2798,11 @@ static void *eval_worker_fn(void *arg) {
         snprintf(env_tf, sizeof(env_tf), "TMT_TEST_FILE=%s", tf->rel_path);
         cmd_str = wp->formatted_test_file_cmd;
         run_label = tf->rel_path;
+        trial_limit = replay_timeout(wp->cfg->timeout_sec, tf->baseline_sec);
+        if (wp->cfg->progress && !wp->cfg->quiet) {
+          fprintf(stderr, "[tmtc] %s selected test limit %.3fs (file %zu/%zu, baseline %.3fs)\n",
+                  m->id, trial_limit, ri + 1, n_runs, tf->baseline_sec);
+        }
       }
 
       char trial_dir[1280];
@@ -2790,7 +2819,7 @@ static void *eval_worker_fn(void *arg) {
       trial_env[tenv_n] = NULL;
 
       tmt_proc_result r;
-      int exec_rc = tmt_runner_exec(cmd_str, wp->abs_proj, trial_env, trial_limit, wp->cfg->kill_grace_sec, wp->cfg->network_none, &r);
+      int exec_rc = run_probe(wp, m->id, cmd_str, trial_env, trial_limit, &r);
       total_dur += r.elapsed_sec;
 
       if (tmt_runner_interrupted(&sig_code)) {
@@ -2853,7 +2882,7 @@ static void *eval_worker_fn(void *arg) {
           if (!ok_kill) {
             tmt_proc_result ctrl_r;
             const char *ctrl_env[2] = { env_tf[0] ? env_tf : NULL, NULL };
-            int crc = tmt_runner_exec(cmd_str, wp->abs_proj, ctrl_env, trial_limit, wp->cfg->kill_grace_sec, wp->cfg->network_none, &ctrl_r);
+            int crc = run_probe(wp, m->id, cmd_str, ctrl_env, trial_limit, &ctrl_r);
             ok_kill = (crc == 0 && !ctrl_r.spawn_failed && ctrl_r.exit_code == 0 && !ctrl_r.timed_out);
           }
           if (ok_kill) {
@@ -2894,8 +2923,8 @@ static void *eval_worker_fn(void *arg) {
           recheck_env[renv_n] = NULL;
           tmt_proc_result ctrl_r, mut_r2;
           const char *ctrl_env[2] = { env_tf[0] ? env_tf : NULL, NULL };
-          int crc = tmt_runner_exec(cmd_str, wp->abs_proj, ctrl_env, trial_limit, wp->cfg->kill_grace_sec, wp->cfg->network_none, &ctrl_r);
-          int mrc = tmt_runner_exec(cmd_str, wp->abs_proj, recheck_env, trial_limit, wp->cfg->kill_grace_sec, wp->cfg->network_none, &mut_r2);
+          int crc = run_probe(wp, m->id, cmd_str, ctrl_env, trial_limit, &ctrl_r);
+          int mrc = run_probe(wp, m->id, cmd_str, recheck_env, trial_limit, &mut_r2);
           trace_summary ts2;
           trace_summary_init_target(&ts2, m->site_id);
           collect_trace_dir(recheck_dir, wp->manifest_bid, mut_r2.stderr_tail, mut_r2.saw_rt_err, &ts2);
@@ -4713,7 +4742,7 @@ static int run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_s
   double mutant_timeout = replay_timeout(cfg->timeout_sec, stats->baseline_sec);
   if (cfg->progress && !cfg->quiet && !cfg->report_only)
     fprintf(stderr, "[tmtc] full test limit %.3fs%s\n", mutant_timeout,
-            use_test_files && cfg->timeout_sec <= 0 ? " (probe limits use selected files)" : "");
+            use_test_files && cfg->timeout_sec <= 0 ? " (probe limits use each file separately)" : "");
   double sanitizer_replay_timeout = 0.0;
 
   /* The baseline build and test have written every output the replays will clone */

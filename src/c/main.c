@@ -43,7 +43,7 @@ static void print_help(void) {
     "                                (CC=tmt-source-cc). For skipped compiles use --parse-arg\n"
     "  --deterministic               Skip provable survivors via F* interval algebra\n"
     "  --verify-survivors            Force probe replay of all survivors\n"
-    "  --timeout <SEC>               Per-mutant timeout (default: adaptive 5s+5*baseline)\n"
+    "  --timeout <SEC>               Probe/test timeout (default: 5s+5*baseline, per file for selected probes)\n"
     "  --timeout-as-killed           Count diverged/reached timeouts as killed\n"
     "  --network <inherit|none>      Loopback-only network isolation (macOS/Linux)\n"
     "  --shared-tmpdir               Run builds and tests with the inherited TMPDIR instead of one\n"

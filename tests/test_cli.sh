@@ -1788,7 +1788,7 @@ assert len(plines) >= 2, f"expected >=2 progress lines, got: {p1.stderr!r}"
 assert "(100.0%)" in plines[-1], plines
 counts = []
 for ln in plines:
-    m = re.match(r"^\[tmtc\] progress: (\d+)/(\d+) \(\d+\.\d+%\) killed=\d+ survived=\d+ unreached=\d+ other=\d+ elapsed=\S+$", ln)
+    m = re.match(r"^\[tmtc\] progress: (\d+)/(\d+) \(\d+\.\d+%\) killed=\d+ survived=\d+ unreached=\d+ other=\d+ elapsed=\S+(?: active=[0-9a-f]{16} \d+\.\d{2}s/\d+\.\d{3}s)?$", ln)
     assert m, ln
     counts.append((int(m.group(1)), int(m.group(2))))
 assert all(counts[i][0] <= counts[i + 1][0] for i in range(len(counts) - 1)), counts
