@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.16.0 (2026-12-15)
+
+### Added
+
+- Show periodic setup progress on stderr during baseline builds, per-file and full tests, and copy and sanitizer checks, including when redirected.
+- Suggest an incremental prebuild once when source replays appear to recompile the same non-target file.
+
 ## 0.15.1 (2026-12-15)
 
 ### Fixed
