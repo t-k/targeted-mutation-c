@@ -179,6 +179,7 @@ typedef struct tmt_mutant_s {
   char interval_str[128];    /* undistinguished threshold interval */
   char killed_by[256];       /* test file or command that killed it */
   char detail[256];
+  bool proof_without_reach;
   char sanitizer_detail[256];
   double duration_sec;
   uint32_t build_copies;     /* number of compiled copies of this source mutant (0/1 = single) */
@@ -226,10 +227,10 @@ typedef struct tmt_config_s {
   const char *build_cmd_file;
   char test_cmd[TMT_CMD_MAX];
   char test_file_cmd[TMT_CMD_MAX];
-  /* Survivors are rebuilt and tested once more with these (a sanitizer build): a failure there
-     kills them. The test command defaults to test_cmd. */
   char proof_cmd[TMT_CMD_MAX];
   int proof_failure_exit;
+  /* Survivors are rebuilt and tested once more with these (a sanitizer build): a failure there
+     kills them. The test command defaults to test_cmd. */
   char sanitizer_build_cmd[TMT_CMD_MAX];
   char sanitizer_test_cmd[TMT_CMD_MAX];
   char test_files_glob[512];
@@ -659,7 +660,7 @@ bool tmt_source_replay_excluded(const tmt_config *cfg, const char *abs_proj, con
                                 const char *rel_file);
 typedef enum { TMT_PROOF_PASS, TMT_PROOF_FAIL, TMT_PROOF_UNKNOWN } tmt_proof_result;
 tmt_proof_result tmt_proof_trial(const tmt_config *cfg, const char *abs_proj, const char *workdir,
-                                 const tmt_mutant *m, char detail[256]);
+                                 const tmt_mutant *m, bool control, char detail[256]);
 int tmt_source_replay_mutant(const tmt_config *cfg, const char *abs_proj, const char *workdir,
                              size_t trial_idx, double timeout_sec, const tmt_mutant *m,
                              uint32_t *out_verdict, char out_evidence[32], char out_detail[256], double *test_sec, double *build_sec,

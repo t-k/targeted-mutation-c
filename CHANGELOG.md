@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.18.0 (2026-12-15)
+
+### Added
+
+- Run bounded checks on surviving bound mutations with `--proof-cmd` or `proof_cmd`. Confirmed counterexamples count as kills with evidence `proof`.
+- Select a counterexample status with `--proof-failure-exit` or `proof_failure_exit` (default 10). Timeouts and inconclusive checks preserve the survivor.
+
 ## 0.17.0 (2026-12-15)
 
 ### Added

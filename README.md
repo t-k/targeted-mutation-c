@@ -40,7 +40,7 @@ From the target checkout on an arm64 Mac, stage the verified Linux package befor
 
 ```sh
 mkdir -p .tmt-tools
-gh release download v0.17.0 -R t-k/targeted-mutation-c -D .tmt-tools -p SHA256SUMS.txt -p targeted-mutation-c-linux-arm64.tar.gz
+gh release download v0.18.0 -R t-k/targeted-mutation-c -D .tmt-tools -p SHA256SUMS.txt -p targeted-mutation-c-linux-arm64.tar.gz
 (cd .tmt-tools && grep 'targeted-mutation-c-linux-arm64.tar.gz$' SHA256SUMS.txt | shasum -a 256 -c -) &&
 sbx vault --image targeted-fuzzing-dev:latest --cpus 4 --memory 6G -- sh -ec '
   tar -xzf .tmt-tools/targeted-mutation-c-linux-arm64.tar.gz -C /tmp
@@ -160,6 +160,21 @@ Each instrumented process leaves a trace that it completes when it exits. A proc
 The objects and programs the baseline build writes through `tmt-cc` are instrumented (`-o out`, `-oout`, `--output out`, `--output=out`, or `a.out` / `name.o` without `-o`; a link that leaves its output untouched records nothing). A static archive the link takes (`lib.a`, or `-lname` in a `-L` directory) that holds instrumented objects counts as one of them: the archive was put together by `ar` from them, and left in place it would be newer than its sources, so the next plain build would link it. Its members are matched to the objects `tmt-cc` compiled by their bytes (also `-flto` bitcode), so code linked from an archive is judged like code linked as objects, also in a link of archives alone (a thin archive is not read). `-lname` (also given to the linker, `-Wl,-Lbuild,-lfoo` or `-Xlinker -l -Xlinker foo`, read in order with `--push-state` / `--pop-state`) takes `libname.a` where the directory has no shared library, or after `-static` / `-Wl,-Bstatic`. A member changed after it was compiled (`strip -S`) cannot be matched: the run is incomplete rather than missing its mutants. For `--checkpoint`, loose objects and programs (ELF, Mach-O, LLVM bitcode) are build outputs, not inputs, whichever run wrote them, and so is an archive member with the same bytes as one of them. An archive's other members that the run did not build are inputs like sources: everything but its instrumented objects and the objects `tmt-cc` wrote in the run (in a universal archive, the members of each slice; for a thin archive, `ar T`, the files it names, read beside the archive's path as the linker reads them; those count as inputs even though they are loose objects, unless `tmt-cc` wrote them in the run). An archive that also holds objects the build did not compile in the run (a shipped library it adds its own object to; objects the build compiled in the run from sources outside the targets, C, assembly or C++, count as its own) is not removed at the end: the run names it as still instrumented, to be made again from its parts. The archive is removed also when the link that takes it fails. At the end of `analyze` (also when it fails or is interrupted), those in the project that nothing has rewritten since (same file, size and modification time, under the same directory: one moved away and linked back is left alone) are removed, and stderr names them: a later plain `make` would otherwise not remake them, since they are newer than their sources. `--keep-instrumented-outputs` (`keep_instrumented_outputs = true`) leaves them, with a note that they are still instrumented. A program is recorded only when it holds instrumented code (a generator built from plain sources and linked with `-lm` is left), and a dry run (`-###`) records and changes nothing. An output the build renamed afterwards (`-o app.tmp && mv app.tmp app`) cannot be followed: stderr notes that it moved, and the new name stays instrumented until the next build. Outputs outside the project are never touched.
 
 On macOS the copy is an APFS clone, which gives each directory it creates the time of the copy (files keep theirs). A make rule with a directory as an ordinary prerequisite therefore rebuilds in the copy; the verdicts do not change. Restoring the times took 0.2 to 0.8 s per copy on a tree of 1,400 directories, so tmtc leaves them; make such a prerequisite order-only (`| dir`).
+
+### Checking survivors with a bounded proof
+
+Use `--proof-cmd <CMD>` or set `proof_cmd` in `tmt.toml`. For a CBMC harness that includes the source under test, regenerate the translation unit in each copy:
+
+```toml
+proof_cmd = "cc -E -P verification/spec.c > spec.i && cbmc spec.i"
+proof_failure_exit = 10
+```
+
+After tests and any sanitizer replays, tmtc checks surviving code mutants matching the sanitizer's default `oob-suspect` filter. The proof command runs on its own in the root of each fresh project copy. Include all necessary preparation and use relative paths to read the changed source. A cached result or a preprocessed file from the original tree can hide the mutation. Comparison margins use the same guarded rewrite as sanitizer replays.
+
+For each eligible file, tmtc touches the source in an unmodified copy and requires the proof to pass (exit 0). A failed control stops the run with exit 1. A mutant counts as killed with evidence `proof` only if two separate copies return the configured counterexample code (default 10, override with `--proof-failure-exit 1..125`). Reserve this code for counterexamples. If a build wrapper returns the same status for tool errors and counterexamples, use a wrapper that distinguishes them. A timeout, signal, unexpected status or failure to reproduce leaves the survivor in the score. A successful bounded check only covers the supplied harness and bounds.
+
+Checks run serially with `--build-timeout` per invocation. A checkpoint retains the pre-proof verdict, so resumed analyses rerun proofs. `--report-only` never runs them. JSON summary fields include `proof_replays` (mutants attempted), `proof_kills`, `proof_inconclusive`, `proof_skipped` (excluded or unsupported rewrites) and `proof_sec`.
 
 ### Survivors That Read Out of Bounds (`sanitizer_build_cmd`)
 

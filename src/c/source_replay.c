@@ -743,13 +743,25 @@ static int prepare_copy(const tmt_config *cfg, const char *abs_proj, const char 
 }
 
 tmt_proof_result tmt_proof_trial(const tmt_config *cfg, const char *abs_proj, const char *workdir,
-                                 const tmt_mutant *m, char detail[256]) {
+                                 const tmt_mutant *m, bool control, char detail[256]) {
   char iso_dir[1280], evidence[32];
   uint32_t verdict = 0;
-  if (prepare_copy(cfg, abs_proj, workdir, m, iso_dir, &verdict, evidence, detail) != 0) return TMT_PROOF_UNKNOWN;
+  if (prepare_copy(cfg, abs_proj, workdir, control ? NULL : m, iso_dir, &verdict, evidence, detail) != 0)
+    return TMT_PROOF_UNKNOWN;
+  if (control) {
+    /* Make incremental proofs rebuild the same input as the mutant trial. */
+    char path[PATH_MAX];
+    wait_past_outputs_built_second();
+    if (!join_path(path, sizeof(path), iso_dir, m->file) ||
+        utimensat(AT_FDCWD, path, NULL, AT_SYMLINK_NOFOLLOW) != 0) {
+      iso_rm_rf(iso_dir);
+      snprintf(detail, 256, "cannot touch proof input");
+      return TMT_PROOF_UNKNOWN;
+    }
+  }
   tmt_proc_result r = {0};
   const char *env[] = {NULL};
-  tmt_setup_progress phase = tmt_setup_start(cfg, m ? "proof" : "proof-baseline", 1);
+  tmt_setup_progress phase = tmt_setup_start(cfg, control ? "proof-baseline" : "proof", 1);
   int rc = tmt_runner_exec_setup(&phase, cfg->proof_cmd, iso_dir, env, cfg->build_timeout_sec,
                                  cfg->kill_grace_sec, cfg->network_none, &r);
   iso_rm_rf(iso_dir);

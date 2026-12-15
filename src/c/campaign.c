@@ -1052,7 +1052,7 @@ static bool sanitizer_may_rerun(const tmt_config *scfg, const char *abs_proj, co
    them on resume, so a changed proof or harness cannot inherit an earlier kill. */
 static void run_proofs(const tmt_config *cfg, const char *abs_proj, const char *workdir,
                        tmt_mutant_list *mutants, tmt_stats *stats) {
-  bool clean = false;
+  const char *checked_file = NULL;
   uint32_t sig = 0;
   for (size_t i = 0; i < mutants->count && !tmt_runner_interrupted(&sig); i++) {
     tmt_mutant *m = &mutants->items[i];
@@ -1067,25 +1067,26 @@ static void run_proofs(const tmt_config *cfg, const char *abs_proj, const char *
       continue;
     }
     char detail[256] = "";
-    if (!clean) {
-      if (tmt_proof_trial(cfg, abs_proj, workdir, NULL, detail) != TMT_PROOF_PASS) {
+    if (!checked_file || strcmp(checked_file, m->file) != 0) {
+      if (tmt_proof_trial(cfg, abs_proj, workdir, m, true, detail) != TMT_PROOF_PASS) {
         if (tmt_runner_interrupted(&sig)) break;
         stats->baseline_failed = true;
         snprintf(stats->baseline_error, sizeof(stats->baseline_error), "proof failed on unmutated sources: %s", detail);
         return;
       }
-      clean = true;
+      checked_file = m->file;
     }
     if (tmt_runner_interrupted(&sig)) break;
     stats->proof_replays++;
-    tmt_proof_result result = tmt_proof_trial(cfg, abs_proj, workdir, &trial, detail);
+    tmt_proof_result result = tmt_proof_trial(cfg, abs_proj, workdir, &trial, false, detail);
     if (result == TMT_PROOF_PASS) continue;
     if (tmt_runner_interrupted(&sig)) break;
     if (result == TMT_PROOF_FAIL) {
-      result = tmt_proof_trial(cfg, abs_proj, workdir, &trial, detail);
+      result = tmt_proof_trial(cfg, abs_proj, workdir, &trial, false, detail);
       if (tmt_runner_interrupted(&sig)) break;
       if (result == TMT_PROOF_FAIL) {
         stats->proof_kills++;
+        m->proof_without_reach = m->verdict == TMT_V_SOURCE_SURVIVOR;
         m->verdict = TMT_V_KILLED;
         m->suppressed = 0;
         snprintf(m->evidence, sizeof(m->evidence), "proof");
@@ -1259,7 +1260,7 @@ static void compute_stats(const tmt_mutant_list *mutants, tmt_stats *stats) {
         stats->killed++;
         if (strcmp(m->evidence, "sanitizer") == 0) total_san_kills++;
         /* Source-replay timeout-killed has empty timeout_evidence (no proof target code was reached) */
-        if (!(strcmp(m->evidence, "timeout-killed") == 0 && m->timeout_evidence[0] == '\0')) {
+        if (!m->proof_without_reach && !(strcmp(m->evidence, "timeout-killed") == 0 && m->timeout_evidence[0] == '\0')) {
           stats->reached_evidence++;
         }
         break;
@@ -5285,7 +5286,7 @@ static int run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_s
   }
   compute_stats(mutants, stats);
   stats->total_sec = tmt_now_sec() - t_start;
-  if (stats->setup_sec == 0) stats->setup_sec = stats->total_sec - stats->sanitizer_sec;
+  if (stats->setup_sec == 0) stats->setup_sec = stats->total_sec - stats->sanitizer_sec - stats->proof_sec;
 
   /* A signal that came after the mutants (the wrapper then reports the run interrupted) */
   uint32_t late_sig = 0;

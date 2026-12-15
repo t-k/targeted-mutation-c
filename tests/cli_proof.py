@@ -73,3 +73,18 @@ with tempfile.TemporaryDirectory() as temp:
         assert again.returncode == 2, again
     finally:
         Path(ck[1]).unlink(missing_ok=True)
+    for action in ("kill -TERM $$", "sleep 5"):
+        run = analyze(root, "--proof-cmd", "grep -q '<=' lib.c || exit 0; " + action,
+                      "--build-timeout", "1", "--timeout-as-killed")
+        assert run.returncode == 2 and json.loads(run.stdout)["summary"]["proof_inconclusive"] == 1, run
+    failed = analyze(root, "--proof-cmd", "exit 10", "--write-baseline", str(root / "out.json"))
+    assert failed.returncode == 1 and not (root / "out.json").exists(), failed
+    (root / "main.c").write_text("int f(int,int); int main(void){return !f(1,2);}\n")
+    probe = subprocess.run([tool, "analyze", "--dir", temp, "--quiet", "--format", "json",
+                            "--rule", "comparison-boundary", "--build-cmd", "$CC lib.c main.c -o app",
+                            "--test-cmd", "./app", *opts, "lib.c"], capture_output=True, text=True)
+    assert probe.returncode == 0 and json.loads(probe.stdout)["summary"]["proof_kills"] == 1, probe
+    assert analyze(root, *opts, "--require-reached").returncode == 1
+    (root / "stamp").touch()
+    stale = analyze(root, "--proof-cmd", "test stamp -nt lib.c || exit 10")
+    assert stale.returncode == 1 and "proof" in stale.stderr, stale
