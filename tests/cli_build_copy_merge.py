@@ -36,6 +36,7 @@ def analyze(proj, build_cmd, test_cmd, extra):
     cmd = [tmtc, "analyze", "--dir", proj, "--no-config", "--build-cmd", build_cmd,
            "--test-cmd", test_cmd, "--format", "json", "--quiet"] + extra + ["lib.c"]
     res = subprocess.run(cmd, capture_output=True, text=True, timeout=300)
+    assert "comparison-margin mutant(s) not evaluated" not in res.stderr, res.stderr
     assert res.stdout.strip(), f"no report: rc={res.returncode} stderr={res.stderr}"
     return res.returncode, json.loads(res.stdout)
 
@@ -227,6 +228,22 @@ def test_variable_margin_is_not_judged_by_rebuild():
     assert len(margins) == 2 and all(f["verdict"] == "non-viable" for f in margins), ctx
     others = [f for f in rep["findings"] if f["rule"] != "comparison-margin"]
     assert others and all(f["verdict"] != "non-viable" for f in others), ctx
+    assert all("--rule comparison-margin" in f["detail"] and "--no-test-files" in f["detail"] for f in margins), ctx
+    for build, test, skipped in [
+        (build_cmd, "./bin1 && ./bin2", True),
+        ("$CC -std=c11 lib.c main1.c -o bin1", "./bin1", False),
+    ]:
+        result = subprocess.run([tmtc, "analyze", "--dir", both, "--no-config", "--build-cmd", build,
+                                 "--test-cmd", test, "--no-test-files", "--rule", "comparison-margin",
+                                 "--format", "json", "lib.c"], capture_output=True, text=True, timeout=300)
+        findings = json.loads(result.stdout)["findings"]
+        assert len(findings) == 2, result
+        assert ("2 comparison-margin mutant(s) not evaluated" in result.stderr) == skipped, result
+        if skipped:
+            assert "one executable" in result.stderr and "--no-test-files" in result.stderr, result
+        else:
+            assert "comparison-margin mutant(s) not evaluated" not in result.stderr, result.stderr
+            assert any(f["verdict"] == "killed" for f in findings), result
     # One reached copy: the probe judges them as before
     rc, rep = analyze(both, build_cmd, "./bin1", ["--full"])
     margins = [f for f in rep["findings"] if f["rule"] == "comparison-margin"]
