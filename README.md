@@ -40,7 +40,7 @@ From the target checkout on an arm64 Mac, stage the verified Linux package befor
 
 ```sh
 mkdir -p .tmt-tools
-gh release download v0.15.0 -R t-k/targeted-mutation-c -D .tmt-tools -p SHA256SUMS.txt -p targeted-mutation-c-linux-arm64.tar.gz
+gh release download v0.15.1 -R t-k/targeted-mutation-c -D .tmt-tools -p SHA256SUMS.txt -p targeted-mutation-c-linux-arm64.tar.gz
 (cd .tmt-tools && grep 'targeted-mutation-c-linux-arm64.tar.gz$' SHA256SUMS.txt | shasum -a 256 -c -) &&
 sbx vault --image targeted-fuzzing-dev:latest --cpus 4 --memory 6G -- sh -ec '
   tar -xzf .tmt-tools/targeted-mutation-c-linux-arm64.tar.gz -C /tmp
@@ -104,6 +104,14 @@ tmtc list --parse-arg -Inative/runtime --parse-arg -Inative/include native/src/p
 When one source is compiled into several objects (for example a test binary and a CLI), each source mutant is evaluated and reported once, so a binary the tests never run no longer adds `unreached` duplicates or lowers the score. Findings from such sources carry `build_copies` in JSON.
 
 A runtime probe switches one compiled copy, which equals the source mutation only while no other copy runs. tmtc therefore probes the copy the baseline reached when there is exactly one, and rebuilds the mutated source (as `--source-only` does) when the tests run several copies, when `--verify-unreached` is set, or when the baseline's reachability cannot be trusted. Expect those mutants to take one build each.
+
+Unless you use `--quiet`, tmtc explains when the copy policy requires source replay and counts the affected mutants before checkpoint reuse. If both binaries can use the same flags, compile the shared source once and link that object into both binaries in your build command:
+
+```sh
+$CC -c lib.c -o lib.o && $CC test.c lib.o -o test && $CC driver.c lib.o -o driver
+```
+
+Keep separate objects if a test-only macro changes the required behavior of the shared source.
 
 When the current wrapped build compiles a source separately and another C translation unit includes it directly or indirectly, the included copy has no probe of its own. tmtc checks the include graph and uses source replay for those mutations even if only one runtime copy was observed. Variable-margin mutations that require a probe are non-viable in this case. Make sure incremental builds track included C files as dependencies. The include graph is checked after the build. If a generated translation unit has disappeared or cannot be parsed, tmtc warns about incomplete coverage unless `--quiet` is set. For these cases and compiles outside the wrapper, use `--source-only` with a build command that recompiles every affected translation unit.
 

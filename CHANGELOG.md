@@ -1,0 +1,8 @@
+# Changelog
+
+## 0.15.1 (2026-12-15)
+
+### Fixed
+
+- Instrumented sources can explicitly include the runtime header and use its full types and functions without losing control of feature-test macros.
+- The CLI explains why duplicate build copies require source replay and how to share an object when compile flags permit it. Verdicts and JSON output are unchanged.
