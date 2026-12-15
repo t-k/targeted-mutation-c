@@ -197,6 +197,10 @@ static void emit_text(const tmt_config *cfg, const tmt_mutant_list *mutants,
   char stopped[128];
   interrupted_line(stats, stopped, sizeof(stopped));
   if (stopped[0]) fprintf(fp, "%s: " TMT_INTERRUPTED_NOTE "\n", stopped);
+  if (cfg->proof_cmd[0]) {
+    fprintf(fp, "proof: %u re-run, %u killed, %u inconclusive, %u skipped (%.1fs)\n",
+            stats->proof_replays, stats->proof_kills, stats->proof_inconclusive, stats->proof_skipped, stats->proof_sec);
+  }
   if (cfg->sanitizer_build_cmd[0]) {
     const char *scope = cfg->sanitizer_scope == TMT_SAN_SCOPE_ALL ? "all" : "oob-suspect";
     if (cfg->report_only) {
@@ -333,6 +337,10 @@ static void emit_json(const tmt_config *cfg, const tmt_mutant_list *mutants, con
     stats->merged_build_copies, stats->interrupted ? "true" : "false");
   if (denom > 0) sb_appendf(&sb, "%.2f", 100.0 * (double)stats->killed / (double)denom);
   else sb_append_str(&sb, "null");
+  if (cfg->proof_cmd[0]) {
+    sb_appendf(&sb, ",\"proof_replays\":%u,\"proof_kills\":%u,\"proof_inconclusive\":%u,\"proof_skipped\":%u,\"proof_sec\":%.3f",
+               stats->proof_replays, stats->proof_kills, stats->proof_inconclusive, stats->proof_skipped, stats->proof_sec);
+  }
   sb_appendf(&sb,
              ",\"duration_sec\":%.3f,\"phases\":{\"setup_sec\":%.3f,\"baseline_build_sec\":%.3f,"
              "\"baseline_test_sec\":%.3f,\"mutants_sec\":%.3f,\"sanitizer_sec\":%.3f}},\"scan\":",
@@ -434,6 +442,10 @@ static void emit_markdown(const tmt_config *cfg, const tmt_mutant_list *mutants,
   fprintf(fp, "| Unreached | %u |\n| Incomplete | %u |\n", stats->unreached, stats->incomplete);
   if (denom > 0) fprintf(fp, "| Score | %.1f%% |\n", 100.0 * (double)stats->killed / (double)denom);
   else fprintf(fp, "| Score | N/A |\n");
+  if (cfg->proof_cmd[0]) {
+    fprintf(fp, "| Proof replays | %u re-run, %u killed, %u inconclusive, %u skipped |\n",
+            stats->proof_replays, stats->proof_kills, stats->proof_inconclusive, stats->proof_skipped);
+  }
   if (cfg->sanitizer_build_cmd[0]) {
     const char *scope = cfg->sanitizer_scope == TMT_SAN_SCOPE_ALL ? "all" : "oob-suspect";
     if (cfg->report_only) {

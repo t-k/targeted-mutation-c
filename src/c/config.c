@@ -22,6 +22,7 @@ void tmt_config_init_defaults(tmt_config *cfg) {
   cfg->profile = TMT_PROFILE_TARGETED;
   cfg->format = TMT_FMT_AUTO;
   cfg->jobs = 1;
+  cfg->proof_failure_exit = 10;
   cfg->timeout_sec = 0.0; /* adaptive 5s + 5 * baseline */
   cfg->baseline_timeout_sec = 120.0;
   cfg->baseline_timeout_source = "default";
@@ -49,6 +50,17 @@ bool tmt_target_looks_like_range(const char *t, char first[32], char last[32]) {
   memcpy(last, p + n + 1, m);
   last[m] = '\0';
   return true;
+}
+
+static int set_proof_exit(tmt_config *cfg, const char *value, char *err, size_t cap) {
+  char *end;
+  long code = strtol(value, &end, 10);
+  if (*end || code < 1 || code > 125) {
+    snprintf(err, cap, "--proof-failure-exit (proof_failure_exit) expects an integer from 1 to 125");
+    return -1;
+  }
+  cfg->proof_failure_exit = (int)code;
+  return 0;
 }
 
 static int set_min_score(tmt_config *cfg, const char *value, const char *source, char *err, size_t err_cap) {
@@ -100,7 +112,7 @@ static const char *known_flags[] = {
   "--rule", "--exclude-rule", "--candidate",
   "--deterministic", "--verify-survivors", "--verify-unreached",
   "--audit", "--audit-ignores", "--sanitizer-build-cmd", "--sanitizer-test-cmd",
-  "--sanitizer-scope", "--sanitizer-jobs", "--jobs", "-j", "--timeout", "--baseline-timeout", "--sanitizer-baseline-timeout", "--build-timeout",
+  "--proof-cmd", "--proof-failure-exit", "--sanitizer-scope", "--sanitizer-jobs", "--jobs", "-j", "--timeout", "--baseline-timeout", "--sanitizer-baseline-timeout", "--build-timeout",
   "--kill-grace", "--timeout-as-killed", "--timeout-recheck",
   "--after-abnormal-exit", "--after-failed-trial", "--network", "--shared-tmpdir",
   "--keep-instrumented-outputs", "--allow-concurrent-runs",
@@ -328,6 +340,16 @@ int tmt_config_load_file(tmt_config *cfg, const char *path, char *err, size_t er
         free(buf);
         return -1;
       }
+    } else if (strcmp(k, "proof_cmd") == 0) {
+      if (copy_cmd_value(cfg->proof_cmd, sizeof(cfg->proof_cmd), v, path, lineno, k, err, err_cap) != 0) {
+        free(buf);
+        return -1;
+      }
+    } else if (strcmp(k, "proof_failure_exit") == 0) {
+      if (set_proof_exit(cfg, v, err, err_cap) != 0) {
+        free(buf);
+        return -1;
+      }
     } else if (strcmp(k, "sanitizer_build_cmd") == 0) {
       if (copy_cmd_value(cfg->sanitizer_build_cmd, sizeof(cfg->sanitizer_build_cmd), v, path, lineno,
                          "sanitizer_build_cmd", err, err_cap) != 0) {
@@ -478,7 +500,7 @@ static const char *value_flags[] = {
   "--include", "--exclude", "--lines", "--since", "--parse-arg", "--clone-exclude",
   "--mutators", "--rule", "--exclude-rule", "--candidate",
   "--audit", "--sanitizer-build-cmd", "--sanitizer-test-cmd",
-  "--sanitizer-scope", "--sanitizer-jobs", "--jobs", "--timeout", "--baseline-timeout", "--sanitizer-baseline-timeout", "--build-timeout",
+  "--proof-cmd", "--proof-failure-exit", "--sanitizer-scope", "--sanitizer-jobs", "--jobs", "--timeout", "--baseline-timeout", "--sanitizer-baseline-timeout", "--build-timeout",
   "--kill-grace", "--timeout-recheck", "--after-abnormal-exit", "--after-failed-trial", "--network",
   "--shard", "--checkpoint", "--baseline", "--write-baseline",
   "--skip-killed-from", "--sample-prior-killed",
@@ -578,6 +600,15 @@ static int parse_split_args(int argc, char **argv, tmt_config *cfg, char *err, s
       snprintf(cfg->config_path, sizeof(cfg->config_path), "%s", argv[++i]);
     } else if (strcmp(a, "--no-config") == 0) {
       cfg->no_config = true;
+    } else if (strcmp(a, "--proof-cmd") == 0 || strcmp(a, "--proof-failure-exit") == 0) {
+      if (i + 1 >= argc || is_known_flag(argv[i + 1])) {
+        snprintf(err, err_cap, "%s requires a value", a);
+        return -1;
+      }
+      const char *value = argv[++i];
+      if (strcmp(a, "--proof-cmd") == 0) {
+        if (copy_cmd_value(cfg->proof_cmd, sizeof(cfg->proof_cmd), value, NULL, 0, a, err, err_cap) != 0) return -1;
+      } else if (set_proof_exit(cfg, value, err, err_cap) != 0) return -1;
     } else if (strcmp(a, "--build-cmd-file") == 0) {
       if (i + 1 >= argc || is_known_flag(argv[i + 1])) {
         snprintf(err, err_cap, "--build-cmd-file requires a path");

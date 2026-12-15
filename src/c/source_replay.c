@@ -697,14 +697,11 @@ int tmt_source_replay_check_copy(const tmt_config *cfg, const char *abs_proj, co
   return -1;
 }
 
-int tmt_source_replay_mutant(const tmt_config *cfg, const char *abs_proj, const char *workdir,
-                             size_t trial_idx, double timeout_sec, const tmt_mutant *m,
-                             uint32_t *out_verdict, char out_evidence[32], char out_detail[256], double *test_sec, double *build_sec,
-                             tmt_compile_list *list) {
-  (void)trial_idx;
-  char iso_dir[1280];
-  int in = snprintf(iso_dir, sizeof(iso_dir), "%s/iso-XXXXXX", workdir);
-  if (in <= 0 || (size_t)in >= sizeof(iso_dir) || !mkdtemp(iso_dir)) {
+static int prepare_copy(const tmt_config *cfg, const char *abs_proj, const char *workdir,
+                        const tmt_mutant *m, char iso_dir[1280], uint32_t *out_verdict,
+                        char out_evidence[32], char out_detail[256]) {
+  int in = snprintf(iso_dir, 1280, "%s/iso-XXXXXX", workdir);
+  if (in <= 0 || (size_t)in >= 1280 || !mkdtemp(iso_dir)) {
     *out_verdict = TMT_V_ERROR;
     snprintf(out_evidence, 32, "source-replay");
     snprintf(out_detail, 256, "failed to create isolated temp dir");
@@ -739,8 +736,41 @@ int tmt_source_replay_mutant(const tmt_config *cfg, const char *abs_proj, const 
   if (!m) touch_sources_in_copy(iso_dir);
   if (m && apply_mutant_in_copy(cfg, abs_proj, iso_dir, m, out_verdict, out_evidence, out_detail) != 0) {
     iso_rm_rf(iso_dir);
-    return *out_verdict == TMT_V_NON_VIABLE ? 0 : -1;
+    return -1;
   }
+
+  return 0;
+}
+
+tmt_proof_result tmt_proof_trial(const tmt_config *cfg, const char *abs_proj, const char *workdir,
+                                 const tmt_mutant *m, char detail[256]) {
+  char iso_dir[1280], evidence[32];
+  uint32_t verdict = 0;
+  if (prepare_copy(cfg, abs_proj, workdir, m, iso_dir, &verdict, evidence, detail) != 0) return TMT_PROOF_UNKNOWN;
+  tmt_proc_result r = {0};
+  const char *env[] = {NULL};
+  tmt_setup_progress phase = tmt_setup_start(cfg, m ? "proof" : "proof-baseline", 1);
+  int rc = tmt_runner_exec_setup(&phase, cfg->proof_cmd, iso_dir, env, cfg->build_timeout_sec,
+                                 cfg->kill_grace_sec, cfg->network_none, &r);
+  iso_rm_rf(iso_dir);
+  if (rc || r.spawn_failed) {
+    tmt_process_failure(detail, "proof", &r);
+    return TMT_PROOF_UNKNOWN;
+  }
+  snprintf(detail, 256, "proof exit=%d signal=%d timed_out=%d", r.exit_code, r.term_sig, r.timed_out);
+  if (r.timed_out || r.term_sig) return TMT_PROOF_UNKNOWN;
+  if (r.exit_code == 0) return TMT_PROOF_PASS;
+  return r.exit_code == cfg->proof_failure_exit ? TMT_PROOF_FAIL : TMT_PROOF_UNKNOWN;
+}
+
+int tmt_source_replay_mutant(const tmt_config *cfg, const char *abs_proj, const char *workdir,
+                             size_t trial_idx, double timeout_sec, const tmt_mutant *m,
+                             uint32_t *out_verdict, char out_evidence[32], char out_detail[256], double *test_sec, double *build_sec,
+                             tmt_compile_list *list) {
+  (void)trial_idx;
+  char iso_dir[1280];
+  if (prepare_copy(cfg, abs_proj, workdir, m, iso_dir, out_verdict, out_evidence, out_detail) != 0)
+    return *out_verdict == TMT_V_NON_VIABLE ? 0 : -1;
 
   const char *real_cc = cfg->source_cc[0] ? cfg->source_cc : getenv("TMT_REAL_CC");
   const char *real_cxx = getenv("TMT_REAL_CXX");

@@ -1048,6 +1048,62 @@ static bool sanitizer_may_rerun(const tmt_config *scfg, const char *abs_proj, co
   return !tmt_source_replay_excluded(scfg, abs_proj, workdir, m->file);
 }
 
+/* Proofs are independent of the ordinary verdict saved in the checkpoint. Always rerun
+   them on resume, so a changed proof or harness cannot inherit an earlier kill. */
+static void run_proofs(const tmt_config *cfg, const char *abs_proj, const char *workdir,
+                       tmt_mutant_list *mutants, tmt_stats *stats) {
+  bool clean = false;
+  uint32_t sig = 0;
+  for (size_t i = 0; i < mutants->count && !tmt_runner_interrupted(&sig); i++) {
+    tmt_mutant *m = &mutants->items[i];
+    if (!is_code_survivor(m) || !is_oob_suspect_candidate(m)) continue;
+    tmt_mutant trial = *m;
+    if (tmt_source_replay_excluded(cfg, abs_proj, workdir, m->file) ||
+        (m->rule == TMT_RULE_CMP_MARGIN &&
+         (tmt_margin_source_form(m, trial.replacement, sizeof(trial.replacement)) != 0 ||
+          source_span_has_break(abs_proj, m))) ||
+        source_rewrite_refused(abs_proj, m, trial.replacement)) {
+      stats->proof_skipped++;
+      continue;
+    }
+    char detail[256] = "";
+    if (!clean) {
+      if (tmt_proof_trial(cfg, abs_proj, workdir, NULL, detail) != TMT_PROOF_PASS) {
+        if (tmt_runner_interrupted(&sig)) break;
+        stats->baseline_failed = true;
+        snprintf(stats->baseline_error, sizeof(stats->baseline_error), "proof failed on unmutated sources: %s", detail);
+        return;
+      }
+      clean = true;
+    }
+    if (tmt_runner_interrupted(&sig)) break;
+    stats->proof_replays++;
+    tmt_proof_result result = tmt_proof_trial(cfg, abs_proj, workdir, &trial, detail);
+    if (result == TMT_PROOF_PASS) continue;
+    if (tmt_runner_interrupted(&sig)) break;
+    if (result == TMT_PROOF_FAIL) {
+      result = tmt_proof_trial(cfg, abs_proj, workdir, &trial, detail);
+      if (tmt_runner_interrupted(&sig)) break;
+      if (result == TMT_PROOF_FAIL) {
+        stats->proof_kills++;
+        m->verdict = TMT_V_KILLED;
+        m->suppressed = 0;
+        snprintf(m->evidence, sizeof(m->evidence), "proof");
+        snprintf(m->detail, sizeof(m->detail), "proof counterexample confirmed twice (exit=%d)", cfg->proof_failure_exit);
+        snprintf(m->killed_by, sizeof(m->killed_by), "%s", cfg->proof_cmd);
+        m->witness[0] = m->interval_str[0] = m->timeout_evidence[0] = 0;
+        continue;
+      }
+    }
+    stats->proof_inconclusive++;
+    snprintf(m->detail, sizeof(m->detail), "proof inconclusive: %.230s", detail);
+  }
+  if (tmt_runner_interrupted(&sig)) {
+    stats->interrupted = true;
+    stats->interrupted_code = sig;
+  }
+}
+
 /* A mutant --audit may rebuild from source (step 5b): a probed one, killed or survived, or one
    still to be probed; not a pr-revert mutant or a sanitizer kill */
 static bool audit_may_rebuild(const tmt_config *cfg, const char *abs_proj, const char *workdir, const tmt_mutant *m) {
@@ -5204,11 +5260,16 @@ static int run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_s
     }
   }
   free(sanitizer_cfg);
+  if (cfg->proof_cmd[0] && !cfg->report_only && !stats->interrupted) {
+    double start = tmt_now_sec();
+    run_proofs(cfg, abs_proj, workdir, mutants, stats);
+    stats->proof_sec = tmt_now_sec() - start;
+  }
   mark_out_of_bounds_suspects(abs_proj, mutants);
 
   /* 6. Apply baseline suppression if configured */
   bool io_error = false;
-  if (cfg->baseline_path[0]) {
+  if (!stats->baseline_failed && cfg->baseline_path[0]) {
     char berr[256];
     if (tmt_baseline_apply(cfg->baseline_path, mutants, berr, sizeof(berr)) != 0) {
       fprintf(stderr, "targeted-mutation-c: %s\n", berr);
@@ -5230,7 +5291,7 @@ static int run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_s
   uint32_t late_sig = 0;
   if (cfg->write_baseline_path[0] && tmt_runner_interrupted(&late_sig)) {
     fprintf(stderr, "targeted-mutation-c: the baseline is not written: the run was interrupted\n");
-  } else if (cfg->write_baseline_path[0] && !(cfg->fail_on_parse_error && stats->scan.parse_errors)) {
+  } else if (!stats->baseline_failed && cfg->write_baseline_path[0] && !(cfg->fail_on_parse_error && stats->scan.parse_errors)) {
     char berr[256];
     if (tmt_baseline_write(cfg->write_baseline_path, mutants, cfg->replace_baseline, stats, berr, sizeof(berr)) != 0) {
       fprintf(stderr, "targeted-mutation-c: %s\n", berr);

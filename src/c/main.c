@@ -33,6 +33,8 @@ static void print_help(void) {
     "  --clone-exclude <PATH>        Leave a project path out of the copy a source mutant is rebuilt in, e.g.\n"
     "                                build/fuzz (repeatable, max 16; tmt.toml: clone_exclude). .git, .worktree,\n"
     "                                .claude/worktrees and the work directory are always left out\n"
+    "  --proof-cmd <CMD>             Check surviving bound mutants in fresh copies after sanitizer checks\n"
+    "  --proof-failure-exit <N>      Counterexample exit code (1-125, default 10). Confirmed twice\n"
     "  --sanitizer-build-cmd <CMD>   Rebuild selected survivors with this command (e.g. an ASan+UBSan build) and test\n"
     "                                them again; a failure kills them (evidence: sanitizer). tmt.toml: sanitizer_build_cmd\n"
     "  --sanitizer-test-cmd <CMD>    Test command for that build (default: --test-cmd; tmt.toml: sanitizer_test_cmd)\n"

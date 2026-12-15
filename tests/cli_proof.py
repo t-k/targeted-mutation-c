@@ -21,7 +21,7 @@ with open("verification/pict/proof.tsv") as table:
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
             name = "n" if scope == "bound" else "x"
-            source = f"int f(int i, int {name}){{return i < {name};}}\n"
+            source = f"int f(int a, int {name}){{return a < {name};}}\n"
             (root / "lib.c").write_text(source)
             log = root / "runs"
             code = 10 if config == "cli" else 42

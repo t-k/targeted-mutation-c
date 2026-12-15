@@ -9,7 +9,7 @@
 #include "Custard.h"
 #include "tmt_c_rt.h"
 
-#define TMT_VERSION "0.17.0"
+#define TMT_VERSION "0.18.0"
 
 /* A struct stat's modification time as a struct timespec */
 #ifdef __APPLE__
@@ -228,6 +228,8 @@ typedef struct tmt_config_s {
   char test_file_cmd[TMT_CMD_MAX];
   /* Survivors are rebuilt and tested once more with these (a sanitizer build): a failure there
      kills them. The test command defaults to test_cmd. */
+  char proof_cmd[TMT_CMD_MAX];
+  int proof_failure_exit;
   char sanitizer_build_cmd[TMT_CMD_MAX];
   char sanitizer_test_cmd[TMT_CMD_MAX];
   char test_files_glob[512];
@@ -356,6 +358,8 @@ typedef struct tmt_stats_s {
   uint32_t probe_replays;
   uint32_t source_replays;
   uint32_t avoided_replays;
+  uint32_t proof_replays, proof_kills, proof_inconclusive, proof_skipped;
+  double proof_sec;
   uint32_t sanitizer_candidates;   /* survivors before sanitizer filtering */
   uint32_t sanitizer_oob_suspects; /* of those, the ones flagged as out-of-bounds suspects */
   uint32_t sanitizer_replays; /* survivors rebuilt with sanitizer_build_cmd */
@@ -653,6 +657,9 @@ bool tmt_source_replay_workdir_exclusion(const tmt_config *cfg, const char *abs_
 /* rel_file lies in a path left out of the build copies (such a mutant is reported as an error) */
 bool tmt_source_replay_excluded(const tmt_config *cfg, const char *abs_proj, const char *workdir,
                                 const char *rel_file);
+typedef enum { TMT_PROOF_PASS, TMT_PROOF_FAIL, TMT_PROOF_UNKNOWN } tmt_proof_result;
+tmt_proof_result tmt_proof_trial(const tmt_config *cfg, const char *abs_proj, const char *workdir,
+                                 const tmt_mutant *m, char detail[256]);
 int tmt_source_replay_mutant(const tmt_config *cfg, const char *abs_proj, const char *workdir,
                              size_t trial_idx, double timeout_sec, const tmt_mutant *m,
                              uint32_t *out_verdict, char out_evidence[32], char out_detail[256], double *test_sec, double *build_sec,
