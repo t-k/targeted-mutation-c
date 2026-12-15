@@ -3644,6 +3644,7 @@ static bool restore_output(const char *log_path, const char *path, bool ours) {
 typedef struct {
   out_entry original; /* as it was before the first link */
   out_entry last;     /* the last thing a link logged about it */
+  out_entry remains;  /* what the last failed link left, when link is F */
   bool instrumented;  /* an instrumented output was recorded at its path */
 } replaced_output;
 
@@ -3680,6 +3681,7 @@ static replaced_output *replaced_outputs(const char *log_path, const char *abs_p
       memset(&items[*n], 0, sizeof(items[*n]));
       items[(*n)++].original = e;
     }
+    if (e.link == 'F') items[i].remains = e;
     if (e.link) items[i].last = e;
     else items[i].instrumented = true;
   }
@@ -3728,9 +3730,11 @@ static void restore_replaced_outputs(const tmt_config *cfg, const char *abs_proj
       unlink(saved);
       continue;
     }
-    bool cut = link == 'R' || link == 'B'; /* nothing logged after it: stopped with the linker */
+    /* Nothing logged after its start: stopped with the linker. A file still as it was then is not
+       the link's */
+    bool cut = (link == 'R' || link == 'B') && !logged_output_matches(&r->last);
     restored += restore_output(cfg->outputs_log, r->original.path,
-                               cut || (link == 'F' && logged_output_matches(&r->last)));
+                               cut || (r->remains.link == 'F' && logged_output_matches(&r->remains)));
   }
   if (restored > 0 && !cfg->quiet) {
     fprintf(stderr, "targeted-mutation-c: restored %zu program%s the instrumented build had replaced "

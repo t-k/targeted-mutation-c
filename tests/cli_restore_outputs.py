@@ -147,6 +147,25 @@ def check_cut_link(root, leaves):
     assert app.stat().st_mtime_ns // 1000 == OLD // 1000 and not list(tmp.iterdir()), (err, list(tmp.iterdir()))
 
 
+def check_untouched(root, ending):
+    """The build put another program there, and the link after it stopped before it wrote anything."""
+    app, tmp = project(root)
+    plain_program(root, app)
+    (root / "other").write_text("#!/bin/sh\nexit 0\n")
+    env = driver(root, f'case "$target" in bin/app) [ -f second ] && {{ touch started; {ending}; }}; touch second;; esac')
+    args = [tmtc, "analyze", "--dir", str(root), "--no-config", "--restore-outputs", "--build-cmd",
+            BUILD + " && cp other bin/new && mv bin/new bin/app && $CC main.c a.o -o bin/app", "--test-cmd", "true", "a.c"]
+    run = subprocess.Popen(args, env=dict(os.environ, TMPDIR=str(tmp), **env), stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    deadline = time.time() + 60
+    while not (root / "started").exists() and run.poll() is None and time.time() < deadline:
+        time.sleep(.02)
+    if "sleep" in ending:
+        run.send_signal(signal.SIGINT)
+    _, err = run.communicate(timeout=60)
+    assert run.returncode == (130 if "sleep" in ending else 1), (run.returncode, err)
+    assert app.read_text() == "#!/bin/sh\nexit 0\n" and not list(tmp.iterdir()), (app.read_bytes()[:40], err)
+
+
 def check_driver(root):
     app, tmp = project(root)
     original = plain_program(root, app)
@@ -217,6 +236,8 @@ check_links(Path(scratch).resolve() / "links")
 check_interrupt(Path(scratch).resolve() / "interrupt")
 check_cut_link(Path(scratch).resolve() / "deleted", "true")
 check_cut_link(Path(scratch).resolve() / "half", "echo partial > bin/app")
+check_untouched(Path(scratch).resolve() / "untouched-cut", "sleep 30")
+check_untouched(Path(scratch).resolve() / "untouched-fail", "exit 1")
 check_driver(Path(scratch).resolve() / "driver")
 check_moved_directory(Path(scratch).resolve() / "moved")
 check_several(Path(scratch).resolve() / "several")

@@ -611,8 +611,8 @@ static void record_output_kind(const char *path, const struct stat *checked, con
         (TMT_SAVED_OUTPUTS) it is first copied there, under the name restore_output (campaign.c)
         looks for
      B  about to link over an instrumented one
-     C  the link succeeded
-     F  the link failed
+     C  the link ended: it succeeded, or failed without writing there
+     F  the link failed and left what it had written
    each with the identity of the file then at the path (zeros for none). It is written before the
    link too: an interrupt stops the wrapper together with the linker. */
 typedef struct {
@@ -2450,7 +2450,7 @@ int tmt_cc_main(int argc, char **argv, bool is_cxx, bool record_only) {
     if (n_compiled_here < n_compile_sources) record_plain_compile(workdir, &args, out_path, final_cmd.items, &rc);
   } else {
     rc = begin_link(link_out, &target) == 0 ? run_argv_sync(final_cmd.items) : 1;
-    log_link_target(&target, rc == 0 ? 'C' : 'F');
+    log_link_target(&target, rc != 0 && output_written(&target.before, target.path) ? 'F' : 'C');
     /* the command's last source was split out, yet the link compiled others after it into the
        same dependency file: the last source's dependencies are what the plain build leaves */
     if (last_dep_text && final_keeps_dep_flags) tmt_write_file_atomic(last_dep_path, last_dep_text, last_dep_len);
