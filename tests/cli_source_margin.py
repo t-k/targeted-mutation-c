@@ -26,7 +26,7 @@ with tempfile.TemporaryDirectory() as tmp:
                 command.write_text("#" * 14779 + "\n" + build)
                 opts = ["--build-cmd-file", str(command)]
             result = subprocess.run(args + opts + ["--test-cmd", test, "lib.c"], capture_output=True, text=True)
-            assert result.returncode == 0, result
+            assert result.returncode == (0 if check == "strong" else 2), result
             findings = json.loads(result.stdout)["findings"]
             expected = "killed" if check == "strong" else "survived"
             assert len(findings) == 2 and all(f["verdict"] == expected for f in findings), result

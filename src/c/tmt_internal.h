@@ -9,7 +9,7 @@
 #include "Custard.h"
 #include "tmt_c_rt.h"
 
-#define TMT_VERSION "0.16.1"
+#define TMT_VERSION "0.17.0"
 
 /* A struct stat's modification time as a struct timespec */
 #ifdef __APPLE__
@@ -222,7 +222,8 @@ typedef struct tmt_config_s {
   char project_dir[512];
   char work_dir[512];
   char config_path[512];
-  char build_cmd[TMT_CMD_MAX];
+  char build_cmd[65536];
+  const char *build_cmd_file;
   char test_cmd[TMT_CMD_MAX];
   char test_file_cmd[TMT_CMD_MAX];
   /* Survivors are rebuilt and tested once more with these (a sanitizer build): a failure there
@@ -535,7 +536,7 @@ bool tmt_mutant_texts_whole(const tmt_mutant *m);
 int tmt_apply_single_source_mutant(const char *src, size_t src_len,
                                    const tmt_mutant *m, char **out_src, size_t *out_len);
 void tmt_expand_site_mutants(const tmt_site *s, uint64_t build_id, int profile,
-                             tmt_mutant_list *out);
+                             bool source_margins, tmt_mutant_list *out);
 
 /* tmt_cc.c */
 bool tmt_cc_flag_rejected(const tmt_site_list *sites, const char *flag);

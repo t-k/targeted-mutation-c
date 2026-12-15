@@ -93,7 +93,7 @@ static int set_sanitizer_baseline_timeout(tmt_config *cfg, const char *value, co
 
 static const char *known_flags[] = {
   "--dir", "--work-dir", "--config", "--no-config",
-  "--build-cmd", "--test-cmd", "--test-file-cmd", "--test-files",
+  "--build-cmd", "--build-cmd-file", "--test-cmd", "--test-file-cmd", "--test-files",
   "--include", "--exclude", "--lines", "--since", "--undo-changes", "--parse-arg", "--clone-exclude",
   "--no-weakened-tests", "--include-headers",
   "--mutators", "--full", "--conventional", "--source-only",
@@ -314,7 +314,7 @@ int tmt_config_load_file(tmt_config *cfg, const char *path, char *err, size_t er
     unquote_str(v);
 
     if (strcmp(k, "build_cmd") == 0) {
-      if (copy_cmd_value(cfg->build_cmd, sizeof(cfg->build_cmd), v, path, lineno, "build_cmd", err, err_cap) != 0) {
+      if (copy_cmd_value(cfg->build_cmd, TMT_CMD_MAX, v, path, lineno, "build_cmd", err, err_cap) != 0) {
         free(buf);
         return -1;
       }
@@ -474,7 +474,7 @@ static void note_noop_option(tmt_config *cfg, const char *opt) {
  * branches of parse_split_args below; tests/cli_long_option_equals.py checks every entry. */
 static const char *value_flags[] = {
   "--dir", "--work-dir", "--config",
-  "--build-cmd", "--test-cmd", "--test-file-cmd", "--test-files",
+  "--build-cmd", "--build-cmd-file", "--test-cmd", "--test-file-cmd", "--test-files",
   "--include", "--exclude", "--lines", "--since", "--parse-arg", "--clone-exclude",
   "--mutators", "--rule", "--exclude-rule", "--candidate",
   "--audit", "--sanitizer-build-cmd", "--sanitizer-test-cmd",
@@ -578,12 +578,19 @@ static int parse_split_args(int argc, char **argv, tmt_config *cfg, char *err, s
       snprintf(cfg->config_path, sizeof(cfg->config_path), "%s", argv[++i]);
     } else if (strcmp(a, "--no-config") == 0) {
       cfg->no_config = true;
+    } else if (strcmp(a, "--build-cmd-file") == 0) {
+      if (i + 1 >= argc || is_known_flag(argv[i + 1])) {
+        snprintf(err, err_cap, "--build-cmd-file requires a path");
+        return -1;
+      }
+      cfg->build_cmd_file = argv[++i];
     } else if (strcmp(a, "--build-cmd") == 0) {
+      cfg->build_cmd_file = NULL;
       if (i + 1 >= argc || is_known_flag(argv[i + 1])) {
         snprintf(err, err_cap, "--build-cmd requires a command string");
         return -1;
       }
-      if (copy_cmd_value(cfg->build_cmd, sizeof(cfg->build_cmd), argv[++i], NULL, 0, "--build-cmd", err, err_cap) != 0) {
+      if (copy_cmd_value(cfg->build_cmd, TMT_CMD_MAX, argv[++i], NULL, 0, "--build-cmd", err, err_cap) != 0) {
         return -1;
       }
     } else if (strcmp(a, "--sanitizer-build-cmd") == 0 || strcmp(a, "--sanitizer-test-cmd") == 0) {

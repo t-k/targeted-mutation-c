@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.17.0 (2026-12-15)
+
+### Added
+
+- Read build commands up to 65,535 bytes with `--build-cmd-file PATH`.
+- Recheck variable comparison margins across executables or independently of a probe with `--source-only --rule comparison-margin`. The default selection is unchanged.
+
 ## 0.16.1 (2026-12-15)
 
 ### Fixed

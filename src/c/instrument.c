@@ -947,7 +947,7 @@ static void expand_source_rule(const tmt_site *s, uint64_t build_id, tmt_mutant_
 }
 
 void tmt_expand_site_mutants(const tmt_site *s, uint64_t build_id, int profile,
-                             tmt_mutant_list *out) {
+                             bool source_margins, tmt_mutant_list *out) {
   bool probe = (s->probe_eligible != 0 && profile != TMT_PROFILE_SOURCE_ONLY);
   char repl[256];
   char desc[256];
@@ -1006,7 +1006,8 @@ void tmt_expand_site_mutants(const tmt_site *s, uint64_t build_id, int profile,
         push_mutant(out, s, build_id, TMT_RULE_INT_THRESHOLD, s->op, k_inc, repl, desc, probe);
       }
     } else if (!s->rhs_is_const && s->op >= TMT_OP_LT && s->op <= TMT_OP_GE &&
-               s->dom >= TMT_DOM_I32 && s->dom <= TMT_DOM_U64 && probe) {
+               s->dom >= TMT_DOM_I32 && s->dom <= TMT_DOM_U64 &&
+               (probe || (source_margins && !s->skip_reason[0]))) {
       /* Variable RHS margin: cast RHS to the exact common comparison type T so probe & source match */
       size_t lhs_len = (s->op_end_off >= s->start_off) ? (s->op_end_off - s->start_off) : 0;
       size_t roff = (s->rhs_start_off >= s->start_off) ? (s->rhs_start_off - s->start_off) : 0;
@@ -1021,10 +1022,10 @@ void tmt_expand_site_mutants(const tmt_site *s, uint64_t build_id, int profile,
       if (lhs_len <= elen && roff + rlen <= elen && rlen > 0) {
         snprintf(repl, sizeof(repl), "%.*s ((%s)(%.*s) - %s)",
                  (int)lhs_len, s->expr_text, cast_ty, (int)rlen, s->expr_text + roff, one_lit);
-        push_mutant(out, s, build_id, TMT_RULE_CMP_MARGIN, 1u, 0, repl, "variable RHS margin -1", true);
+        push_mutant(out, s, build_id, TMT_RULE_CMP_MARGIN, 1u, 0, repl, "variable RHS margin -1", probe);
         snprintf(repl, sizeof(repl), "%.*s ((%s)(%.*s) + %s)",
                  (int)lhs_len, s->expr_text, cast_ty, (int)rlen, s->expr_text + roff, one_lit);
-        push_mutant(out, s, build_id, TMT_RULE_CMP_MARGIN, 2u, 0, repl, "variable RHS margin +1", true);
+        push_mutant(out, s, build_id, TMT_RULE_CMP_MARGIN, 2u, 0, repl, "variable RHS margin +1", probe);
       }
     }
   } else if (s->rule == TMT_RULE_LOGICAL_OP) {

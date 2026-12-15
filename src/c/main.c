@@ -20,6 +20,7 @@ static void print_help(void) {
     "Key options (an option that takes a value also accepts it after =, as in --format=json):\n"
     "  --dir <DIR>                   Project root directory (default: .)\n"
     "  --build-cmd <CMD>             Build command (instrumented CC=tmt-cc, CXX=tmt-cxx; max 8191 bytes)\n"
+    "  --build-cmd-file <PATH>       Read the build command from a file (max 65535 bytes, relative to invocation)\n"
     "  --test-cmd <CMD>              Test command (max 8191 bytes). Keeps configured test_files unless --no-test-files is set\n"
     "  --test-file-cmd <CMD>         Per-file test command template (max 8191 bytes)\n"
     "  --include <GLOB>              Include C source glob (repeatable, max 256; overrides tmt.toml include)\n"
@@ -36,6 +37,7 @@ static void print_help(void) {
     "                                them again; a failure kills them (evidence: sanitizer). tmt.toml: sanitizer_build_cmd\n"
     "  --sanitizer-test-cmd <CMD>    Test command for that build (default: --test-cmd; tmt.toml: sanitizer_test_cmd)\n"
     "  --sanitizer-scope <SCOPE>     Which survivors to re-run: oob-suspect (default) or all (tmt.toml: sanitizer_scope)\n"
+    "  --source-only --rule comparison-margin  Rebuild guarded margins across all executables\n"
     "  --mutators <PROFILE>          targeted | logic | full | conventional | source-only\n"
     "  --rule <RULE>                 Only mutants of this rule (repeatable, max 16; --list-rules)\n"
     "  --exclude-rule <RULE>         Leave out mutants of this rule (repeatable, max 16)\n"
@@ -172,6 +174,18 @@ int main(int argc, char **argv) {
     return 1;
   }
   cfg = base_cfg;
+  if (cfg.build_cmd_file) {
+    FILE *fp = fopen(cfg.build_cmd_file, "rb");
+    size_t n = fp ? fread(cfg.build_cmd, 1, sizeof(cfg.build_cmd), fp) : 0;
+    bool valid = n && n < sizeof(cfg.build_cmd) && !ferror(fp) && !memchr(cfg.build_cmd, 0, n);
+    if (fp) fclose(fp);
+    if (!valid) {
+      fprintf(stderr, "targeted-mutation-c: --build-cmd-file: expected 1 to 65535 readable bytes without NUL: %s\n",
+              cfg.build_cmd_file);
+      return 1;
+    }
+    cfg.build_cmd[n] = 0;
+  }
   if (cfg.noop_options[0]) {
     /* also with --quiet: a CI job that passes one of them should learn it has no effect */
     fprintf(stderr, "targeted-mutation-c: note: %s %s accepted for parity with the other TMT tools and %s nothing "

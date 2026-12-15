@@ -968,7 +968,7 @@ static void write_obj_sidecar(const char *workdir, const char *obj_path, int pro
     tmt_mutant_list expanded = {0};
     for (size_t i = 0; i < sites->count; i++) {
       expanded.count = 0;
-      tmt_expand_site_mutants(&sites->items[i], bid, profile, &expanded);
+      tmt_expand_site_mutants(&sites->items[i], bid, profile, false, &expanded);
       for (size_t j = 0; j < expanded.count; j++) {
         tmt_append_mutant_json(&sb, &expanded.items[j]);
         sb_append_str(&sb, "\n");

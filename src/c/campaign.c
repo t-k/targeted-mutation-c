@@ -1723,6 +1723,14 @@ static void format_duration_eta(double sec, char *out, size_t cap) {
   }
 }
 
+static bool source_margins_requested(const tmt_config *cfg) {
+  if (cfg->profile != TMT_PROFILE_SOURCE_ONLY) return false;
+  for (int i = 0; i < cfg->only_rule_count; i++) {
+    if (strcmp(cfg->only_rules[i], "comparison-margin") == 0) return true;
+  }
+  return false;
+}
+
 int tmt_run_list(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_stats *stats) {
   memset(stats, 0, sizeof(*stats));
   /* Large (the target lists): kept off the stack; one run at a time */
@@ -1786,7 +1794,7 @@ int tmt_run_list(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_stats *
     stats->total_sites += (uint32_t)sites.count;
     for (size_t k = 0; k < sites.count; k++) {
       sites.items[k].site_id = (uint32_t)k;
-      tmt_expand_site_mutants(&sites.items[k], 0, cfg->profile, mutants);
+      tmt_expand_site_mutants(&sites.items[k], 0, cfg->profile, source_margins_requested(cfg), mutants);
     }
     tmt_site_list_free(&sites);
   }
@@ -2655,8 +2663,24 @@ static void *eval_worker_fn(void *arg) {
       char sev[32] = {0}, sdet[256] = {0};
       double build_sec = 0, test_sec = 0;
       tmt_compile_list compiles = {0};
-      tmt_source_replay_mutant(wp->cfg, wp->abs_proj, wp->workdir, i, wp->mutant_timeout, m, &sv, sev, sdet,
-                               &test_sec, &build_sec, wp->cfg->quiet || wp->source_total < 2 ? NULL : &compiles);
+      tmt_mutant formed;
+      const tmt_mutant *rebuilt = m;
+      if (m->rule == TMT_RULE_CMP_MARGIN) {
+        formed = *m;
+        if (tmt_margin_source_form(m, formed.replacement, sizeof(formed.replacement)) != 0 ||
+            source_span_has_break(wp->abs_proj, m)) {
+          sv = TMT_V_NON_VIABLE;
+          snprintf(sev, sizeof(sev), "static");
+          snprintf(sdet, sizeof(sdet), "no safe single-line comparison margin rewrite");
+          rebuilt = NULL;
+        } else {
+          rebuilt = &formed;
+        }
+      }
+      if (rebuilt) {
+        tmt_source_replay_mutant(wp->cfg, wp->abs_proj, wp->workdir, i, wp->mutant_timeout, rebuilt, &sv, sev, sdet,
+                                 &test_sec, &build_sec, wp->cfg->quiet || wp->source_total < 2 ? NULL : &compiles);
+      }
       if (tmt_runner_interrupted(&sig_code)) {
         pthread_mutex_lock(&wp->mu);
         wp->stats->interrupted = true;
@@ -2670,7 +2694,7 @@ static void *eval_worker_fn(void *arg) {
       snprintf(m->evidence, sizeof(m->evidence), "%s", sev);
       if (sdet[0]) snprintf(m->detail, sizeof(m->detail), "%s", sdet);
       pthread_mutex_lock(&wp->mu);
-      wp->stats->source_replays++;
+      if (rebuilt) wp->stats->source_replays++;
       note_repeated_compiles(wp, &compiles);
       wp_record_replay_locked(wp, m->duration_sec, build_sec, test_sec);
       record_checkpoint(wp->cfg->checkpoint_path, wp->ckpt_fp, m);
@@ -4201,7 +4225,7 @@ static int run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_s
   size_t undo_count_before = undo_mutants.count;
   tmt_mutant_list all_mutants = {0};
   for (size_t i = 0; i < sites.count; i++) {
-    tmt_expand_site_mutants(&sites.items[i], manifest_bid, cfg->profile, &all_mutants);
+    tmt_expand_site_mutants(&sites.items[i], manifest_bid, cfg->profile, source_margins_requested(cfg), &all_mutants);
   }
   for (size_t i = 0; i < undo_mutants.count; i++) {
     tmt_mutant_list_push(&all_mutants, &undo_mutants.items[i]);
@@ -4807,7 +4831,7 @@ static int run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_s
       return 1;
     }
     *sanitizer_cfg = *cfg;
-    memcpy(sanitizer_cfg->build_cmd, cfg->sanitizer_build_cmd, sizeof(sanitizer_cfg->build_cmd));
+    memcpy(sanitizer_cfg->build_cmd, cfg->sanitizer_build_cmd, sizeof(cfg->sanitizer_build_cmd));
     if (cfg->sanitizer_test_cmd[0]) {
       memcpy(sanitizer_cfg->test_cmd, cfg->sanitizer_test_cmd, sizeof(sanitizer_cfg->test_cmd));
     }

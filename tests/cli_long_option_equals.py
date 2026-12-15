@@ -62,7 +62,7 @@ def run(*args):
 valid = {"--sanitizer-baseline-timeout": "10", "--sanitizer-jobs": "1", "--sanitizer-scope": "all", "--format": "json", "--lines": "a.c:2-2", "--parse-arg": "-DX=1", "--mutators": "full",
          "--rule": "comparison-boundary", "--exclude-rule": "comparison-boundary", "--jobs": "1",
          "--shard": "1/2", "--min-score": "0", "--timeout": "5", "--network": "inherit",
-         "--dir": ".", "--work-dir": "wd", "--build-cmd": "true", "--test-cmd": "true",
+         "--dir": ".", "--work-dir": "wd", "--build-cmd": "true", "--build-cmd-file": "a.c", "--test-cmd": "true",
          "--test-file-cmd": "true {}", "--test-files": "t/*.sh", "--include": "a.c", "--exclude": "b.c",
          "--clone-exclude": "build", "--candidate": "0", "--audit": "1", "--sanitizer-build-cmd": "true",
          "--sanitizer-test-cmd": "true", "--baseline-timeout": "10", "--build-timeout": "10",
