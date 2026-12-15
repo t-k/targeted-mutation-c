@@ -3162,6 +3162,8 @@ static size_t pick_copy_to_evaluate(const tmt_mutant_list *mutants, const size_t
   return 0;
 }
 
+#define MARGIN_RECHECK "Build and test one executable at a time with --no-test-files --rule comparison-margin and the same --lines selection."
+
 static void require_source_copy(tmt_mutant *m) {
   if (m->rule == TMT_RULE_CMP_MARGIN) {
     /* The probe refuses a margin at the type's limit at run time; rewritten source would wrap
@@ -3169,7 +3171,7 @@ static void require_source_copy(tmt_mutant *m) {
     m->verdict = TMT_V_NON_VIABLE;
     snprintf(m->evidence, sizeof(m->evidence), "static");
     snprintf(m->detail, sizeof(m->detail),
-             "variable-margin mutants need a probe; not evaluated for a source that runs in several executables");
+             "variable-margin mutants need a probe; not evaluated across copies. " MARGIN_RECHECK);
   } else {
     m->probe_eligible = 0;
     m->uses_source_replay = 1;
@@ -3228,7 +3230,7 @@ static int collapse_build_copies(tmt_mutant_list *mutants, const trace_summary *
   size_t *order = sorted_copy_indices(mutants);
   bool *dropped = (bool *)calloc(mutants->count, sizeof(bool));
   if (!order || !dropped) { free(order); free(dropped); return -1; }
-  size_t rebuilds = 0;
+  size_t rebuilds = 0, skipped_margins = 0;
   for (size_t begin = 0; begin < mutants->count; ) {
     size_t end = copy_group_end(mutants, order, begin);
     size_t n = end - begin;
@@ -3241,11 +3243,16 @@ static int collapse_build_copies(tmt_mutant_list *mutants, const trace_summary *
       kept->build_copies = (uint32_t)n;
       if (force_source) {
         require_source_copy(kept);
-        if (kept->uses_source_replay) rebuilds++;
+        if (kept->rule == TMT_RULE_CMP_MARGIN) skipped_margins++;
+        else rebuilds++;
       }
       stats->merged_build_copies += (uint32_t)(n - 1);
     }
     begin = end;
+  }
+  if (skipped_margins && !quiet) {
+    fprintf(stderr, "[tmtc] %zu comparison-margin mutant(s) not evaluated across copies and excluded from the score. "
+                    MARGIN_RECHECK "\n", skipped_margins);
   }
   if (rebuilds && !quiet) {
     const char *reason = verify_unreached ? "--verify-unreached requires checking all copies" :

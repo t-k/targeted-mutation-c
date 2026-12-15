@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.16.1 (2026-12-15)
+
+### Fixed
+
+- Report how many comparison margins were excluded from the score across build copies and explain how to check each executable separately.
+
 ## 0.16.0 (2026-12-15)
 
 ### Added

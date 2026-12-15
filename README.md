@@ -40,7 +40,7 @@ From the target checkout on an arm64 Mac, stage the verified Linux package befor
 
 ```sh
 mkdir -p .tmt-tools
-gh release download v0.16.0 -R t-k/targeted-mutation-c -D .tmt-tools -p SHA256SUMS.txt -p targeted-mutation-c-linux-arm64.tar.gz
+gh release download v0.16.1 -R t-k/targeted-mutation-c -D .tmt-tools -p SHA256SUMS.txt -p targeted-mutation-c-linux-arm64.tar.gz
 (cd .tmt-tools && grep 'targeted-mutation-c-linux-arm64.tar.gz$' SHA256SUMS.txt | shasum -a 256 -c -) &&
 sbx vault --image targeted-fuzzing-dev:latest --cpus 4 --memory 6G -- sh -ec '
   tar -xzf .tmt-tools/targeted-mutation-c-linux-arm64.tar.gz -C /tmp
@@ -120,7 +120,7 @@ Mutants are ordered by source position, and `--shard` splits source mutants, not
 Consequences and limits:
 
 - Such projects need `--test-cmd` even when `--test-file-cmd` is used, because a rebuild is judged by the full command.
-- Variable-margin mutants (`comparison-margin`) depend on the probe's run-time limit check and are reported `non-viable` for sources that run in several executables.
+- Variable-margin mutants (`comparison-margin`) depend on the probe's run-time limit check and are reported `non-viable` for sources that run in several executables. They are excluded from the score, so even 100% can leave margins unchecked. To check them, build and run just one executable per analysis with `--no-test-files --rule comparison-margin` and the original `--lines` selection. Repeat for each executable. Individual runs cannot establish the result of mutating all copies together.
 - Which copies run is taken from the baseline. If a test starts a second executable only when the first one's output changes, a one-copy probe can still differ from the source mutation; run with `--verify-unreached` to have every multi-copy mutant judged by a rebuild.
 - Copies are matched by position and replacement text. The same source compiled with different operand types (different `-D` type selections) yields different replacement casts and is not merged.
 - The same expression in `#if` / `#else` arms gets one ID per arm, numbered among the arms the run can see; narrowing `--lines` to a later arm changes which arm holds the original ID.
