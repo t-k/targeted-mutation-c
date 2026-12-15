@@ -25,11 +25,13 @@ else exit 0; fi
             build = detect + 'echo "build $id" >>"$log"; echo "error: invalid build" >&2; exit 1'
         if result == "timeout" and progress != "on":
             build = detect + 'echo "build $id" >>"$log"; sleep 10'
+        # Allow a delayed first progress tick on loaded macOS runners.
+        delay = 0.6 if progress == "on" else 0.15
         test = detect + f"""
 attempt=first
 if grep -q "end $id first" "$log" 2>/dev/null; then attempt=retry; fi
 echo "start $id $attempt" >>"$log"
-sleep 0.15
+sleep {delay}
 echo "end $id $attempt" >>"$log"
 case {result}-$attempt in
     timeout-*) sleep 10;;
