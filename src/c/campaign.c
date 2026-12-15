@@ -3186,7 +3186,7 @@ static size_t pick_copy_to_evaluate(const tmt_mutant_list *mutants, const size_t
   return 0;
 }
 
-#define MARGIN_RECHECK "Build and test one executable at a time with --no-test-files --rule comparison-margin and the same --lines selection."
+#define MARGIN_RECHECK "Use --source-only --rule comparison-margin --no-test-files to rebuild all copies, or probe one executable at a time. Keep the same --lines."
 
 static void require_source_copy(tmt_mutant *m) {
   if (m->rule == TMT_RULE_CMP_MARGIN) {
@@ -3195,7 +3195,7 @@ static void require_source_copy(tmt_mutant *m) {
     m->verdict = TMT_V_NON_VIABLE;
     snprintf(m->evidence, sizeof(m->evidence), "static");
     snprintf(m->detail, sizeof(m->detail),
-             "variable-margin mutants need a probe; not evaluated across copies. " MARGIN_RECHECK);
+             "variable-margin probe not evaluated across copies. " MARGIN_RECHECK);
   } else {
     m->probe_eligible = 0;
     m->uses_source_replay = 1;
