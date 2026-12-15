@@ -409,8 +409,9 @@ size_t tmt_utf8_seq_len(const unsigned char *p);
 char *tmt_read_file(const char *path, size_t *out_len);
 int tmt_write_file_atomic(const char *path, const void *data, size_t len);
 int tmt_mkdir_p(const char *path);
-/* A copy of a regular file with its mode and times, at a path that must not exist yet */
-int tmt_copy_file(const char *src, const char *dst);
+/* A copy of a regular file with its mode and times, at a path (relative to dirfd, as for openat)
+   that must not exist yet */
+int tmt_copy_file(const char *src, int dirfd, const char *dst);
 void tmt_sha256(const uint8_t *data, size_t len, uint8_t out[32]);
 void tmt_sha256_hex(const uint8_t *data, size_t len, char out[65]);
 int tmt_sha256_file_hex(const char *path, char out[65]);
@@ -508,6 +509,7 @@ typedef struct tmt_header_context_s {
   bool scanned;
   bool incomplete;
   bool reused; /* recorded by an earlier build whose output is still in place */
+  size_t alternatives; /* reused: how many flag sets recorded for the same source are in place */
   tmt_strbuf includes;
 } tmt_header_context;
 
@@ -524,6 +526,7 @@ void tmt_header_context_record(const char *workdir, uint64_t build_id, const cha
 tmt_header_context *tmt_header_contexts_load(const char *workdir, uint64_t build_id, size_t *count);
 const tmt_header_context *tmt_header_context_find(tmt_header_context *contexts, size_t count,
                                                   const char *header);
+const tmt_header_context *tmt_source_context_find(const tmt_header_context *contexts, size_t count, const char *source);
 void tmt_header_contexts_free(tmt_header_context *contexts, size_t count);
 
 /* scan_diag.c */

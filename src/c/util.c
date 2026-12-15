@@ -178,11 +178,11 @@ int tmt_write_file_atomic(const char *path, const void *data, size_t len) {
   return 0;
 }
 
-int tmt_copy_file(const char *src, const char *dst) {
+int tmt_copy_file(const char *src, int dirfd, const char *dst) {
   int in = open(src, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
   if (in < 0) return -1;
   struct stat st;
-  int out = fstat(in, &st) == 0 && S_ISREG(st.st_mode) ? open(dst, O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC, 0600) : -1;
+  int out = fstat(in, &st) == 0 && S_ISREG(st.st_mode) ? openat(dirfd, dst, O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC, 0600) : -1;
   if (out < 0) {
     close(in);
     return -1;
@@ -210,7 +210,7 @@ int tmt_copy_file(const char *src, const char *dst) {
   ok = close(out) == 0 && ok;
   if (!ok) {
     int saved = errno;
-    unlink(dst);
+    (void)unlinkat(dirfd, dst, 0);
     errno = saved;
   }
   return ok ? 0 : -1;

@@ -58,6 +58,23 @@ def check(root, row):
     assert "part.h " + place in result.stderr, ctx
 
 
+def check_branches(root):
+    """Alone, the header offers as many sites, but those of the branch the build leaves out."""
+    root.mkdir()
+    (root / "part.h").write_text("#ifdef OWNER\nstatic inline int hit(int x) { return x >= 6; }\n#else\n"
+                                 "static inline int hit(int x) { return x >= 9; }\n#endif\n")
+    (root / "owner.c").write_text('#define OWNER 1\n#include "part.h"\n#ifndef REAL_BUILD\n#error driver only\n#endif\n'
+                                  "int main(void) { return !hit(6) || hit(5); }\n")
+    driver = root / "driver.sh"
+    driver.write_text('#!/bin/sh\nexec ' + CC + ' -DREAL_BUILD "$@"\n')
+    driver.chmod(0o755)
+    args = [tmtc, "analyze", "--no-config", "--dir", str(root), "--format", "json", "--source-only",
+            "--rule", "comparison-boundary", "--build-cmd", "$CC owner.c -o app", "--test-cmd", "./app", "part.h"]
+    result = subprocess.run(args, env=dict(os.environ, TMT_REAL_CC=str(driver)), capture_output=True, text=True, timeout=120)
+    report = json.loads(result.stdout)
+    assert [(f["line"], f["verdict"]) for f in report["findings"]] == [(2, "killed")], (result.stderr, report)
+
+
 def check_hidden(root):
     """On its own the header parses cleanly only because its code is left out: the unit is kept."""
     root.mkdir()
@@ -79,5 +96,6 @@ with open(table) as cases:
     rows = list(csv.DictReader(cases, delimiter="\t"))
 for i, row in enumerate(rows):
     check(Path(scratch).resolve() / str(i), row)
+check_branches(Path(scratch).resolve() / "branches")
 check_hidden(Path(scratch).resolve() / "hidden")
 print(f"[cli] Headers scanned in their translation unit verified ({len(rows)} cases).")

@@ -9,7 +9,7 @@
 
 ### Changed
 
-- Headers are scanned inside the translation unit that includes them, as `.inc` files already were, so declarations and macros before the `#include` are visible. This can find mutants that were missed before. If the unit has parse errors that the header alone does not, the header is scanned on its own.
+- Headers are scanned inside the translation unit that includes them, as `.inc` files already were, so declarations and macros before the `#include` are visible. This can find mutants that were missed before. If the unit has parse errors, the header is scanned on its own when that gives fewer errors and keeps every mutation site found in the unit.
 
 ### Fixed
 

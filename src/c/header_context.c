@@ -86,8 +86,10 @@ static bool parse_context(char *record, size_t len, tmt_header_context *ctx) {
   return true;
 }
 
+/* This build's own compiles first, then those an earlier build recorded */
 static int compare_context(const void *a, const void *b) {
   const tmt_header_context *x = a, *y = b;
+  if (x->reused != y->reused) return x->reused ? 1 : -1;
   size_t common = x->record_len < y->record_len ? x->record_len : y->record_len;
   int order = memcmp(x->record, y->record, common);
   if (order != 0) return order;
@@ -185,10 +187,9 @@ void tmt_compile_record_save(const char *source, const char *directory, const ch
 }
 
 /* The compile a stored record describes, if key is the one it was made with and its output is still
-   the file that compile wrote. *dead: the output is gone or rewritten, so it never will be again */
-static char *live_compile(const char *path, const char *key, size_t *len, bool *dead) {
+   the file that compile wrote. A record that fails is left where it is: another run may be replacing it */
+static char *live_compile(const char *path, const char *key, size_t *len) {
   char *record = read_record(path, len);
-  *dead = true;
   if (!record) return NULL;
   const char *fields[3];
   size_t off = 0;
@@ -202,8 +203,7 @@ static char *live_compile(const char *path, const char *key, size_t *len, bool *
     off = (size_t)(end - record) + 1;
   }
   char now[160];
-  *dead = !output_identity(fields[1], now) || strcmp(now, fields[2]) != 0;
-  if (*dead || strcmp(fields[0], key) != 0) {
+  if (strcmp(fields[0], key) != 0 || !output_identity(fields[1], now) || strcmp(now, fields[2]) != 0) {
     free(record);
     return NULL;
   }
@@ -217,18 +217,15 @@ tmt_header_context *tmt_compile_records_merge(const char *abs_proj, const char *
   char dir[PATH_MAX];
   DIR *d = compile_records_dir(abs_proj, false, dir) ? opendir(dir) : NULL;
   if (!d) return contexts;
-  size_t current = *count;
   struct dirent *entry;
   while ((entry = readdir(d)) != NULL) {
     if (strlen(entry->d_name) != 64 || strspn(entry->d_name, "0123456789abcdef") != 64) continue;
     char path[PATH_MAX + 80];
     snprintf(path, sizeof(path), "%s/%.64s", dir, entry->d_name);
     size_t len = 0;
-    bool dead = false;
-    char *record = live_compile(path, key, &len, &dead);
-    if (dead) unlink(path);
-    bool known = false; /* this build's own records are stored as well */
-    for (size_t i = 0; record && i < current && !known; i++) {
+    char *record = live_compile(path, key, &len);
+    bool known = false; /* this build's own records are stored as well, and one compile per output */
+    for (size_t i = 0; record && i < *count && !known; i++) {
       known = contexts[i].record_len == len && memcmp(contexts[i].record, record, len) == 0;
     }
     if (!record || known) {
@@ -245,7 +242,22 @@ tmt_header_context *tmt_compile_records_merge(const char *abs_proj, const char *
   }
   closedir(d);
   if (*count > 1) qsort(contexts, *count, sizeof(*contexts), compare_context);
+  for (size_t i = 0; i < *count; i++) {
+    for (size_t j = 0; contexts[i].reused && j < *count; j++) {
+      contexts[i].alternatives += contexts[j].reused && strcmp(contexts[i].source, contexts[j].source) == 0;
+    }
+  }
   return contexts;
+}
+
+const tmt_header_context *tmt_source_context_find(const tmt_header_context *contexts, size_t count, const char *source) {
+  /* Sorted records give the same choice regardless of parallel compile order. */
+  for (size_t i = 0; i < count; i++) {
+    char resolved[PATH_MAX];
+    if (strcmp(contexts[i].source, source) != 0) continue;
+    return realpath(contexts[i].input_path, resolved) && strcmp(resolved, source) == 0 ? &contexts[i] : NULL;
+  }
+  return NULL;
 }
 
 static void collect_include(const char *path, void *data) {

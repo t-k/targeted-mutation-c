@@ -14,10 +14,10 @@ BUILD = "$CC -c a.c -o a.o && $CC main.c a.o -o bin/app"
 OLD = 1_600_000_000_123_456_789
 
 
-def analyze(root, tmp, *extra, build=BUILD, test="./bin/app"):
+def analyze(root, tmp, *extra, build=BUILD, test="./bin/app", env={}):
     args = [tmtc, "analyze", "--dir", str(root), "--format", "json", "--build-cmd", build, "--test-cmd", test,
             *extra, "a.c"]
-    result = subprocess.run(args, env=dict(os.environ, TMPDIR=str(tmp)), capture_output=True, text=True, timeout=120)
+    result = subprocess.run(args, env=dict(os.environ, TMPDIR=str(tmp), **env), capture_output=True, text=True, timeout=120)
     return result, json.loads(result.stdout) if result.stdout else None
 
 
@@ -121,6 +121,62 @@ def check_links(root):
     assert undefined.returncode == 1 and app.read_bytes() == original and not list(tmp.iterdir()), undefined
 
 
+def driver(root, body):
+    """A compiler whose links of bin/app (or link) misbehave as body says."""
+    path = root / "driver.sh"
+    path.write_text(f'#!/bin/sh\nfor a in "$@"; do last=$out; out=$a; [ "$last" = -o ] && target=$a; done\n{body}\n'
+                    f'exec {CC} "$@"\n')
+    path.chmod(0o755)
+    return dict(TMT_REAL_CC=str(path))
+
+
+def check_cut_link(root, leaves):
+    """The run is interrupted while the linker has deleted, or half written, the program."""
+    app, tmp = project(root)
+    original = plain_program(root, app)
+    env = driver(root, f'case "$target" in bin/app) rm -f bin/app; {leaves}; touch started; sleep 30;; esac')
+    args = [tmtc, "analyze", "--dir", str(root), "--no-config", "--restore-outputs", "--build-cmd", BUILD,
+            "--test-cmd", "true", "a.c"]
+    run = subprocess.Popen(args, env=dict(os.environ, TMPDIR=str(tmp), **env), stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    deadline = time.time() + 60
+    while not (root / "started").exists() and run.poll() is None and time.time() < deadline:
+        time.sleep(.02)
+    run.send_signal(signal.SIGINT)
+    _, err = run.communicate(timeout=60)
+    assert run.returncode == 130 and app.read_bytes() == original, (run.returncode, err)
+    assert app.stat().st_mtime_ns // 1000 == OLD // 1000 and not list(tmp.iterdir()), (err, list(tmp.iterdir()))
+
+
+def check_driver(root):
+    app, tmp = project(root)
+    original = plain_program(root, app)
+    # A link that fails after writing part of its output
+    env = driver(root, 'case "$target" in bin/app) echo partial > bin/app; exit 1;; esac')
+    partial, _ = analyze(root, tmp, "--no-config", "--restore-outputs", env=env)
+    assert partial.returncode == 1 and app.read_bytes() == original and not list(tmp.iterdir()), partial
+    # A driver that writes through a link named as the output
+    (root / "link").symlink_to("bin/app")
+    env = driver(root, 'if [ "$target" = link ]; then '
+                       'set -- $(printf "%s\\n" "$@" | sed "s,^link$,bin/app,"); fi')
+    through, report = analyze(root, tmp, "--no-config", "--restore-outputs", env=env, build=BUILD.replace("-o bin/app", "-o link"))
+    assert through.returncode == 0 and report["summary"]["killed"] > 0, (through, report)
+    assert (root / "link").is_symlink() and app.read_bytes() == original, through
+    assert not list(tmp.iterdir()), list(tmp.iterdir())
+
+
+def check_moved_directory(root):
+    """A directory swapped for a link during the run: nothing is written through it, the copy is kept."""
+    app, tmp = project(root)
+    original = plain_program(root, app)
+    outside = root.parent / "outside-restore"
+    outside.mkdir()
+    result, _ = analyze(root, tmp, "--no-config", "--restore-outputs", "--report-only",
+                        test=f"./bin/app && mv bin old-bin && ln -s {outside} bin")
+    assert not list(outside.iterdir()), (result, list(outside.iterdir()))
+    kept = [p for p in tmp.rglob("*") if p.is_file()]
+    assert len(kept) == 1 and kept[0].read_bytes() == original and str(kept[0].parent) in result.stderr, (kept, result)
+
+
 def check_interrupt(root):
     app, tmp = project(root)
     original = plain_program(root, app)
@@ -159,5 +215,9 @@ for i, row in enumerate(rows):
 check_edges(Path(scratch).resolve() / "edges")
 check_links(Path(scratch).resolve() / "links")
 check_interrupt(Path(scratch).resolve() / "interrupt")
+check_cut_link(Path(scratch).resolve() / "deleted", "true")
+check_cut_link(Path(scratch).resolve() / "half", "echo partial > bin/app")
+check_driver(Path(scratch).resolve() / "driver")
+check_moved_directory(Path(scratch).resolve() / "moved")
 check_several(Path(scratch).resolve() / "several")
 print(f"[cli] Replaced program notice and --restore-outputs verified ({len(rows)} cases).")

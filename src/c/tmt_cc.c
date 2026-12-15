@@ -606,59 +606,67 @@ static void record_output_kind(const char *path, const struct stat *checked, con
   close(fd);
 }
 
-/* A program of the project's own that a link is about to write over (R in the log). With
-   --restore-outputs (TMT_SAVED_OUTPUTS) it is first copied there, under the name
-   restore_output (campaign.c) looks for */
+/* What a link does to the file that stands at its output, logged for tmtc:
+     R  about to link over a program that is not instrumented. With --restore-outputs
+        (TMT_SAVED_OUTPUTS) it is first copied there, under the name restore_output (campaign.c)
+        looks for
+     B  about to link over an instrumented one
+     C  the link succeeded
+     F  the link failed
+   each with the identity of the file then at the path (zeros for none). It is written before the
+   link too: an interrupt stops the wrapper together with the linker. */
 typedef struct {
-  char path[PATH_MAX]; /* empty when the link replaces nothing to speak of */
-  char saved[PATH_MAX + 80]; /* the copy this link made of it, if any */
-} replaced_output;
+  char path[PATH_MAX]; /* the file itself, links resolved; empty when there was none */
+  out_state before;
+} link_target;
 
-static int note_replaced_output(const char *link_out, replaced_output *r) {
-  r->path[0] = r->saved[0] = '\0';
-  const char *log = getenv("TMT_OUTPUTS_LOG"), *dir = getenv("TMT_SAVED_OUTPUTS");
-  char path[PATH_MAX];
+static void log_link_target(const link_target *t, char kind) {
+  const char *log = getenv("TMT_OUTPUTS_LOG");
+  if (!t->path[0] || !log || !log[0]) return;
+  out_state o = output_state(t->path);
+  if (!o.exists) memset(&o.st, 0, sizeof(o.st));
+  int fd = open(log, O_WRONLY | O_APPEND | O_NOFOLLOW);
+  if (fd < 0) return;
+  char line[PATH_MAX + 160];
+  int n = snprintf(line, sizeof(line), "%llu\t%llu\t%lld\t%lld\t%ld\t%c\t%s\n", (unsigned long long)o.st.st_dev,
+                   (unsigned long long)o.st.st_ino, (long long)o.st.st_size, (long long)TMT_STAT_MTIME(o.st).tv_sec,
+                   (long)TMT_STAT_MTIME(o.st).tv_nsec, kind, t->path);
+  if (n > 0 && (size_t)n < sizeof(line)) {
+    lock_fd(fd, true);
+    ssize_t w = write(fd, line, (size_t)n);
+    (void)w;
+    lock_fd(fd, false);
+  }
+  close(fd);
+}
+
+static int begin_link(const char *link_out, link_target *t) {
   struct stat st;
-  if (!log || !log[0] || !realpath(link_out, path) || strpbrk(path, "\t\n\r") || lstat(path, &st) != 0 ||
-      !S_ISREG(st.st_mode) || st.st_size == 0 || holds_instrumented_code(path, &st)) {
+  const char *dir = getenv("TMT_SAVED_OUTPUTS");
+  t->path[0] = '\0';
+  if (!realpath(link_out, t->path) || strpbrk(t->path, "\t\n\r") || lstat(t->path, &st) != 0 ||
+      !S_ISREG(st.st_mode)) {
+    t->path[0] = '\0';
+    return 0;
+  }
+  t->before = output_state(t->path);
+  if (st.st_size == 0) return 0; /* a placeholder (mktemp), no program */
+  if (holds_instrumented_code(t->path, &st)) {
+    log_link_target(t, 'B');
     return 0;
   }
   if (dir && dir[0]) {
-    char key[65];
-    tmt_sha256_hex((const uint8_t *)path, strlen(path), key);
-    snprintf(r->saved, sizeof(r->saved), "%s/%s", dir, key);
+    char key[65], saved[PATH_MAX + 80];
+    tmt_sha256_hex((const uint8_t *)t->path, strlen(t->path), key);
+    snprintf(saved, sizeof(saved), "%s/%s", dir, key);
     /* The first one saved is what stood there before the run */
-    if (tmt_copy_file(path, r->saved) != 0) {
-      r->saved[0] = '\0';
-      if (errno != EEXIST) {
-        fprintf(stderr, "tmt-cc: --restore-outputs: cannot save %s (%s); not linking over it\n", path, strerror(errno));
-        return -1;
-      }
+    if (tmt_copy_file(t->path, AT_FDCWD, saved) != 0 && errno != EEXIST) {
+      fprintf(stderr, "tmt-cc: --restore-outputs: cannot save %s (%s); not linking over it\n", t->path, strerror(errno));
+      return -1;
     }
   }
-  snprintf(r->path, sizeof(r->path), "%s", path);
+  log_link_target(t, 'R');
   return 0;
-}
-
-/* After the link: logged when instrumented code stands in the program's place, or nothing does (a
-   linker may delete the output of a link it cannot finish) */
-static void record_replaced_output(const replaced_output *r) {
-  struct stat now;
-  const char *log = getenv("TMT_OUTPUTS_LOG");
-  if (!r->path[0] || !log) return;
-  if (lstat(r->path, &now) == 0 && !holds_instrumented_code(r->path, &now)) {
-    if (r->saved[0]) unlink(r->saved); /* untouched, or a program of plain sources: it stays */
-    return;
-  }
-  int fd = open(log, O_WRONLY | O_APPEND | O_NOFOLLOW);
-  if (fd < 0) return;
-  char line[PATH_MAX + 32];
-  int n = snprintf(line, sizeof(line), "0\t0\t0\t0\t0\tR\t%s\n", r->path);
-  lock_fd(fd, true);
-  ssize_t w = write(fd, line, (size_t)n);
-  (void)w;
-  lock_fd(fd, false);
-  close(fd);
 }
 
 /* The object a -c compile of src writes: out_path, or the source's name with .o in the working
@@ -2432,6 +2440,7 @@ int tmt_cc_main(int argc, char **argv, bool is_cxx, bool record_only) {
      instrumented) */
   const char *link_out = out_path ? out_path : "a.out";
   out_state link_before = output_state(link_out);
+  link_target target = { .path = "" };
   arg_vec archives = {0};
   if (!compile_only) collect_link_archives(&args, &archives);
   int rc = 0;
@@ -2440,9 +2449,8 @@ int tmt_cc_main(int argc, char **argv, bool is_cxx, bool record_only) {
   if (compile_only) {
     if (n_compiled_here < n_compile_sources) record_plain_compile(workdir, &args, out_path, final_cmd.items, &rc);
   } else {
-    replaced_output replaced;
-    rc = note_replaced_output(link_out, &replaced) == 0 ? run_argv_sync(final_cmd.items) : 1;
-    record_replaced_output(&replaced);
+    rc = begin_link(link_out, &target) == 0 ? run_argv_sync(final_cmd.items) : 1;
+    log_link_target(&target, rc == 0 ? 'C' : 'F');
     /* the command's last source was split out, yet the link compiled others after it into the
        same dependency file: the last source's dependencies are what the plain build leaves */
     if (last_dep_text && final_keeps_dep_flags) tmt_write_file_atomic(last_dep_path, last_dep_text, last_dep_len);
@@ -2451,7 +2459,9 @@ int tmt_cc_main(int argc, char **argv, bool is_cxx, bool record_only) {
   /* (a dry run, -###, never gets here: it is passed through) The output may be named to the
      linker alone (-Wl,-o,app): the manifest is written all the same, and only an output seen
      written is recorded for removal */
-  bool wrote = !compile_only && output_written(&link_before, link_out);
+  bool wrote = !compile_only && (output_written(&link_before, link_out) ||
+                                 /* a driver may write through a link named as the output */
+                                 (target.path[0] && output_written(&target.before, target.path)));
   /* a -c links nothing: the manifest of an earlier link (a.out) is kept */
   if (rc == 0 && !compile_only) finalize_link_manifest(workdir, build_id, &linked_objs, &archives, out_path);
   /* Only a program that holds instrumented code (from an object, or an archive member the link

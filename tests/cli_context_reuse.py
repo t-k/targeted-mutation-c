@@ -83,6 +83,25 @@ def check(root, row):
         assert "--fail-on-parse-error" in again.stderr and report["scan"]["parse_errors"] > 0, ctx
 
 
+def check_configurations(root):
+    """This build's compile wins over a recorded one, and several recorded ones are said to be ambiguous."""
+    project(root, "named")
+    (root / "a.c").write_text("#ifdef B\nint hit(int x) { return x >= 6; }\n#else\nint hit(int x) { return x >= 9; }\n#endif\n")
+    (root / "main.c").write_text("int hit(int);\nint main(void) { return 0; }\n")
+    (root / "Makefile").write_text(
+        "include mode.mk\napp: a-$(MODE).o main.c\n\t$(CC) main.c a-$(MODE).o -o app\n"
+        "a-$(MODE).o: a.c\n\t$(CC) -D$(MODE) -c a.c -o a-$(MODE).o\n")
+    (root / "mode.mk").write_text("MODE = A\n")
+    _, first = analyze(root, "a.c")
+    assert [f["line"] for f in first["findings"]] == [4], first
+    (root / "mode.mk").write_text("MODE = B\n")
+    current, second = analyze(root, "a.c")
+    assert [f["line"] for f in second["findings"]] == [2], (current.stderr, second)
+    assert REUSED not in current.stderr and "different flags" not in current.stderr, current.stderr
+    again, _ = analyze(root, "a.c")
+    assert REUSED in again.stderr and "2 earlier compiles with different flags" in again.stderr, again.stderr
+
+
 def check_unsafe_store(root):
     """A linked store is neither written through nor read, and a damaged record is ignored."""
     project(root, "named")
@@ -107,5 +126,6 @@ with open(table) as cases:
     rows = list(csv.DictReader(cases, delimiter="\t"))
 for i, row in enumerate(rows):
     check(Path(scratch).resolve() / str(i), row)
+check_configurations(Path(scratch).resolve() / "configurations")
 check_unsafe_store(Path(scratch).resolve() / "unsafe")
 print(f"[cli] Incremental compile records verified ({len(rows)} cases).")

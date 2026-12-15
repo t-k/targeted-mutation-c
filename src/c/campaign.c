@@ -1633,12 +1633,14 @@ typedef struct {
   tmt_site_list sites;
   const char **args;
   int argc;
+  char *dir; /* the file's directory; args points into it too */
   char (*resolved)[TMT_PARSE_ARG_RESOLVED_LEN]; /* what some of args point into */
 } direct_scan;
 
 static void direct_scan_free(direct_scan *d) {
   tmt_site_list_free(&d->sites);
   free(d->args);
+  free(d->dir);
   free(d->resolved);
 }
 
@@ -1651,7 +1653,8 @@ static void direct_scan_run(const tmt_config *cfg, const char *abs_proj, const c
   tmt_site_list *out = &d->sites;
   char dir_copy[PATH_MAX];
   snprintf(dir_copy, sizeof(dir_copy), "%s", abs_path);
-  char *orig_dir = dirname(dir_copy);
+  d->dir = strdup(dirname(dir_copy)); /* dirname may answer within dir_copy, which args outlives */
+  if (!d->dir) return;
   const char **cc_args = malloc((4 + TMT_PARSE_ARG_MAX + (size_t)(context ? context->argc : 0)) * sizeof(*cc_args));
   if (!cc_args) return;
   d->args = cc_args;
@@ -1660,7 +1663,7 @@ static void direct_scan_run(const tmt_config *cfg, const char *abs_proj, const c
   int cc_argc = 0;
   if (!scan_opts.translation_unit) {
     cc_args[cc_argc++] = "-iquote";
-    cc_args[cc_argc++] = orig_dir;
+    cc_args[cc_argc++] = d->dir;
   }
   int nparse = cfg->parse_arg_count < TMT_PARSE_ARG_MAX ? cfg->parse_arg_count : TMT_PARSE_ARG_MAX;
   char (*resolved)[TMT_PARSE_ARG_RESOLVED_LEN] =
@@ -1737,6 +1740,21 @@ static void direct_scan_run(const tmt_config *cfg, const char *abs_proj, const c
   d->argc = cc_argc;
 }
 
+/* Whether every mutation site of a is one of b as well */
+static bool sites_within(const tmt_site_list *a, const tmt_site_list *b) {
+  for (size_t i = 0; i < a->count; i++) {
+    const tmt_site *x = &a->items[i];
+    bool found = false;
+    for (size_t j = 0; j < b->count && !found; j++) {
+      const tmt_site *y = &b->items[j];
+      found = x->start_off == y->start_off && x->end_off == y->end_off && x->rule == y->rule && x->op == y->op &&
+              x->op_start_off == y->op_start_off && x->dom == y->dom && x->is_unsigned == y->is_unsigned;
+    }
+    if (!found) return false;
+  }
+  return true;
+}
+
 static int scan_single_file_direct(const tmt_config *cfg, const char *abs_proj,
                                    const char *abs_path, const char *rel_path,
                                    const tmt_scan_opts *sopts, tmt_site_list *out,
@@ -1749,12 +1767,12 @@ static int scan_single_file_direct(const tmt_config *cfg, const char *abs_proj,
   const char *ext = strrchr(rel_path, '.');
   if (in_unit && strcmp(ext, ".inc") != 0 && (best.rc != 0 || best.sites.parse_errors)) {
     /* Errors elsewhere in the unit, or --parse-arg -include giving it the same definitions twice,
-       say nothing about a header that parses better on its own. Fewer sites mean that its code
-       depends on the owner's macros, and that text was left out */
+       say nothing about a header that parses better on its own. A site the unit has and
+       the header alone lacks means that its code depends on the owner's macros: the unit is kept */
     direct_scan alone;
     direct_scan_run(cfg, abs_proj, abs_path, rel_path, sopts, context, false, &alone);
     if (alone.rc == 0 && (best.rc != 0 || (alone.sites.parse_errors < best.sites.parse_errors &&
-                                           alone.sites.count >= best.sites.count))) {
+                                           sites_within(&best.sites, &alone.sites)))) {
       direct_scan_free(&best);
       best = alone;
       in_unit = false;
@@ -1762,7 +1780,13 @@ static int scan_single_file_direct(const tmt_config *cfg, const char *abs_proj,
       direct_scan_free(&alone);
     }
   }
-  if (context && !cfg->quiet) show_header_context(abs_proj, rel_path, context, in_unit, best.args, best.argc);
+  if (context && !cfg->quiet) {
+    show_header_context(abs_proj, rel_path, context, in_unit, best.args, best.argc);
+    if (context->alternatives > 1) {
+      fprintf(stderr, "[tmtc] warning: %zu earlier compiles with different flags could apply and the first was used. "
+                      "Force a rebuild to use this build's own\n", context->alternatives);
+    }
+  }
   if (best.rc == 0) tmt_scan_summary_add(scan, rel_path, &best.sites, best.args, best.argc);
   int rc = best.rc;
   *out = best.sites; /* the callers free it and read its diagnostics on failure too */
@@ -3535,6 +3559,7 @@ typedef struct {
   long long size, sec;
   long nsec;
   bool keep, stale;
+  char link; /* what a link did to the program at path (begin_link in tmt_cc.c): R, B, C or F */
   const char *path;
 } out_entry;
 
@@ -3568,31 +3593,46 @@ static void saved_output_path(const char *log_path, const char *path, char out[1
 }
 
 /* Put a replaced program back with its mode and times: no newer than it was, so the next build
-   still sees what is out of date. Written beside its place, then renamed, and never over a file
-   something else put there meanwhile */
-static bool restore_output(const char *log_path, const char *path) {
-  char saved[1200], temp[PATH_MAX];
+   still sees what is out of date. ours: what stands there is the remains of a link that did not
+   finish, unless nothing has been there since. Written beside its place, then linked to its name,
+   never over a file something else put there. The path was resolved when it was saved: when its
+   directory has become a link since, or is gone, nothing is written and the copy is kept */
+static bool restore_output(const char *log_path, const char *path, bool ours) {
+  char saved[1200], dir[PATH_MAX], real_dir[PATH_MAX], temp[64];
   saved_output_path(log_path, path, saved);
   struct stat st;
   if (lstat(saved, &st) != 0) return false;
-  if (lstat(path, &st) == 0) {
-    unlink(saved); /* something wrote it after the build: that one counts */
-    return false;
+  const char *name = strrchr(path, '/') + 1;
+  snprintf(dir, sizeof(dir), "%.*s", name - path > 1 ? (int)(name - path - 1) : 1, path);
+  int dirfd = open(dir, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+  bool ok = dirfd >= 0 && realpath(dir, real_dir) != NULL;
+  if (ok && strcmp(dir, real_dir) != 0) {
+    ok = false;
+    errno = ELOOP;
   }
-  int n = snprintf(temp, sizeof(temp), "%s.tmtc-%ld", path, (long)getpid());
-  bool fits = n > 0 && (size_t)n < sizeof(temp);
-  bool ok = fits && tmt_copy_file(saved, temp) == 0;
-  if (ok) {
-    ok = link(temp, path) == 0; /* unlike rename, never over a file made meanwhile */
+  if (ok && fstatat(dirfd, name, &st, AT_SYMLINK_NOFOLLOW) == 0) {
+    if (!ours || !S_ISREG(st.st_mode)) {
+      unlink(saved); /* something wrote it after the build: that one counts */
+      close(dirfd);
+      return false;
+    }
+    ok = unlinkat(dirfd, name, 0) == 0;
+  }
+  snprintf(temp, sizeof(temp), ".tmtc-restore-%ld", (long)getpid());
+  if (ok && tmt_copy_file(saved, dirfd, temp) == 0) {
+    ok = linkat(dirfd, temp, dirfd, name, 0) == 0;
     int why = errno;
-    unlink(temp);
+    (void)unlinkat(dirfd, temp, 0);
     errno = why;
+  } else {
+    ok = false;
   }
+  int why = errno;
+  if (dirfd >= 0) close(dirfd);
   if (ok) {
     unlink(saved);
     return true;
   }
-  int why = errno;
   char clean[PATH_MAX];
   tmt_sanitize_terminal(path, clean, sizeof(clean));
   fprintf(stderr, "targeted-mutation-c: warning: could not put %s back (%s); it is kept as %s\n", clean,
@@ -3600,49 +3640,70 @@ static bool restore_output(const char *log_path, const char *path) {
   return false;
 }
 
-/* The programs of the project the build linked over (R in the log), each once: pointers into *buf,
-   both freed by the caller */
-static out_entry *replaced_outputs(const char *log_path, const char *abs_proj, char **buf, size_t *n) {
+/* What became of each program of the project a link wrote over */
+typedef struct {
+  out_entry original; /* as it was before the first link */
+  out_entry last;     /* the last thing a link logged about it */
+  bool instrumented;  /* an instrumented output was recorded at its path */
+} replaced_output;
+
+/* Pointers into *buf, both freed by the caller */
+static replaced_output *replaced_outputs(const char *log_path, const char *abs_proj, char **buf, size_t *n) {
   size_t len = 0, cap = 0, plen = strlen(abs_proj);
-  out_entry *items = NULL;
+  replaced_output *items = NULL;
   *n = 0;
   *buf = log_path[0] ? tmt_read_file(log_path, &len) : NULL;
   if (!*buf) return NULL;
   for (char *line = *buf, *nl; (nl = strchr(line, '\n')) != NULL; line = nl + 1) {
     *nl = '\0';
-    const char *path = strstr(line, "\tR\t/");
-    if (!path) continue;
-    path += 3;
-    bool seen = strncmp(path, abs_proj, plen) != 0 || path[plen] != '/';
-    for (size_t i = 0; i < *n && !seen; i++) seen = strcmp(items[i].path, path) == 0;
-    if (seen) continue;
-    if (*n == cap) {
-      size_t ncap = cap ? cap * 2 : 8;
-      out_entry *grown = (out_entry *)realloc(items, ncap * sizeof(*grown));
-      if (!grown) break;
-      items = grown;
-      cap = ncap;
+    out_entry e = { .link = 0 };
+    int off = 0;
+    if (sscanf(line, "%llu\t%llu\t%lld\t%lld\t%ld\t%n", &e.dev, &e.ino, &e.size, &e.sec, &e.nsec, &off) != 5 ||
+        off <= 0) continue;
+    if (line[off] && strchr("RBCF", line[off]) && line[off + 1] == '\t') {
+      e.link = line[off];
+      off += 2;
     }
-    memset(&items[*n], 0, sizeof(items[*n]));
-    items[(*n)++].path = path;
+    e.path = line + off;
+    if (strncmp(e.path, abs_proj, plen) != 0 || e.path[plen] != '/') continue;
+    size_t i = 0;
+    while (i < *n && strcmp(items[i].original.path, e.path) != 0) i++;
+    if (i == *n) {
+      if (e.link != 'R') continue;
+      if (*n == cap) {
+        size_t ncap = cap ? cap * 2 : 8;
+        replaced_output *grown = (replaced_output *)realloc(items, ncap * sizeof(*grown));
+        if (!grown) break;
+        items = grown;
+        cap = ncap;
+      }
+      memset(&items[*n], 0, sizeof(items[*n]));
+      items[(*n)++].original = e;
+    }
+    if (e.link) items[i].last = e;
+    else items[i].instrumented = true;
   }
   return items;
 }
 
 /* Said before the tests run: whatever else uses these programs gets the instrumented ones */
 static void note_replaced_outputs(const tmt_config *cfg, const char *abs_proj) {
-  size_t n = 0;
+  size_t n = 0, shown = 0;
   char *buf = NULL;
-  out_entry *items = replaced_outputs(cfg->outputs_log, abs_proj, &buf, &n);
-  if (n > 0) {
-    const out_entry *ptrs[5];
-    for (size_t i = 0; i < n && i < 5; i++) ptrs[i] = &items[i];
+  replaced_output *items = replaced_outputs(cfg->outputs_log, abs_proj, &buf, &n);
+  const out_entry *ptrs[5];
+  for (size_t i = 0; i < n; i++) {
+    if (!items[i].instrumented) continue; /* a program of plain sources was linked there */
+    if (shown < 5) ptrs[shown] = &items[i].original;
+    shown++;
+  }
+  if (shown > 0) {
     char names[1024];
-    name_some(abs_proj, ptrs, n, names, sizeof(names));
+    name_some(abs_proj, ptrs, shown, names, sizeof(names));
     fprintf(stderr,
             "[tmtc] note: the instrumented build replaced %zu existing program%s (%s). Do not use %s for anything "
             "else during this run. At the end %s %s\n",
-            n, n == 1 ? "" : "s", names, n == 1 ? "it" : "them", n == 1 ? "it is" : "they are",
+            shown, shown == 1 ? "" : "s", names, shown == 1 ? "it" : "them", shown == 1 ? "it is" : "they are",
             cfg->keep_instrumented_outputs ? "left instrumented (--keep-instrumented-outputs)"
             : cfg->restore_outputs         ? "restored (--restore-outputs)"
                                            : "removed (--restore-outputs puts back the replaced files)");
@@ -3651,13 +3712,26 @@ static void note_replaced_outputs(const tmt_config *cfg, const char *abs_proj) {
   free(buf);
 }
 
-/* After the instrumented outputs are removed: the replaced programs whose place is free. One the
-   build or the tests have written since is left alone */
+/* After the instrumented outputs are removed: the replaced programs whose place is free, or holds
+   only what a failed or interrupted link left. One the build or the tests have written since is
+   left alone */
 static void restore_replaced_outputs(const tmt_config *cfg, const char *abs_proj) {
   size_t n = 0, restored = 0;
   char *buf = NULL;
-  out_entry *items = replaced_outputs(cfg->outputs_log, abs_proj, &buf, &n);
-  for (size_t i = 0; i < n; i++) restored += restore_output(cfg->outputs_log, items[i].path);
+  replaced_output *items = replaced_outputs(cfg->outputs_log, abs_proj, &buf, &n);
+  for (size_t i = 0; i < n; i++) {
+    const replaced_output *r = &items[i];
+    char link = r->last.link;
+    if (logged_output_matches(&r->original)) {
+      char saved[1200]; /* never touched */
+      saved_output_path(cfg->outputs_log, r->original.path, saved);
+      unlink(saved);
+      continue;
+    }
+    bool cut = link == 'R' || link == 'B'; /* nothing logged after it: stopped with the linker */
+    restored += restore_output(cfg->outputs_log, r->original.path,
+                               cut || (link == 'F' && logged_output_matches(&r->last)));
+  }
   if (restored > 0 && !cfg->quiet) {
     fprintf(stderr, "targeted-mutation-c: restored %zu program%s the instrumented build had replaced "
                     "(--restore-outputs)\n", restored, restored == 1 ? "" : "s");
@@ -3689,12 +3763,11 @@ static size_t settle_instrumented_outputs(const tmt_config *cfg, const char *log
     out_entry e;
     int off = 0;
     if (sscanf(line, "%llu\t%llu\t%lld\t%lld\t%ld\t%n", &e.dev, &e.ino, &e.size, &e.sec, &e.nsec, &off) != 5 ||
-        off <= 0 || (line[off] != '/' && line[off] != 'K' && line[off] != 'S' && line[off] != 'R')) {
+        off <= 0 || (line[off] != '/' && line[off] != 'K' && line[off] != 'S')) {
       continue;
     }
     e.keep = line[off] == 'K';
     e.stale = line[off] == 'S';
-    if (line[off] == 'R') continue; /* what stood there before: note_replaced_outputs */
     if (e.keep || e.stale) {
       if (line[off + 1] != '\t' || line[off + 2] != '/') continue;
       off += 2;
@@ -4242,7 +4315,7 @@ static int run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_s
     }
   }
   stats->link_args_limit = access(link_warning, F_OK) == 0;
-  if (!is_source_only && !cfg->quiet) note_replaced_outputs(cfg, abs_proj);
+  if (!is_source_only && !cfg->quiet && brc == 0 && bres.exit_code == 0) note_replaced_outputs(cfg, abs_proj);
   /* Only this build reads the target list: a kept --work-dir does not collect one per run */
   bool targets_changed = false;
   if (env_targets[0]) {
@@ -4336,17 +4409,8 @@ static int run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_s
         if (is_header_ext(path)) {
           context = tmt_header_context_find(contexts, context_count, path);
         } else {
-          /* Sorted records give the same choice regardless of parallel compile order. */
-          for (size_t k = 0; k < context_count; k++) {
-            if (strcmp(contexts[k].source, path) == 0) {
-              char resolved[PATH_MAX];
-              if (realpath(contexts[k].input_path, resolved) && strcmp(resolved, path) == 0) {
-                context = &contexts[k];
-                path = context->input_path;
-              }
-              break;
-            }
-          }
+          context = tmt_source_context_find(contexts, context_count, path);
+          if (context) path = context->input_path;
         }
         if (!context && !is_header_ext(path)) context = tmt_header_context_find(contexts, context_count, path);
         int scan_rc = scan_single_file_direct(cfg, abs_proj, path, tfiles.items[i].rel_path,
