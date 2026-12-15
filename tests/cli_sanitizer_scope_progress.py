@@ -49,7 +49,7 @@ def main():
 
         # When nothing can be re-run (non_oob_only + oob-suspect), sanitizer_build_cmd must not even run.
         san_build = "false" if expected_replays == 0 else "true"
-        san_test = "sleep 0.12"
+        san_test = "sleep 0.12" if progress_mode in ("quiet", "disabled") else "sleep 0.55"
 
         toml_lines = []
         if scope_mode == "oob_suspect_toml":
@@ -217,7 +217,7 @@ def main():
         "int b(int len) { return len < 8; }\n"
         "int c(int len) { return len < 12; }\n"
     )
-    pend_test = "if grep -q '<=' f.c; then sleep 0.12; exit 1; fi; exit 0"
+    pend_test = "if grep -q '<=' f.c; then sleep 0.55; exit 1; fi; exit 0"
     pend_env = dict(os.environ, TMT_PROGRESS_INTERVAL_SEC="0.05")
     rp_pend = subprocess.run(
         [binary, "analyze", "--dir", str(pend_dir), "--source-only", "--no-config",

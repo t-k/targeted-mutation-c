@@ -17,11 +17,11 @@ with tempfile.TemporaryDirectory() as tmp:
     with open('verification/pict/probe_limits.tsv') as rows:
         for scope, limit, output in list(csv.reader(rows, delimiter='\t'))[1:]:
             args = [cli, 'analyze', '--no-config', '--build-cmd', '$CC a.c -o app',
-                    '--lines', 'a.c:1', '--rule', 'comparison-boundary', '--test-cmd', 'sleep .15; ./app']
+                    '--lines', 'a.c:1', '--rule', 'comparison-boundary', '--test-cmd', 'sleep .55; ./app']
             if scope != 'full':
                 second = './app skip' if scope == 'one' else './app'
                 args += ['--test-files', '*.suite', '--test-file-cmd',
-                         'case {file} in *a.suite) sleep .15; ./app;; *) sleep .35; '+second+';; esac']
+                         'case {file} in *a.suite) sleep .55; ./app;; *) sleep .85; '+second+';; esac']
             if limit != 'auto':
                 args += ['--timeout', '12' if limit == 'fixed' else '2']
             if output != 'default':
