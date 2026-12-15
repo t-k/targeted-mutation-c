@@ -553,6 +553,7 @@ static void wait_past_outputs_built_second(void) {
    project. Set only around the single-threaded copy check. */
 static const char *const *g_touch_files;
 static size_t g_touch_count;
+static bool g_check_sanitizer;
 
 static void touch_sources_in_copy(const char *iso_dir) {
   if (g_touch_count == 0) return;
@@ -665,10 +666,12 @@ int tmt_source_replay_check_copy(const tmt_config *cfg, const char *abs_proj, co
   char evidence[32] = "", detail[256] = "";
   g_touch_files = touch_files;
   g_touch_count = touch_count;
+  g_check_sanitizer = sanitizer;
   g_check_tail[0] = '\0';
-  int rc = tmt_source_replay_mutant(cfg, abs_proj, workdir, 0, timeout_sec, NULL, &verdict, evidence, detail, test_sec, NULL);
+  int rc = tmt_source_replay_mutant(cfg, abs_proj, workdir, 0, timeout_sec, NULL, &verdict, evidence, detail, test_sec, NULL, NULL);
   g_touch_files = NULL;
   g_touch_count = 0;
+  g_check_sanitizer = false;
   if (rc == 0 && verdict == TMT_V_SOURCE_SURVIVOR) return 0;
   if (verdict == TMT_V_TIMEOUT) {
     snprintf(detail, sizeof(detail), "the tests ran past their time limit of %g s (raise it with %s <SEC>)",
@@ -696,7 +699,8 @@ int tmt_source_replay_check_copy(const tmt_config *cfg, const char *abs_proj, co
 
 int tmt_source_replay_mutant(const tmt_config *cfg, const char *abs_proj, const char *workdir,
                              size_t trial_idx, double timeout_sec, const tmt_mutant *m,
-                             uint32_t *out_verdict, char out_evidence[32], char out_detail[256], double *test_sec, double *build_sec) {
+                             uint32_t *out_verdict, char out_evidence[32], char out_detail[256], double *test_sec, double *build_sec,
+                             tmt_compile_list *list) {
   (void)trial_idx;
   char iso_dir[1280];
   int in = snprintf(iso_dir, sizeof(iso_dir), "%s/iso-XXXXXX", workdir);
@@ -775,7 +779,9 @@ int tmt_source_replay_mutant(const tmt_config *cfg, const char *abs_proj, const 
   benv[nb] = NULL;
 
   tmt_proc_result bres;
-  if (tmt_runner_exec_build(cfg->build_cmd, iso_dir, benv, cfg->build_timeout_sec, cfg->kill_grace_sec, false, &bres) != 0 || bres.spawn_failed) {
+  tmt_setup_progress phase;
+  if (!m) phase = tmt_setup_start(cfg, g_check_sanitizer ? "sanitizer-build" : "copy-build", 1);
+  if (tmt_runner_exec_build(m ? NULL : &phase, list, m ? m->file : NULL, cfg->build_cmd, iso_dir, benv, cfg->build_timeout_sec, cfg->kill_grace_sec, false, &bres) != 0 || bres.spawn_failed) {
     iso_rm_rf(iso_dir);
     *out_verdict = TMT_V_ERROR;
     snprintf(out_evidence, 32, "source-replay");
@@ -868,7 +874,8 @@ int tmt_source_replay_mutant(const tmt_config *cfg, const char *abs_proj, const 
 
   const char *tenv[] = { NULL };
   tmt_proc_result tres;
-  if (tmt_runner_exec(cfg->test_cmd, iso_dir, tenv, timeout_sec, cfg->kill_grace_sec, cfg->network_none, &tres) != 0 || tres.spawn_failed) {
+  if (!m) phase = tmt_setup_start(cfg, g_check_sanitizer ? "sanitizer-test" : "copy-test", 1);
+  if (tmt_runner_exec_setup(m ? NULL : &phase, cfg->test_cmd, iso_dir, tenv, timeout_sec, cfg->kill_grace_sec, cfg->network_none, &tres) != 0 || tres.spawn_failed) {
     iso_rm_rf(iso_dir);
     *out_verdict = TMT_V_ERROR;
     snprintf(out_evidence, 32, "source-replay");

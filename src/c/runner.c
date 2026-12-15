@@ -7,6 +7,7 @@
 #endif
 
 #include "tmt_internal.h"
+#include "tmt_trace_policy.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -673,6 +674,30 @@ static void scan_build_messages(const char *buf, size_t n, char *carry, size_t *
 /* Set while a source rebuild runs (tmt_runner_exec_build): its stdout is read for the signal
    messages */
 static __thread bool t_capture_stdout = false;
+static __thread tmt_compile_list *t_compiles;
+static __thread const char *t_target;
+
+/* Best effort for make's echoed compile commands. Retain no command text. */
+static void collect_compile(char *line) {
+  if (!t_compiles || t_compiles->count >= 32) return;
+  bool compile = false;
+  const char *source = NULL;
+  char *save = NULL;
+  for (char *tok = strtok_r(line, " \t\r", &save); tok; tok = strtok_r(NULL, " \t\r", &save)) {
+    if (!strcmp(tok, "-c")) compile = true;
+    if (tok[0] == '-') continue;
+    const char *ext = strrchr(tok, '.');
+    if (ext && (!strcmp(ext, ".c") || !strcmp(ext, ".cc") || !strcmp(ext, ".cpp") || !strcmp(ext, ".cxx")))
+      source = tok;
+  }
+  if (!compile || !source || !t_target) return;
+  while (!strncmp(source, "./", 2)) source += 2;
+  size_t n = strlen(source), m = strlen(t_target);
+  if (!strcmp(source, t_target) || (n > m && source[n-m-1] == '/' && !strcmp(source+n-m, t_target))) return;
+  uint64_t hash = tmt_fnv1a64(source, n);
+  for (size_t i = 0; i < t_compiles->count; i++) if (t_compiles->hashes[i] == hash) return;
+  t_compiles->hashes[t_compiles->count++] = hash;
+}
 
 /* A file for a child's output, already removed: nothing is left behind (-1 when none). Under a
    TMPDIR inside the project it goes to this run's directory in .tmt-c-work, which no build copy
@@ -709,11 +734,23 @@ static void scan_file_for_signals(int fd, tmt_proc_result *out) {
   if (lseek(fd, 0, SEEK_SET) != 0) return;
   char carry[64];
   size_t carry_len = 0;
-  char buf[4096];
+  char buf[4096], line[8192];
+  size_t used = 0;
   for (size_t total = 0; total < (64u << 20) && !out->saw_signal_msg;) {
     ssize_t r = read(fd, buf, sizeof(buf));
     if (r < 0 && errno == EINTR) continue;
     if (r <= 0) break;
+    if (t_compiles && t_compiles->count < 32) {
+      for (ssize_t i = 0; i < r; i++) {
+        if (buf[i] == '\n') {
+          if (used < sizeof(line)) {
+            line[used] = 0;
+            collect_compile(line);
+          }
+          used = 0;
+        } else if (used < sizeof(line)) line[used++] = buf[i];
+      }
+    }
     for (ssize_t o = 0; o < r; o += 512) {
       size_t c = (size_t)(r - o) < 512 ? (size_t)(r - o) : 512;
       scan_build_messages(buf + o, c, carry, &carry_len, out);
@@ -722,13 +759,18 @@ static void scan_file_for_signals(int fd, tmt_proc_result *out) {
   }
 }
 
-static int runner_exec(const char *cmd, const char *cwd, const char *const *extra_env, double timeout_sec,
+static int runner_exec(tmt_setup_progress *phase, const char *cmd, const char *cwd, const char *const *extra_env, double timeout_sec,
                        double kill_grace_sec, bool network_none, tmt_proc_result *out, double t0);
 
-int tmt_runner_exec_build(const char *cmd, const char *cwd, const char *const *extra_env, double timeout_sec,
+int tmt_runner_exec_build(tmt_setup_progress *phase, tmt_compile_list *list, const char *target,
+                          const char *cmd, const char *cwd, const char *const *extra_env, double timeout_sec,
                           double kill_grace_sec, bool network_none, tmt_proc_result *out) {
   t_capture_stdout = true;
-  int rc = tmt_runner_exec(cmd, cwd, extra_env, timeout_sec, kill_grace_sec, network_none, out);
+  t_compiles = list;
+  t_target = target;
+  int rc = tmt_runner_exec_setup(phase, cmd, cwd, extra_env, timeout_sec, kill_grace_sec, network_none, out);
+  t_compiles = NULL;
+  t_target = NULL;
   t_capture_stdout = false;
   return rc;
 }
@@ -764,6 +806,18 @@ void tmt_append_labeled_stderr(char detail[256], const tmt_proc_result *r, const
 int tmt_runner_exec(const char *cmd, const char *cwd, const char *const *extra_env,
                     double timeout_sec, double kill_grace_sec, bool network_none,
                     tmt_proc_result *out) {
+  return tmt_runner_exec_setup(NULL, cmd, cwd, extra_env, timeout_sec, kill_grace_sec, network_none, out);
+}
+
+tmt_setup_progress tmt_setup_start(const tmt_config *cfg, const char *name, size_t total) {
+  double now = tmt_now_sec();
+  double interval = cfg->quiet ? 0 : tmt_progress_resolve_interval_sec(getenv("TMT_PROGRESS_INTERVAL_SEC"), cfg->progress);
+  return (tmt_setup_progress){name, 0, total, now, now, interval};
+}
+
+int tmt_runner_exec_setup(tmt_setup_progress *phase, const char *cmd, const char *cwd,
+                          const char *const *extra_env, double timeout_sec, double kill_grace_sec,
+                          bool network_none, tmt_proc_result *out) {
   memset(out, 0, sizeof(*out));
   double t0 = tmt_now_sec();
 
@@ -827,12 +881,12 @@ int tmt_runner_exec(const char *cmd, const char *cwd, const char *const *extra_e
     with_tmp[nextra + 1] = NULL;
     env = with_tmp;
   }
-  int rc = runner_exec(cmd, cwd, env, timeout_sec, kill_grace_sec, network_none, out, t0);
+  int rc = runner_exec(phase, cmd, cwd, env, timeout_sec, kill_grace_sec, network_none, out, t0);
   if (tmpdir[0]) remove_private_tmpdir(tmpdir, &tmp_id);
   return rc;
 }
 
-static int runner_exec(const char *cmd, const char *cwd, const char *const *extra_env, double timeout_sec,
+static int runner_exec(tmt_setup_progress *phase, const char *cmd, const char *cwd, const char *const *extra_env, double timeout_sec,
                        double kill_grace_sec, bool network_none, tmt_proc_result *out, double t0) {
   /* After a signal no command starts (one that trapped it and exited 0 lets the run go on to the
      next): it ends as if the signal had stopped it */
@@ -1020,6 +1074,12 @@ static int runner_exec(const char *cmd, const char *cwd, const char *const *extr
     }
 
     double now = tmt_now_sec();
+    if (phase && phase->interval > 0 && now - phase->last >= phase->interval) {
+      fprintf(stderr, "[tmtc] setup %s %zu/%zu completed elapsed=%.2fs\n",
+              phase->name, phase->done, phase->total, now - phase->start);
+      fflush(stderr);
+      phase->last = now;
+    }
     bool need_kill = (g_interrupted_sig != 0) || (timeout_sec > 0.0 && (now - t0) >= timeout_sec);
     if (need_kill && !sent_term) {
       if (timeout_sec > 0.0 && (now - t0) >= timeout_sec) out->timed_out = true;

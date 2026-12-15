@@ -9,7 +9,7 @@
 #include "Custard.h"
 #include "tmt_c_rt.h"
 
-#define TMT_VERSION "0.15.1"
+#define TMT_VERSION "0.16.0"
 
 /* A struct stat's modification time as a struct timespec */
 #ifdef __APPLE__
@@ -548,6 +548,18 @@ int tmt_config_autodiscover(tmt_config *cfg, char *err, size_t err_cap);
 int tmt_cli_parse(int argc, char **argv, tmt_config *cfg, char *err, size_t err_cap);
 
 /* runner.c */
+typedef struct {
+  const char *name;
+  size_t done, total;
+  double start, last, interval;
+} tmt_setup_progress;
+
+typedef struct {
+  uint64_t hashes[32];
+  size_t count;
+} tmt_compile_list;
+
+tmt_setup_progress tmt_setup_start(const tmt_config *cfg, const char *name, size_t total);
 typedef struct tmt_proc_result_s {
   int exit_code;
   int term_sig;
@@ -601,8 +613,11 @@ bool tmt_runner_interrupted(uint32_t *out_code);
 int tmt_runner_exec(const char *cmd, const char *cwd, const char *const *extra_env,
                     double timeout_sec, double kill_grace_sec, bool network_none,
                     tmt_proc_result *out);
-/* tmt_runner_exec for a source rebuild: its stdout is also read for the signal messages */
-int tmt_runner_exec_build(const char *cmd, const char *cwd, const char *const *extra_env, double timeout_sec,
+int tmt_runner_exec_setup(tmt_setup_progress *phase, const char *cmd, const char *cwd,
+                          const char *const *extra_env, double timeout_sec, double kill_grace_sec,
+                          bool network_none, tmt_proc_result *out);
+int tmt_runner_exec_build(tmt_setup_progress *phase, tmt_compile_list *list, const char *target,
+                          const char *cmd, const char *cwd, const char *const *extra_env, double timeout_sec,
                           double kill_grace_sec, bool network_none, tmt_proc_result *out);
 
 /* baseline.c */
@@ -639,7 +654,8 @@ bool tmt_source_replay_excluded(const tmt_config *cfg, const char *abs_proj, con
                                 const char *rel_file);
 int tmt_source_replay_mutant(const tmt_config *cfg, const char *abs_proj, const char *workdir,
                              size_t trial_idx, double timeout_sec, const tmt_mutant *m,
-                             uint32_t *out_verdict, char out_evidence[32], char out_detail[256], double *test_sec, double *build_sec);
+                             uint32_t *out_verdict, char out_evidence[32], char out_detail[256], double *test_sec, double *build_sec,
+                             tmt_compile_list *list);
 
 /* campaign.c */
 int tmt_run_analyze(const tmt_config *cfg, tmt_mutant_list *mutants, tmt_stats *stats);

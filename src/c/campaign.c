@@ -805,7 +805,7 @@ static void sanitizer_trial(sanitizer_pool *p, size_t k, bool confirm) {
   uint32_t v = TMT_V_ERROR;
   double t0 = tmt_now_sec();
   tmt_source_replay_mutant(p->cfg, p->abs_proj, p->workdir, 200000 + p->todo[k], p->timeout, trial, &v,
-                           p->evidence[k], detail, NULL, NULL);
+                           p->evidence[k], detail, NULL, NULL, NULL);
   double trial_sec = tmt_now_sec() - t0;
   if (trial_sec < 0.0) trial_sec = 0.0;
   uint32_t sig = 0;
@@ -2440,6 +2440,8 @@ typedef struct worker_pool_s {
   double progress_interval_sec;
   size_t progress_total;
   size_t source_total, source_done;
+  tmt_compile_list seen_compiles;
+  bool prebuild_noted;
   int jobs;
   replay_sample recent[REPLAY_WINDOW];
   size_t progress_completed;
@@ -2483,6 +2485,21 @@ static void wp_record_progress_locked(worker_pool *wp, uint32_t verdict) {
     wp->progress_unreached++;
   } else {
     wp->progress_other++;
+  }
+}
+
+/* Called under the worker lock, once per completed build copy. */
+static void note_repeated_compiles(worker_pool *wp, const tmt_compile_list *list) {
+  for (size_t i = 0; i < list->count && !wp->prebuild_noted; i++) {
+    for (size_t j = 0; j < wp->seen_compiles.count; j++) {
+      if (wp->seen_compiles.hashes[j] != list->hashes[i]) continue;
+      fprintf(stderr, "[tmtc] source replays appear to recompile the same non-mutated source. "
+                      "For incremental builds, prebuild the ordinary target once in a private checkout "
+                      "with matching compiler and flags before analysis. Keep its objects separate from instrumented outputs.\n");
+      wp->prebuild_noted = true;
+      return;
+    }
+    if (wp->seen_compiles.count < 32) wp->seen_compiles.hashes[wp->seen_compiles.count++] = list->hashes[i];
   }
 }
 
@@ -2637,8 +2654,9 @@ static void *eval_worker_fn(void *arg) {
       uint32_t sv = TMT_V_ERROR;
       char sev[32] = {0}, sdet[256] = {0};
       double build_sec = 0, test_sec = 0;
+      tmt_compile_list compiles = {0};
       tmt_source_replay_mutant(wp->cfg, wp->abs_proj, wp->workdir, i, wp->mutant_timeout, m, &sv, sev, sdet,
-                               &test_sec, &build_sec);
+                               &test_sec, &build_sec, wp->cfg->quiet || wp->source_total < 2 ? NULL : &compiles);
       if (tmt_runner_interrupted(&sig_code)) {
         pthread_mutex_lock(&wp->mu);
         wp->stats->interrupted = true;
@@ -2653,6 +2671,7 @@ static void *eval_worker_fn(void *arg) {
       if (sdet[0]) snprintf(m->detail, sizeof(m->detail), "%s", sdet);
       pthread_mutex_lock(&wp->mu);
       wp->stats->source_replays++;
+      note_repeated_compiles(wp, &compiles);
       wp_record_replay_locked(wp, m->duration_sec, build_sec, test_sec);
       record_checkpoint(wp->cfg->checkpoint_path, wp->ckpt_fp, m);
       wp_record_progress_locked(wp, m->verdict);
@@ -3912,7 +3931,8 @@ static int run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_s
     fprintf(stderr, "[tmtc] building %s target...\n", is_source_only ? "baseline" : "instrumented");
   }
   tmt_proc_result bres;
-  int brc = tmt_runner_exec(cfg->build_cmd, abs_proj, is_source_only ? build_env_plain : build_env_inst,
+  tmt_setup_progress build_phase = tmt_setup_start(cfg, "baseline-build", 1);
+  int brc = tmt_runner_exec_setup(&build_phase, cfg->build_cmd, abs_proj, is_source_only ? build_env_plain : build_env_inst,
                             cfg->build_timeout_sec, cfg->kill_grace_sec, false, &bres);
   time_t first_build_end = time(NULL);
   stats->baseline_build_sec = bres.elapsed_sec;
@@ -3940,7 +3960,7 @@ static int run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_s
         struct timespec delay = {ns / 1000000000L, ns % 1000000000L};
         while (nanosleep(&delay, &delay) != 0 && errno == EINTR && !tmt_runner_interrupted(&build_signal)) {}
       }
-      brc = tmt_runner_exec(cfg->build_cmd, abs_proj, build_env_inst, cfg->build_timeout_sec,
+      brc = tmt_runner_exec_setup(&build_phase, cfg->build_cmd, abs_proj, build_env_inst, cfg->build_timeout_sec,
                             cfg->kill_grace_sec, false, &bres);
       stats->baseline_build_sec += bres.elapsed_sec;
     }
@@ -4421,6 +4441,7 @@ static int run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_s
   }
 
   if (use_test_files) {
+    tmt_setup_progress files_phase = tmt_setup_start(cfg, "test-files", tf_count);
     double total_bsec = 0.0;
     if (format_test_file_cmd(cfg->test_file_cmd, &formatted_tf_cmd) != 0) {
       sb_free(&formatted_tf_cmd);
@@ -4445,7 +4466,8 @@ static int run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_s
       const char *f_env[] = { f_env_td, f_env_tf, NULL };
 
       tmt_proc_result tres;
-      int trc = tmt_runner_exec(formatted_tf_cmd.data, abs_proj, f_env, cfg->baseline_timeout_sec, cfg->kill_grace_sec, cfg->network_none, &tres);
+      files_phase.done = ti;
+      int trc = tmt_runner_exec_setup(&files_phase, formatted_tf_cmd.data, abs_proj, f_env, cfg->baseline_timeout_sec, cfg->kill_grace_sec, cfg->network_none, &tres);
       tf_cov[ti].baseline_sec = tres.elapsed_sec;
       total_bsec += tres.elapsed_sec;
       if (trc != 0 || tres.spawn_failed || tres.exit_code != 0 || tres.timed_out) {
@@ -4518,7 +4540,8 @@ static int run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_s
     if (!cfg->report_only && (any_source_replay_needed || cfg->audit_count > 0) && cfg->test_cmd[0]) {
       const char *ctrl_env[] = { NULL };
       tmt_proc_result full_tres;
-      int ftrc = tmt_runner_exec(cfg->test_cmd, abs_proj, ctrl_env, cfg->baseline_timeout_sec, cfg->kill_grace_sec, cfg->network_none, &full_tres);
+      tmt_setup_progress suite = tmt_setup_start(cfg, "baseline-test", 1);
+      int ftrc = tmt_runner_exec_setup(&suite, cfg->test_cmd, abs_proj, ctrl_env, cfg->baseline_timeout_sec, cfg->kill_grace_sec, cfg->network_none, &full_tres);
       stats->baseline_sec += full_tres.elapsed_sec;
       if (ftrc != 0 || full_tres.spawn_failed || full_tres.exit_code != 0 || full_tres.timed_out) {
         sb_free(&formatted_tf_cmd);
@@ -4546,7 +4569,8 @@ static int run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_s
     const char *base_env[] = { env_tdir, NULL };
 
     tmt_proc_result tres;
-    int trc = tmt_runner_exec(cfg->test_cmd, abs_proj, base_env, cfg->baseline_timeout_sec, cfg->kill_grace_sec, cfg->network_none, &tres);
+    tmt_setup_progress suite = tmt_setup_start(cfg, "baseline-test", 1);
+    int trc = tmt_runner_exec_setup(&suite, cfg->test_cmd, abs_proj, base_env, cfg->baseline_timeout_sec, cfg->kill_grace_sec, cfg->network_none, &tres);
     stats->baseline_sec = tres.elapsed_sec;
 
     if (trc != 0 || tres.spawn_failed || tres.exit_code != 0 || tres.timed_out) {
@@ -5111,7 +5135,7 @@ static int run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_s
 
       uint32_t sv = TMT_V_ERROR;
       char sev[32] = {0}, sdet[256] = {0};
-      tmt_source_replay_mutant(cfg, abs_proj, workdir, 100000 + i, mutant_timeout, rebuilt, &sv, sev, sdet, NULL, NULL);
+      tmt_source_replay_mutant(cfg, abs_proj, workdir, 100000 + i, mutant_timeout, rebuilt, &sv, sev, sdet, NULL, NULL, NULL);
       if (tmt_runner_interrupted(&sig_code)) {
         stats->interrupted = true;
         stats->interrupted_code = sig_code;
