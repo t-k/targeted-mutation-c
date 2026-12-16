@@ -17,6 +17,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
+#include <pthread.h>
 #include <signal.h>
 #include <stdlib.h>
 #include <string.h>
@@ -105,8 +106,9 @@ static bool no_descriptor(int why) { return why == EMFILE || why == ENFILE; }
 #endif
 
 /* Every process, NULL when the table cannot be read as a whole: part of one would hide some */
-static proc_row *read_table(size_t *count) {
+static proc_row *read_table(size_t *count, bool *missed) {
   *count = 0;
+  *missed = false;
 #ifdef __APPLE__
   int mib[] = { CTL_KERN, KERN_PROC, KERN_PROC_ALL, 0 };
   for (int tries = 0; tries < 5; tries++) {
@@ -147,6 +149,7 @@ static proc_row *read_table(size_t *count) {
     errno = 0;
     if (!look_up((pid_t)atol(e->d_name), &row)) {
       if (no_descriptor(errno) || errno == ENOMEM) break;
+      *missed = true;
       continue;
     }
     if (*count == cap) {
@@ -173,9 +176,28 @@ static int by_pid(const void *a, const void *b) {
   return x < y ? -1 : x > y;
 }
 
-static proc_row *process_table(size_t *count) {
-  proc_row *rows = read_table(count);
-  if (rows) qsort(rows, *count, sizeof(*rows), by_pid);
+/* A copy of the table as it was read after the call, by pid. Commands that run in parallel often stop
+   together: those that wait here share the next reading. missed: a process ended while the table was
+   read, and may have started one that is not in it */
+static proc_row *process_table(size_t *count, bool *missed) {
+  static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
+  static proc_row *last;
+  static size_t last_count;
+  static bool last_missed;
+  static double last_began = -1.0;
+  double asked = tmt_now_sec();
+  pthread_mutex_lock(&mu);
+  if (last_began <= asked) {
+    free(last);
+    last_began = tmt_now_sec();
+    last = read_table(&last_count, &last_missed);
+    if (last) qsort(last, last_count, sizeof(*last), by_pid);
+  }
+  proc_row *rows = last ? (proc_row *)malloc((last_count + 1) * sizeof(*rows)) : NULL;
+  if (rows) memcpy(rows, last, last_count * sizeof(*rows));
+  *count = rows ? last_count : 0;
+  *missed = last_missed;
+  pthread_mutex_unlock(&mu);
   return rows;
 }
 
@@ -225,8 +247,8 @@ static bool signal_process(const tmt_proc_id *p, int sig, pid_t root) {
     }
   }
 #endif
-  if (!no_descriptor(why)) {
-    if (why != ENOSYS && why != EPERM && why != EACCES) return true; /* the others: a container's filter */
+  if (why == ESRCH) return true;
+  if (!no_descriptor(why)) { /* an old kernel, or a container's filter */
     errno = 0;
     bool found = look_up(p->pid, &row);
     if (found || !no_descriptor(errno)) {
@@ -275,13 +297,12 @@ static void find_who_stops_it(tmt_proc_tree *tree, tmt_proc_id *p, pid_t root, p
   if (p->in_group) return;
   size_t outer = outer_of(rows, n, self);
   if (outer > 0) p->by = rows[outer - 1].item;
-  size_t by = p->by;
-  for (size_t depth = 0; by > 0 && depth <= tree->count; depth++) {
-    if (tree->items[by - 1].there) {
+  for (size_t depth = 0; p->by > 0 && depth <= tree->count; depth++) {
+    if (tree->items[p->by - 1].there) {
       p->left_to_other = true;
       return;
     }
-    by = tree->items[by - 1].by;
+    p->by = tree->items[p->by - 1].by; /* gone for good */
   }
 }
 
@@ -316,9 +337,10 @@ static bool belongs(proc_row *rows, size_t n, proc_row *row, pid_t root) {
    nothing: blind then. True when any was new */
 static bool tree_add(tmt_proc_tree *tree, pid_t root) {
   size_t n = 0, before = tree->count;
-  proc_row *rows = process_table(&n);
+  proc_row *rows = process_table(&n, &tree->missed);
   tree->blind = rows == NULL;
   if (!rows) return false;
+  tree->seen_at = tmt_now_sec();
   for (size_t k = 0; k < tree->count; k++) {
     proc_row *row = row_of(rows, n, tree->items[k].pid);
     tree->items[k].there = row && row->start == tree->items[k].start && !row->zombie;
@@ -367,14 +389,16 @@ static uint64_t start_of_now(void) {
 #endif
 }
 
-/* SIGTERM, once for each of the tree that is not another one's to stop. While nothing could be found
-   yet, for lack of a process table, the group gets it as one after a moment. Nobody knows then who
-   got it: what is found later and had started before is taken to have, the others get their own. One
-   that started in the very moment of the signal may so get a second one, rather than none */
-static void tree_term(tmt_proc_tree *tree, pid_t root) {
-  if (tree->blind && tree->count == 0 && tree->group_told == 0 && tmt_now_sec() >= tree->group_at) {
+/* SIGTERM, once for each of the tree that is not another one's to stop. While there is no process table
+   to find more in, the group gets it as one after a moment. Nobody knows then who got it: what is found
+   later and had started before is taken to have, the others get their own. One that had its own before,
+   or that started in the very moment of the signal, may so get a second one: better than none for the rest */
+static void tree_term(tmt_proc_tree *tree, pid_t root, double grace) {
+  double now = tmt_now_sec();
+  if (tree->blind && tree->group_told == 0 && now - tree->seen_at >= (grace < .4 ? grace / 4 : .1)) {
     tree->group_told = start_of_now();
     kill(-root, SIGTERM);
+    if (tree->count == 0) tree->begun_at = now; /* the first signal at all */
   }
   for (size_t i = 0; i < tree->count; i++) {
     tmt_proc_id *p = &tree->items[i];
@@ -391,7 +415,7 @@ static bool tree_runs(const tmt_proc_tree *tree) {
   return false;
 }
 
-/* Kill the tree. It is stopped first, and looked for until all of it is: none starts another one unseen */
+/* Kill the tree and the group. It is stopped first, and looked for until all of it is: none starts another one unseen */
 static void tree_kill(tmt_proc_tree *tree, pid_t root) {
   for (int round = 0; round < 50; round++) {
     bool settled = !tree_add(tree, root);
@@ -404,7 +428,10 @@ static void tree_kill(tmt_proc_tree *tree, pid_t root) {
     if (settled) break;
     poll(NULL, 0, 2);
   }
-  for (size_t i = 0; i < tree->count; i++) (void)signal_process(&tree->items[i], SIGKILL, root);
+  for (size_t i = 0; i < tree->count; i++) {
+    if (tree->blind || !tree->items[i].in_group) (void)signal_process(&tree->items[i], SIGKILL, root);
+  }
+  kill(-root, SIGKILL);
 }
 
 /* One step of stopping a command, a child that is not reaped, to be repeated every few milliseconds
@@ -415,23 +442,24 @@ tmt_stop tmt_stop_step(tmt_proc_tree *tree, pid_t command, double grace, bool en
   if (!tree->begun) {
     siginfo_t si;
     memset(&si, 0, sizeof(si));
+    /* (an error: it is reaped already, and its number may be another one's) */
     if (!ended_too && (waitid(P_PID, (id_t)command, &si, WEXITED | WNOHANG | WNOWAIT) != 0 || si.si_pid == command)) {
       return TMT_STOP_LEFT;
     }
     tree->begun = true;
     tree->begun_at = tmt_now_sec();
-    tree->group_at = tree->begun_at + (grace < .4 ? grace / 4 : .1);
-    tree_term(tree, command);
+    if (tree->blind) tree->seen_at = tree->begun_at;
+    tree_term(tree, command, grace);
     return TMT_STOP_GOING;
   }
-  /* The last ones may have started another one after the look, and ended: what they started is there now */
+  /* The last ones may have started another one after the look, and ended: what they started is there
+     now, or one of those that had ended before its row was read started it, and one more look is due */
   bool runs = tree_runs(tree) || tree_add(tree, command) || tree_runs(tree);
-  if (runs && tmt_now_sec() - tree->begun_at < grace) {
-    tree_term(tree, command); /* also what it starts while it ends */
+  if ((runs || tree->missed) && tmt_now_sec() - tree->begun_at < grace) {
+    tree_term(tree, command, grace); /* also what it starts while it ends */
     return TMT_STOP_GOING;
   }
   tree_kill(tree, command);
-  kill(-command, SIGKILL);
   return runs ? TMT_STOP_FORCED : TMT_STOP_DONE;
 }
 

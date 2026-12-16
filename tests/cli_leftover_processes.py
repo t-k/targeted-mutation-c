@@ -51,6 +51,21 @@ def commands(root):
             and f" {root} " in line]
 
 
+def clean_up(run, root):
+    """Whatever a failed check left: all that names its directory, which nothing else has."""
+    run.kill()
+    run.wait()
+    for _ in range(3):
+        for line in subprocess.run(["ps", "-axww", "-o", "pid=,command="], capture_output=True, text=True).stdout.splitlines():
+            pid, _, command = line.strip().partition(" ")
+            if f"{root}/" in command or f"{root}-outer" in command or f" {root} " in command + " ":
+                try:
+                    os.kill(int(pid), signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+        time.sleep(.05)
+
+
 def wait_for(what, seconds):
     deadline = time.time() + seconds
     while time.time() < deadline:
@@ -96,6 +111,7 @@ def check(root, row):
         if row["Stop"] != "timeout":
             run.send_signal(signal.SIGINT)
         _, err = run.communicate(timeout=90)
+        assert run.returncode == (130 if row["Stop"] == "interrupt" else 1), (row, run.returncode, err[-800:])
         assert wait_for(lambda: not any(alive(p) for p in started()), 20), (row, started(), err[-800:])
         assert wait_for(lambda: not commands(root), 10), (row, commands(root))
         # One that a stopped command started last may have been about to write its pid
@@ -107,10 +123,7 @@ def check(root, row):
         if row["Term"] == "obeyed" and not row["Child"].startswith("late"):
             assert told == [str(started()[-1])], (row, told, started())
     finally:
-        run.kill()
-        for pid in started():
-            if alive(pid):
-                os.kill(pid, signal.SIGKILL)
+        clean_up(run, root)
 
 
 def check_left_running(root, stop):
@@ -132,10 +145,7 @@ def check_left_running(root, stop):
         assert wait_for(lambda: not commands(root), 10), commands(root)
         assert alive(int(pids.read_text().split()[0])), stop
     finally:
-        run.kill()
-        for pid in pids.read_text().split() if pids.exists() else []:
-            if alive(pid):
-                os.kill(int(pid), signal.SIGKILL)
+        clean_up(run, root)
 
 
 base = Path(scratch).resolve()

@@ -1,6 +1,7 @@
 #ifndef TMT_INTERNAL_H
 #define TMT_INTERNAL_H
 
+#include <fcntl.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -608,6 +609,19 @@ void tmt_runner_install_signal_handlers(void);
 /* Each command gets a TMPDIR of its own under the inherited one, removed once it ends (the default),
    or the inherited TMPDIR itself */
 void tmt_runner_set_private_tmpdir(bool on);
+/* A directory to work in by name. Reading it is not needed, only searching: its mode may be 0300 */
+#ifndef O_PATH
+#ifdef __O_PATH
+#define O_PATH __O_PATH
+#endif
+#endif
+#if defined(O_SEARCH)
+#define OPEN_DIR_FLAGS (O_SEARCH | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+#elif defined(O_PATH)
+#define OPEN_DIR_FLAGS (O_PATH | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+#else
+#define OPEN_DIR_FLAGS (O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+#endif
 /* proc_stop.c */
 typedef struct {
   pid_t pid;
@@ -623,7 +637,8 @@ typedef struct {
   size_t count, cap;
   bool blind;     /* no process table just now: only the group is known, and what was found before */
   uint64_t group_told; /* when the group got SIGTERM as one, in the unit of start */
-  double group_at; /* until then the process table is tried again */
+  bool missed;    /* one ended while the table was read */
+  double seen_at; /* the last process table, or the beginning */
   bool begun;     /* the stop has begun */
   double begun_at;
 } tmt_proc_tree;  /* what a command that is to be stopped had started */

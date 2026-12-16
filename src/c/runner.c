@@ -886,6 +886,10 @@ int tmt_runner_exec_setup(tmt_setup_progress *phase, const char *cmd, const char
   return rc;
 }
 
+/* Right before an exec. Too late already: nothing starts, and tmtc, which comes to the same end, stops
+   the child. (One that is held up between the two starts still, and is stopped as any other) */
+#define WAIT_WHEN_LATE() while (timeout_sec > 0.0 && tmt_now_sec() - t0 >= timeout_sec) pause()
+
 /* What the child says when it cannot start the command; nothing once it has */
 static ssize_t read_launch(int fd, int *error) {
   ssize_t got;
@@ -991,22 +995,22 @@ static int runner_exec(tmt_setup_progress *phase, const char *cmd, const char *c
 
     close(launch[0]);
     if (cwd && cwd[0] && chdir(cwd) != 0) child_launch_failure(launch[1], -errno, 126);
-    /* Too late already: nothing starts, and tmtc, which comes to the same end, stops this one */
-    while (timeout_sec > 0.0 && tmt_now_sec() - t0 >= timeout_sec) pause();
-
     if (network_none) {
 #ifdef __APPLE__
       const char *profile = "(version 1)(allow default)(deny network-outbound)(allow network-outbound (local ip))";
       char *argv_net[] = { "sandbox-exec", "-p", (char *)profile, "/bin/sh", "-c", (char *)cmd, NULL };
+      WAIT_WHEN_LATE();
       execve("/usr/bin/sandbox-exec", argv_net, child_envp);
       child_launch_failure(launch[1], errno, 126); /* fail closed if sandbox-exec unavailable */
 #else
       char *argv_net[] = { "unshare", "--user", "--map-root-user", "--net", "/bin/sh", "-c", (char *)cmd, NULL };
+      WAIT_WHEN_LATE();
       execve("/usr/bin/unshare", argv_net, child_envp);
       child_launch_failure(launch[1], errno, 126);
 #endif
     } else {
       char *argv_sh[] = { "sh", "-c", (char *)cmd, NULL };
+      WAIT_WHEN_LATE();
       execve("/bin/sh", argv_sh, child_envp);
       child_launch_failure(launch[1], errno, 127);
     }
@@ -1109,7 +1113,10 @@ static int runner_exec(tmt_setup_progress *phase, const char *cmd, const char *c
     }
     /* One that ended by itself just as tmtc was told to stop keeps what it left running */
     bool late = timeout_sec > 0.0 && (now - t0) >= timeout_sec;
-    bool killed_too = ended && g_interrupted_sig != 0 && si.si_code != CLD_EXITED;
+    /* One that something else stopped did not end by itself: the rest of it goes as well, before tmtc
+       looks at what it wrote. A crash is an end of its own */
+    bool outside = si.si_status == SIGTERM || si.si_status == SIGKILL || si.si_status == SIGINT || si.si_status == SIGHUP;
+    bool killed_too = ended && si.si_code != CLD_EXITED && (g_interrupted_sig != 0 || outside);
     if (asked == 0 && !ended && (late || g_interrupted_sig != 0)) {
       if (late) out->timed_out = true;
       asked = 's';

@@ -602,13 +602,19 @@ static bool append_outputs_log(const char *data, size_t len) {
   return close(fd) == 0 && ok;
 }
 
-/* The directory a file stands in, so that nothing is deleted from or put back into another one */
-static bool directory_of(const char *path, struct stat *st) {
+/* The directory a file stands in, open, so that the file and the directory that are recorded belong
+   together: nothing is deleted from or put back into another one */
+static int open_directory_of(const char *path, struct stat *st) {
   char dir[PATH_MAX];
   const char *slash = strrchr(path, '/');
   snprintf(dir, sizeof(dir), "%.*s", slash > path ? (int)(slash - path) : 1, path);
   memset(st, 0, sizeof(*st));
-  return stat(dir, st) == 0;
+  int fd = open(dir, OPEN_DIR_FLAGS);
+  if (fd >= 0 && fstat(fd, st) != 0) {
+    close(fd);
+    fd = -1;
+  }
+  return fd;
 }
 
 /* O is any output. K keeps mixed archives. S identifies a stale object seen as a link input. */
@@ -617,16 +623,17 @@ static bool record_output_kind(const char *path, const struct stat *checked, cha
   if (!log || !log[0] || !path) return false;
   char abs_path[PATH_MAX];
   if (!realpath(path, abs_path) || strpbrk(abs_path, "\t\n\r")) return false;
-  struct stat st;
-  if (lstat(abs_path, &st) != 0 || !S_ISREG(st.st_mode)) return false;
+  struct stat st, dir;
+  int dirfd = open_directory_of(abs_path, &dir);
+  bool found = dirfd >= 0 && fstatat(dirfd, strrchr(abs_path, '/') + 1, &st, AT_SYMLINK_NOFOLLOW) == 0 && S_ISREG(st.st_mode);
+  if (dirfd >= 0) close(dirfd);
+  if (!found) return false;
   if (checked && (st.st_dev != checked->st_dev || st.st_ino != checked->st_ino || st.st_size != checked->st_size ||
                   TMT_STAT_MTIME(st).tv_sec != TMT_STAT_MTIME(*checked).tv_sec ||
                   TMT_STAT_MTIME(st).tv_nsec != TMT_STAT_MTIME(*checked).tv_nsec)) {
     return true; /* another file by now: none of ours to record */
   }
   char line[PATH_MAX + 220];
-  struct stat dir;
-  if (!directory_of(abs_path, &dir)) return false;
   int n = snprintf(line, sizeof(line), "%llu\t%llu\t%lld\t%lld\t%ld\t%c\t%llu\t%llu\t%s", (unsigned long long)st.st_dev,
                    (unsigned long long)st.st_ino, (long long)st.st_size, (long long)TMT_STAT_MTIME(st).tv_sec,
                    (long)TMT_STAT_MTIME(st).tv_nsec, kind, (unsigned long long)dir.st_dev, (unsigned long long)dir.st_ino, abs_path);
@@ -657,30 +664,30 @@ static bool linker_option_takes_value(const char *arg) {
         (TMT_SAVED_OUTPUTS) it is first copied there, under the name restore_output (campaign.c)
         looks for
      B  about to link over an instrumented one, an empty file, or the place of a saved program
+     D  the linker ended, and this is what it wrote: more of the work of the command is to come
      C  the link ended, and what it wrote is recorded: it succeeded, or failed without writing there
      F  what the link left is to be undone: it failed part way, or its output could not be recorded
-   each with the identity of the file at the path before the link (R, B) or right after it (C, F),
+   each with the identity of the file at the path before the link (R, B) or right after it (D, C, F),
    zeros for none. It is written before the link too: an interrupt stops the wrapper together with the
-   linker. With --restore-outputs a file beside the saved program stands for as long as a link runs: so
+   linker. With --restore-outputs a file beside the saved program stands for as long as the linker runs: so
    tmtc tells one that was stopped from one that ended, but could not log that (deleting needs no room) */
 typedef struct {
   char path[PATH_MAX]; /* the file itself, links resolved; empty when there was none */
+  struct stat dir;         /* its directory, before the link */
   out_state before, after; /* around the link */
 } link_target;
 
 /* False when the whole record could not be written */
 static bool log_link_target(const link_target *t, char kind) {
   if (!t->path[0]) return true;
-  out_state o = kind == 'C' || kind == 'F' ? t->after : t->before;
+  out_state o = kind == 'C' || kind == 'F' || kind == 'D' ? t->after : t->before;
   if (!o.exists) memset(&o.st, 0, sizeof(o.st));
   tmt_strbuf line;
   sb_init(&line);
   bool ok = sb_appendf(&line, "%llu\t%llu\t%lld\t%lld\t%ld\t%c\t", (unsigned long long)o.st.st_dev,
                        (unsigned long long)o.st.st_ino, (long long)o.st.st_size, (long long)TMT_STAT_MTIME(o.st).tv_sec,
                        (long)TMT_STAT_MTIME(o.st).tv_nsec, kind) == 0;
-  struct stat dir;
-  if (!directory_of(t->path, &dir)) ok = ok && kind != 'R';
-  ok = ok && sb_appendf(&line, "%llu\t%llu\t%s", (unsigned long long)dir.st_dev, (unsigned long long)dir.st_ino, t->path) == 0;
+  ok = ok && sb_appendf(&line, "%llu\t%llu\t%s", (unsigned long long)t->dir.st_dev, (unsigned long long)t->dir.st_ino, t->path) == 0;
   ok = ok && append_outputs_log(line.data, line.len);
   sb_free(&line);
   return ok;
@@ -756,14 +763,26 @@ static int begin_link(const char *link_out, link_target *t) {
     t->path[0] = '\0';
     return 0;
   }
-  t->before = output_state(t->path);
+  int dirfd = open_directory_of(t->path, &t->dir);
+  const char *name = strrchr(t->path, '/') + 1;
+  t->before.exists = dirfd >= 0 && fstatat(dirfd, name, &t->before.st, AT_SYMLINK_NOFOLLOW) == 0;
+  if (!absent && !t->before.exists) { /* moved just now, with its directory or without */
+    if (dirfd >= 0) close(dirfd);
+    if (restore) return refuse_link(t, "it is being replaced");
+    t->path[0] = '\0';
+    return 0;
+  }
+  if (!absent) st = t->before.st;
   /* An empty file is a placeholder (mktemp), no program */
   char kind = absent || st.st_size == 0 || holds_instrumented_code(t->path, &st) ? 'B' : 'R';
   errno = 0;
   if (restore && kind == 'R') {
     /* The first one saved is what stood there before the run */
-    made = tmt_copy_file(AT_FDCWD, t->path, AT_FDCWD, saved) == 0;
+    made = tmt_copy_file(dirfd, name, AT_FDCWD, saved) == 0;
   }
+  int copy_errno = errno;
+  if (dirfd >= 0) close(dirfd);
+  errno = copy_errno;
   bool kept = !restore || kind == 'B' || made || errno == EEXIST;
   if ((!kept || !link_runs(t->path, true) || !log_link_target(t, kind)) && restore) {
     int why = errno;
@@ -2561,6 +2580,9 @@ int tmt_cc_main(int argc, char **argv, bool is_cxx, bool record_only) {
   } else {
     rc = begin_link(link_out, &target) == 0 ? run_argv_sync(final_cmd.items) : 1;
     target.after = output_state(target.path);
+    /* From here on another step of the build may write the output: the link is over */
+    if (target.path[0] && target.after.exists && output_written(&target.before, target.path)) (void)log_link_target(&target, 'D');
+    (void)link_runs(target.path, false);
     if (rc != 0 && output_written(&target.before, target.path)) link_end = 'F';
     /* the command's last source was split out, yet the link compiled others after it into the
        same dependency file: the last source's dependencies are what the plain build leaves */
@@ -2585,13 +2607,12 @@ int tmt_cc_main(int argc, char **argv, bool is_cxx, bool record_only) {
   /* Also after a failed link: the archive was made all the same, and its target depends on the
      sources alone, so the next plain build would take it */
   if (!compile_only) record_instrumented_archives(workdir, &archives);
-  /* Last: until then an interrupt leaves the link open, and its output is undone as unfinished */
+  /* Last: until then an interrupt leaves the output as that of an unfinished link, to be undone */
   if (!log_link_target(&target, link_end) && getenv("TMT_SAVED_OUTPUTS") && rc == 0) {
     /* The run must end here, while what stands there is known to be this link's */
     fprintf(stderr, "tmt-cc: --restore-outputs: cannot record the end of the link of %s\n", target.path);
     rc = 1;
   }
-  (void)link_runs(target.path, false);
   av_free(&archives);
 
   if (capture_headers && rc == 0) record_header_contexts(workdir, build_id, &args, &clang_parse_flags, NULL);

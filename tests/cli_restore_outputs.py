@@ -216,7 +216,7 @@ def check_driver(root):
     # Cut where its path reads as that of another program, it says nothing about that one
     other = (root / "other").read_bytes()
     analyze(root, tmp, "--no-config", "--restore-outputs", "--report-only",
-            build=BUILD + f' && printf "\\n0\\t0\\t0\\t0\\t0\\tB\\t{app}" >> "$TMT_OUTPUTS_LOG" && cp other bin/new && '
+            build=BUILD + f' && printf "\\n0\\t0\\t0\\t0\\t0\\tB\\t{app.parent.stat().st_dev}\\t{app.parent.stat().st_ino}\\t{app}" >> "$TMT_OUTPUTS_LOG" && cp other bin/new && '
                           'mv bin/new bin/app && $CC main.c a.o -o bin/app2')
     assert app.read_bytes() == other and not list(tmp.iterdir()), app.read_bytes()[:40]
     app.unlink()
@@ -232,8 +232,39 @@ def check_killed_outside(root):
     assert result.returncode == 1 and app.read_bytes() == original and not list(tmp.iterdir()), result
 
 
+def check_shell_killed(root):
+    """Only the shell of the build is stopped from outside. The linker goes on, and writes the program later."""
+    app, tmp = project(root)
+    original = plain_program(root, app)
+    (root / "other").write_text("linked late\n")
+    env = driver(root, 'case "$target" in bin/app) kill -TERM $(cat shell); sleep 1; cp other bin/new; mv bin/new bin/app; touch late; exit 0;; esac')
+    result, _ = analyze(root, tmp, "--no-config", "--restore-outputs", env=env, build="echo $$ > shell; " + BUILD + "; true")
+    time.sleep(1.5)
+    assert result.returncode == 1 and not (root / "late").exists(), result
+    assert app.read_bytes() == original and not list(tmp.iterdir()), result
+
+
+def check_replaced_after_link(root):
+    """tmtc is interrupted while tmt-cc still reads an archive after the link, and another step has put a program there."""
+    app, tmp = project(root)
+    plain_program(root, app)
+    (root / "other").write_text("another program\n")
+    build = ("$CC -c a.c -o a.o && ar rc liba.a a.o && { $CC main.c a.o liba.a -o bin/app & "
+             "while ! grep -q \"$(printf '\\tD\\t')\" \"$TMT_OUTPUTS_LOG\"; do :; done; kill -STOP $!; cp other bin/new && mv bin/new bin/app; "
+             "touch started; sleep 30; }")
+    run = subprocess.Popen([tmtc, "analyze", "--dir", str(root), "--no-config", "--restore-outputs", "--build-cmd", build,
+                            "--test-cmd", "true", "a.c"], env=dict(os.environ, TMPDIR=str(tmp)), stdout=subprocess.PIPE,
+                           stderr=subprocess.PIPE, text=True)
+    deadline = time.time() + 60
+    while not (root / "started").exists() and run.poll() is None and time.time() < deadline:
+        time.sleep(.02)
+    run.send_signal(signal.SIGINT)
+    _, err = run.communicate(timeout=60)
+    assert run.returncode == 130 and app.read_bytes() == b"another program\n", (run.returncode, (root / "started").exists(), app.read_bytes()[:40], err)
+
+
 def check_odd_name(root):
-    """A program whose name cannot be logged is not linked over."""
+    """A program, not an instrumented one, whose name cannot be logged is not linked over."""
     app, tmp = project(root)
     original = plain_program(root, app)
     odd = app.rename(root / "bin/my\tapp")
@@ -326,7 +357,7 @@ def check_unlogged_then_cut(root):
     run.send_signal(signal.SIGINT)
     _, err = run.communicate(timeout=60)
     saved = [p for p in tmp.rglob("*") if p.is_file() and p.read_bytes() == original]
-    assert app.read_text() == "partial\n" and len(saved) == 1 and saved[0].name in err, (saved, err)
+    assert app.read_bytes() == b"partial\n" and len(saved) == 1 and saved[0].name in err, (saved, err)
 
 
 def check_other_directory(root):
@@ -423,6 +454,8 @@ check_unlogged(Path(scratch).resolve() / "unlogged-replaced", BUILD + " || true"
 check_unlogged_then_stopped(Path(scratch).resolve() / "unlogged-stopped", False)
 check_unlogged_then_stopped(Path(scratch).resolve() / "unlogged-stopped-same", True)
 check_killed_outside(Path(scratch).resolve() / "killed-outside")
+check_shell_killed(Path(scratch).resolve() / "shell-killed")
+check_replaced_after_link(Path(scratch).resolve() / "replaced-after-link")
 check_odd_name(Path(scratch).resolve() / "odd-name")
 check_staged(Path(scratch).resolve() / "staged")
 check_unlogged_then_cut(Path(scratch).resolve() / "unlogged-cut")

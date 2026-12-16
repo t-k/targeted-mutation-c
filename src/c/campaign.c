@@ -3570,7 +3570,7 @@ typedef struct {
   long nsec;
   bool keep, stale;
   unsigned long long dir_dev, dir_ino; /* its directory */
-  char link; /* what a link did to the program at path (begin_link in tmt_cc.c): R, B, C or F */
+  char link; /* what a link did to the program at path (begin_link in tmt_cc.c): R, B, D, C or F */
   const char *path;
 } out_entry;
 
@@ -3605,20 +3605,6 @@ static void saved_output_path(const char *log_path, const char *path, char out[1
   tmt_sha256_hex((const uint8_t *)path, strlen(path), key);
   snprintf(out, 1200, "%s.saved/%s", log_path, key);
 }
-
-/* A directory to work in by name. Reading it is not needed, only searching: its mode may be 0300 */
-#ifndef O_PATH
-#ifdef __O_PATH
-#define O_PATH __O_PATH
-#endif
-#endif
-#if defined(O_SEARCH)
-#define OPEN_DIR_FLAGS (O_SEARCH | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
-#elif defined(O_PATH)
-#define OPEN_DIR_FLAGS (O_PATH | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
-#else
-#define OPEN_DIR_FLAGS (O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
-#endif
 
 static void report_aside(const char *path, const char *aside, const char *why) {
   char clean[PATH_MAX], name[PATH_MAX], full[2 * PATH_MAX];
@@ -3669,7 +3655,12 @@ static int take_aside(int dirfd, const char *path, const struct stat *st, char a
     /* Not on this filesystem: a new directory is ours alone as well */
     if (mkdirat(dirfd, aside, 0700) != 0) {
       if (errno == EEXIST) continue;
-      return -1;
+      if (errno != ENOSPC && errno != EDQUOT) return -1;
+      /* No room for one: a name that is free just now, with the pid of this run in it */
+      if (fstatat(dirfd, aside, &moved, AT_SYMLINK_NOFOLLOW) == 0) continue;
+      done = renameat(dirfd, name, dirfd, aside);
+      if (done != 0) return errno == ENOENT ? 2 : -1;
+      continue;
     }
     size_t len = strlen(aside);
     snprintf(aside + len, PATH_MAX - len, "/%s", name);
@@ -3689,8 +3680,18 @@ static int take_aside(int dirfd, const char *path, const struct stat *st, char a
       TMT_STAT_MTIME(moved).tv_nsec == TMT_STAT_MTIME(*st).tv_nsec) {
     return 1;
   }
-  if (linkat(dirfd, aside, dirfd, name, 0) == 0) (void)remove_aside(dirfd, aside);
-  else report_aside(path, aside, "another file took its name");
+  /* Perhaps a directory, which cannot be linked */
+  if (rename_new(dirfd, aside, name) == 0) {
+    char *slash = strchr(aside, '/');
+    if (slash) *slash = '\0';
+    if (slash) (void)unlinkat(dirfd, aside, AT_REMOVEDIR);
+  } else if (linkat(dirfd, aside, dirfd, name, 0) == 0) {
+    (void)remove_aside(dirfd, aside);
+  } else {
+    char why[160];
+    snprintf(why, sizeof(why), "it was written just then, and cannot go back: %s", strerror(errno));
+    report_aside(path, aside, why);
+  }
   return 0;
 }
 
@@ -3705,6 +3706,19 @@ typedef struct {
                          perhaps its output, perhaps another program */
 } replaced_output;
 
+/* Copy the saved program beside its place, and give it its name unless there is one of that name */
+static bool put_back(const char *saved, int dirfd, const char *name) {
+  char temp[64];
+  snprintf(temp, sizeof(temp), ".tmtc-restore-%ld", (long)getpid());
+  if (tmt_copy_file(AT_FDCWD, saved, dirfd, temp) != 0) return false;
+  if (rename_new(dirfd, temp, name) == 0) return true;
+  bool ok = errno != EEXIST && linkat(dirfd, temp, dirfd, name, 0) == 0;
+  int why = errno;
+  (void)unlinkat(dirfd, temp, 0);
+  errno = why;
+  return ok;
+}
+
 /* Put a replaced program back with its mode and times: no newer than it was, so the next build
    still sees what is out of date. What stands there gives way only if it can be the remains of a
    link: the very file seen after a failed one, or any after one that was cut. It is moved aside, not
@@ -3715,7 +3729,7 @@ static bool restore_output(const char *log_path, const char *path, const replace
   /* Nothing logged after its start. The mark of a link that runs (begin_link in tmt_cc.c) is there
      still when the link was stopped. Without it, its end could not be logged, and what stands there may
      have been written since */
-  char saved[1200], dir[PATH_MAX], real_dir[PATH_MAX], temp[64], aside[PATH_MAX] = "", elsewhere[1300];
+  char saved[1200], dir[PATH_MAX], real_dir[PATH_MAX], aside[PATH_MAX] = "", elsewhere[1300];
   saved_output_path(log_path, path, saved);
   snprintf(elsewhere, sizeof(elsewhere), "%s.linking", saved);
   bool stopped = access(elsewhere, F_OK) == 0;
@@ -3740,7 +3754,8 @@ static bool restore_output(const char *log_path, const char *path, const replace
     errno = EEXIST; /* whose file this is, is not known */
   }
   if (ok && fstatat(dirfd, name, &st, AT_SYMLINK_NOFOLLOW) == 0) {
-    if (!S_ISREG(st.st_mode) || !(cut || (r->remains.link == 'F' && entry_is(&r->remains, &st)))) {
+    if (!S_ISREG(st.st_mode) || !(cut || (r->last.link == 'D' && entry_is(&r->last, &st)) ||
+                                  (r->remains.link == 'F' && entry_is(&r->remains, &st)))) {
       unlink(saved); /* something wrote it after the build: that one counts */
       close(dirfd);
       return false;
@@ -3754,14 +3769,16 @@ static bool restore_output(const char *log_path, const char *path, const replace
     ok = moved > 0;
     if (moved != 1) aside[0] = '\0';
   }
-  snprintf(temp, sizeof(temp), ".tmtc-restore-%ld", (long)getpid());
-  bool copied = ok && tmt_copy_file(AT_FDCWD, saved, dirfd, temp) == 0;
+  bool copied = ok && put_back(saved, dirfd, name);
   snprintf(elsewhere, sizeof(elsewhere), "%s.replaced", saved);
   if (ok && !copied && aside[0] && (errno == ENOSPC || errno == EDQUOT)) {
     /* A half written program may hold the very room the saved one needs: it goes to where that one is,
        or away when there is none there either */
+    int why = errno;
     bool there = tmt_copy_file(dirfd, aside, AT_FDCWD, elsewhere) == 0;
-    if (remove_aside(dirfd, aside)) {
+    bool full = !there && (errno == ENOSPC || errno == EDQUOT);
+    errno = why;
+    if ((there || full) && remove_aside(dirfd, aside)) {
       snprintf(aside, sizeof(aside), "%s", there ? elsewhere : "");
       if (!there) {
         char clean[PATH_MAX];
@@ -3769,7 +3786,7 @@ static bool restore_output(const char *log_path, const char *path, const replace
         fprintf(stderr, "targeted-mutation-c: warning: deleted the file that stood at %s, which a link that did not finish "
                         "may have left: there is no room to keep it and the program it replaced\n", clean);
       }
-      copied = tmt_copy_file(AT_FDCWD, saved, dirfd, temp) == 0;
+      copied = put_back(saved, dirfd, name);
     } else if (there) {
       (void)unlink(elsewhere);
     }
@@ -3777,14 +3794,7 @@ static bool restore_output(const char *log_path, const char *path, const replace
   int failed = errno;
   if (aside[0]) report_aside(path, aside, "a link that did not finish may have left it, or another program written it");
   errno = failed;
-  if (copied) {
-    ok = linkat(dirfd, temp, dirfd, name, 0) == 0;
-    int why = errno;
-    (void)unlinkat(dirfd, temp, 0);
-    errno = why;
-  } else {
-    ok = false;
-  }
+  ok = copied;
   int why = errno;
   if (dirfd >= 0) close(dirfd);
   if (ok) {
@@ -3812,7 +3822,7 @@ static bool parse_output_record(char *line, out_entry *e) {
   if (!at[0] || at[1] != '\t') return false;
   if (at[0] == 'K') e->keep = true;
   else if (at[0] == 'S') e->stale = true;
-  else if (strchr("RBCF", at[0])) e->link = at[0];
+  else if (strchr("RBDCF", at[0])) e->link = at[0];
   else if (at[0] != 'O') return false;
   at += 2;
   if (sscanf(at, "%llu\t%llu\t%n", &e->dir_dev, &e->dir_ino, &more) != 2 || more <= 0) return false;

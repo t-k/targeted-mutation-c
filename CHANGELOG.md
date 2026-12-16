@@ -9,8 +9,9 @@
 ### Fixed
 
 - A command stopped by a timeout or a signal no longer leaves running what it had moved to another process group, such as the builds of a nested tmtc. They get `SIGTERM` too, once the process that moved them is gone, and share the command's `--kill-grace`. A process that leaves both the group and its parent (a daemon) can still escape.
+- What is left of a build or test that something else than tmtc stopped with a signal is stopped as well, before tmtc cleans up.
 - An instrumented output is deleted only from the directory it was written to, not from a new one at the same path.
-- `--restore-outputs` does not overwrite a file that another program may have written, nor delete it unless the disk has no room for it: what stands in the program's place after a link that failed or was cut short is kept beside it as `.tmtc-aside-*`, with a warning, unless it is known to be an instrumented output. An existing program whose name has a tab or a line break is not linked over. It also copes with an incomplete record in its log, and follows up to 64 symbolic links to a missing output (it was 31).
+- `--restore-outputs` does not overwrite a file that another program may have written, nor delete it unless the disk has no room for it: what stands in the program's place after a link that failed or was cut short is kept beside it as `.tmtc-aside-*`, with a warning, unless it is known to be an instrumented output. An existing program, unless it is an instrumented one, is not linked over when its name has a tab or a line break. It also copes with an incomplete record in its log, and follows up to 64 symbolic links to a missing output (it was 31).
 
 ## 0.19.0 (2026-12-16)
 
