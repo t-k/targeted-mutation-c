@@ -583,15 +583,17 @@ static bool record_output(const char *path, const struct stat *checked) {
 }
 
 /* Add a line to the log of outputs (TMT_OUTPUTS_LOG), or nothing. It starts with a newline of its
-   own: half a line that could not be undone then spoils no other */
+   own, and ends with a mark (parse_output_record in campaign.c looks for it): half a line that could
+   not be undone spoils no other one, and is not taken for a whole one with a shorter path */
 static bool append_outputs_log(const char *data, size_t len) {
   const char *log = getenv("TMT_OUTPUTS_LOG");
   int fd = log && log[0] ? open(log, O_WRONLY | O_APPEND | O_NOFOLLOW) : -1;
   if (fd < 0) return false;
   struct stat st;
   bool ok = lock_fd(fd, true) && fstat(fd, &st) == 0;
-  struct iovec parts[] = { { .iov_base = "\n", .iov_len = 1 }, { .iov_base = (void *)data, .iov_len = len } };
-  if (ok && writev(fd, parts, 2) != (ssize_t)len + 1) {
+  struct iovec parts[] = { { .iov_base = "\n", .iov_len = 1 }, { .iov_base = (void *)data, .iov_len = len },
+                           { .iov_base = "\t.\n", .iov_len = 3 } };
+  if (ok && writev(fd, parts, 3) != (ssize_t)len + 4) {
     ok = false;
     if (ftruncate(fd, st.st_size) != 0) fprintf(stderr, "tmt-cc: cannot undo a partial record in %s\n", log);
   }
@@ -613,7 +615,7 @@ static bool record_output_kind(const char *path, const struct stat *checked, con
     return true; /* another file by now: none of ours to record */
   }
   char line[PATH_MAX + 160];
-  int n = snprintf(line, sizeof(line), "%llu\t%llu\t%lld\t%lld\t%ld\t%s%s\n", (unsigned long long)st.st_dev,
+  int n = snprintf(line, sizeof(line), "%llu\t%llu\t%lld\t%lld\t%ld\t%s%s", (unsigned long long)st.st_dev,
                    (unsigned long long)st.st_ino, (long long)st.st_size, (long long)TMT_STAT_MTIME(st).tv_sec,
                    (long)TMT_STAT_MTIME(st).tv_nsec, kind, abs_path);
   return n > 0 && (size_t)n < sizeof(line) && append_outputs_log(line, (size_t)n);
@@ -671,7 +673,7 @@ static bool log_link_target(const link_target *t, char kind) {
     ok = ok && stat(dir, &st) == 0 && sb_appendf(&line, "%llu\t%llu\t", (unsigned long long)st.st_dev,
                                                  (unsigned long long)st.st_ino) == 0;
   }
-  ok = ok && sb_appendf(&line, "%s\n", t->path) == 0;
+  ok = ok && sb_appendf(&line, "%s", t->path) == 0;
   ok = ok && append_outputs_log(line.data, line.len);
   sb_free(&line);
   return ok;
@@ -2556,7 +2558,11 @@ int tmt_cc_main(int argc, char **argv, bool is_cxx, bool record_only) {
      sources alone, so the next plain build would take it */
   if (!compile_only) record_instrumented_archives(workdir, &archives);
   /* Last: until then an interrupt leaves the link open, and its output is undone as unfinished */
-  (void)log_link_target(&target, link_end);
+  if (!log_link_target(&target, link_end) && getenv("TMT_SAVED_OUTPUTS") && rc == 0) {
+    /* The run must end here, while what stands there is known to be this link's */
+    fprintf(stderr, "tmt-cc: --restore-outputs: cannot record the end of the link of %s\n", target.path);
+    rc = 1;
+  }
   av_free(&archives);
 
   if (capture_headers && rc == 0) record_header_contexts(workdir, build_id, &args, &clang_parse_flags, NULL);

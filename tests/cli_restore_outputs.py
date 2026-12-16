@@ -210,6 +210,14 @@ def check_driver(root):
     torn, _ = analyze(root, tmp, "--no-config", "--restore-outputs",
                       build=BUILD.replace(" && ", ' && printf "1\\t2\\t3" >> "$TMT_OUTPUTS_LOG" && ', 1))
     assert torn.returncode == 0 and app.read_bytes() == original and not list(tmp.iterdir()), torn
+    # Cut where its path reads as that of another program, it says nothing about that one
+    other = (root / "other").read_bytes()
+    analyze(root, tmp, "--no-config", "--restore-outputs", "--report-only",
+            build=BUILD + f' && printf "\\n0\\t0\\t0\\t0\\t0\\tB\\t{app}" >> "$TMT_OUTPUTS_LOG" && cp other bin/new && '
+                          'mv bin/new bin/app && $CC main.c a.o -o bin/app2')
+    assert app.read_bytes() == other and not list(tmp.iterdir()), app.read_bytes()[:40]
+    app.unlink()
+    original = plain_program(root, app)
     # A link whose end cannot be logged counts as unfinished
     env = driver(root, f'case "$target" in bin/app) {CC} "$@"; r=$?; chmod 400 "$TMT_OUTPUTS_LOG"; exit $r;; esac')
     unlogged, _ = analyze(root, tmp, "--no-config", "--restore-outputs", env=env)

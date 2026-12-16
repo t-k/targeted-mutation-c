@@ -1,4 +1,4 @@
 Stop: timeout, interrupt, killed
-Child: group, own_group, nested
+Child: group, own_group, nested, late
 Term: obeyed, ignored
 Command: build, test

@@ -28,6 +28,7 @@ Unrecorded == /\ ~done /\ linking /\ path = "instrumented" /\ ~instr /\ linking'
 \* Also recorded first: a command may link and then fail a later step (signing)
 Fail == /\ ~done /\ linking /\ (path = "instrumented" => instr) /\ linking' = FALSE /\ log' = (IF path = "partial" THEN "failed" ELSE "ok")
         /\ UNCHANGED <<path, first, saved, instr, done, base>>
+\* When the end cannot be logged either, the link fails and the run ends as after an interrupt: linking stays TRUE.
 Rewrite == /\ ~done /\ ~linking /\ path' = "foreign" /\ UNCHANGED <<first, saved, log, instr, linking, done, base>>
 \* Also while a link runs: an interrupt stops the build
 Settle ==

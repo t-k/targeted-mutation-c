@@ -17,7 +17,13 @@ with open(pids, "a") as f:
 if kind == "own_group":
     subprocess.Popen([sys.executable, __file__, pids, "group", term], start_new_session=True).wait()
     sys.exit()
-if term == "ignored":
+if kind == "late":  # told to stop, it starts one more in a session of its own
+    def stop(*_):
+        subprocess.Popen([sys.executable, __file__, pids, "group", term], start_new_session=True)
+        time.sleep(.3)
+        os._exit(0)
+    signal.signal(signal.SIGTERM, stop)
+elif term == "ignored":
     signal.signal(signal.SIGTERM, signal.SIG_IGN)
 while True:
     time.sleep(.05)
@@ -27,6 +33,12 @@ while True:
 def alive(pid):
     out = subprocess.run(["ps", "-o", "stat=,command=", "-p", str(pid)], capture_output=True, text=True).stdout.strip()
     return bool(out) and not out.startswith("Z") and "loop.py" in out
+
+
+def commands(root):
+    out = subprocess.run(["ps", "-axww", "-o", "command="], capture_output=True, text=True).stdout
+    return [line for line in out.splitlines() if f"{root}/" in line + "/" and " analyze " in line and "ps -axww" not in line
+            and f" {root} " in line]
 
 
 def wait_for(what, seconds):
@@ -64,7 +76,7 @@ def check(root, row):
                 .replace("--baseline-timeout' '8'", "--baseline-timeout' '0'"), "--baseline-timeout",
                 "15" if row["Stop"] == "timeout" else "0", "b.c"]
     run = subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-    want = 1 if row["Child"] == "group" else 2
+    want = 1 if row["Child"] in ("group", "late") else 2
     started = []
     try:
         assert wait_for(lambda: pids.exists() and len(pids.read_text().split()) >= want, 60), row
@@ -75,6 +87,8 @@ def check(root, row):
         started = [int(p) for p in pids.read_text().split()]
         # a tmtc that was killed cannot wait for them itself
         assert wait_for(lambda: not any(alive(p) for p in started), 20), (row, started, err[-800:])
+        # nor the guard, whose command line is that of its tmtc
+        assert wait_for(lambda: not commands(root), 10), (row, commands(root))
     finally:
         run.kill()
         for pid in started or [int(p) for p in (pids.read_text().split() if pids.exists() else [])]:
@@ -82,18 +96,24 @@ def check(root, row):
                 os.kill(pid, signal.SIGKILL)
 
 
-def check_left_running(root):
-    """A program that a command which ends by itself leaves running is the project's own."""
+def check_left_running(root, stop):
+    """A program that a command which ended by itself left running is the project's own, however tmtc ends."""
     root.mkdir()
     (root / "a.c").write_text("int main(void) { return 6 >= 7; }\n")
     (root / "loop.py").write_text(LOOP)
-    pids = root / "pids"
-    build = f"$CC a.c -o app && {{ [ -f {pids} ] || {sys.executable} loop.py {pids} group obeyed > /dev/null 2>&1 & }} && while [ ! -s {pids} ]; do sleep .05; done"
-    subprocess.run([tmtc, "analyze", "--no-config", "--dir", str(root), "--build-cmd", build, "--test-cmd", "./app", "a.c"],
-                   capture_output=True, timeout=60)
-    time.sleep(.5)
+    pids, testing = root / "pids", root / "testing"
+    build = (f"$CC a.c -o app && {{ [ -f {pids} ] || {sys.executable} loop.py {pids} group obeyed > /dev/null 2>&1 & }} && "
+             f"while [ ! -s {pids} ]; do sleep .05; done")
+    test = "./app" if stop is None else f"touch {testing}; sleep 30"
+    run = subprocess.Popen([tmtc, "analyze", "--no-config", "--dir", str(root), "--build-cmd", build, "--test-cmd", test, "a.c"],
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    if stop is not None:
+        assert wait_for(testing.exists, 60)
+        run.send_signal(stop)
+    run.wait(timeout=90)
+    assert wait_for(lambda: not commands(root), 10), commands(root)
     pid = int(pids.read_text().split()[0])
-    assert alive(pid)
+    assert alive(pid), stop
     os.kill(pid, signal.SIGKILL)
 
 
@@ -108,5 +128,6 @@ for i, row in enumerate(rows):
     except AssertionError as error:
         failed.append(error)
 assert not failed, "\n".join(str(f)[:700] for f in failed)
-check_left_running(base / "left-running")
+for name, stop in ("ends", None), ("interrupt", signal.SIGINT), ("killed", signal.SIGKILL):
+    check_left_running(base / f"left-running-{name}", stop)
 print(f"[cli] No process of a stopped command is left ({len(rows)} cases).")

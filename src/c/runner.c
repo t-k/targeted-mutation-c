@@ -1058,9 +1058,14 @@ static int runner_exec(tmt_setup_progress *phase, const char *cmd, const char *c
     memset(&si, 0, sizeof(si));
     int wid = waitid(P_PID, (id_t)pid, &si, WEXITED | WNOHANG | WNOWAIT);
     if (wid == 0 && si.si_pid == pid) {
-      if (sent_term || g_interrupted_sig != 0) {
+      /* One that ended by itself just as tmtc was told to stop keeps what it left running */
+      if (sent_term || (g_interrupted_sig != 0 && si.si_code != CLD_EXITED)) {
         /* The shell may end at once: what it started has the same grace */
-        while (sent_term && tmt_now_sec() - term_sent_at < grace && tmt_proc_tree_signal(&tree, 0) > 0) poll(NULL, 0, 20);
+        while (sent_term && tmt_now_sec() - term_sent_at < grace) {
+          tmt_proc_tree_add(&tree, pid);
+          if (tmt_proc_tree_signal(&tree, 0, 0) == 0) break;
+          poll(NULL, 0, 20);
+        }
         /* Ensure no orphan grandchildren survive while PGID is still valid */
         tmt_proc_tree_kill(&tree, pid);
       }
@@ -1091,9 +1096,9 @@ static int runner_exec(tmt_setup_progress *phase, const char *cmd, const char *c
       if (timeout_sec > 0.0 && (now - t0) >= timeout_sec) out->timed_out = true;
       tmt_proc_tree_add(&tree, pid);
       kill(-pid, SIGTERM);
-      (void)tmt_proc_tree_signal(&tree, SIGTERM);
+      (void)tmt_proc_tree_signal(&tree, SIGTERM, pid);
       sent_term = true;
-      term_sent_at = now;
+      term_sent_at = tmt_now_sec();
     } else if (sent_term && (now - term_sent_at) >= grace) {
       tmt_proc_tree_kill(&tree, pid);
       tmt_guard_ended(pid);
@@ -1104,6 +1109,8 @@ static int runner_exec(tmt_setup_progress *phase, const char *cmd, const char *c
       if (!status_valid) out->failure_errno = errno;
       reaped = true;
       break;
+    } else if (sent_term) {
+      tmt_proc_tree_add(&tree, pid); /* what it starts while it ends */
     }
 
     int wait_ms = 20;

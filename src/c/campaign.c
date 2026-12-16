@@ -3566,6 +3566,7 @@ typedef struct {
   long long size, sec;
   long nsec;
   bool keep, stale;
+  unsigned long long dir_dev, dir_ino; /* R: its directory */
   char link; /* what a link did to the program at path (begin_link in tmt_cc.c): R, B, C or F */
   const char *path;
 } out_entry;
@@ -3602,9 +3603,31 @@ static void saved_output_path(const char *log_path, const char *path, char out[1
   snprintf(out, 1200, "%s.saved/%s", log_path, key);
 }
 
+/* Remove the file *st describes from dirfd. The name may have gone to another one since the look: it
+   is moved aside first, and what turns out to be another file goes back, unless yet another one
+   stands there by then. 1: removed, 0: it was another file, -1: errno */
+static int remove_that_file(int dirfd, const char *name, const struct stat *st) {
+  char aside[64];
+  struct stat moved;
+  snprintf(aside, sizeof(aside), ".tmtc-remove-%ld", (long)getpid());
+  if (fstatat(dirfd, aside, &moved, AT_SYMLINK_NOFOLLOW) == 0) {
+    errno = EEXIST;
+    return -1;
+  }
+  if (renameat(dirfd, name, dirfd, aside) != 0) return errno == ENOENT ? 0 : -1;
+  if (fstatat(dirfd, aside, &moved, AT_SYMLINK_NOFOLLOW) != 0) return -1;
+  if (moved.st_dev == st->st_dev && moved.st_ino == st->st_ino && moved.st_size == st->st_size &&
+      TMT_STAT_MTIME(moved).tv_sec == TMT_STAT_MTIME(*st).tv_sec &&
+      TMT_STAT_MTIME(moved).tv_nsec == TMT_STAT_MTIME(*st).tv_nsec) {
+    return unlinkat(dirfd, aside, 0) == 0 ? 1 : -1;
+  }
+  if (linkat(dirfd, aside, dirfd, name, 0) == 0 || errno == EEXIST) (void)unlinkat(dirfd, aside, 0);
+  else if (renameat(dirfd, aside, dirfd, name) != 0) return -1;
+  return 0;
+}
+
 /* What became of each program of the project a link wrote over */
 typedef struct {
-  unsigned long long dir_dev, dir_ino; /* its directory */
   out_entry original; /* as it was before the first link */
   out_entry last;     /* the last thing a link logged about it */
   out_entry remains;  /* what the last failed link left, when link is F */
@@ -3625,8 +3648,8 @@ static bool restore_output(const char *log_path, const char *path, const replace
   snprintf(dir, sizeof(dir), "%.*s", name - path > 1 ? (int)(name - path - 1) : 1, path);
   int dirfd = open(dir, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
   bool ok = dirfd >= 0 && realpath(dir, real_dir) != NULL;
-  if (ok && (strcmp(dir, real_dir) != 0 || fstat(dirfd, &st) != 0 || (unsigned long long)st.st_dev != r->dir_dev ||
-             (unsigned long long)st.st_ino != r->dir_ino)) {
+  if (ok && (strcmp(dir, real_dir) != 0 || fstat(dirfd, &st) != 0 || (unsigned long long)st.st_dev != r->original.dir_dev ||
+             (unsigned long long)st.st_ino != r->original.dir_ino)) {
     ok = false;
     errno = ESTALE; /* another directory took its place */
   }
@@ -3636,7 +3659,13 @@ static bool restore_output(const char *log_path, const char *path, const replace
       close(dirfd);
       return false;
     }
-    ok = unlinkat(dirfd, name, 0) == 0;
+    int removed = remove_that_file(dirfd, name, &st);
+    if (removed == 0) {
+      unlink(saved); /* another one took the name just now: it counts as well */
+      close(dirfd);
+      return false;
+    }
+    ok = removed > 0;
   }
   snprintf(temp, sizeof(temp), ".tmtc-restore-%ld", (long)getpid());
   if (ok && tmt_copy_file(saved, dirfd, temp) == 0) {
@@ -3660,6 +3689,33 @@ static bool restore_output(const char *log_path, const char *path, const replace
   return false;
 }
 
+/* One line of the log of outputs (append_outputs_log in tmt_cc.c), which it changes: e points into
+   it. False for the rest of a record that was cut short: those lack the mark at the end */
+static bool parse_output_record(char *line, out_entry *e) {
+  size_t len = strlen(line);
+  int off = 0, more = 0;
+  memset(e, 0, sizeof(*e));
+  if (len < 2 || strcmp(line + len - 2, "\t.") != 0) return false;
+  line[len - 2] = '\0';
+  if (sscanf(line, "%llu\t%llu\t%lld\t%lld\t%ld\t%n", &e->dev, &e->ino, &e->size, &e->sec, &e->nsec, &off) != 5 ||
+      off <= 0) return false;
+  char *at = line + off;
+  if (at[0] != '/') {
+    if (!at[0] || at[1] != '\t') return false;
+    if (at[0] == 'K') e->keep = true;
+    else if (at[0] == 'S') e->stale = true;
+    else if (strchr("RBCF", at[0])) e->link = at[0];
+    else return false;
+    at += 2;
+  }
+  if (e->link == 'R') {
+    if (sscanf(at, "%llu\t%llu\t%n", &e->dir_dev, &e->dir_ino, &more) != 2 || more <= 0) return false;
+    at += more;
+  }
+  e->path = at;
+  return at[0] == '/';
+}
+
 /* Pointers into *buf, both freed by the caller */
 static replaced_output *replaced_outputs(const char *log_path, const char *abs_proj, char **buf, size_t *n) {
   size_t len = 0, cap = 0, plen = strlen(abs_proj);
@@ -3669,21 +3725,8 @@ static replaced_output *replaced_outputs(const char *log_path, const char *abs_p
   if (!*buf) return NULL;
   for (char *line = *buf, *nl; (nl = strchr(line, '\n')) != NULL; line = nl + 1) {
     *nl = '\0';
-    out_entry e = { .link = 0 };
-    int off = 0;
-    if (sscanf(line, "%llu\t%llu\t%lld\t%lld\t%ld\t%n", &e.dev, &e.ino, &e.size, &e.sec, &e.nsec, &off) != 5 ||
-        off <= 0) continue;
-    if (line[off] && strchr("RBCF", line[off]) && line[off + 1] == '\t') {
-      e.link = line[off];
-      off += 2;
-    }
-    unsigned long long dir_dev = 0, dir_ino = 0;
-    if (e.link == 'R') {
-      int more = 0;
-      if (sscanf(line + off, "%llu\t%llu\t%n", &dir_dev, &dir_ino, &more) != 2 || more <= 0) continue;
-      off += more;
-    }
-    e.path = line + off;
+    out_entry e;
+    if (!parse_output_record(line, &e) || e.keep || e.stale) continue;
     if (strncmp(e.path, abs_proj, plen) != 0 || e.path[plen] != '/') continue;
     size_t i = 0;
     while (i < *n && strcmp(items[i].original.path, e.path) != 0) i++;
@@ -3697,8 +3740,6 @@ static replaced_output *replaced_outputs(const char *log_path, const char *abs_p
         cap = ncap;
       }
       memset(&items[*n], 0, sizeof(items[*n]));
-      items[*n].dir_dev = dir_dev;
-      items[*n].dir_ino = dir_ino;
       items[(*n)++].original = e;
     }
     if (e.link == 'F') items[i].remains = e;
@@ -3784,18 +3825,7 @@ static size_t settle_instrumented_outputs(const tmt_config *cfg, const char *log
     if (!nl) break; /* a line still being written */
     *nl = '\0';
     out_entry e;
-    int off = 0;
-    if (sscanf(line, "%llu\t%llu\t%lld\t%lld\t%ld\t%n", &e.dev, &e.ino, &e.size, &e.sec, &e.nsec, &off) != 5 ||
-        off <= 0 || (line[off] != '/' && line[off] != 'K' && line[off] != 'S')) {
-      continue;
-    }
-    e.keep = line[off] == 'K';
-    e.stale = line[off] == 'S';
-    if (e.keep || e.stale) {
-      if (line[off + 1] != '\t' || line[off + 2] != '/') continue;
-      off += 2;
-    }
-    e.path = line + off;
+    if (!parse_output_record(line, &e) || e.link) continue;
     if (n == cap) {
       size_t ncap = cap ? cap * 2 : 32;
       out_entry *grown = (out_entry *)realloc(entries, ncap * sizeof(*grown));
@@ -3842,10 +3872,20 @@ static size_t settle_instrumented_outputs(const tmt_config *cfg, const char *log
       continue;
     }
     if (!logged_output_matches(e)) continue;
-    if (!cfg->keep_instrumented_outputs && !e->keep && (!e->stale || owns_tree_lock) &&
-        unlink(e->path) == 0) {
+    int gone_now = -1;
+    if (!cfg->keep_instrumented_outputs && !e->keep && (!e->stale || owns_tree_lock)) {
+      char dir[PATH_MAX];
+      const char *name = strrchr(e->path, '/') + 1;
+      snprintf(dir, sizeof(dir), "%.*s", (int)(name - e->path - 1), e->path);
+      int dirfd = open(dir, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+      if (dirfd >= 0 && fstatat(dirfd, name, &st, AT_SYMLINK_NOFOLLOW) == 0) {
+        gone_now = entry_is(e, &st) ? remove_that_file(dirfd, name, &st) : 0;
+      }
+      if (dirfd >= 0) close(dirfd);
+    }
+    if (gone_now > 0) {
       removed[nremoved++] = e;
-    } else {
+    } else if (gone_now < 0) {
       kept[nkept++] = e;
     }
   }
@@ -4093,7 +4133,9 @@ static int run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_s
   memset(stats, 0, sizeof(*stats));
   double t_start = tmt_now_sec();
   tmt_runner_install_signal_handlers();
-  tmt_guard_start();
+  if (!tmt_guard_start() && !cfg->quiet) {
+    fprintf(stderr, "[tmtc] note: the guard process could not start: if tmtc is killed, its running commands go on\n");
+  }
   tmt_runner_set_private_tmpdir(!cfg->shared_tmpdir);
   note_machine_load(cfg);
 

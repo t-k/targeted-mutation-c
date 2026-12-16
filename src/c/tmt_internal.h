@@ -617,12 +617,12 @@ typedef struct {
   size_t count, cap;
 } tmt_proc_tree;
 bool tmt_proc_tree_add(tmt_proc_tree *tree, pid_t root);
-size_t tmt_proc_tree_signal(const tmt_proc_tree *tree, int sig);
+size_t tmt_proc_tree_signal(const tmt_proc_tree *tree, int sig, pid_t skip);
 void tmt_proc_tree_kill(tmt_proc_tree *tree, pid_t pgid);
 void tmt_proc_tree_free(tmt_proc_tree *tree);
-void tmt_guard_start(void);
+bool tmt_guard_start(void);
 void tmt_guard_started(void);
-void tmt_guard_ended(pid_t pgid);
+void tmt_guard_ended(pid_t pid);
 
 void tmt_runner_spawn_lock(void);
 void tmt_runner_spawn_unlock(void);

@@ -4,8 +4,11 @@ killed	nested	obeyed	build
 timeout	nested	ignored	test
 interrupt	group	obeyed	test
 timeout	group	obeyed	test
-interrupt	nested	ignored	build
-killed	own_group	obeyed	test
-killed	group	ignored	build
+timeout	late	obeyed	test
+killed	late	obeyed	build
 timeout	own_group	ignored	build
-interrupt	own_group	ignored	build
+interrupt	late	ignored	build
+killed	own_group	ignored	test
+interrupt	own_group	obeyed	test
+interrupt	nested	obeyed	test
+timeout	group	ignored	test

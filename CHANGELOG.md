@@ -4,9 +4,10 @@
 
 ### Fixed
 
-- A command stopped by a timeout or a signal no longer leaves running what it had moved to another process group, such as the builds of a nested tmtc. These processes get the same `--kill-grace` after `SIGTERM`.
+- A command stopped by a timeout or a signal no longer leaves running what it had moved to another process group, such as the builds of a nested tmtc. These processes get the same `--kill-grace` after `SIGTERM`. A process that detaches itself from its parent (a daemon) can still escape.
 - When tmtc itself is killed (`SIGKILL` included), its running builds and tests are stopped instead of continuing without it. A small guard process does this and ends with the run.
-- `--restore-outputs` leaves alone a file that takes the program's place before the end of a link is recorded, restores programs after an interrupted write to its log, and follows as many symbolic links to the output as the system does.
+- `--restore-outputs` no longer overwrites a file that takes the program's place while the link is being recorded or the program restored. It also copes with an incomplete record in its log, and follows up to 64 symbolic links to a missing output (it was 31).
+- With `--restore-outputs`, a link whose end cannot be recorded fails.
 
 ## 0.19.0 (2026-12-16)
 
@@ -65,7 +66,7 @@
 
 ### Changed
 
-- With selected test files, each file's probe has its own time limit of 5 seconds plus five times its baseline duration. `--timeout` still sets one fixed limit for all commands.
+- With selected test files, each file's probe has its own time limit of 5 seconds plus five times its baseline duration. `--timeout` still sets one fixed limit for all mutant tests.
 
 ## 0.14.0 (2026-12-14)
 
