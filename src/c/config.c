@@ -109,7 +109,7 @@ static const char *known_flags[] = {
   "--include", "--exclude", "--lines", "--since", "--undo-changes", "--parse-arg", "--clone-exclude",
   "--no-weakened-tests", "--include-headers",
   "--mutators", "--full", "--conventional", "--source-only",
-  "--rule", "--exclude-rule", "--candidate",
+  "--rule", "--exclude-rule", "--candidate", "--candidates-from",
   "--deterministic", "--verify-survivors", "--verify-unreached",
   "--audit", "--audit-ignores", "--sanitizer-build-cmd", "--sanitizer-test-cmd",
   "--proof-cmd", "--proof-failure-exit", "--sanitizer-scope", "--sanitizer-jobs", "--jobs", "-j", "--timeout", "--baseline-timeout", "--sanitizer-baseline-timeout", "--build-timeout",
@@ -499,7 +499,7 @@ static const char *value_flags[] = {
   "--dir", "--work-dir", "--config",
   "--build-cmd", "--build-cmd-file", "--test-cmd", "--test-file-cmd", "--test-files",
   "--include", "--exclude", "--lines", "--since", "--parse-arg", "--clone-exclude",
-  "--mutators", "--rule", "--exclude-rule", "--candidate",
+  "--mutators", "--rule", "--exclude-rule", "--candidate", "--candidates-from",
   "--audit", "--sanitizer-build-cmd", "--sanitizer-test-cmd",
   "--proof-cmd", "--proof-failure-exit", "--sanitizer-scope", "--sanitizer-jobs", "--jobs", "--timeout", "--baseline-timeout", "--sanitizer-baseline-timeout", "--build-timeout",
   "--kill-grace", "--timeout-recheck", "--after-abnormal-exit", "--after-failed-trial", "--network",
@@ -747,13 +747,17 @@ static int parse_split_args(int argc, char **argv, tmt_config *cfg, char *err, s
       snprintf(only ? cfg->only_rules[*count] : cfg->exclude_rules[*count], 64, "%s", v);
       (*count)++;
     } else if (strcmp(a, "--candidate") == 0 && i + 1 < argc) {
-      const char *prefix = argv[++i];
-      size_t len = strlen(prefix);
-      if (!len || len > 16 || cfg->candidate_count >= 256) {
-        snprintf(err, err_cap, "--candidate requires 1-16 characters (up to 256 prefixes)");
+      if (tmt_candidate_add(cfg, argv[++i], err, err_cap) != 0) return -1;
+    } else if (strcmp(a, "--candidates-from") == 0) {
+      if (i + 1 >= argc || is_known_flag(argv[i + 1])) {
+        snprintf(err, err_cap, "--candidates-from requires a path");
         return -1;
       }
-      memcpy(cfg->candidate_filters[cfg->candidate_count++], prefix, len + 1);
+      if (cfg->candidates_from) {
+        snprintf(err, err_cap, "--candidates-from can be given once; join the lists into one file");
+        return -1;
+      }
+      cfg->candidates_from = argv[++i];
     } else if (strcmp(a, "--deterministic") == 0) {
       cfg->deterministic = true;
     } else if (strcmp(a, "--verify-survivors") == 0) {

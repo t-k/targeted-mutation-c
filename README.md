@@ -40,7 +40,7 @@ From the target checkout on an arm64 Mac, stage the verified Linux package befor
 
 ```sh
 mkdir -p .tmt-tools
-gh release download v0.19.1 -R t-k/targeted-mutation-c -D .tmt-tools -p SHA256SUMS.txt -p targeted-mutation-c-linux-arm64.tar.gz
+gh release download v0.20.0 -R t-k/targeted-mutation-c -D .tmt-tools -p SHA256SUMS.txt -p targeted-mutation-c-linux-arm64.tar.gz
 (cd .tmt-tools && grep 'targeted-mutation-c-linux-arm64.tar.gz$' SHA256SUMS.txt | shasum -a 256 -c -) &&
 sbx vault --image targeted-fuzzing-dev:latest --cpus 4 --memory 6G -- sh -ec '
   tar -xzf .tmt-tools/targeted-mutation-c-linux-arm64.tar.gz -C /tmp
@@ -165,6 +165,21 @@ The objects and programs the baseline build writes through `tmt-cc` are instrume
 
 On macOS the copy is an APFS clone, which gives each directory it creates the time of the copy (files keep theirs). A make rule with a directory as an ordinary prerequisite therefore rebuilds in the copy; the verdicts do not change. Restoring the times took 0.2 to 0.8 s per copy on a tree of 1,400 directories, so tmtc leaves them; make such a prerequisite order-only (`| dir`).
 
+### Judging the Rest with Another Suite
+
+Run a fast suite first, then give what it left to a slower one:
+
+```sh
+tmtc analyze --build-cmd 'make app' --test-cmd './fast' --json-out first.json --lines src/a.c:10-90 src/a.c
+tmtc analyze --build-cmd 'make app' --test-cmd './slow' --candidates-from first.json --lines src/a.c:10-90 src/a.c
+```
+
+`--candidates-from <FILE>` takes a JSON or JSONL report of tmtc, or a text file with one mutant ID (or its first characters) a line, where blank lines and lines starting with `#` are skipped. The file may be a pipe, and its path is relative to the invoking directory. There is no limit on the number of IDs.
+
+From a report it selects every mutant but the `killed`, `ignored` and `non-viable` ones. That includes the `unreached` ones, which another suite may reach, the undecided ones (such as `timeout`, or `unevaluated` in an interrupted run) and survivors that `--baseline` hides. stderr says how many were selected. For survivors alone, pass a list: `--candidates-from <(jq -r '.findings[] | select(.verdict | test("-gap$|-survivor$")) | .id' first.json)`. When the report leaves nothing open, no mutant is judged. A text file that names no mutant, a report that is cut short and one without findings are errors.
+
+Give the second run the targets, `--lines`, rules and profile of the first. A warning counts the IDs that match no mutant of the run. The second report covers the selected mutants only, so its score is not that of both suites together.
+
 ### Checking survivors with a bounded proof
 
 Use `--proof-cmd <CMD>` or set `proof_cmd` in `tmt.toml`. For a CBMC harness that includes the source under test, regenerate the translation unit in each copy:
@@ -222,6 +237,20 @@ Each mutant is matched on its own: it is ignored when some entry of a directive 
 
 Ignored mutants are reported as `ignored` with the reason of the directive that covers them, and are left out of the score.
 
+### Code That Sends Signals
+
+A mutant of code that calls `kill` can signal the wrong processes: one that negates "is this process ours?" has ended every program of a logged-in user. Process groups, sessions and separate working copies do not prevent that. Run `analyze` on such code only in a VM, or in a container with its own PID namespace. `list` and `analyze` warn, also with `--quiet`, when a file with a selected mutant calls `kill`, `killpg`, `tgkill`, `sigqueue` or `pidfd_send_signal`. The check reads the text of that file alone: it does not see a call made through a function in another file, and it warns inside a VM too.
+
+### When tmtc Itself Is Killed
+
+On `SIGINT` and `SIGTERM` tmtc stops the commands it runs. After `SIGKILL` (an out-of-memory kill, or a CI job cut off) it cannot, and a build or test goes on until it ends. Where that matters, run tmtc in something that ends as a whole, such as a container, or a systemd service on Linux:
+
+```sh
+systemd-run --user --wait --pipe --collect --same-dir -E PATH="$PATH" tmtc analyze ...
+```
+
+The service's default `KillMode=control-group` stops whatever is left once tmtc has ended. A scope (`systemd-run --scope`) does not: it lives on until its last process ends. A service does not inherit your environment, so pass the variables the build needs with `-E`.
+
 ### Temporary Files (`TMPDIR`)
 
 Every build and test command tmtc runs gets `TMPDIR=<TMPDIR>/tmt.XXXXXX` (an absolute path under the inherited `TMPDIR`, or `/tmp`), removed with all it holds when the command ends. A test that a mutant makes fail or crash before its own cleanup no longer leaves files behind. Removal does not follow links or enter other file systems or mounts; when something still writes there after the command ended, the run ends with a warning naming the directory. When the inherited `TMPDIR` is the project or lies inside it, the commands' own directories go to a directory of the run's own under `<project>/.tmt-c-work/tmp` instead (removed after the run; a `.tmt-c-work` that is a link is refused), which build copies leave out; whatever the project keeps under its `TMPDIR` is copied as usual. A relative `TMPDIR` is passed on as the absolute path it names, since commands run in other directories than tmtc.
@@ -264,7 +293,8 @@ Two `analyze` runs in one tree rebuild the same outputs and run the same program
 - `--work-dir <DIR>` keeps the work directory (traces, instrumented sources, copies) there instead of a temporary one that is removed. `-j` / `--jobs <N|auto>` judges N mutants at once (`auto`: one per CPU, up to 32). The compact form `-j2` also works.
 - `--since <REV>` mutates only lines changed since that git revision. It cannot be combined with `--lines`. To run just the revert mutants, use `--since HEAD^ --undo-changes --rule pr-revert`. When `--dir` names a subdirectory of a Git repository, paths are relative to that directory. With `--undo-changes`, each changed C file also gets a mutant that reverts it, reported as `untested-change` when no test fails.
 - `--test-files <GLOB>` names the test files `--test-file-cmd` runs one at a time; a mutant runs only the files whose baseline reached it.
-- `--candidate <ID-PREFIX>` selects IDs starting with that prefix. Repeat up to 256 times to select the union. Overlapping prefixes select a mutant once. Each prefix must contain 1–16 characters. `--include-headers` also collects headers for source mutants when no `--include` or `--lines` names them.
+- `--candidate <ID-PREFIX>` selects IDs starting with that prefix (1–16 characters). Repeat it to select the union. Overlapping prefixes select a mutant once. `--candidates-from <FILE>` reads the selection from a file instead; see [Judging the Rest with Another Suite](#judging-the-rest-with-another-suite). Both apply to `analyze` only.
+- `--include-headers` also collects headers for source mutants when no `--include` or `--lines` names them.
 - `--verify-unreached` rebuilds from source every mutant of a source compiled into several programs; `--audit <N>` rebuilds up to N probe-judged mutants from source and reports a disagreement (exit 3) when the verdicts differ. `--report-only` builds and runs the baseline. With `--test-files` it runs only the matching files through `--test-file-cmd`; an empty match fails. Without a file selection it runs `--test-cmd`. A successful diagnostic reports `evaluation: "baseline-only"` and `baseline_passed: true` in JSON and JSONL. Pending mutants count as unevaluated. In a regular campaign a full baseline also runs when source replay or an audit needs the full suite.
 - `--baseline-timeout <SEC>` (default 120, 0 for none, `baseline_timeout` in `tmt.toml`) limits each baseline test run, `--build-timeout <SEC>` (default 300, `build_timeout`) the baseline build and each source rebuild (a rebuild that runs past it, or that a signal stops, is an `error`, which leaves the run incomplete, not a `non-viable` mutant; under `make`, the signal is read from the messages of `make` and the compiler drivers, such as `Killed` or `failed due to signal`, anywhere in the build's output or its standard output, or messages such as `Abort trap: 6`, or from an exit status of 129, 130, 134, 137, 139 or 143 (a compiler that crashed is no mutant that fails to compile either); the rebuild runs with `LC_MESSAGES=C` so that they are in English), and `--kill-grace <SEC>` (default 2, `kill_grace`) is how long a command has after `SIGTERM` before `SIGKILL`. Both go to the command's process group and to everything below it, also in other process groups. What is in another group gets `SIGTERM` once the process that put it there is gone: until then that one may stop it itself, as a nested tmtc does. The grace is one for the whole stop: what starts during it has the rest. This is best effort: a process that leaves both the group and its parent (a daemon) can escape, and a tmtc that is itself killed with `SIGKILL` stops nothing. Programs that a command leaves running after it ends by itself, or crashes, are not stopped; those of one that something else stopped (`SIGTERM`, `SIGKILL`, `SIGINT` or `SIGHUP`) are. A baseline that runs past its limit says which limit and how to raise it, with the load average at that moment; on a loaded machine the tests take longer than they do alone. When the load average is above the number of CPUs at the start, stderr says so with the baseline's limit, or that it has none (not with `--quiet`). The limits do not grow with the load: a run that takes twice as long without saying why would hide the cause. The JSON summary's `phases` gives where the time went (`setup_sec`: everything before the first mutant, which includes `baseline_build_sec` and `baseline_test_sec`, the test files and the whole suite when both run; `mutants_sec`, 0 when none ran; `sanitizer_sec`), and the text report a `time:` line. Several target files in one invocation share the copies and the baseline.
 - `--min-score <PCT>` (`min_score` in `tmt.toml`) takes a finite percentage from 0 through 100, including fractions. Omit it to disable the score threshold. Invalid values stop the run with exit 1.

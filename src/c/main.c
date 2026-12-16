@@ -82,7 +82,9 @@ static void print_help(void) {
     "  --fail-on-parse-error         Exit 1 on partial libclang scans, keeping the report\n"
     "  --test-files <GLOB>           Test files for --test-file-cmd (selective per-file replay)\n"
     "                                 Regular campaigns also baseline --test-cmd for source replay or audit.\n"
-    "  --candidate <ID-PREFIX>       Match any of up to 256 prefixes (repeatable, analyze)\n"
+    "  --candidate <ID-PREFIX>       Only mutants whose ID starts so (repeatable, analyze)\n"
+    "  --candidates-from <FILE>      Only the IDs this file lists, one a line, or all that a JSON or JSONL report\n"
+    "                                has but the killed, ignored and non-viable ones (analyze)\n"
     "  --trial-stderr                Include the end of stderr for failed mutant tests (may be sensitive)\n"
     "  --include-headers             Also scan headers for source mutants without --include / --lines\n"
     "  --conventional                Profile shorthand (--mutators conventional)\n"
@@ -179,7 +181,16 @@ int main(int argc, char **argv) {
     fprintf(stderr, "targeted-mutation-c: %s\n", err);
     return 1;
   }
+  tmt_candidates_free(&cfg); /* of the first pass */
   cfg = base_cfg;
+  /* --candidate and --candidates-from choose for analyze alone */
+  if (cfg.candidates_from && strcmp(cfg.subcommand, "list") != 0 &&
+      tmt_candidates_load(&cfg, cfg.candidates_from, err, sizeof(err)) != 0) {
+    char clean[600];
+    tmt_sanitize_terminal(err, clean, sizeof(clean));
+    fprintf(stderr, "targeted-mutation-c: %s\n", clean);
+    return 1;
+  }
   if (cfg.build_cmd_file) {
     FILE *fp = fopen(cfg.build_cmd_file, "rb");
     size_t n = fp ? fread(cfg.build_cmd, 1, sizeof(cfg.build_cmd), fp) : 0;

@@ -64,7 +64,7 @@ valid = {"--proof-cmd": "true", "--proof-failure-exit": "10", "--sanitizer-basel
          "--shard": "1/2", "--min-score": "0", "--timeout": "5", "--network": "inherit",
          "--dir": ".", "--work-dir": "wd", "--build-cmd": "true", "--build-cmd-file": "a.c", "--test-cmd": "true",
          "--test-file-cmd": "true {}", "--test-files": "t/*.sh", "--include": "a.c", "--exclude": "b.c",
-         "--clone-exclude": "build", "--candidate": "0", "--audit": "1", "--sanitizer-build-cmd": "true",
+         "--clone-exclude": "build", "--candidate": "0", "--candidates-from": "a.c", "--audit": "1", "--sanitizer-build-cmd": "true",
          "--sanitizer-test-cmd": "true", "--baseline-timeout": "10", "--build-timeout": "10",
          "--kill-grace": "1", "--timeout-recheck": "serial", "--after-abnormal-exit": "x", "--after-failed-trial": "x",
          "--checkpoint": "cp.jsonl", "--write-baseline": "base.json", "--skip-killed-from": "x",

@@ -1,0 +1,10 @@
+# How the mutants to judge again are named
+Format: text, json, jsonl, none
+Channel: file, pipe
+Prefixes: none, one
+Lines: few, over256
+Stale: no, yes
+Quiet: no, yes
+
+IF [Format] = "none" THEN [Prefixes] = "one" AND [Channel] = "file";
+IF [Format] <> "text" THEN [Lines] = "few" OR [Format] = "none";

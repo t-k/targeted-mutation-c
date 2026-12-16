@@ -11,7 +11,7 @@
 #include "Custard.h"
 #include "tmt_c_rt.h"
 
-#define TMT_VERSION "0.19.1"
+#define TMT_VERSION "0.20.0"
 
 /* A struct stat's modification time as a struct timespec */
 #ifdef __APPLE__
@@ -221,6 +221,12 @@ typedef struct tmt_line_range_s {
 /* Buffer capacity including trailing NUL (max command length: 8191 bytes) */
 #define TMT_CMD_MAX 8192
 
+/* A mutant ID or the start of one (--candidate, --candidates-from) */
+typedef struct tmt_candidate_s {
+  char prefix[17];
+  bool matched; /* a mutant of this run has it, whatever the rule and shard filters say */
+} tmt_candidate;
+
 typedef struct tmt_config_s {
   char subcommand[32];
   char project_dir[512];
@@ -253,8 +259,11 @@ typedef struct tmt_config_s {
   char explain_from[512];
   char after_abnormal_exit[512];
   char after_failed_trial[512];
-  char candidate_filters[256][17];
-  unsigned candidate_count;
+  tmt_candidate *candidates; /* shared by the copies of a config; tmt_candidates_free */
+  size_t candidate_count;
+  size_t candidate_cap;
+  bool candidates_selected;  /* a selection was made, also one of no mutant */
+  const char *candidates_from;
   bool trial_stderr;
   char include_globs[TMT_INCLUDE_MAX][256];
   int include_count;
@@ -572,6 +581,17 @@ int tmt_cc_main(int argc, char **argv, bool is_cxx, bool record_only);
 void tmt_config_init_defaults(tmt_config *cfg);
 int tmt_config_load_file(tmt_config *cfg, const char *path, char *err, size_t err_cap);
 int tmt_config_autodiscover(tmt_config *cfg, char *err, size_t err_cap);
+
+/* candidates.c */
+int tmt_candidate_add(tmt_config *cfg, const char *prefix, char *err, size_t err_cap);
+/* Select the IDs a file lists, or the mutants a JSON or JSONL report leaves open */
+int tmt_candidates_load(tmt_config *cfg, const char *path, char *err, size_t err_cap);
+void tmt_candidates_free(tmt_config *cfg);
+bool tmt_candidate_matches(const tmt_config *cfg, const char *id);
+void tmt_candidates_warn_unmatched(const tmt_config *cfg);
+/* The first function that sends a signal the C text calls, or NULL */
+const char *tmt_source_signal_call(const char *src);
+void tmt_warn_signal_targets(const char *abs_proj, const tmt_mutant_list *mutants);
 int tmt_cli_parse(int argc, char **argv, tmt_config *cfg, char *err, size_t err_cap);
 
 /* runner.c */

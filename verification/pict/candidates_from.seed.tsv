@@ -1,0 +1,6 @@
+Format	Channel	Prefixes	Lines	Stale	Quiet
+text	file	none	over256	no	no
+json	file	none	few	no	no
+jsonl	pipe	none	few	no	no
+none	file	one	over256	no	no
+text	pipe	one	few	yes	no

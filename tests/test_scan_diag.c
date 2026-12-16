@@ -1175,13 +1175,13 @@ static void test_text(void) {
   clean.filtered_by_rule = 1;
   sb_init(&sb);
   tmt_scan_summary_text(&clean, 0, &sb);
-  assert(strstr(sb.data, "  mutants filtered out: 1 by rule filters, 0 by --candidate/--shard\n"));
+  assert(strstr(sb.data, "  mutants filtered out: 1 by rule filters, 0 by --candidate/--candidates-from/--shard\n"));
   sb_free(&sb);
   clean.filtered_by_rule = 0;
   clean.filtered_by_selection = 1;
   sb_init(&sb);
   tmt_scan_summary_text(&clean, 0, &sb);
-  assert(strstr(sb.data, "  mutants filtered out: 0 by rule filters, 1 by --candidate/--shard\n"));
+  assert(strstr(sb.data, "  mutants filtered out: 0 by rule filters, 1 by --candidate/--candidates-from/--shard\n"));
   sb_free(&sb);
 
   /* Parse errors with mutants: diagnostics, no "no mutants" line, no "more" line when all are shown */

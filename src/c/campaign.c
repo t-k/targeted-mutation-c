@@ -575,14 +575,6 @@ static int load_manifests(const char *workdir, uint64_t expected_build_id,
   return 0;
 }
 
-static bool candidate_matches(const tmt_config *cfg, const char *id) {
-  for (unsigned i = 0; i < cfg->candidate_count; i++) {
-    const char *prefix = cfg->candidate_filters[i];
-    if (strncmp(id, prefix, strlen(prefix)) == 0) return true;
-  }
-  return cfg->candidate_count == 0;
-}
-
 static bool rule_filtered(const tmt_config *cfg, uint32_t rule) {
   const char *rn = tmt_rule_name(rule);
   if (cfg->only_rule_count > 0) {
@@ -1947,6 +1939,7 @@ int tmt_run_list(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_stats *
   }
   mutants->count = kept;
   stats->total_mutants = (uint32_t)mutants->count;
+  tmt_warn_signal_targets(abs_proj, mutants);
   /* Zero mutants because the source did not parse is a failure, not an empty result */
   if (scanned_mutants == 0 && stats->scan.parse_error_files > 0) {
     stats->baseline_failed = true;
@@ -4828,9 +4821,10 @@ static int run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_s
   }
   for (size_t i = 0; i < all_mutants.count; i++) {
     tmt_mutant *m = &all_mutants.items[i];
+    const bool selected = tmt_candidate_matches(cfg, m->id); /* first: it marks what it matches */
     if (rule_filtered(cfg, m->rule)) { stats->scan.filtered_by_rule++; continue; }
     size_t shard_key = source_ordinal[i];
-    if (!candidate_matches(cfg, m->id) ||
+    if (!selected ||
         (cfg->shard_count > 0 && ((int)(shard_key % (size_t)cfg->shard_count) + 1) != cfg->shard_index)) {
       stats->scan.filtered_by_selection++;
       continue;
@@ -4839,6 +4833,8 @@ static int run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_s
   }
   free(source_ordinal);
   tmt_mutant_list_free(&all_mutants);
+  tmt_candidates_warn_unmatched(cfg);
+  tmt_warn_signal_targets(abs_proj, mutants);
 
   /* Detect instrumentation failures logged by tmt-cc (only relevant when tmt-cc was used) */
   bool has_inst_failures = false;

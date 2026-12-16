@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.20.0 (2026-12-16)
+
+### Added
+
+- `--candidates-from <FILE>` judges only the mutants a file names: one ID a line, or those that an earlier JSON or JSONL report left open (all but the killed, ignored and non-viable ones).
+- A warning when IDs given with `--candidate` or `--candidates-from` match no mutant of the run.
+- A warning from `list` and `analyze`, also with `--quiet`, when a file with a selected mutant calls `kill` or a similar function. Run such code in a VM or container with its own PID namespace, as a mutant of it may signal unrelated processes.
+
+### Changed
+
+- `--candidate` can be given any number of times (it was 256), and its error for a prefix of the wrong length gives the length.
+
 ## 0.19.1 (2026-12-16)
 
 ### Changed

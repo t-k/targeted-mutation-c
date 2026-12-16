@@ -1,0 +1,221 @@
+#!/usr/bin/env python3
+"""--candidates-from and --candidate select the mutants to judge again; a target that signals is named.
+
+Usage: cli_candidates_from.py <tmtc> <candidates_from.tsv>
+"""
+import csv
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import unittest
+
+tmtc = str(Path(sys.argv.pop(1)).resolve())
+table = Path(sys.argv.pop(1)).resolve()
+FUNCTIONS = 300
+STALE = "0" * 16
+
+
+def run(root, *args, **kwargs):
+    return subprocess.run([tmtc, *args], cwd=root, text=True, capture_output=True, timeout=600, **kwargs)
+
+
+class Candidates(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = tempfile.TemporaryDirectory()
+        cls.root = Path(cls.tmp.name)
+        cls.proj = cls.root / "proj"
+        cls.proj.mkdir()
+        # few.c: one mutant the weak test kills, survivors, and one function it never calls
+        (cls.proj / "few.c").write_text(
+            "int hit(int a) { return a < 3; }\nint weak(int a) { return a < 5; }\nint never(int a) { return a < 7; }\n")
+        (cls.proj / "few_test.c").write_text(
+            "int hit(int); int weak(int); int never(int);\n"
+            "int main(int argc, char **argv) { (void)argv; int r = !hit(2) || hit(3) || !weak(1);\n"
+            "  if (argc > 1) r = r || weak(5) || !weak(4) || never(7) || !never(6);\n  return r; }\n")
+        many = "".join(f"int f{i}(int a) {{ return a < {i + 3}; }}\n" for i in range(FUNCTIONS))
+        calls = "".join(f"  if (!f{i}(0)) return 1;\n" for i in range(FUNCTIONS))
+        protos = "".join(f"int f{i}(int);\n" for i in range(FUNCTIONS))
+        (cls.proj / "many.c").write_text(many)
+        (cls.proj / "many_test.c").write_text(f"{protos}int main(void) {{\n{calls}  return 0;\n}}\n")
+        cls.reports = {}
+        for fmt in ("json", "jsonl"):
+            first = cls.analyze("few", "--format", fmt, "--out", str(cls.root / f"first.{fmt}"))
+            assert first.returncode in (0, 2), first
+            cls.reports[fmt] = (cls.root / f"first.{fmt}").read_text()
+        cls.first = json.loads(cls.reports["json"])["findings"]
+        cls.killed = {m["id"] for m in cls.first if m["verdict"] == "killed"}
+        cls.open = {m["id"] for m in cls.first} - cls.killed
+        verdicts = {m["verdict"] for m in cls.first}
+        assert cls.killed and "unreached" in verdicts and len(verdicts) > 2, cls.first
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.tmp.cleanup()
+
+    @classmethod
+    def analyze(cls, name, *options, test=None, **kwargs):
+        return run(cls.root, "analyze", "--dir", "proj", "--no-config", "--build-cmd",
+                   f"$CC -std=c11 {name}.c {name}_test.c -o {name}", "--test-cmd", test or f"./{name}",
+                   *options, f"{name}.c", **kwargs)
+
+    def judged(self, result):
+        self.assertIn(result.returncode, (0, 2), (result.stderr[-1500:], result.stdout[:500]))
+        return {m["id"]: m["verdict"] for m in json.loads(result.stdout)["findings"]}
+
+    def refused(self, *options, says):
+        result = self.analyze("few", "--format", "json", *options)
+        self.assertEqual(result.returncode, 1, result)
+        self.assertEqual(result.stdout, "", result)
+        for text in says:
+            self.assertIn(text, result.stderr)
+
+    def write(self, text, name="ids"):
+        path = self.root / name
+        path.write_bytes(text if isinstance(text, bytes) else text.encode())
+        return str(path)
+
+    def test_table(self):
+        with table.open() as f:
+            rows = list(csv.DictReader(f, delimiter="\t"))
+        self.assertGreater(len(rows), 8)
+        for row in rows:
+            with self.subTest(row=row):
+                ids = sorted(self.open)
+                stale = row["Stale"] == "yes"
+                repeat = 300 if row["Lines"] == "over256" else 1
+                options, want, named = [], set(), 0
+                if row["Format"] != "none":
+                    want |= self.open
+                    if row["Format"] == "text":
+                        lines = (ids * repeat)[:max(len(ids), repeat)] + ([STALE] if stale else [])
+                        text = "# left open\n\n" + "".join(f"  {i}\r\n" for i in lines)
+                        named = len(lines)
+                    else:
+                        text = self.reports[row["Format"]]
+                        if stale:  # the report of a source that has changed since
+                            text = text.replace(ids[0], STALE)
+                            want.discard(ids[0])
+                        named = len(ids)
+                    options += ["--candidates-from", self.write(text)]
+                if row["Prefixes"] == "one":
+                    extra = [sorted(self.killed)[0][:12]] * (repeat if row["Format"] == "none" else 1)
+                    if stale and row["Format"] == "none":
+                        extra.append(STALE)
+                    for prefix in extra:
+                        options += ["--candidate", prefix]
+                    want.add(sorted(self.killed)[0])
+                    named += len(extra)
+                if row["Quiet"] == "yes":
+                    options.append("--quiet")
+                kwargs = {}
+                if row["Channel"] == "pipe":
+                    options[options.index("--candidates-from") + 1] = "/dev/stdin"
+                    kwargs["input"] = text
+                result = self.analyze("few", "--format", "json", *options, test="./few all", **kwargs)
+                found = self.judged(result)
+                self.assertEqual(set(found), want)
+                self.assertEqual(set(found.values()), {"killed"})
+                warning = f"1 of {named} candidates matched no mutant in this run (first: {STALE})"
+                self.assertEqual(warning in result.stderr, stale and row["Quiet"] == "no", result.stderr)
+                self.assertEqual("matched no mutant" in result.stderr, stale and row["Quiet"] == "no", result.stderr)
+
+    def test_more_than_256_different(self):
+        first = self.analyze("many", "--deterministic", "--format", "json")
+        self.assertGreater(len(self.judged(first)), 256)
+        again = self.analyze("many", "--deterministic", "--format", "json", "--candidates-from", self.write(first.stdout))
+        self.assertEqual(self.judged(again), self.judged(first))
+        self.assertNotIn("matched no mutant", again.stderr)
+
+    def test_verdicts(self):
+        # Only a kill, an ignore and a mutant that does not compile settle a mutant
+        for verdict in ("input-gap", "assertion-gap", "source-survivor", "probed-survivor", "untested-change",
+                        "weakened-test", "unreached", "timeout", "unstable", "build-error", "error",
+                        "audit-disagreement", "unevaluated"):
+            with self.subTest(verdict=verdict):
+                report = {"findings": [{"id": sorted(self.killed)[0], "verdict": verdict}]}
+                got = self.analyze("few", "--format", "json", "--candidates-from", self.write(json.dumps(report)))
+                self.assertEqual(set(self.judged(got)), {sorted(self.killed)[0]})
+
+    def test_nothing_left(self):
+        # Every mutant settled: none is judged, rather than all
+        report = {"findings": [{"id": m["id"], "verdict": v} for m, v in
+                               zip(self.first, ["killed", "ignored", "non-viable"])]}
+        got = self.analyze("few", "--format", "json", "--candidates-from", self.write(json.dumps(report)))
+        self.assertEqual(self.judged(got), {})
+        self.assertIn("selected 0 of 3 mutants", got.stderr)
+
+    def test_selected_by_rule_or_shard_is_matched(self):
+        ids = self.write("".join(i + "\n" for i in self.open))
+        for option in (["--exclude-rule", "comparison-boundary"], ["--shard", "1/2"]):
+            got = self.analyze("few", "--format", "json", "--candidates-from", ids, *option)
+            self.assertNotIn("matched no mutant", got.stderr)
+
+    def test_refused(self):
+        self.refused("--candidate", "", says=["--candidate", "1 to 16 characters", "got 0"])
+        self.refused("--candidate", "a" * 17, says=["--candidate", "1 to 16 characters", "got 17"])
+        one = next(iter(self.open))
+        bad = {
+            "empty": ("", ["names no mutant"]),
+            "comments": ("# nothing\n\n", ["names no mutant"]),
+            "long": (f"{one}\n{one}0\n", [":2:", "1 to 16"]),
+            "word": (f"{one}\n\nnot-an-id\n", [":3:", "1 to 16"]),
+            "upper": ("ABCDEF\n", [":1:"]),
+            "nul": (f"{one}\0\n".encode(), ["NUL"]),
+            "cut": (self.reports["json"][:-40], ["not a complete tmtc JSON or JSONL report"]),
+            "cut line": (self.reports["jsonl"][:-5], ["not a complete tmtc JSON or JSONL report"]),
+            "no findings": ('{"findings": []}', ["holds no findings"]),
+            "other": ('{"a": 1}', ["holds no findings"]),
+            "deep": ('{"a":' + "[" * 100000, ["not a complete tmtc JSON or JSONL report"]),
+            "bad id": ('{"findings":[{"id":"x y","verdict":"input-gap"}]}', ["finding"]),
+        }
+        for name, (text, says) in bad.items():
+            with self.subTest(name=name):
+                self.refused("--candidates-from", self.write(text), says=says)
+        self.refused("--candidates-from", str(self.root / "missing"), says=["cannot read", "missing"])
+        self.refused("--candidates-from", str(self.root), says=["cannot read"])
+        self.refused("--candidates-from", self.write(one), "--candidates-from", self.write(one), says=["once"])
+        result = run(self.root, "analyze", "--candidates-from")
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("--candidates-from requires a path", result.stderr)
+
+    def test_signal_warning(self):
+        cases = {
+            "int kill(int, int);\nint f(int a) { if (a < 3) return kill (a, 0); return 0; }\n": "kill",
+            "int killpg(int, int);\nint f(int a) { return a < 3 ? killpg(a, 0) : 0; }\n": "killpg",
+            "int kill(int, int);\nint f(int a) { return a < 3 ? 1 : a > kill(a, 0); }\n": "kill",
+            "int f(int a) { return a < 3; } // kill(a, 9)\n": None,
+            "struct s { int (*kill)(int); };\nint f(struct s t, int a) { return a < 3 ? t.kill(a) : 0; }\n": None,
+            "/* kill(1, 9) */ int f(int a) { return a < 3; }\n": None,
+            'const char *s = "\\"kill(1)";\nint f(int a) { return a < 3; }\n': None,
+            "int overkill(int a) { return a < 3; }\n": None,
+            "int kill_all(int a) { return a < 3; }\n": None,
+            "struct s { int (*kill)(int); };\nint f(struct s *p, int a) { return a < 3 ? p->kill(a) : 0; }\n": None,
+        }
+        for source, name in cases.items():
+            with self.subTest(source=source):
+                (self.proj / "sig.c").write_text(source)
+                got = run(self.root, "list", "--dir", "proj", "--no-config", "--quiet", "--format", "json", "sig.c")
+                self.assertEqual(got.returncode, 0, got)
+                self.assertTrue(json.loads(got.stdout)["findings"], got)
+                if name:
+                    self.assertIn(f"sig.c calls {name}()", got.stderr)
+                    self.assertIn("PID namespace", got.stderr)
+                else:
+                    self.assertNotIn("PID namespace", got.stderr)
+        # analyze says so too (signal 0 to itself), and only for a file that has a selected mutant
+        (self.proj / "sig.c").write_text(
+            "#include <signal.h>\n#include <unistd.h>\nint f(int a) { return a < 3 ? kill(getpid(), 0) : 1; }\n")
+        (self.proj / "sig_test.c").write_text("int f(int); int main(void) { return 0; }\n")
+        got = self.analyze("sig", "--format", "json")
+        self.assertIn("sig.c calls kill()", got.stderr)
+        got = self.analyze("sig", "--format", "json", "--candidate", STALE)
+        self.assertNotIn("PID namespace", got.stderr)
+
+
+if __name__ == "__main__":
+    os.environ.pop("TMT_LOG", None)
+    unittest.main()

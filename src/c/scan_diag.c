@@ -277,7 +277,7 @@ void tmt_scan_summary_text(const tmt_scan_summary *sum, uint32_t total_mutants, 
              sum->out_of_range, sum->skipped_profile, sum->skipped_macro,
              sum->skipped_const_ctx, sum->skipped_unsupported_type);
   if (sum->filtered_by_rule > 0 || sum->filtered_by_selection > 0) {
-    sb_appendf(out, "  mutants filtered out: %u by rule filters, %u by --candidate/--shard\n",
+    sb_appendf(out, "  mutants filtered out: %u by rule filters, %u by --candidate/--candidates-from/--shard\n",
                sum->filtered_by_rule, sum->filtered_by_selection);
   }
   if (sum->args_file[0]) {

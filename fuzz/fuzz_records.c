@@ -1,4 +1,4 @@
-/* Files tmtc reads back from disk: checkpoint, baseline and tmt-cc scan records */
+/* Files tmtc reads back from disk: checkpoint, baseline, tmt-cc scan records and --candidates-from */
 #define _POSIX_C_SOURCE 200809L
 #define _XOPEN_SOURCE 700
 #ifdef __APPLE__
@@ -40,6 +40,24 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
   char err[256];
   (void)tmt_baseline_apply(path, &mutants, err, sizeof(err));
   tmt_mutant_list_free(&mutants);
+
+  /* --candidates-from: a list or a report selects hex IDs only */
+  static tmt_config cfg; /* large struct: keep it off the stack */
+  tmt_config_init_defaults(&cfg);
+  cfg.quiet = true;
+  char cerr[512];
+  if (tmt_candidates_load(&cfg, path, cerr, sizeof(cerr)) == 0) {
+    if (!cfg.candidates_selected) abort();
+    for (size_t i = 0; i < cfg.candidate_count; i++) {
+      const char *id = cfg.candidates[i].prefix;
+      if (!id[0] || strspn(id, "0123456789abcdef") != strlen(id)) abort();
+    }
+    (void)tmt_candidate_matches(&cfg, "0123456789abcdef");
+  }
+  tmt_candidates_free(&cfg);
+  char *text = fuzz_dup_cstr(data, size);
+  (void)tmt_source_signal_call(text);
+  free(text);
 
   tmt_scan_summary sum;
   memset(&sum, 0, sizeof(sum));

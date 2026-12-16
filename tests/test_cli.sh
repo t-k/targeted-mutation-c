@@ -2048,5 +2048,6 @@ assert r["scan"]["parse_errors"] == 0 and r["summary"]["mutants_total"] > 0, r["
 echo "[cli] S23 -resource-dir (and -resource-dir=) picks the builtin headers verified."
 
 python3 tests/cli_review.py "$TMTC"
+python3 tests/cli_candidates_from.py "$TMTC" "$(pwd)/verification/pict/candidates_from.tsv"
 python3 tests/cli_release_regressions.py "$TMTC"
 echo "test_cli: ALL PASSED"
