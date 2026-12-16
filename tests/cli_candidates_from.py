@@ -220,6 +220,10 @@ class Candidates(unittest.TestCase):
         bad["escaped key"] = ('{"findings":[{"id":"%s","verdict":"killed","verdic\\u0074":"input-gap"}]}' % one,
                               ["not a complete tmtc"])
         bad["escaped findings"] = ('{"findings":[%s],"finding\\u0073":[{%s}]}' % (good, left), ["not a complete tmtc"])
+        bad["type twice"] = ('{"type":"summary","type":null}\n{%s}' % left, ["not a complete tmtc"])
+        for text in ('{%s,"findings":[%s]}' % (left, good), '{"findings":[%s],%s}' % (good, left),
+                     '{"id":"%s","findings":[%s]}' % (one, good), '{"findings":[%s],"verdict":"input-gap"}' % good):
+            bad[f"mixed {text}"] = (text, ["mixes a report and a finding"])
         for name, text in (("one line", good + good), ("after", f"{whole}\n{good}"), ("before", f"{good}\n{whole}"),
                            ("two", f"{whole}\n{whole}"), ("rest", f"{whole}\nx")):
             bad[f"joined {name}"] = (text, ["not a complete tmtc"])

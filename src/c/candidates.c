@@ -204,7 +204,7 @@ static bool read_array(report_reader *r, report_place place, int depth) {
 
 static bool read_object(report_reader *r, report_place place, int depth) {
   json_text id = {0}, verdict = {0}, type = {0};
-  bool has_id = false, has_verdict = false, has_findings = false;
+  bool has_id = false, has_verdict = false, has_type = false, has_findings = false;
   r->p++;
   skip_ws(r);
   for (bool first = true; *r->p != '}'; first = false) {
@@ -222,11 +222,14 @@ static bool read_object(report_reader *r, report_place place, int depth) {
       r->why = "gives an id, a verdict or its findings twice";
       return false;
     }
+    const bool is_type = place == PLACE_ROOT && text_is(key, "type");
+    if (is_type && has_type) return false;
+    has_type |= is_type;
     has_id |= is_id;
     has_verdict |= is_verdict;
     has_findings |= is_findings;
     if (is_findings && *r->p != '[') return false;
-    json_text *into = is_id ? &id : is_verdict ? &verdict : text_is(key, "type") ? &type : NULL;
+    json_text *into = is_id ? &id : is_verdict ? &verdict : is_type ? &type : NULL;
     if (into && *r->p == '"') {
       if (!read_string(r, into)) return false;
       skip_ws(r);
@@ -235,6 +238,10 @@ static bool read_object(report_reader *r, report_place place, int depth) {
     }
   }
   r->p++;
+  if (has_findings && (has_id || has_verdict)) {
+    r->why = "mixes a report and a finding";
+    return false;
+  }
   if (place == PLACE_ROOT) r->end = r->p;
   if (has_findings) r->whole = true;
   if (place == PLACE_OTHER || has_findings) return true;
