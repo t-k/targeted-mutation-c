@@ -118,6 +118,13 @@ def check_owners(root):
     again, _ = analyze(root, "part.h")
     assert "different flags" not in full.stderr, full.stderr
     assert REUSED in again.stderr and "1 other earlier compile with different flags" in again.stderr, again.stderr
+    # Compiled alike, they give one answer
+    (root / "Makefile").write_text((root / "Makefile").read_text().replace("-DA", "-DB"))
+    (root / "a.o").unlink()
+    (root / "b.o").unlink()
+    analyze(root, "part.h")
+    alike, _ = analyze(root, "part.h")
+    assert REUSED in alike.stderr and "different flags" not in alike.stderr, alike.stderr
 
 
 def check_renamed_input(root):

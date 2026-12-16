@@ -173,6 +173,14 @@ def check_driver(root):
     env = driver(root, 'case "$target" in bin/app) echo partial > bin/app; exit 1;; esac')
     partial, _ = analyze(root, tmp, "--no-config", "--restore-outputs", env=env)
     assert partial.returncode == 1 and app.read_bytes() == original and not list(tmp.iterdir()), partial
+    # The build then puts a program of its own there: that one stays
+    (root / "other").write_text("#!/bin/sh\nexit 0\n")
+    (root / "other").chmod(0o755)
+    analyze(root, tmp, "--no-config", "--restore-outputs", "--report-only", env=env,
+            build=BUILD + " || { cp other bin/new && mv bin/new bin/app; }")
+    assert app.read_bytes() == (root / "other").read_bytes() and not list(tmp.iterdir()), app.read_bytes()[:40]
+    app.unlink()
+    original = plain_program(root, app)
     # A driver that writes through a link named as the output
     (root / "link").symlink_to("bin/app")
     env = driver(root, 'if [ "$target" = link ]; then '
