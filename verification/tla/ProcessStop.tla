@@ -1,0 +1,46 @@
+---- MODULE ProcessStop ----
+\* Stopping a command (proc_stop.c): tmtc looks for what runs, sends SIGTERM once to each, and kills
+\* what is left when the grace is over, or when nothing runs. 1 is the command; a process may start the
+\* next one at any time, also in its SIGTERM handler right before it ends. tmtc does all of it: no other
+\* process could lose track between a signal and the note of it.
+EXTENDS Naturals
+CONSTANT N
+P == 1..N
+VARIABLES run,   \* the processes that run
+  born,          \* how many were started
+  execd,         \* the command got past its last look at the clock before the exec
+  late,          \* the limit has passed
+  phase,         \* watching, stopping, checked (none of the known ones ran), over, left (it had ended by itself)
+  known, told,   \* found by a look, and sent SIGTERM
+  grace,         \* some is left
+  cutoff         \* processes killed without a SIGTERM while there was grace
+vars == <<run, born, execd, late, phase, known, told, grace, cutoff>>
+Init == /\ run = {} /\ born = 0 /\ execd = FALSE /\ late = FALSE /\ phase = "watching" /\ known = {} /\ told = {}
+        /\ grace = TRUE /\ cutoff = {}
+Launch == born = 0 /\ born' = 1 /\ run' = {1} /\ UNCHANGED <<execd, late, phase, known, told, grace, cutoff>>
+\* Too late, it waits for the signal instead
+Exec == 1 \in run /\ ~execd /\ ~late /\ execd' = TRUE /\ UNCHANGED <<run, born, late, phase, known, told, grace, cutoff>>
+Late == ~late /\ late' = TRUE /\ UNCHANGED <<run, born, execd, phase, known, told, grace, cutoff>>
+Spawn == /\ execd /\ run # {} /\ born < N /\ phase # "over" /\ born' = born + 1 /\ run' = run \cup {born + 1}
+         /\ UNCHANGED <<execd, late, phase, known, told, grace, cutoff>>
+End == \E p \in run : (p \in told \/ (execd /\ p = 1)) /\ run' = run \ {p} /\ UNCHANGED <<born, execd, late, phase, known, told, grace, cutoff>>
+Begin == /\ phase = "watching" /\ late /\ born > 0
+         /\ IF 1 \in run THEN phase' = "stopping" /\ known' = run ELSE phase' = "left" /\ UNCHANGED known
+         /\ UNCHANGED <<run, born, execd, late, told, grace, cutoff>>
+Look == phase = "stopping" /\ known' = known \cup run /\ UNCHANGED <<run, born, execd, late, phase, told, grace, cutoff>>
+Term == \E p \in known \ told : phase = "stopping" /\ told' = told \cup {p} /\ UNCHANGED <<run, born, execd, late, phase, known, grace, cutoff>>
+\* None of the known ones runs. One of them may have started another one after the look, so it looks again
+NoneRuns == phase = "stopping" /\ known \cap run = {} /\ phase' = "checked" /\ UNCHANGED <<run, born, execd, late, known, told, grace, cutoff>>
+Again == /\ phase = "checked" /\ known' = known \cup run /\ phase' = (IF run \subseteq known THEN "over" ELSE "stopping")
+         /\ UNCHANGED <<run, born, execd, late, told, grace, cutoff>>
+GraceOver == phase = "stopping" /\ grace /\ grace' = FALSE /\ UNCHANGED <<run, born, execd, late, phase, known, told, cutoff>>
+Kill == /\ (phase = "over" \/ (phase = "stopping" /\ ~grace)) /\ run # {} /\ phase' = "over" /\ run' = {}
+        /\ cutoff' = (IF grace THEN cutoff \cup (run \ told) ELSE cutoff) /\ UNCHANGED <<born, execd, late, known, told, grace>>
+Next == Launch \/ Exec \/ Late \/ Spawn \/ End \/ Begin \/ Look \/ Term \/ NoneRuns \/ Again \/ GraceOver \/ Kill
+Spec == Init /\ [][Next]_vars /\ WF_vars(Begin) /\ WF_vars(NoneRuns) /\ WF_vars(Again) /\ WF_vars(GraceOver) /\ WF_vars(Kill)
+Safe == cutoff = {} /\ (born > 1 => execd)
+NotAfterLimit == [][late => execd' = execd]_vars
+\* What an ended command left is not touched
+LeftAlone == [][((phase = "watching" /\ born > 0 /\ 1 \notin run) => phase' # "stopping") /\ (phase = "left" => told' = told /\ cutoff' = cutoff /\ phase' = "left")]_vars
+Cleared == (phase = "stopping") ~> (phase = "over" /\ run = {})
+====

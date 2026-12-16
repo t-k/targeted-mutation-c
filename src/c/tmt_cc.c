@@ -286,7 +286,8 @@ static void append_expected_obj(const char *workdir, const char *obj_path) {
   close(fd);
 }
 
-/* An instrumented output written (TMT_OUTPUTS_LOG): "<dev>\t<ino>\t<size>\t<mtime s>\t<mtime ns>\t<abs path>",
+/* An instrumented output written (TMT_OUTPUTS_LOG): "<dev>\t<ino>\t<size>\t<mtime s>\t<mtime ns>\t<kind>\t
+   <dev of its directory>\t<ino of it>\t<abs path>",
    so that tmtc can remove it at the end of the run if nothing has rewritten it since */
 /* A file's identity and last write, to tell whether a command wrote it */
 typedef struct { bool exists; struct stat st; } out_state;
@@ -341,7 +342,7 @@ static bool holds_instrumented_code(const char *path, struct stat *checked) {
 }
 
 static bool record_output(const char *path, const struct stat *checked);
-static bool record_output_kind(const char *path, const struct stat *checked, const char *kind);
+static bool record_output_kind(const char *path, const struct stat *checked, char kind);
 
 /* The archive -lname (or -l:file) names in the search directories, into path ("" when none): a
    directory with a shared library of that name gives the shared one unless static is set */
@@ -570,7 +571,7 @@ static void record_instrumented_archives(const char *workdir, const arg_vec *arc
     struct stat checked;
     int foreign = 0;
     if (archive_instrumented(workdir, archives->items[i], &checked, &foreign)) {
-      record_output_kind(archives->items[i], &checked, foreign > 0 ? "K\t" : "");
+      record_output_kind(archives->items[i], &checked, foreign > 0 ? 'K' : 'O');
     }
   }
 }
@@ -579,7 +580,7 @@ static void record_instrumented_archives(const char *workdir, const arg_vec *arc
    checked: the file that was looked at (holds_instrumented_code), or NULL; when the path now names
    another file (a build replaced it meanwhile), nothing is recorded */
 static bool record_output(const char *path, const struct stat *checked) {
-  return record_output_kind(path, checked, "");
+  return record_output_kind(path, checked, 'O');
 }
 
 /* Add a line to the log of outputs (TMT_OUTPUTS_LOG), or nothing. It starts with a newline of its
@@ -601,8 +602,17 @@ static bool append_outputs_log(const char *data, size_t len) {
   return close(fd) == 0 && ok;
 }
 
-/* K keeps mixed archives. S identifies a stale object seen as a link input. */
-static bool record_output_kind(const char *path, const struct stat *checked, const char *kind) {
+/* The directory a file stands in, so that nothing is deleted from or put back into another one */
+static bool directory_of(const char *path, struct stat *st) {
+  char dir[PATH_MAX];
+  const char *slash = strrchr(path, '/');
+  snprintf(dir, sizeof(dir), "%.*s", slash > path ? (int)(slash - path) : 1, path);
+  memset(st, 0, sizeof(*st));
+  return stat(dir, st) == 0;
+}
+
+/* O is any output. K keeps mixed archives. S identifies a stale object seen as a link input. */
+static bool record_output_kind(const char *path, const struct stat *checked, char kind) {
   const char *log = getenv("TMT_OUTPUTS_LOG");
   if (!log || !log[0] || !path) return false;
   char abs_path[PATH_MAX];
@@ -614,10 +624,12 @@ static bool record_output_kind(const char *path, const struct stat *checked, con
                   TMT_STAT_MTIME(st).tv_nsec != TMT_STAT_MTIME(*checked).tv_nsec)) {
     return true; /* another file by now: none of ours to record */
   }
-  char line[PATH_MAX + 160];
-  int n = snprintf(line, sizeof(line), "%llu\t%llu\t%lld\t%lld\t%ld\t%s%s", (unsigned long long)st.st_dev,
+  char line[PATH_MAX + 220];
+  struct stat dir;
+  if (!directory_of(abs_path, &dir)) return false;
+  int n = snprintf(line, sizeof(line), "%llu\t%llu\t%lld\t%lld\t%ld\t%c\t%llu\t%llu\t%s", (unsigned long long)st.st_dev,
                    (unsigned long long)st.st_ino, (long long)st.st_size, (long long)TMT_STAT_MTIME(st).tv_sec,
-                   (long)TMT_STAT_MTIME(st).tv_nsec, kind, abs_path);
+                   (long)TMT_STAT_MTIME(st).tv_nsec, kind, (unsigned long long)dir.st_dev, (unsigned long long)dir.st_ino, abs_path);
   return n > 0 && (size_t)n < sizeof(line) && append_outputs_log(line, (size_t)n);
 }
 
@@ -648,7 +660,9 @@ static bool linker_option_takes_value(const char *arg) {
      C  the link ended, and what it wrote is recorded: it succeeded, or failed without writing there
      F  what the link left is to be undone: it failed part way, or its output could not be recorded
    each with the identity of the file at the path before the link (R, B) or right after it (C, F),
-   zeros for none; R also with that of its directory. It is written before the link too: an interrupt stops the wrapper together with the linker. */
+   zeros for none. It is written before the link too: an interrupt stops the wrapper together with the
+   linker. With --restore-outputs a file beside the saved program stands for as long as a link runs: so
+   tmtc tells one that was stopped from one that ended, but could not log that (deleting needs no room) */
 typedef struct {
   char path[PATH_MAX]; /* the file itself, links resolved; empty when there was none */
   out_state before, after; /* around the link */
@@ -664,16 +678,9 @@ static bool log_link_target(const link_target *t, char kind) {
   bool ok = sb_appendf(&line, "%llu\t%llu\t%lld\t%lld\t%ld\t%c\t", (unsigned long long)o.st.st_dev,
                        (unsigned long long)o.st.st_ino, (long long)o.st.st_size, (long long)TMT_STAT_MTIME(o.st).tv_sec,
                        (long)TMT_STAT_MTIME(o.st).tv_nsec, kind) == 0;
-  if (kind == 'R') {
-    /* The directory it stands in, so that nothing is put back into another one */
-    char dir[PATH_MAX];
-    struct stat st;
-    const char *slash = strrchr(t->path, '/');
-    snprintf(dir, sizeof(dir), "%.*s", slash > t->path ? (int)(slash - t->path) : 1, t->path);
-    ok = ok && stat(dir, &st) == 0 && sb_appendf(&line, "%llu\t%llu\t", (unsigned long long)st.st_dev,
-                                                 (unsigned long long)st.st_ino) == 0;
-  }
-  ok = ok && sb_appendf(&line, "%s", t->path) == 0;
+  struct stat dir;
+  if (!directory_of(t->path, &dir)) ok = ok && kind != 'R';
+  ok = ok && sb_appendf(&line, "%llu\t%llu\t%s", (unsigned long long)dir.st_dev, (unsigned long long)dir.st_ino, t->path) == 0;
   ok = ok && append_outputs_log(line.data, line.len);
   sb_free(&line);
   return ok;
@@ -714,11 +721,32 @@ static bool absent_output_path(const char *link_out, char out[PATH_MAX]) {
   return false;
 }
 
+static int refuse_link(link_target *t, const char *why) {
+  char clean[PATH_MAX];
+  tmt_sanitize_terminal(t->path, clean, sizeof(clean));
+  fprintf(stderr, "tmt-cc: --restore-outputs: cannot save %s (%s); not linking over it\n", clean, why);
+  t->path[0] = '\0';
+  return -1;
+}
+
+static bool link_runs(const char *path, bool runs) {
+  char saved[PATH_MAX + 80], mark[PATH_MAX + 90];
+  if (!path[0] || !saved_output_path(path, saved)) return true;
+  snprintf(mark, sizeof(mark), "%s.linking", saved);
+  if (!runs) return unlink(mark) == 0;
+  int fd = open(mark, O_WRONLY | O_CREAT | O_CLOEXEC, 0600);
+  return fd >= 0 && close(fd) == 0;
+}
+
 static int begin_link(const char *link_out, link_target *t) {
   struct stat st;
   char saved[PATH_MAX + 80];
   bool absent = !realpath(link_out, t->path);
   if (absent && !absent_output_path(link_out, t->path)) t->path[0] = '\0';
+  if (t->path[0] && strpbrk(t->path, "\t\n\r") && saved_output_path(t->path, saved) && lstat(t->path, &st) == 0 &&
+      S_ISREG(st.st_mode) && st.st_size > 0 && !holds_instrumented_code(t->path, &st)) {
+    return refuse_link(t, "its name has a tab or a line break");
+  }
   if (!t->path[0] || strpbrk(t->path, "\t\n\r") || (!absent && (lstat(t->path, &st) != 0 || !S_ISREG(st.st_mode)))) {
     t->path[0] = '\0';
     return 0;
@@ -737,11 +765,11 @@ static int begin_link(const char *link_out, link_target *t) {
     made = tmt_copy_file(AT_FDCWD, t->path, AT_FDCWD, saved) == 0;
   }
   bool kept = !restore || kind == 'B' || made || errno == EEXIST;
-  if ((!kept || !log_link_target(t, kind)) && restore) {
-    fprintf(stderr, "tmt-cc: --restore-outputs: cannot save %s (%s); not linking over it\n", t->path, strerror(errno));
+  if ((!kept || !link_runs(t->path, true) || !log_link_target(t, kind)) && restore) {
+    int why = errno;
+    (void)link_runs(t->path, false);
     if (made) unlink(saved);
-    t->path[0] = '\0';
-    return -1;
+    return refuse_link(t, strerror(why));
   }
   return 0;
 }
@@ -1697,7 +1725,7 @@ static int finalize_link_manifest(const char *workdir, uint64_t build_id,
       struct stat checked;
       if (getenv("TMT_OUTPUTS_LOG") && holds_instrumented_code(key_path, &checked) &&
           has_only_old_registration(key_path, build_id)) {
-        record_output_kind(key_path, &checked, "S\t");
+        record_output_kind(key_path, &checked, 'S');
         sb_appendf(&manifest, "MISMATCH\t%s (stale instrumented object)\n", key_path);
       }
       free(sc);
@@ -2563,6 +2591,7 @@ int tmt_cc_main(int argc, char **argv, bool is_cxx, bool record_only) {
     fprintf(stderr, "tmt-cc: --restore-outputs: cannot record the end of the link of %s\n", target.path);
     rc = 1;
   }
+  (void)link_runs(target.path, false);
   av_free(&archives);
 
   if (capture_headers && rc == 0) record_header_contexts(workdir, build_id, &args, &clang_parse_flags, NULL);

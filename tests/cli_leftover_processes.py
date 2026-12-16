@@ -1,4 +1,4 @@
-"""No process of a stopped command outlives the run: timeouts, signals, and tmtc itself killed."""
+"""No process of a stopped command outlives the run: timeouts and signals."""
 import csv
 import os
 from pathlib import Path
@@ -94,15 +94,9 @@ def check(root, row):
     try:
         assert wait_for(lambda: pids.exists() and len(pids.read_text().split()) >= want, 60), row
         if row["Stop"] != "timeout":
-            run.send_signal(signal.SIGKILL if row["Stop"] == "killed" else signal.SIGINT)
-        if row["Stop"] == "both":  # killed while it stops them: the guard goes on from there
-            sure = row["Child"] == "group" and row["Term"] == "obeyed"
-            assert wait_for((root / "pids.told").exists, 20 if sure else .3) or not sure, row
-            run.send_signal(signal.SIGKILL)
+            run.send_signal(signal.SIGINT)
         _, err = run.communicate(timeout=90)
-        # a tmtc that was killed cannot wait for them itself
         assert wait_for(lambda: not any(alive(p) for p in started()), 20), (row, started(), err[-800:])
-        # nor a guard, whose command line is that of its tmtc
         assert wait_for(lambda: not commands(root), 10), (row, commands(root))
         # One that a stopped command started last may have been about to write its pid
         time.sleep(.3)
@@ -119,19 +113,6 @@ def check(root, row):
                 os.kill(pid, signal.SIGKILL)
 
 
-def has_guard(root):
-    """Whether commands run with one: not in most containers, where limits on processes may be out of sight."""
-    root.mkdir()
-    (root / "a.c").write_text("int main(void) { return 6 >= 7; }\n")
-    run = subprocess.Popen([tmtc, "analyze", "--no-config", "--dir", str(root), "--build-cmd", "$CC a.c -o app",
-                            "--test-cmd", f"touch {root}/testing; sleep 30", "a.c"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    assert wait_for((root / "testing").exists, 60)
-    count = len(commands(root))
-    run.send_signal(signal.SIGINT)
-    run.wait(timeout=60)
-    return count > 1
-
-
 def check_left_running(root, stop):
     """A program that a command which ended by itself left running is the project's own, however tmtc ends."""
     root.mkdir()
@@ -143,24 +124,24 @@ def check_left_running(root, stop):
     test = "./app" if stop is None else f"touch {testing}; sleep 30"
     run = subprocess.Popen([tmtc, "analyze", "--no-config", "--dir", str(root), "--build-cmd", build, "--test-cmd", test, "a.c"],
                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    if stop is not None:
-        assert wait_for(testing.exists, 60)
-        run.send_signal(stop)
-    run.wait(timeout=90)
-    assert wait_for(lambda: not commands(root), 10), commands(root)
-    pid = int(pids.read_text().split()[0])
-    assert alive(pid), stop
-    os.kill(pid, signal.SIGKILL)
+    try:
+        if stop is not None:
+            assert wait_for(testing.exists, 60)
+            run.send_signal(stop)
+        run.wait(timeout=90)
+        assert wait_for(lambda: not commands(root), 10), commands(root)
+        assert alive(int(pids.read_text().split()[0])), stop
+    finally:
+        run.kill()
+        for pid in pids.read_text().split() if pids.exists() else []:
+            if alive(pid):
+                os.kill(int(pid), signal.SIGKILL)
 
 
 base = Path(scratch).resolve()
 base.mkdir(parents=True, exist_ok=True)
 with open(table) as cases:
     rows = list(csv.DictReader(cases, delimiter="\t"))
-if not has_guard(base / "guard"):
-    assert sys.platform != "darwin" and not os.environ.get("GITHUB_ACTIONS")
-    rows = [row for row in rows if row["Stop"] not in ("killed", "both")]
-    print("[cli] No guard here: tmtc being killed is not tested.")
 failed = []
 for i, row in enumerate(rows):
     try:
@@ -168,6 +149,6 @@ for i, row in enumerate(rows):
     except AssertionError as error:
         failed.append(error)
 assert not failed, "\n".join(str(f)[:700] for f in failed)
-for name, stop in ("ends", None), ("interrupt", signal.SIGINT), ("killed", signal.SIGKILL):
+for name, stop in ("ends", None), ("interrupt", signal.SIGINT):
     check_left_running(base / f"left-running-{name}", stop)
 print(f"[cli] No process of a stopped command is left ({len(rows)} cases).")

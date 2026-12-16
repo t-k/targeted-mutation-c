@@ -20,7 +20,6 @@
 #include <signal.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -926,7 +925,7 @@ static int runner_exec(tmt_setup_progress *phase, const char *cmd, const char *c
     out->elapsed_sec = tmt_now_sec() - t0;
     return 0;
   }
-  int err_pipe[2], launch[2] = {-1, -1}, go[2] = {-1, -1}, ctl[2] = {-1, -1};
+  int err_pipe[2], launch[2] = {-1, -1};
   if (pipe(launch) != 0 || fcntl(launch[1], F_SETFD, FD_CLOEXEC) != 0 ||
       fcntl(launch[0], F_SETFD, FD_CLOEXEC) != 0 || pipe(err_pipe) != 0) {
     out->failure_errno = errno;
@@ -944,21 +943,6 @@ static int runner_exec(tmt_setup_progress *phase, const char *cmd, const char *c
      there), read after the build. A file, not a pipe: a program the build leaves running writes
      to it later without EPIPE */
   int out_fd = t_capture_stdout ? open_scratch_file() : -1;
-  /* With few processes or descriptors to spare the command runs without a guard */
-  bool guarded = tmt_guard_room() && pipe(go) == 0 && socketpair(AF_UNIX, SOCK_STREAM, 0, ctl) == 0;
-  for (int i = 0; i < 2; i++) {
-    if (!guarded && go[i] >= 0) {
-      close(go[i]);
-      go[i] = -1;
-    }
-    if (!guarded) continue;
-    fcntl(go[i], F_SETFD, FD_CLOEXEC);
-    fcntl(ctl[i], F_SETFD, FD_CLOEXEC);
-#ifdef SO_NOSIGPIPE
-    setsockopt(ctl[i], SOL_SOCKET, SO_NOSIGPIPE, &(int){1}, sizeof(int));
-#endif
-  }
-
   /* A signal before the exec must end the child, not go to the handler it has from tmtc */
   sigset_t all, before;
   sigfillset(&all);
@@ -974,10 +958,6 @@ static int runner_exec(tmt_setup_progress *phase, const char *cmd, const char *c
     out->failure_step = "fork";
     close(launch[0]);
     close(launch[1]);
-    for (int i = 0; guarded && i < 2; i++) {
-      close(go[i]);
-      close(ctl[i]);
-    }
     pthread_mutex_unlock(&g_spawn_mu);
     free(child_envp);
     close(err_pipe[0]);
@@ -997,13 +977,6 @@ static int runner_exec(tmt_setup_progress *phase, const char *cmd, const char *c
     }
     sigprocmask(SIG_SETMASK, &before, NULL);
     close(err_pipe[0]);
-    /* Until the guard is there, and tmtc lets it start. Neither is there when the pipe ends */
-    char byte;
-    ssize_t said = 1;
-    if (guarded) close(go[1]);
-    if (guarded) do { said = read(go[0], &byte, 1); } while (said < 0 && errno == EINTR);
-    if (said != 1) child_launch_failure(launch[1], EAGAIN, 126);
-    if (guarded) close(go[0]);
     int devnull = open("/dev/null", O_RDONLY);
     if (devnull >= 0) { dup2(devnull, STDIN_FILENO); close(devnull); }
     if (out_fd >= 0) {
@@ -1018,6 +991,8 @@ static int runner_exec(tmt_setup_progress *phase, const char *cmd, const char *c
 
     close(launch[0]);
     if (cwd && cwd[0] && chdir(cwd) != 0) child_launch_failure(launch[1], -errno, 126);
+    /* Too late already: nothing starts, and tmtc, which comes to the same end, stops this one */
+    while (timeout_sec > 0.0 && tmt_now_sec() - t0 >= timeout_sec) pause();
 
     if (network_none) {
 #ifdef __APPLE__
@@ -1041,13 +1016,6 @@ static int runner_exec(tmt_setup_progress *phase, const char *cmd, const char *c
   close(launch[1]);
   setpgid(pid, pid);
   double grace = kill_grace_sec > 0.0 ? kill_grace_sec : 0.1;
-  pid_t guard = guarded ? tmt_guard_start(pid, go[1], ctl[0], grace) : -1;
-  if (guarded) {
-    if (guard < 0) (void)!write(go[1], "", 1); /* no process to spare: without one, too */
-    close(go[0]);
-    close(go[1]);
-    close(ctl[0]);
-  }
   pthread_mutex_unlock(&g_spawn_mu);
   free(child_envp);
 
@@ -1080,28 +1048,7 @@ static int runner_exec(tmt_setup_progress *phase, const char *cmd, const char *c
   bool status_valid = false;
   char asked = 0; /* the stop: s, or S when what an ended command left is to go too */
   tmt_stop stop = TMT_STOP_GOING;
-  tmt_proc_tree tree = {0}; /* without a guard */
-
-  /* The command starts only when the guard is there, and not after its limit or a signal */
-  for (int said = 0; guard > 0 && said == 0;) {
-    said = tmt_guard_said(ctl[1]);
-    bool late = timeout_sec > 0.0 && tmt_now_sec() - t0 >= timeout_sec;
-    if (late || g_interrupted_sig != 0) {
-      kill(pid, SIGKILL);
-      tmt_guard_end(guard);
-      guard = -1;
-      pid_t wr;
-      while ((wr = waitpid(pid, &status, 0)) < 0 && errno == EINTR) {}
-      status_valid = wr == pid;
-      reaped = out->stopped = out->forced_kill = true;
-      out->timed_out = late;
-    } else if (said == 'r') {
-      tmt_guard_tell(ctl[1], 'g');
-    } else if (said == 0) {
-      struct pollfd pfd = { .fd = ctl[1], .events = POLLIN };
-      poll(&pfd, 1, 20);
-    }
-  }
+  tmt_proc_tree tree = {0};
 
   while (!reaped) {
     /* Drain stderr pipe with bounded chunks per iteration so waitpid/timeout are never starved */
@@ -1166,30 +1113,13 @@ static int runner_exec(tmt_setup_progress *phase, const char *cmd, const char *c
     if (asked == 0 && !ended && (late || g_interrupted_sig != 0)) {
       if (late) out->timed_out = true;
       asked = 's';
-      if (guard > 0) tmt_guard_tell(ctl[1], asked);
     } else if (asked != 'S' && killed_too && (asked == 0 || stop == TMT_STOP_LEFT)) {
       asked = 'S';
       stop = TMT_STOP_GOING;
-      if (guard > 0) tmt_guard_tell(ctl[1], asked);
     }
-    if (asked && stop == TMT_STOP_GOING && guard > 0) {
-      int said = tmt_guard_said(ctl[1]);
-      if (said == 'l') stop = TMT_STOP_LEFT;
-      if (said == 'd') stop = TMT_STOP_DONE;
-      if (said == 'k') stop = TMT_STOP_FORCED;
-      if (said < 0) { /* something killed it */
-        tmt_guard_end(guard);
-        guard = -1;
-      }
-    }
-    if (asked && stop == TMT_STOP_GOING && guard <= 0) stop = tmt_stop_step(&tree, pid, grace, asked == 'S');
+    if (asked && stop == TMT_STOP_GOING) stop = tmt_stop_step(&tree, pid, grace, asked == 'S');
     bool over = stop == TMT_STOP_DONE || stop == TMT_STOP_FORCED;
-    if (over) {
-      /* Its number is the group's still: the command is not reaped */
-      kill(-pid, SIGKILL);
-      out->stopped = true;
-      out->forced_kill = stop == TMT_STOP_FORCED;
-    }
+    if (over) out->forced_kill = stop == TMT_STOP_FORCED;
     if (over || (ended && (asked == 0 || stop == TMT_STOP_LEFT))) {
       pid_t wr;
       while ((wr = waitpid(pid, &status, 0)) < 0 && errno == EINTR) {}
@@ -1200,17 +1130,14 @@ static int runner_exec(tmt_setup_progress *phase, const char *cmd, const char *c
     }
 
     int wait_ms = 20;
-    struct pollfd pfds[3];
+    struct pollfd pfds[2];
     nfds_t nfds = 0;
     if (!err_eof) pfds[nfds++] = (struct pollfd){ .fd = err_pipe[0], .events = POLLIN };
     if (kq >= 0 && !ended) pfds[nfds++] = (struct pollfd){ .fd = kq, .events = POLLIN };
-    if (asked && guard > 0) pfds[nfds++] = (struct pollfd){ .fd = ctl[1], .events = POLLIN };
     poll(pfds, nfds, wait_ms);
   }
 
   tmt_proc_tree_free(&tree);
-  tmt_guard_end(guard);
-  if (ctl[1] >= 0) close(ctl[1]);
 
   /* Drain remaining buffered stderr until EAGAIN/EOF (capped at 1 MiB so orphan writers cannot starve parent) */
   if (!err_eof && err_pipe[0] >= 0) {

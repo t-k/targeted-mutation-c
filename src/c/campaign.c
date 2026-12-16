@@ -3569,7 +3569,7 @@ typedef struct {
   long long size, sec;
   long nsec;
   bool keep, stale;
-  unsigned long long dir_dev, dir_ino; /* R: its directory */
+  unsigned long long dir_dev, dir_ino; /* its directory */
   char link; /* what a link did to the program at path (begin_link in tmt_cc.c): R, B, C or F */
   const char *path;
 } out_entry;
@@ -3703,22 +3703,7 @@ typedef struct {
   bool instrumented;  /* if any */
   out_entry doubtful; /* what stood there when a link began, and the one before it had logged no end:
                          perhaps its output, perhaps another program */
-  bool stopped;       /* the build that logged last was stopped, and its links with it. Otherwise a link
-                         without a logged end is one whose end could not be logged: what stands at its
-                         path may have been written since */
 } replaced_output;
-
-/* The instrumented build runs twice when the first one met stale objects. Where the log of outputs
-   ended after each, and whether tmtc stopped it */
-static struct { off_t end; bool stopped; } g_builds[2];
-static size_t g_build_count;
-
-static void note_build_end(const char *log_path, const tmt_proc_result *r) {
-  struct stat st;
-  if (g_build_count >= sizeof(g_builds) / sizeof(g_builds[0])) return;
-  g_builds[g_build_count].end = log_path[0] && stat(log_path, &st) == 0 ? st.st_size : 0;
-  g_builds[g_build_count++].stopped = r->stopped;
-}
 
 /* Put a replaced program back with its mode and times: no newer than it was, so the next build
    still sees what is out of date. What stands there gives way only if it can be the remains of a
@@ -3727,8 +3712,13 @@ static void note_build_end(const char *log_path, const tmt_proc_result *r) {
    never over a file something else put there. The path was resolved when it was saved: when its
    directory is another one by now, a link, or gone, nothing is written and the copy is kept */
 static bool restore_output(const char *log_path, const char *path, const replaced_output *r, bool cut) {
+  /* Nothing logged after its start. The mark of a link that runs (begin_link in tmt_cc.c) is there
+     still when the link was stopped. Without it, its end could not be logged, and what stands there may
+     have been written since */
   char saved[1200], dir[PATH_MAX], real_dir[PATH_MAX], temp[64], aside[PATH_MAX] = "", elsewhere[1300];
   saved_output_path(log_path, path, saved);
+  snprintf(elsewhere, sizeof(elsewhere), "%s.linking", saved);
+  bool stopped = access(elsewhere, F_OK) == 0;
   struct stat st;
   if (lstat(saved, &st) != 0) return false;
   const char *name = strrchr(path, '/') + 1;
@@ -3745,9 +3735,9 @@ static bool restore_output(const char *log_path, const char *path, const replace
     errno = EEXIST; /* the instrumented output could not be removed: nobody wrote another one */
   }
   if (ok && fstatat(dirfd, name, &st, AT_SYMLINK_NOFOLLOW) == 0 &&
-      ((cut && !r->stopped) || (r->doubtful.link && entry_is(&r->doubtful, &st)))) {
+      ((cut && !stopped) || (r->doubtful.link && entry_is(&r->doubtful, &st)))) {
     ok = false;
-    errno = EEXIST; /* the end of the link could not be logged, and the build went on: whose file this is, is not known */
+    errno = EEXIST; /* whose file this is, is not known */
   }
   if (ok && fstatat(dirfd, name, &st, AT_SYMLINK_NOFOLLOW) == 0) {
     if (!S_ISREG(st.st_mode) || !(cut || (r->remains.link == 'F' && entry_is(&r->remains, &st)))) {
@@ -3768,14 +3758,20 @@ static bool restore_output(const char *log_path, const char *path, const replace
   bool copied = ok && tmt_copy_file(AT_FDCWD, saved, dirfd, temp) == 0;
   snprintf(elsewhere, sizeof(elsewhere), "%s.replaced", saved);
   if (ok && !copied && aside[0] && (errno == ENOSPC || errno == EDQUOT)) {
-    /* A half written program may hold the very room the saved one needs: it goes to where that one is */
-    int why = errno;
-    if (tmt_copy_file(dirfd, aside, AT_FDCWD, elsewhere) == 0 && remove_aside(dirfd, aside)) {
-      snprintf(aside, sizeof(aside), "%s", elsewhere);
+    /* A half written program may hold the very room the saved one needs: it goes to where that one is,
+       or away when there is none there either */
+    bool there = tmt_copy_file(dirfd, aside, AT_FDCWD, elsewhere) == 0;
+    if (remove_aside(dirfd, aside)) {
+      snprintf(aside, sizeof(aside), "%s", there ? elsewhere : "");
+      if (!there) {
+        char clean[PATH_MAX];
+        tmt_sanitize_terminal(path, clean, sizeof(clean));
+        fprintf(stderr, "targeted-mutation-c: warning: deleted the file that stood at %s, which a link that did not finish "
+                        "may have left: there is no room to keep it and the program it replaced\n", clean);
+      }
       copied = tmt_copy_file(AT_FDCWD, saved, dirfd, temp) == 0;
-    } else {
+    } else if (there) {
       (void)unlink(elsewhere);
-      errno = why;
     }
   }
   int failed = errno;
@@ -3813,18 +3809,14 @@ static bool parse_output_record(char *line, out_entry *e) {
   if (sscanf(line, "%llu\t%llu\t%lld\t%lld\t%ld\t%n", &e->dev, &e->ino, &e->size, &e->sec, &e->nsec, &off) != 5 ||
       off <= 0) return false;
   char *at = line + off;
-  if (at[0] != '/') {
-    if (!at[0] || at[1] != '\t') return false;
-    if (at[0] == 'K') e->keep = true;
-    else if (at[0] == 'S') e->stale = true;
-    else if (strchr("RBCF", at[0])) e->link = at[0];
-    else return false;
-    at += 2;
-  }
-  if (e->link == 'R') {
-    if (sscanf(at, "%llu\t%llu\t%n", &e->dir_dev, &e->dir_ino, &more) != 2 || more <= 0) return false;
-    at += more;
-  }
+  if (!at[0] || at[1] != '\t') return false;
+  if (at[0] == 'K') e->keep = true;
+  else if (at[0] == 'S') e->stale = true;
+  else if (strchr("RBCF", at[0])) e->link = at[0];
+  else if (at[0] != 'O') return false;
+  at += 2;
+  if (sscanf(at, "%llu\t%llu\t%n", &e->dir_dev, &e->dir_ino, &more) != 2 || more <= 0) return false;
+  at += more;
   e->path = at;
   return at[0] == '/';
 }
@@ -3860,9 +3852,6 @@ static replaced_output *replaced_outputs(const char *log_path, const char *abs_p
       bool begins = e.link == 'R' || e.link == 'B';
       if (begins && (items[i].last.link == 'R' || items[i].last.link == 'B')) items[i].doubtful = e;
       items[i].last = e;
-      size_t build = 0;
-      while (build < g_build_count && line - *buf >= g_builds[build].end) build++;
-      items[i].stopped = build < g_build_count && g_builds[build].stopped;
     } else {
       items[i].instrumented = true;
       items[i].output = e;
@@ -3966,9 +3955,7 @@ static size_t settle_instrumented_outputs(const tmt_config *cfg, const char *log
   const out_entry **removed = (const out_entry **)calloc(n ? n : 1, sizeof(*removed));
   const out_entry **kept = (const out_entry **)calloc(n ? n : 1, sizeof(*kept));
   const out_entry **gone = (const out_entry **)calloc(n ? n : 1, sizeof(*gone));
-  size_t nremoved = 0, nkept = 0, ngone = 0, noriginals = 0;
-  char *originals_buf = NULL;
-  replaced_output *originals = replaced_outputs(log_path, abs_proj, &originals_buf, &noriginals);
+  size_t nremoved = 0, nkept = 0, ngone = 0;
   for (size_t i = 0; removed && kept && gone && i < n; i++) {
     const out_entry *e = &entries[i];
     bool later = false; /* the last record of a path is the one that counts */
@@ -4002,15 +3989,9 @@ static size_t settle_instrumented_outputs(const tmt_config *cfg, const char *log
       const char *name = strrchr(e->path, '/') + 1;
       snprintf(dir, sizeof(dir), "%.*s", (int)(name - e->path - 1), e->path);
       int dirfd = open(dir, OPEN_DIR_FLAGS);
-      /* Where a program was replaced, only the directory it stood in */
-      bool same_dir = true;
-      for (size_t k = 0; k < noriginals; k++) {
-        const out_entry *o = &originals[k].original;
-        if (strcmp(o->path, e->path) != 0) continue;
-        same_dir = dirfd >= 0 && fstat(dirfd, &st) == 0 && (unsigned long long)st.st_dev == o->dir_dev &&
-                   (unsigned long long)st.st_ino == o->dir_ino;
-      }
-      if (same_dir && dirfd >= 0 && fstatat(dirfd, name, &st, AT_SYMLINK_NOFOLLOW) == 0) {
+      bool same_dir = dirfd >= 0 && fstat(dirfd, &st) == 0 && (unsigned long long)st.st_dev == e->dir_dev &&
+                      (unsigned long long)st.st_ino == e->dir_ino;
+      if (same_dir && fstatat(dirfd, name, &st, AT_SYMLINK_NOFOLLOW) == 0) {
         char aside[PATH_MAX];
         gone_now = entry_is(e, &st) ? take_aside(dirfd, e->path, &st, aside) : 0;
         if (gone_now == 1) {
@@ -4061,8 +4042,6 @@ static size_t settle_instrumented_outputs(const tmt_config *cfg, const char *log
   free(removed);
   free(kept);
   free(gone);
-  free(originals);
-  free(originals_buf);
   free(entries);
   free(buf);
   if (!stale_only && cfg->restore_outputs) restore_replaced_outputs(cfg, abs_proj);
@@ -4210,6 +4189,12 @@ static int run_analyze_locked(const tmt_config *cfg_in, tmt_mutant_list *mutants
     if (run_cfg.restore_outputs) {
       char saved[1120];
       snprintf(saved, sizeof(saved), "%s.saved", run_cfg.outputs_log);
+      DIR *d = opendir(saved);
+      for (struct dirent *e; d && (e = readdir(d)) != NULL;) {
+        size_t len = strlen(e->d_name);
+        if (len > 8 && strcmp(e->d_name + len - 8, ".linking") == 0) (void)unlinkat(dirfd(d), e->d_name, 0);
+      }
+      if (d) closedir(d);
       if (rmdir(saved) != 0 && errno != ENOENT) {
         fprintf(stderr, "targeted-mutation-c: warning: programs that were not put back are kept in %s\n", saved);
       }
@@ -4274,7 +4259,6 @@ static int run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_s
   eff_cfg = *cfg_in;
   const tmt_config *cfg = &eff_cfg;
   memset(stats, 0, sizeof(*stats));
-  g_build_count = 0;
   double t_start = tmt_now_sec();
   tmt_runner_install_signal_handlers();
   tmt_runner_set_private_tmpdir(!cfg->shared_tmpdir);
@@ -4516,14 +4500,12 @@ static int run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_s
         struct timespec delay = {ns / 1000000000L, ns % 1000000000L};
         while (nanosleep(&delay, &delay) != 0 && errno == EINTR && !tmt_runner_interrupted(&build_signal)) {}
       }
-      note_build_end(cfg->outputs_log, &bres);
       brc = tmt_runner_exec_setup(&build_phase, cfg->build_cmd, abs_proj, build_env_inst, cfg->build_timeout_sec,
                             cfg->kill_grace_sec, false, &bres);
       stats->baseline_build_sec += bres.elapsed_sec;
     }
   }
   stats->link_args_limit = access(link_warning, F_OK) == 0;
-  note_build_end(cfg->outputs_log, &bres);
   if (!is_source_only && !cfg->quiet && brc == 0 && bres.exit_code == 0) note_replaced_outputs(cfg, abs_proj);
   /* Only this build reads the target list: a kept --work-dir does not collect one per run */
   bool targets_changed = false;

@@ -221,6 +221,37 @@ def check_driver(root):
     assert app.read_bytes() == other and not list(tmp.iterdir()), app.read_bytes()[:40]
     app.unlink()
     original = plain_program(root, app)
+
+
+def check_killed_outside(root):
+    """Something else than tmtc stops the build, with the link in it."""
+    app, tmp = project(root)
+    original = plain_program(root, app)
+    env = driver(root, 'case "$target" in bin/app) rm -f bin/app; echo partial > bin/app; kill -TERM 0; sleep 5;; esac')
+    result, _ = analyze(root, tmp, "--no-config", "--restore-outputs", env=env)
+    assert result.returncode == 1 and app.read_bytes() == original and not list(tmp.iterdir()), result
+
+
+def check_odd_name(root):
+    """A program whose name cannot be logged is not linked over."""
+    app, tmp = project(root)
+    original = plain_program(root, app)
+    odd = app.rename(root / "bin/my\tapp")
+    build = BUILD.replace("bin/app", "'bin/my\tapp'")
+    refused, _ = analyze(root, tmp, "--no-config", "--restore-outputs", build=build)
+    assert refused.returncode == 1 and "not linking over it" in refused.stderr and odd.read_bytes() == original, refused
+    plain, _ = analyze(root, tmp, "--no-config", build=build, test="./bin/my*app")
+    assert plain.returncode == 0, plain
+
+
+def check_staged(root):
+    """Without a program there before: an output moved into a new directory at its old path is left as well."""
+    app, tmp = project(root)
+    result, _ = analyze(root, tmp, "--no-config", "--report-only",
+                        test="./bin/app && mv bin old && mkdir bin && mv old/app bin/app")
+    assert app.exists() and "still instrumented (bin/app)" in result.stderr, result
+
+
 def check_moved_directory(root, swap):
     """Another directory, or a link to one, stands where the program was: nothing is written there."""
     app, tmp = project(root)
@@ -260,8 +291,8 @@ def check_unlogged(root, build, test="./bin/app"):
     assert kept[0].name in result.stderr, result
 
 
-def check_unlogged_then_stopped(root):
-    """The same, and then the second try of the build, after a stale object was removed, runs out of time."""
+def check_unlogged_then_stopped(root, same):
+    """The same, and then a later step of the build runs out of time, or its second try after a stale object was removed."""
     app, tmp = project(root)
     kept, _ = analyze(root, tmp, "--no-config", "--keep-instrumented-outputs")
     assert kept.returncode == 0 and (root / "a.o").exists(), kept
@@ -270,10 +301,11 @@ def check_unlogged_then_stopped(root):
     other = b"another program\n"
     (root / "other").write_bytes(other)
     env = driver(root, f'case "$target" in bin/app) {CC} "$@"; r=$?; {UNWRITABLE}; exit $r;; esac')
-    build = ("if [ -f tried ]; then sleep 60; fi; touch tried; [ -f a.o ] || $CC -c a.c -o a.o; $CC main.c a.o -o tool; "
+    late = (f"$CC -c a.c -o a.o; $CC main.c a.o -o bin/app || {{ {REPLACE}; sleep 60; }}" if same else
+            "if [ -f tried ]; then sleep 60; fi; touch tried; [ -f a.o ] || $CC -c a.c -o a.o; $CC main.c a.o -o tool; "
              f"$CC main.c a.c -o bin/app || {{ {REPLACE}; }}")
-    result, _ = analyze(root, tmp, "--no-config", "--restore-outputs", "--build-timeout", "8", env=env, build=build)
-    assert result.returncode == 1 and "retrying the build once" in result.stderr, result
+    result, _ = analyze(root, tmp, "--no-config", "--restore-outputs", "--build-timeout", "8", env=env, build=late)
+    assert result.returncode == 1 and ("retrying the build once" in result.stderr) != same, result
     saved = [p for p in tmp.rglob("*") if p.is_file() and p.read_bytes() == original]
     assert app.read_bytes() == other and len(saved) == 1 and saved[0].name in result.stderr, (saved, result)
 
@@ -388,7 +420,11 @@ REPLACE = "cp other bin/new && mv bin/new bin/app"
 check_unlogged(Path(scratch).resolve() / "unlogged", BUILD)
 check_unlogged(Path(scratch).resolve() / "unlogged-fallback", f"{BUILD} || {{ {REPLACE}; false; }}")
 check_unlogged(Path(scratch).resolve() / "unlogged-replaced", BUILD + " || true", REPLACE)
-check_unlogged_then_stopped(Path(scratch).resolve() / "unlogged-stopped")
+check_unlogged_then_stopped(Path(scratch).resolve() / "unlogged-stopped", False)
+check_unlogged_then_stopped(Path(scratch).resolve() / "unlogged-stopped-same", True)
+check_killed_outside(Path(scratch).resolve() / "killed-outside")
+check_odd_name(Path(scratch).resolve() / "odd-name")
+check_staged(Path(scratch).resolve() / "staged")
 check_unlogged_then_cut(Path(scratch).resolve() / "unlogged-cut")
 check_other_directory(Path(scratch).resolve() / "other-directory")
 check_unremovable(Path(scratch).resolve() / "unremovable")

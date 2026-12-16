@@ -589,7 +589,6 @@ typedef struct tmt_proc_result_s {
   bool timed_out;
   bool grace_exited;
   bool forced_kill;
-  bool stopped; /* by tmtc, or never begun: the limit had passed, or a signal come */
   bool spawn_failed;
   int failure_errno;
   const char *failure_step;
@@ -609,12 +608,12 @@ void tmt_runner_install_signal_handlers(void);
 /* Each command gets a TMPDIR of its own under the inherited one, removed once it ends (the default),
    or the inherited TMPDIR itself */
 void tmt_runner_set_private_tmpdir(bool on);
-/* proc_guard.c */
+/* proc_stop.c */
 typedef struct {
   pid_t pid;
   uint64_t start; /* with the pid, names one process for good */
-  pid_t by;       /* what put it in another group than the command's, or 0 */
-  uint64_t by_start;
+  size_t by;      /* what put it in another group than the command's: its place in the tree, from 1 */
+  bool there;     /* it ran at the last look */
   bool told;      /* it got SIGTERM */
   bool left_to_other; /* that one stops it, or one above */
   bool in_group;  /* the command's own */
@@ -624,6 +623,7 @@ typedef struct {
   size_t count, cap;
   bool blind;     /* no process table just now: only the group is known, and what was found before */
   uint64_t group_told; /* when the group got SIGTERM as one, in the unit of start */
+  double group_at; /* until then the process table is tried again */
   bool begun;     /* the stop has begun */
   double begun_at;
 } tmt_proc_tree;  /* what a command that is to be stopped had started */
@@ -635,11 +635,6 @@ typedef enum {
 } tmt_stop;
 tmt_stop tmt_stop_step(tmt_proc_tree *tree, pid_t command, double grace, bool ended_too);
 void tmt_proc_tree_free(tmt_proc_tree *tree);
-bool tmt_guard_room(void);
-pid_t tmt_guard_start(pid_t command, int go, int ctl, double grace);
-void tmt_guard_tell(int ctl, char what);
-int tmt_guard_said(int ctl);
-void tmt_guard_end(pid_t guard);
 
 void tmt_runner_spawn_lock(void);
 void tmt_runner_spawn_unlock(void);
