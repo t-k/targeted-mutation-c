@@ -156,6 +156,14 @@ class Candidates(unittest.TestCase):
             self.assertEqual(set(self.judged(got)), {one})
             self.assertNotIn("matched no mutant", got.stderr)
 
+    def test_lines_and_jq(self):
+        # A finding that also says it is a summary is one; jq prints findings over several lines
+        two = [{"id": i, "verdict": "input-gap"} for i in sorted(self.open)[:2]]
+        for text in ("\n".join(json.dumps(m, indent=2) for m in two), "\r\n  ".join(json.dumps(m) for m in two),
+                     "\n".join(json.dumps(dict(m, type="summary")) for m in two)):
+            got = self.analyze("few", "--format", "json", "--candidates-from", self.write(text))
+            self.assertEqual(set(self.judged(got)), {m["id"] for m in two})
+
     def test_nothing_left(self):
         # Every mutant settled: none is judged, rather than all
         report = {"findings": [{"id": m["id"], "verdict": v} for m, v in
@@ -206,6 +214,12 @@ class Candidates(unittest.TestCase):
         whole = '{"findings":[%s]}' % good
         bad["findings null"] = ('{"findings":null,"id":"%s","verdict":"input-gap"}' % one, ["not a complete tmtc"])
         bad["findings twice"] = ('{"findings":[%s],"findings":[]}' % good, ["findings twice"])
+        summary, left = '{"type":"summary"}', '"id":"%s","verdict":"input-gap"' % one
+        bad["late summary"] = (f"{good}\n{summary}\n", ["not a complete tmtc"])
+        bad["two summaries"] = (f"{summary}\n{summary}\n{good}\n", ["not a complete tmtc"])
+        bad["escaped key"] = ('{"findings":[{"id":"%s","verdict":"killed","verdic\\u0074":"input-gap"}]}' % one,
+                              ["not a complete tmtc"])
+        bad["escaped findings"] = ('{"findings":[%s],"finding\\u0073":[{%s}]}' % (good, left), ["not a complete tmtc"])
         for name, text in (("one line", good + good), ("after", f"{whole}\n{good}"), ("before", f"{good}\n{whole}"),
                            ("two", f"{whole}\n{whole}"), ("rest", f"{whole}\nx")):
             bad[f"joined {name}"] = (text, ["not a complete tmtc"])

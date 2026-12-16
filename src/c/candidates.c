@@ -81,12 +81,15 @@ static char *read_stream(const char *path, size_t *len) {
   return exact ? exact : sb.data;
 }
 
-/* ---- A report: one JSON object (--format json) or one a line (jsonl) ---- */
+/* ---- A report: one JSON object (--format json), or a summary and findings on lines of their own
+   (jsonl; a finding may span lines, as jq prints them) ---- */
 
 typedef struct report_reader_s {
   const char *p; /* NUL-terminated */
   tmt_config *cfg;
   size_t findings, selected;
+  const char *end; /* of the last object at the root */
+  bool summary;    /* the object at the root is a jsonl summary */
   bool whole;      /* an object with a findings array was read: nothing may follow it */
   const char *why; /* what is wrong with a finding; NULL: the text is no JSON */
 } report_reader;
@@ -209,6 +212,7 @@ static bool read_object(report_reader *r, report_place place, int depth) {
     if (!first && !take_char(r, ',')) return false;
     skip_ws(r);
     if (!read_string(r, &key)) return false;
+    if (place != PLACE_OTHER && memchr(key.at, '\\', key.len)) return false; /* tmtc escapes none; it could hide an id */
     skip_ws(r);
     if (!take_char(r, ':')) return false;
     skip_ws(r);
@@ -231,9 +235,13 @@ static bool read_object(report_reader *r, report_place place, int depth) {
     }
   }
   r->p++;
+  if (place == PLACE_ROOT) r->end = r->p;
   if (has_findings) r->whole = true;
   if (place == PLACE_OTHER || has_findings) return true;
-  if (place == PLACE_ROOT && text_is(type, "summary")) return true; /* the first line of a jsonl report */
+  if (place == PLACE_ROOT && !has_id && !has_verdict && text_is(type, "summary")) {
+    r->summary = true;
+    return true;
+  }
   return take_finding(r, id, verdict);
 }
 
@@ -261,8 +269,9 @@ static int load_report(tmt_config *cfg, const char *path, const char *buf, char 
   report_reader r = { .p = buf, .cfg = cfg };
   skip_ws(&r);
   for (bool first = true; *r.p; first = false) {
-    const bool apart = first || (!r.whole && r.p[-1] == '\n');
-    if (apart && *r.p == '{' && read_value(&r, PLACE_ROOT, 0) && (first || !r.whole)) continue;
+    const bool apart = first || (!r.whole && memchr(r.end, '\n', (size_t)(r.p - r.end)));
+    r.summary = false;
+    if (apart && *r.p == '{' && read_value(&r, PLACE_ROOT, 0) && (first || (!r.whole && !r.summary))) continue;
     snprintf(err, err_cap, "--candidates-from: '%.300s' %s", path,
              r.why ? r.why : "is not a complete tmtc JSON or JSONL report");
     return -1;
