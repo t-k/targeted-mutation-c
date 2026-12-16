@@ -148,7 +148,9 @@ class Candidates(unittest.TestCase):
                  "s": "\"\\/\b\f\n\r\t\u0001]"}
         one = sorted(self.killed)[0]
         report = {"x": other, "findings": [{"x": other, "id": one, "verdict": "input-gap"}], "y": [other]}
-        for text in (json.dumps(report, indent=1), json.dumps({"type": "summary", "x": other}) + "\n"
+        numbers = '"x":[1e5,1E5,-1.5e+3,20e-1,0e1]'
+        self.assertIn('"y":', json.dumps(report))
+        for text in (json.dumps(report, indent=1), json.dumps(report).replace('"y":', numbers + ', "y":'), json.dumps({"type": "summary", "x": other}) + "\n"
                      + json.dumps(report["findings"][0]) + "\n"):
             got = self.analyze("few", "--format", "json", "--candidates-from", self.write(text))
             self.assertEqual(set(self.judged(got)), {one})
@@ -215,7 +217,7 @@ class Candidates(unittest.TestCase):
             for text in (whole[:end], whole[:end].rjust(255)):
                 self.refused("--candidates-from", self.write(text), says=["not a complete tmtc JSON or JSONL report"])
         self.refused("--candidates-from", str(self.root / "missing"), says=["cannot read", "missing"])
-        self.refused("--candidates-from", str(self.root), says=["cannot read"])
+        self.refused("--candidates-from", str(self.root), says=["cannot read", "Is a directory"])
         self.refused("--candidates-from", self.write(one), "--candidates-from", self.write(one), says=["once"])
         result = run(self.root, "analyze", "--candidates-from")
         self.assertEqual(result.returncode, 1)
@@ -227,12 +229,14 @@ class Candidates(unittest.TestCase):
         test = declared + "int f(int a) { if (a < 3) %s; return 0; }\n"
         cases = {test % f"{call}(a, 0)": call for call in names}
         for text in ("return kill (a, 0)", "(void)kill(a, 0)", "(kill)(a, 0)", "kill /* x */ (a, 0)", "kill // x\n(a, 0)",
-                     "return a > kill(a, 0)", "{} else kill(a, 0)", "do kill(a, 0); while (0)", "f('\"'); kill(a, 0)"):
+                     "return a > kill(a, 0)", "{} else kill(a, 0)", "do kill(a, 0); while (0)", "f('\"'); kill(a, 0)",
+                     "(void)(a / 2); kill(a, 0)", "(void)(a * 2); kill(a, 0)", "return a - kill(a, 0)", "return a-kill(a, 0)"):
             cases[test % text] = "kill"
         for text in ("p->kill(a)", "q.kill(a)", "f(a) // kill(a, 9)\n", "f(a) /* kill(a, 9) */", "(void)\"\\\"kill(1)\"",
-                     "overkill(a)", "kill_all(a)", "(void)kill"):
+                     "(void)\"a; kill(1, 2)\"", "overkill(a)", "kill_all(a)", "(void)kill"):
             cases["struct s { int (*kill)(int); } *p, q; int overkill(int), kill_all(int);\n"
                   + test % text] = None
+        cases[declared + "#if 0\ndon't\n#endif\nint f(int a) { if (a < 3) kill(a, 0); return 0; }\n"] = "kill"
         for source, name in cases.items():
             with self.subTest(source=source):
                 (self.proj / "sig.c").write_text(source)
@@ -241,7 +245,7 @@ class Candidates(unittest.TestCase):
                 self.assertTrue(json.loads(got.stdout)["findings"], got)
                 if name:
                     self.assertIn(f"sig.c calls {name}()", got.stderr)
-                    self.assertIn("PID namespace", got.stderr)
+                    self.assertEqual(got.stderr.count("PID namespace"), 1)
                 else:
                     self.assertNotIn("PID namespace", got.stderr)
         # analyze says so too (signal 0 to itself), and only for a file that has a selected mutant

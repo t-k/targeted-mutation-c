@@ -431,11 +431,8 @@ void tmt_warn_signal_targets(const char *abs_proj, const tmt_mutant_list *mutant
   const char *last = "";
   for (size_t i = 0; i < mutants->count; i++) {
     const char *file = mutants->items[i].file;
-    if (strcmp(file, last) == 0) continue;
+    if (strcmp(file, last) == 0) continue; /* the mutants of a file stand together */
     last = file;
-    bool seen = false;
-    for (size_t k = 0; k < i && !seen; k++) seen = strcmp(mutants->items[k].file, file) == 0;
-    if (seen) continue;
     char path[PATH_MAX];
     int n = file[0] == '/' ? snprintf(path, sizeof(path), "%s", file)
                            : snprintf(path, sizeof(path), "%s/%s", abs_proj, file);
