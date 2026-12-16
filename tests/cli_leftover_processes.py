@@ -93,6 +93,9 @@ def check(root, row):
         time.sleep(.2)  # it may be about to ignore SIGTERM
         if row["Stop"] != "timeout":
             run.send_signal(signal.SIGKILL if row["Stop"] == "killed" else signal.SIGINT)
+        if row["Stop"] == "both":  # killed while it stops them: the guard goes on from there
+            wait_for((root / "pids.told").exists, .3)
+            run.send_signal(signal.SIGKILL)
         _, err = run.communicate(timeout=90)
         # a tmtc that was killed cannot wait for them itself
         assert wait_for(lambda: not any(alive(p) for p in started()), 20), (row, started(), err[-800:])

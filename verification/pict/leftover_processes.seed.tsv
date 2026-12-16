@@ -7,3 +7,4 @@ timeout	group	obeyed	test
 timeout	late	obeyed	test
 killed	late	obeyed	build
 killed	late_group	obeyed	test
+both	group	obeyed	test

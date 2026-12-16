@@ -225,8 +225,8 @@ def check_driver(root):
     unlogged, _ = analyze(root, tmp, "--no-config", "--restore-outputs", env=env)
     assert app.read_bytes() == original and not list(tmp.iterdir()), (unlogged, list(tmp.iterdir()))
     # What stood there may be another program's by then: kept beside it, and said
-    aside = list((root / "bin").glob(".tmtc-aside-*"))
-    assert len(aside) == 1 and f"as {aside[0].name}" in unlogged.stderr, (aside, unlogged)
+    aside = [p for p in (root / "bin").glob(".tmtc-aside-*") if p.name in unlogged.stderr]
+    assert len(aside) == 1 and f"as {aside[0].name}/app" in unlogged.stderr, (aside, unlogged)
 
 
 def check_moved_directory(root, swap):
@@ -240,6 +240,18 @@ def check_moved_directory(root, swap):
     assert not list(outside.iterdir()) and not list((root / "bin").iterdir()), result
     kept = [p for p in tmp.rglob("*") if p.is_file()]
     assert len(kept) == 1 and kept[0].read_bytes() == original and str(kept[0].parent) in result.stderr, (kept, result)
+
+
+def check_unreadable_directory(root):
+    """A directory that can be searched and written, but not listed, is cleaned up as any other."""
+    app, tmp = project(root)
+    original = plain_program(root, app)
+    for options, left in ((), None), (("--restore-outputs",), original):
+        (root / "bin").chmod(0o300)
+        result, _ = analyze(root, tmp, "--no-config", *options)
+        (root / "bin").chmod(0o700)
+        assert (app.read_bytes() if app.exists() else None) == left and len(list((root / "bin").iterdir())) == bool(left), result
+        original = plain_program(root, app)
 
 
 def check_unrecorded(root):
@@ -301,6 +313,7 @@ check_untouched(Path(scratch).resolve() / "untouched-fail", "exit 1")
 check_driver(Path(scratch).resolve() / "driver")
 check_moved_directory(Path(scratch).resolve() / "moved-link", "ln -s {outside} bin")
 check_moved_directory(Path(scratch).resolve() / "moved-dir", "mkdir bin")
+check_unreadable_directory(Path(scratch).resolve() / "unreadable")
 check_unrecorded(Path(scratch).resolve() / "unrecorded")
 check_several(Path(scratch).resolve() / "several")
 print(f"[cli] Replaced program notice and --restore-outputs verified ({len(rows)} cases).")

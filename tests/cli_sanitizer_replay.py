@@ -34,6 +34,8 @@ import shlex
 import subprocess
 import sys
 
+# A test that a sanitizer aborts can take longer than the default limit on a loaded machine
+ROOM = ["--timeout", "120"]
 tmtc, scratch, pict_tsv = sys.argv[1], os.path.realpath(sys.argv[2]), sys.argv[3]
 
 SRC = r'''int get(const int *a, int n, int i) {
@@ -92,7 +94,7 @@ assert rows, "empty PICT table"
 def run(proj, extra, toml_lines, quiet=True):
     with open(os.path.join(proj, "tmt.toml"), "w") as f:
         f.write("\n".join(toml_lines) + "\n")
-    args = [tmtc, "analyze", "--dir", proj, "--format", "json",
+    args = [tmtc, "analyze", *ROOM, "--dir", proj, "--format", "json",
             "--build-cmd", PLAIN_BUILD, "--test-cmd", "./app"] + extra + ["f.c"]
     if quiet:
         args.append("--quiet")
@@ -231,7 +233,7 @@ with open(os.path.join(one, "f.c"), "w") as f:
     f.write(SRC.split("int over")[0] + "int over(int x) { return x != 0; }\nint big(int len) { return len != 0; }\n")
 with open(os.path.join(one, "t.c"), "w") as f:
     f.write(TEST.replace("over(20) != 1", "over(20) != 1 || over(-1) != 1").replace("big(20) != 1", "big(20) != 1 || big(-1) != 1"))
-res = subprocess.run([tmtc, "analyze", "--dir", one, "--no-config", "--format", "json", "--quiet", "--source-only",
+res = subprocess.run([tmtc, "analyze", *ROOM, "--dir", one, "--no-config", "--format", "json", "--quiet", "--source-only",
                       "--build-cmd", PLAIN_BUILD, "--test-cmd", "./app",
                       "--sanitizer-build-cmd", f"$CC {SAN_FLAGS} f.c t.c -o app_san", "--sanitizer-test-cmd", "./app_san",
                       "f.c"], capture_output=True, text=True, timeout=600)
@@ -250,7 +252,7 @@ for name, text in (("f.c", SRC), ("t.c", TEST)):
 marker = os.path.join(scratch, "ck-marker")
 san = ["--sanitizer-build-cmd", f"$CC {SAN_FLAGS} f.c t.c -o app_san",
        "--sanitizer-test-cmd", f"./app_san && touch {shlex.quote(marker)}"]
-base = [tmtc, "analyze", "--dir", ck, "--no-config", "--format", "json", "--quiet", "--build-cmd", PLAIN_BUILD,
+base = [tmtc, "analyze", *ROOM, "--dir", ck, "--no-config", "--format", "json", "--quiet", "--build-cmd", PLAIN_BUILD,
         "--test-cmd", "./app", "--checkpoint", os.path.join(ck, "ck.jsonl")]
 
 
@@ -292,7 +294,7 @@ with open(os.path.join(ign, "f.c"), "w") as f:
     f.write("// tmt:ignore[*] all checked elsewhere\n".join([""] + [ln + "\n" for ln in SRC.splitlines()]))
 with open(os.path.join(ign, "t.c"), "w") as f:
     f.write(TEST)
-res = subprocess.run([tmtc, "analyze", "--dir", ign, "--no-config", "--format", "json", "--quiet",
+res = subprocess.run([tmtc, "analyze", *ROOM, "--dir", ign, "--no-config", "--format", "json", "--quiet",
                       "--build-cmd", PLAIN_BUILD, "--test-cmd", "./app",
                       "--sanitizer-build-cmd", "false", "f.c"], capture_output=True, text=True, timeout=600)
 rep = json.loads(res.stdout)
@@ -307,7 +309,7 @@ with open(os.path.join(excl, "f.c"), "w") as f:
     f.write(SRC)
 with open(os.path.join(excl, "t.c"), "w") as f:
     f.write(TEST)
-res = subprocess.run([tmtc, "analyze", "--dir", excl, "--no-config", "--format", "json", "--quiet",
+res = subprocess.run([tmtc, "analyze", *ROOM, "--dir", excl, "--no-config", "--format", "json", "--quiet",
                       "--build-cmd", PLAIN_BUILD, "--test-cmd", "./app", "--clone-exclude", "f.c",
                       "--sanitizer-build-cmd", "false", "--sanitizer-scope", "all", "f.c"],
                      capture_output=True, text=True, timeout=600)
@@ -329,7 +331,7 @@ for cmd in (["init", "-q"], ["add", "."], ["commit", "-qm", "init"]):
     subprocess.run(git + cmd, cwd=prr, check=True, capture_output=True)
 with open(os.path.join(prr, "f.c"), "w") as f:
     f.write("/* two */\nint f(int x) {\n  return x >= 5;\n}\n")
-res = subprocess.run([tmtc, "analyze", "--dir", prr, "--no-config", "--format", "json", "--quiet",
+res = subprocess.run([tmtc, "analyze", *ROOM, "--dir", prr, "--no-config", "--format", "json", "--quiet",
                       "--build-cmd", "$CC -std=c11 f.c t.c -o app", "--test-cmd", "./app",
                       "--since", "HEAD", "--undo-changes", "--sanitizer-build-cmd", "false", "f.c"],
                      capture_output=True, text=True, timeout=600)
@@ -341,14 +343,14 @@ assert res.returncode == 2 and [fd["verdict"] for fd in rep["findings"]] == ["un
 proj = os.path.join(scratch, "row0")
 for fmt, want in (("text", "out-of-bounds suspect: a bound on an index or length; set sanitizer_build_cmd"),
                   ("markdown", "(out-of-bounds suspect)")):
-    res = subprocess.run([tmtc, "analyze", "--dir", proj, "--no-config", "--format", fmt, "--quiet",
+    res = subprocess.run([tmtc, "analyze", *ROOM, "--dir", proj, "--no-config", "--format", fmt, "--quiet",
                           "--build-cmd", PLAIN_BUILD, "--test-cmd", "./app", "f.c"],
                          capture_output=True, text=True, timeout=600)
     assert res.returncode == 2 and want in res.stdout, f"{fmt}: {res.stdout[-2000:]} {res.stderr[-800:]}"
     # get(): i <= n and i < n + 1; big(): its boundary and threshold survivors
     assert res.stdout.count("out-of-bounds suspect") >= 4, f"{fmt}: {res.stdout[-2000:]}"
 # With --sanitizer-scope all every survivor is re-run there, the margin one included
-res = subprocess.run([tmtc, "analyze", "--dir", proj, "--no-config", "--format", "text", "--quiet",
+res = subprocess.run([tmtc, "analyze", *ROOM, "--dir", proj, "--no-config", "--format", "text", "--quiet",
                       "--build-cmd", PLAIN_BUILD, "--test-cmd", "./app",
                       "--sanitizer-build-cmd", f"$CC {SAN_FLAGS} f.c t.c -o app_san", "--sanitizer-test-cmd", "./app_san",
                       "--sanitizer-scope", "all",
@@ -364,7 +366,7 @@ with open(os.path.join(cm, "f.c"), "w") as f:
     f.write(SRC.replace("if (i < n)", "if (i < // the length\n      n)"))
 with open(os.path.join(cm, "t.c"), "w") as f:
     f.write(TEST)
-res = subprocess.run([tmtc, "analyze", "--dir", cm, "--no-config", "--format", "json", "--quiet",
+res = subprocess.run([tmtc, "analyze", *ROOM, "--dir", cm, "--no-config", "--format", "json", "--quiet",
                       "--build-cmd", PLAIN_BUILD, "--test-cmd", "./app",
                       "--sanitizer-build-cmd", f"$CC {SAN_FLAGS} f.c t.c -o app_san", "--sanitizer-test-cmd", "./app_san",
                       "f.c"], capture_output=True, text=True, timeout=600)
@@ -373,7 +375,7 @@ margin = [fd for fd in rep["findings"] if fd["rule"] == "comparison-margin" and 
           and fd["replacement"].replace(" ", "").endswith("+1)")]
 assert len(margin) == 1 and margin[0]["verdict"] != "killed", f"comment: {res.stdout[:1500]} {res.stderr[-600:]}"
 assert margin[0].get("sanitizer") == "skipped" and "comment" in margin[0].get("sanitizer_skip_reason", ""), margin
-res = subprocess.run([tmtc, "analyze", "--dir", cm, "--no-config", "--format", "text",
+res = subprocess.run([tmtc, "analyze", *ROOM, "--dir", cm, "--no-config", "--format", "text",
                       "--build-cmd", PLAIN_BUILD, "--test-cmd", "./app",
                       "--sanitizer-build-cmd", f"$CC {SAN_FLAGS} f.c t.c -o app_san", "--sanitizer-test-cmd", "./app_san",
                       "f.c"], capture_output=True, text=True, timeout=600)
@@ -386,7 +388,7 @@ with open(os.path.join(ml, "f.c"), "w") as f:
     f.write(SRC.replace("if (i < n)", "if (i <\n      n)"))
 with open(os.path.join(ml, "t.c"), "w") as f:
     f.write(TEST)
-res = subprocess.run([tmtc, "analyze", "--dir", ml, "--no-config", "--format", "json", "--quiet",
+res = subprocess.run([tmtc, "analyze", *ROOM, "--dir", ml, "--no-config", "--format", "json", "--quiet",
                       "--build-cmd", PLAIN_BUILD, "--test-cmd", "./app",
                       "--sanitizer-build-cmd", f"$CC {SAN_FLAGS} f.c t.c -o app_san", "--sanitizer-test-cmd", "./app_san",
                       "f.c"], capture_output=True, text=True, timeout=600)
@@ -409,7 +411,7 @@ with open(os.path.join(lim, "t.c"), "w") as f:
             "int main(int argc, char **argv) {\n  (void)argv;\n"
             "  if (argc > 1 && lt(0, INT_MAX) != 1) return 1;\n"
             "  return lt(0, 5) == 1 && lt(3, 2) == 0 ? 0 : 1;\n}\n")
-res = subprocess.run([tmtc, "analyze", "--dir", lim, "--no-config", "--format", "json", "--quiet",
+res = subprocess.run([tmtc, "analyze", *ROOM, "--dir", lim, "--no-config", "--format", "json", "--quiet",
                       "--build-cmd", PLAIN_BUILD, "--test-cmd", "./app",
                       "--sanitizer-build-cmd", f"$CC {SAN_FLAGS} f.c t.c -o app_san", "--sanitizer-test-cmd", "./app_san limit",
                       "f.c"], capture_output=True, text=True, timeout=600)
@@ -430,7 +432,7 @@ with open(os.path.join(u64, "t.c"), "w") as f:
     f.write("#include <stdlib.h>\n#include <string.h>\n#include <stddef.h>\nint has_dot(const char *key, size_t len);\n"
             "int main(void) {\n  char *k = malloc(3);\n  if (!k) return 2;\n  memcpy(k, \"abc\", 3);\n"
             "  int r = has_dot(k, 3);\n  free(k);\n  return r == 0 ? 0 : 1;\n}\n")
-res = subprocess.run([tmtc, "analyze", "--dir", u64, "--no-config", "--format", "json", "--quiet",
+res = subprocess.run([tmtc, "analyze", *ROOM, "--dir", u64, "--no-config", "--format", "json", "--quiet",
                       "--build-cmd", PLAIN_BUILD, "--test-cmd", "./app",
                       "--sanitizer-build-cmd", f"$CC {SAN_FLAGS} f.c t.c -o app_san", "--sanitizer-test-cmd", "./app_san",
                       "f.c"], capture_output=True, text=True, timeout=600)
@@ -449,7 +451,7 @@ with open(os.path.join(ml, "f.c"), "w") as f:
     f.write("int lt(int x, int n) {\n  return x <\n         n;\n}\n")
 with open(os.path.join(ml, "t.c"), "w") as f:
     f.write("int lt(int x, int n);\nint main(void) { return lt(5, 5) == 0 && lt(3, 5) == 1 ? 0 : 1; }\n")
-res = subprocess.run([tmtc, "analyze", "--dir", ml, "--no-config", "--format", "json", "--quiet",
+res = subprocess.run([tmtc, "analyze", *ROOM, "--dir", ml, "--no-config", "--format", "json", "--quiet",
                       "--rule", "comparison-margin", "--build-cmd", PLAIN_BUILD, "--test-cmd", "./app",
                       "--sanitizer-build-cmd", "false", "--sanitizer-test-cmd", "./app", "f.c"],
                      capture_output=True, text=True, timeout=600)

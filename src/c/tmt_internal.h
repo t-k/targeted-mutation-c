@@ -619,14 +619,14 @@ typedef struct {
   size_t count, cap;
   pid_t guard; /* in the group, and not one of these */
   bool blind;  /* no process table: only the group is known */
+  int note[2]; /* a pipe to the guard, when guard is set: what the tree holds */
 } tmt_proc_tree;
 bool tmt_proc_tree_add(tmt_proc_tree *tree, pid_t root);
 void tmt_proc_tree_term(tmt_proc_tree *tree, pid_t root);
 bool tmt_proc_tree_runs(const tmt_proc_tree *tree);
 void tmt_proc_tree_kill(tmt_proc_tree *tree, pid_t root);
 void tmt_proc_tree_free(tmt_proc_tree *tree);
-pid_t tmt_guard_start(pid_t command, int go);
-void tmt_guard_stopping(pid_t guard);
+pid_t tmt_guard_start(pid_t command, int go, int notes);
 void tmt_guard_end(pid_t guard);
 
 void tmt_runner_spawn_lock(void);

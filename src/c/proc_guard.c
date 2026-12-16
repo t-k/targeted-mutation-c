@@ -80,11 +80,20 @@ static bool table_is_ours(void) {
 #ifdef __APPLE__
   return true;
 #else
-  char self[32];
-  ssize_t n = readlink("/proc/self", self, sizeof(self) - 1);
+  char buf[4096];
+  int fd = open("/proc/self/status", O_RDONLY | O_CLOEXEC);
+  ssize_t n = fd >= 0 ? read(fd, buf, sizeof(buf) - 1) : -1;
+  if (fd >= 0) close(fd);
   if (n <= 0) return false;
-  self[n] = '\0';
-  return atol(self) == (long)getpid();
+  buf[n] = '\0';
+  /* NSpid: the pid in each namespace from the table's down to this process's */
+  const char *pid = strstr(buf, "\nPid:"), *ns = strstr(buf, "\nNSpid:");
+  long outer = 0, inner = 0;
+  if (!pid || sscanf(pid + 5, "%ld", &outer) != 1 || outer != (long)getpid()) return false;
+  if (!ns) return true; /* before Linux 4.1 */
+  char line[64];
+  snprintf(line, sizeof(line), "%.*s", (int)strcspn(ns + 1, "\n"), ns + 1);
+  return sscanf(line + 6, "%ld %ld", &outer, &inner) == 1;
 #endif
 }
 
@@ -147,9 +156,11 @@ static void signal_process(const tmt_proc_id *p, int sig) {
 #if !defined(__APPLE__) && defined(SYS_pidfd_open) && defined(SYS_pidfd_send_signal)
   int fd = (int)syscall(SYS_pidfd_open, p->pid, 0);
   if (fd >= 0) {
-    if (still_runs(p, &row)) (void)syscall(SYS_pidfd_send_signal, fd, sig, NULL, 0);
+    bool sent = !still_runs(p, &row) || syscall(SYS_pidfd_send_signal, fd, sig, NULL, 0) == 0;
+    int why = errno;
     close(fd);
-    return;
+    if (sent) return;
+    errno = why;
   }
   if (errno != ENOSYS && errno != EPERM) return; /* EPERM: an older container's filter */
 #endif
@@ -194,16 +205,25 @@ bool tmt_proc_tree_add(tmt_proc_tree *tree, pid_t root) {
   return tree->count > before;
 }
 
-/* SIGTERM, once for each of the tree, also for what joined it since the last call */
+/* Before the signal: should tmtc die, the guard goes on from there, also when the parents of these
+   are gone by then and nobody could find them any more. tmtc keeps both ends, so this never gets
+   SIGPIPE; when the pipe is full the guard has to find that one itself */
+static void tell_guard(const tmt_proc_tree *tree, const tmt_proc_id *p) {
+  if (tree->guard > 0) (void)!write(tree->note[1], p, sizeof(*p));
+}
+
+/* SIGTERM, once for each of the tree. It does not look for more: the caller may have checked since
+   that the command still runs */
 void tmt_proc_tree_term(tmt_proc_tree *tree, pid_t root) {
-  tmt_proc_tree_add(tree, root);
   if (tree->count == 0 && !tree->blind) {
     tree->blind = true; /* no process table: the group at least. The guard ignores it */
+    tell_guard(tree, &(tmt_proc_id){0}); /* names none, but says that the stop has begun */
     kill(-root, SIGTERM);
   }
   for (size_t i = 0; i < tree->count; i++) {
     if (tree->items[i].told) continue;
     tree->items[i].told = true;
+    tell_guard(tree, &tree->items[i]);
     signal_process(&tree->items[i], SIGTERM);
   }
 }
@@ -241,32 +261,34 @@ void tmt_proc_tree_free(tmt_proc_tree *tree) {
 
 #define GUARD_GRACE_SEC 3.0
 
-static volatile sig_atomic_t g_stopping;
-static void on_stopping(int sig) { (void)sig; g_stopping = 1; }
-
-/* Close every descriptor but keep. No malloc on the usual ways: this runs after a fork of a threaded tmtc */
-static void close_others(int keep) {
+/* Close every descriptor but a and b. No malloc on the usual ways: this runs after a fork of a threaded tmtc */
+static void close_others(int a, int b) {
 #ifdef __APPLE__
   struct proc_fdinfo fds[256];
   for (int round = 0; round < 1024; round++) {
     int got = proc_pidinfo(getpid(), PROC_PIDLISTFDS, 0, fds, (int)sizeof(fds));
     int n = got > 0 ? got / (int)sizeof(fds[0]) : 0, closed = 0;
-    for (int i = 0; i < n; i++) if (fds[i].proc_fd != keep && close(fds[i].proc_fd) == 0) closed++;
+    for (int i = 0; i < n; i++) {
+      if (fds[i].proc_fd != a && fds[i].proc_fd != b && close(fds[i].proc_fd) == 0) closed++;
+    }
     if (closed == 0) return;
   }
 #else
+  unsigned low = (unsigned)(a < b ? a : b), high = (unsigned)(a < b ? b : a);
 #ifdef SYS_close_range
-  if ((keep == 0 || syscall(SYS_close_range, 0u, (unsigned)keep - 1u, 0u) == 0) &&
-      syscall(SYS_close_range, (unsigned)keep + 1u, ~0u, 0u) == 0) return;
+  if ((low == 0 || syscall(SYS_close_range, 0u, low - 1u, 0u) == 0) &&
+      (high == low + 1 || syscall(SYS_close_range, low + 1u, high - 1u, 0u) == 0) &&
+      syscall(SYS_close_range, high + 1u, ~0u, 0u) == 0) return;
 #endif
   long max = sysconf(_SC_OPEN_MAX);
   DIR *d = opendir("/proc/self/fd");
   if (d) {
-    /* The highest one first known, then all below it */
     for (struct dirent *e; (e = readdir(d)) != NULL;) if (atol(e->d_name) >= max) max = atol(e->d_name) + 1;
     closedir(d);
   }
-  for (long fd = 0; fd < (max > 0 ? max : 65536); fd++) if (fd != keep) close((int)fd);
+  for (long fd = 0; fd < (max > 0 ? max : 65536); fd++) {
+    if (fd != (long)low && fd != (long)high) close((int)fd);
+  }
 #endif
 }
 
@@ -276,42 +298,63 @@ static bool command_runs(pid_t command) {
   return table_is_ours() ? look_up(command, &row) && !row.zombie : kill(command, 0) == 0;
 }
 
-static void guard_main(pid_t tmtc, pid_t command) {
-  tmt_proc_tree tree = {0};
-  while (getppid() == tmtc) {
-    poll(NULL, 0, 100);
-    if (g_stopping) tmt_proc_tree_add(&tree, command); /* tmtc may die while it stops the command */
+/* Add what tmtc has told of. False at the end of the pipe */
+static bool hear(int notes, tmt_proc_tree *tree) {
+  tmt_proc_id p;
+  ssize_t got;
+  while ((got = read(notes, &p, sizeof(p))) == (ssize_t)sizeof(p)) { /* whole: shorter than PIPE_BUF */
+    if (tree->count == tree->cap) {
+      size_t ncap = tree->cap ? tree->cap * 2 : 16;
+      tmt_proc_id *grown = (tmt_proc_id *)realloc(tree->items, ncap * sizeof(*grown));
+      if (!grown) continue;
+      tree->items = grown;
+      tree->cap = ncap;
+    }
+    tree->items[tree->count++] = p;
   }
+  return got < 0 && (errno == EAGAIN || errno == EINTR);
+}
+
+static void guard_main(pid_t tmtc, pid_t command, int notes) {
+  tmt_proc_tree tree = {0};
+  struct pollfd pfd = { .fd = notes, .events = POLLIN };
+  while (getppid() == tmtc) {
+    /* The end of the pipe may come late: another child before its exec can hold it too */
+    if (poll(&pfd, 1, 100) > 0 && !hear(notes, &tree)) {
+      pfd.fd = -1;
+      poll(NULL, 0, 1);
+    }
+  }
+  (void)hear(notes, &tree);
+  bool stopping = tree.count > 0; /* tmtc had begun: the command's end is no reason to leave the rest alone */
   tmt_proc_tree_add(&tree, command);
-  if (!g_stopping && !command_runs(command)) return;
+  if (!stopping && !command_runs(command)) return;
   double start = tmt_now_sec();
   do {
     tmt_proc_tree_term(&tree, command);
     poll(NULL, 0, 20);
+    tmt_proc_tree_add(&tree, command);
   } while ((tmt_proc_tree_runs(&tree) || (tree.blind && command_runs(command))) && tmt_now_sec() - start < GUARD_GRACE_SEC);
   tmt_proc_tree_kill(&tree, command); /* this process too */
 }
 
 /* Start the guard of a command that waits for a byte from go before it execs. The guard is in the
    command's group, so the group's number stays its own, and it outlives tmtc for as long as it takes
-   to stop the command. Returns its pid, or -1: the command then runs without one */
-pid_t tmt_guard_start(pid_t command, int go) {
+   to stop the command. notes: what tmtc tells of while it stops it. Returns its pid, or -1: the command then runs without one */
+pid_t tmt_guard_start(pid_t command, int go, int notes) {
   pid_t tmtc = getpid(), pid = fork();
   if (pid != 0) return pid;
   static const int ignored[] = { SIGHUP, SIGINT, SIGQUIT, SIGTERM, SIGPIPE, SIGTSTP, SIGTTIN, SIGTTOU };
   for (size_t i = 0; i < sizeof(ignored) / sizeof(ignored[0]); i++) signal(ignored[i], SIG_IGN);
-  signal(SIGUSR1, on_stopping);
   /* None of tmtc's descriptors: whoever reads its output waits for the last one to close */
-  close_others(go);
+  close_others(go, notes);
   if (chdir("/") != 0) { /* it stays where it is */ }
-  if (setpgid(0, command) == 0) (void)!write(go, "", 1);
-  close(go); /* without the byte, the command does not start */
-  guard_main(tmtc, command);
+  if (setpgid(0, command) != 0) _exit(0); /* without the byte, the command does not start */
+  (void)!write(go, "", 1);
+  close(go);
+  guard_main(tmtc, command, notes);
   _exit(0);
 }
-
-/* tmtc begins to stop the command: from now on its end is no reason to leave the rest alone */
-void tmt_guard_stopping(pid_t guard) { if (guard > 0) kill(guard, SIGUSR1); }
 
 /* The command has ended. The guard is a child of tmtc, so its pid is its own until it is reaped here */
 void tmt_guard_end(pid_t guard) {
