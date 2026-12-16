@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.19.1 (2026-12-16)
+
+### Fixed
+
+- A command stopped by a timeout or a signal no longer leaves running what it had moved to another process group, such as the builds of a nested tmtc. These processes get the same `--kill-grace` after `SIGTERM`.
+- When tmtc itself is killed (`SIGKILL` included), its running builds and tests are stopped instead of continuing without it. A small guard process does this and ends with the run.
+- `--restore-outputs` leaves alone a file that takes the program's place before the end of a link is recorded, restores programs after an interrupted write to its log, and follows as many symbolic links to the output as the system does.
+
 ## 0.19.0 (2026-12-16)
 
 ### Added
@@ -48,3 +56,58 @@
 
 - Instrumented sources can explicitly include the runtime header and use its full types and functions without losing control of feature-test macros.
 - The CLI explains why duplicate build copies require source replay and how to share an object when compile flags permit it. Verdicts and JSON output are unchanged.
+
+## 0.15.0 (2026-12-15)
+
+### Added
+
+- Periodic progress shows the mutant ID, elapsed time and limit of the longest-running probe command. `--progress` shows each test file's limit as it starts.
+
+### Changed
+
+- With selected test files, each file's probe has its own time limit of 5 seconds plus five times its baseline duration. `--timeout` still sets one fixed limit for all commands.
+
+## 0.14.0 (2026-12-14)
+
+### Added
+
+- `--sanitizer-scope` (`sanitizer_scope`) selects which survivors are re-run in the sanitizer build: `oob-suspect` (default) or `all`.
+- Periodic `sanitizer-progress` lines show counts, elapsed time and an estimate of the time left.
+
+### Changed
+
+- The sanitizer baseline build is skipped when no survivor can be re-run. A checkpoint is reused only with the same sanitizer scope.
+
+## 0.13.0 (2026-12-14)
+
+### Added
+
+- Headers included by C++ translation units inherit their parser flags, and inline C++ methods are scanned. Use `$CXX` to compile C++ owners.
+- Nested clamps such as `a < b ? upper ? b : a : upper ? a : b` can be marked `likely_equivalent`.
+
+## 0.12.0 (2026-12-13)
+
+### Added
+
+- The `memcpy-length` rule shortens a positive `memcpy` length by one byte.
+- A build that links an unchanged instrumented object from an earlier run removes it and retries once.
+
+### Changed
+
+- A selected `.inc` file is scanned inside the translation unit that includes it.
+- `--trial-stderr` labels the tail as `control stderr` or `recheck stderr`.
+
+## 0.11.0 (2026-12-13)
+
+### Added
+
+- `--trial-stderr` includes a short, sanitized end of stderr for failed mutant tests.
+- `--candidate` can be repeated up to 256 times, and `-jN` is accepted.
+- A warning and `scan.unscanned_files` in JSON name explicitly selected C files that the build did not scan.
+- Witness reports estimate the return range of simple `snprintf` calls.
+
+### Changed
+
+- Comparison IDs use the same numbering in every profile. Regenerate saved IDs. Schema 1 baselines are rejected: rerun with `--write-baseline`, and start a new checkpoint.
+- Mutations in a C file that is compiled on its own and also included by another source are judged by rebuilding the source.
+- JSON `timed_out` also counts source test timeouts.

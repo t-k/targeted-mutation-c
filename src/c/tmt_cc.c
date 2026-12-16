@@ -17,6 +17,7 @@
 #include <string.h>
 #include <sys/file.h>
 #include <sys/stat.h>
+#include <sys/uio.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -581,15 +582,16 @@ static bool record_output(const char *path, const struct stat *checked) {
   return record_output_kind(path, checked, "");
 }
 
-/* Add whole lines to the log of outputs (TMT_OUTPUTS_LOG), or nothing: half a line would spoil the
-   next one */
+/* Add a line to the log of outputs (TMT_OUTPUTS_LOG), or nothing. It starts with a newline of its
+   own: half a line that could not be undone then spoils no other */
 static bool append_outputs_log(const char *data, size_t len) {
   const char *log = getenv("TMT_OUTPUTS_LOG");
   int fd = log && log[0] ? open(log, O_WRONLY | O_APPEND | O_NOFOLLOW) : -1;
   if (fd < 0) return false;
   struct stat st;
   bool ok = lock_fd(fd, true) && fstat(fd, &st) == 0;
-  if (ok && write(fd, data, len) != (ssize_t)len) {
+  struct iovec parts[] = { { .iov_base = "\n", .iov_len = 1 }, { .iov_base = (void *)data, .iov_len = len } };
+  if (ok && writev(fd, parts, 2) != (ssize_t)len + 1) {
     ok = false;
     if (ftruncate(fd, st.st_size) != 0) fprintf(stderr, "tmt-cc: cannot undo a partial record in %s\n", log);
   }
@@ -643,33 +645,33 @@ static bool linker_option_takes_value(const char *arg) {
      B  about to link over an instrumented one, an empty file, or the place of a saved program
      C  the link ended, and what it wrote is recorded: it succeeded, or failed without writing there
      F  what the link left is to be undone: it failed part way, or its output could not be recorded
-   each with the identity of the file then at the path (zeros for none). It is written before the
-   link too: an interrupt stops the wrapper together with the linker. */
+   each with the identity of the file at the path before the link (R, B) or right after it (C, F),
+   zeros for none; R also with that of its directory. It is written before the link too: an interrupt stops the wrapper together with the linker. */
 typedef struct {
   char path[PATH_MAX]; /* the file itself, links resolved; empty when there was none */
-  out_state before;
+  out_state before, after; /* around the link */
 } link_target;
 
 /* False when the whole record could not be written */
 static bool log_link_target(const link_target *t, char kind) {
   if (!t->path[0]) return true;
-  out_state o = output_state(t->path);
+  out_state o = kind == 'C' || kind == 'F' ? t->after : t->before;
   if (!o.exists) memset(&o.st, 0, sizeof(o.st));
   tmt_strbuf line;
   sb_init(&line);
-  bool ok = true;
+  bool ok = sb_appendf(&line, "%llu\t%llu\t%lld\t%lld\t%ld\t%c\t", (unsigned long long)o.st.st_dev,
+                       (unsigned long long)o.st.st_ino, (long long)o.st.st_size, (long long)TMT_STAT_MTIME(o.st).tv_sec,
+                       (long)TMT_STAT_MTIME(o.st).tv_nsec, kind) == 0;
   if (kind == 'R') {
-    /* D: the directory it stands in, so that nothing is put back into another one */
+    /* The directory it stands in, so that nothing is put back into another one */
     char dir[PATH_MAX];
     struct stat st;
     const char *slash = strrchr(t->path, '/');
     snprintf(dir, sizeof(dir), "%.*s", slash > t->path ? (int)(slash - t->path) : 1, t->path);
-    ok = stat(dir, &st) == 0 && sb_appendf(&line, "%llu\t%llu\t0\t0\t0\tD\t%s\n", (unsigned long long)st.st_dev,
-                                           (unsigned long long)st.st_ino, t->path) == 0;
+    ok = ok && stat(dir, &st) == 0 && sb_appendf(&line, "%llu\t%llu\t", (unsigned long long)st.st_dev,
+                                                 (unsigned long long)st.st_ino) == 0;
   }
-  ok = ok && sb_appendf(&line, "%llu\t%llu\t%lld\t%lld\t%ld\t%c\t%s\n", (unsigned long long)o.st.st_dev,
-                        (unsigned long long)o.st.st_ino, (long long)o.st.st_size,
-                        (long long)TMT_STAT_MTIME(o.st).tv_sec, (long)TMT_STAT_MTIME(o.st).tv_nsec, kind, t->path) == 0;
+  ok = ok && sb_appendf(&line, "%s\n", t->path) == 0;
   ok = ok && append_outputs_log(line.data, line.len);
   sb_free(&line);
   return ok;
@@ -691,7 +693,7 @@ static bool absent_output_path(const char *link_out, char out[PATH_MAX]) {
   struct stat st;
   if (strlen(link_out) >= sizeof(copy)) return false;
   strcpy(copy, link_out);
-  for (int hops = 0; hops < 32; hops++) {
+  for (int hops = 0; hops < 64; hops++) {
     char *slash = strrchr(copy, '/');
     const char *name = slash ? slash + 1 : copy;
     if (slash) *slash = '\0';
@@ -2528,6 +2530,7 @@ int tmt_cc_main(int argc, char **argv, bool is_cxx, bool record_only) {
     if (n_compiled_here < n_compile_sources) record_plain_compile(workdir, &args, out_path, final_cmd.items, &rc);
   } else {
     rc = begin_link(link_out, &target) == 0 ? run_argv_sync(final_cmd.items) : 1;
+    target.after = output_state(target.path);
     if (rc != 0 && output_written(&target.before, target.path)) link_end = 'F';
     /* the command's last source was split out, yet the link compiled others after it into the
        same dependency file: the last source's dependencies are what the plain build leaves */

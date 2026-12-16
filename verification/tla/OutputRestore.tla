@@ -10,18 +10,21 @@ Init == /\ path \in {"none", "plain", "instrumented-before"} /\ first = path
 Begin == /\ ~done /\ ~linking /\ linking' = TRUE
          /\ saved' = IF saved = "none" /\ path \in {"plain", "foreign"} THEN path ELSE saved
          /\ log' = IF path = "none" /\ saved = "none" THEN log ELSE "begin"
-         /\ base' = path
+         \* the next output is another file (inode, time) than the one standing there
+         /\ base' = IF path = "instrumented" THEN "earlier" ELSE path
          /\ UNCHANGED <<path, first, instr, done>>
 \* The linker deletes its output, then writes it piece by piece
 Work == /\ ~done /\ linking /\ path' \in {"none", "partial"} /\ UNCHANGED <<first, saved, log, instr, linking, done, base>>
-Linked == /\ ~done /\ linking /\ path' = "instrumented" /\ UNCHANGED <<first, saved, log, instr, linking, done, base>>
+Linked == /\ ~done /\ linking /\ path' = "instrumented" /\ instr' = FALSE \* a new file: not the one an earlier link recorded
+          /\ UNCHANGED <<first, saved, log, linking, done, base>>
 \* The output is recorded first, the end of the link after it
 Record == /\ ~done /\ linking /\ path = "instrumented" /\ instr' = TRUE
           /\ UNCHANGED <<path, first, saved, log, linking, done, base>>
 Succeed == /\ ~done /\ linking /\ path = "instrumented" /\ instr /\ linking' = FALSE /\ log' = "ok"
            /\ UNCHANGED <<path, first, saved, instr, done, base>>
 Unrecorded == /\ ~done /\ linking /\ path = "instrumented" /\ ~instr /\ linking' = FALSE
-              /\ path' = "partial" /\ log' = "failed" /\ UNCHANGED <<first, saved, instr, done, base>>
+              \* what is logged is the file the link left, even when another one took its place
+              /\ path' \in {"partial", "foreign"} /\ log' = "failed" /\ UNCHANGED <<first, saved, instr, done, base>>
 \* Also recorded first: a command may link and then fail a later step (signing)
 Fail == /\ ~done /\ linking /\ (path = "instrumented" => instr) /\ linking' = FALSE /\ log' = (IF path = "partial" THEN "failed" ELSE "ok")
         /\ UNCHANGED <<path, first, saved, instr, done, base>>

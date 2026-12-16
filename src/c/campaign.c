@@ -3566,16 +3566,19 @@ typedef struct {
   long long size, sec;
   long nsec;
   bool keep, stale;
-  char link; /* what a link did to the program at path (begin_link in tmt_cc.c): D, R, B, C or F */
+  char link; /* what a link did to the program at path (begin_link in tmt_cc.c): R, B, C or F */
   const char *path;
 } out_entry;
 
+static bool entry_is(const out_entry *entry, const struct stat *st) {
+  return S_ISREG(st->st_mode) && (unsigned long long)st->st_dev == entry->dev &&
+         (unsigned long long)st->st_ino == entry->ino && (long long)st->st_size == entry->size &&
+         (long long)TMT_STAT_MTIME(*st).tv_sec == entry->sec && (long)TMT_STAT_MTIME(*st).tv_nsec == entry->nsec;
+}
+
 static bool logged_output_matches(const out_entry *entry) {
   struct stat st;
-  return lstat(entry->path, &st) == 0 && S_ISREG(st.st_mode) &&
-         (unsigned long long)st.st_dev == entry->dev && (unsigned long long)st.st_ino == entry->ino &&
-         (long long)st.st_size == entry->size && (long long)TMT_STAT_MTIME(st).tv_sec == entry->sec &&
-         (long)TMT_STAT_MTIME(st).tv_nsec == entry->nsec;
+  return lstat(entry->path, &st) == 0 && entry_is(entry, &st);
 }
 
 /* Up to five names of a list, relative to the project, for a message */
@@ -3599,12 +3602,21 @@ static void saved_output_path(const char *log_path, const char *path, char out[1
   snprintf(out, 1200, "%s.saved/%s", log_path, key);
 }
 
+/* What became of each program of the project a link wrote over */
+typedef struct {
+  unsigned long long dir_dev, dir_ino; /* its directory */
+  out_entry original; /* as it was before the first link */
+  out_entry last;     /* the last thing a link logged about it */
+  out_entry remains;  /* what the last failed link left, when link is F */
+  bool instrumented;  /* an instrumented output was recorded at its path */
+} replaced_output;
+
 /* Put a replaced program back with its mode and times: no newer than it was, so the next build
-   still sees what is out of date. ours: what stands there is the remains of a link that did not
-   finish, unless nothing has been there since. Written beside its place, then linked to its name,
+   still sees what is out of date. What stands there goes only if it is the remains of a link: of
+   one that was cut, or the very file a failed one left. Written beside its place, then linked to its name,
    never over a file something else put there. The path was resolved when it was saved: when its
    directory is another one by now, a link, or gone, nothing is written and the copy is kept */
-static bool restore_output(const char *log_path, const char *path, const out_entry *parent, bool ours) {
+static bool restore_output(const char *log_path, const char *path, const replaced_output *r, bool cut) {
   char saved[1200], dir[PATH_MAX], real_dir[PATH_MAX], temp[64];
   saved_output_path(log_path, path, saved);
   struct stat st;
@@ -3613,13 +3625,13 @@ static bool restore_output(const char *log_path, const char *path, const out_ent
   snprintf(dir, sizeof(dir), "%.*s", name - path > 1 ? (int)(name - path - 1) : 1, path);
   int dirfd = open(dir, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
   bool ok = dirfd >= 0 && realpath(dir, real_dir) != NULL;
-  if (ok && (strcmp(dir, real_dir) != 0 || fstat(dirfd, &st) != 0 || (unsigned long long)st.st_dev != parent->dev ||
-             (unsigned long long)st.st_ino != parent->ino)) {
+  if (ok && (strcmp(dir, real_dir) != 0 || fstat(dirfd, &st) != 0 || (unsigned long long)st.st_dev != r->dir_dev ||
+             (unsigned long long)st.st_ino != r->dir_ino)) {
     ok = false;
     errno = ESTALE; /* another directory took its place */
   }
   if (ok && fstatat(dirfd, name, &st, AT_SYMLINK_NOFOLLOW) == 0) {
-    if (!ours || !S_ISREG(st.st_mode)) {
+    if (!S_ISREG(st.st_mode) || !(cut || (r->remains.link == 'F' && entry_is(&r->remains, &st)))) {
       unlink(saved); /* something wrote it after the build: that one counts */
       close(dirfd);
       return false;
@@ -3648,20 +3660,10 @@ static bool restore_output(const char *log_path, const char *path, const out_ent
   return false;
 }
 
-/* What became of each program of the project a link wrote over */
-typedef struct {
-  out_entry parent;   /* its directory */
-  out_entry original; /* as it was before the first link */
-  out_entry last;     /* the last thing a link logged about it */
-  out_entry remains;  /* what the last failed link left, when link is F */
-  bool instrumented;  /* an instrumented output was recorded at its path */
-} replaced_output;
-
 /* Pointers into *buf, both freed by the caller */
 static replaced_output *replaced_outputs(const char *log_path, const char *abs_proj, char **buf, size_t *n) {
   size_t len = 0, cap = 0, plen = strlen(abs_proj);
   replaced_output *items = NULL;
-  out_entry parent = { .path = NULL };
   *n = 0;
   *buf = log_path[0] ? tmt_read_file(log_path, &len) : NULL;
   if (!*buf) return NULL;
@@ -3671,20 +3673,22 @@ static replaced_output *replaced_outputs(const char *log_path, const char *abs_p
     int off = 0;
     if (sscanf(line, "%llu\t%llu\t%lld\t%lld\t%ld\t%n", &e.dev, &e.ino, &e.size, &e.sec, &e.nsec, &off) != 5 ||
         off <= 0) continue;
-    if (line[off] && strchr("DRBCF", line[off]) && line[off + 1] == '\t') {
+    if (line[off] && strchr("RBCF", line[off]) && line[off + 1] == '\t') {
       e.link = line[off];
       off += 2;
+    }
+    unsigned long long dir_dev = 0, dir_ino = 0;
+    if (e.link == 'R') {
+      int more = 0;
+      if (sscanf(line + off, "%llu\t%llu\t%n", &dir_dev, &dir_ino, &more) != 2 || more <= 0) continue;
+      off += more;
     }
     e.path = line + off;
     if (strncmp(e.path, abs_proj, plen) != 0 || e.path[plen] != '/') continue;
     size_t i = 0;
     while (i < *n && strcmp(items[i].original.path, e.path) != 0) i++;
-    if (e.link == 'D') {
-      parent = e; /* written together with the R that follows */
-      continue;
-    }
     if (i == *n) {
-      if (e.link != 'R' || !parent.path || strcmp(parent.path, e.path) != 0) continue;
+      if (e.link != 'R') continue;
       if (*n == cap) {
         size_t ncap = cap ? cap * 2 : 8;
         replaced_output *grown = (replaced_output *)realloc(items, ncap * sizeof(*grown));
@@ -3693,7 +3697,8 @@ static replaced_output *replaced_outputs(const char *log_path, const char *abs_p
         cap = ncap;
       }
       memset(&items[*n], 0, sizeof(items[*n]));
-      items[*n].parent = parent;
+      items[*n].dir_dev = dir_dev;
+      items[*n].dir_ino = dir_ino;
       items[(*n)++].original = e;
     }
     if (e.link == 'F') items[i].remains = e;
@@ -3748,8 +3753,7 @@ static void restore_replaced_outputs(const tmt_config *cfg, const char *abs_proj
     /* Nothing logged after its start: stopped with the linker. A file still as it was then is not
        the link's */
     bool cut = (link == 'R' || link == 'B') && !logged_output_matches(&r->last);
-    restored += restore_output(cfg->outputs_log, r->original.path, &r->parent,
-                               cut || (r->remains.link == 'F' && logged_output_matches(&r->remains)));
+    restored += restore_output(cfg->outputs_log, r->original.path, r, cut);
   }
   if (restored > 0 && !cfg->quiet) {
     fprintf(stderr, "targeted-mutation-c: restored %zu program%s the instrumented build had replaced "

@@ -2006,6 +2006,9 @@ python3 tests/cli_sanitizer_scope_progress.py "$TMTC" "$TMPDIR_TEST/sanitizer_sc
 mkdir -p "$TMPDIR_TEST/s24_tmpdir"
 python3 tests/cli_tmpdir.py "$TMTC" "$TMPDIR_TEST/s24_tmpdir" "$(pwd)/verification/pict/tmpdir.tsv"
 
+# No process of a command stopped by a timeout, a signal or the death of tmtc outlives it
+python3 tests/cli_leftover_processes.py "$TMTC" "$TMPDIR_TEST/leftover_processes" "$(pwd)/verification/pict/leftover_processes.tsv"
+
 # S25: repeatable target options up to their limits, an error beyond; --since takes every hunk
 mkdir -p "$TMPDIR_TEST/s25_limits"
 python3 tests/cli_limits.py "$TMTC" "$TMPDIR_TEST/s25_limits"

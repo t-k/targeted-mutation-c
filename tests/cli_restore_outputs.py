@@ -196,6 +196,20 @@ def check_driver(root):
                        build=BUILD.replace("-o bin/app", "-o link") + " || $CC main.c a.o -o link")
     assert again.returncode == 0 and (root / "link").is_symlink() and app.read_bytes() == original, again
     assert not list(tmp.iterdir()), list(tmp.iterdir())
+    # As many links as the system follows (Linux: 40, macOS: 32)
+    chain = 31 if sys.platform == "darwin" else 39
+    for k in range(chain):
+        (root / f"hop{k}").symlink_to(f"hop{k + 1}" if k + 1 < chain else "bin/app")
+    (root / "second").unlink()
+    env = driver(root, 'if [ "$target" = hop0 ]; then [ -f second ] || { touch second; rm -f bin/app; exit 1; }; '
+                       'set -- $(printf "%s\\n" "$@" | sed "s,^hop0$,bin/app,"); fi')
+    far, _ = analyze(root, tmp, "--no-config", "--restore-outputs", env=env,
+                     build=BUILD.replace("-o bin/app", "-o hop0") + " || $CC main.c a.o -o hop0")
+    assert far.returncode == 0 and app.read_bytes() == original and not list(tmp.iterdir()), far
+    # Half a record, left by a write that could not be undone, does not spoil the next one
+    torn, _ = analyze(root, tmp, "--no-config", "--restore-outputs",
+                      build=BUILD.replace(" && ", ' && printf "1\\t2\\t3" >> "$TMT_OUTPUTS_LOG" && ', 1))
+    assert torn.returncode == 0 and app.read_bytes() == original and not list(tmp.iterdir()), torn
     # A link whose end cannot be logged counts as unfinished
     env = driver(root, f'case "$target" in bin/app) {CC} "$@"; r=$?; chmod 400 "$TMT_OUTPUTS_LOG"; exit $r;; esac')
     unlogged, _ = analyze(root, tmp, "--no-config", "--restore-outputs", env=env)

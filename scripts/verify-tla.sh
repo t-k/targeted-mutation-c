@@ -42,6 +42,6 @@ echo "TLA+ EmptyGate, SanConfirm, LinkWarning, CampaignState, RuntimePublish, Ru
 "$tla" -workers auto -cleanup -config verification/tla/SetupProgress.cfg verification/tla/SetupProgress.tla
 "$tla" -deadlock -workers auto -cleanup -config verification/tla/SourceMargin.cfg verification/tla/SourceMargin.tla
 "$tla" -deadlock -workers auto -cleanup -config verification/tla/Proof.cfg verification/tla/Proof.tla
-for model in ContextReuse OutputRestore; do
+for model in ContextReuse OutputRestore ProcessGuard; do
   "$tla" -deadlock -workers auto -cleanup -config "verification/tla/$model.cfg" "verification/tla/$model.tla"
 done
