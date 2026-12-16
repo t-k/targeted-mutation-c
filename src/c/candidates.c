@@ -77,7 +77,8 @@ static char *read_stream(const char *path, size_t *len) {
     return NULL;
   }
   *len = sb.len;
-  return sb.data;
+  char *exact = realloc(sb.data, sb.len + 1); /* a list may be large, and a read past it shows under ASan */
+  return exact ? exact : sb.data;
 }
 
 /* ---- A report: one JSON object (--format json) or one a line (jsonl) ---- */
@@ -86,6 +87,7 @@ typedef struct report_reader_s {
   const char *p; /* NUL-terminated */
   tmt_config *cfg;
   size_t findings, selected;
+  bool whole;      /* an object with a findings array was read: nothing may follow it */
   const char *why; /* what is wrong with a finding; NULL: the text is no JSON */
 } report_reader;
 
@@ -100,6 +102,13 @@ typedef enum { PLACE_ROOT, PLACE_FINDINGS, PLACE_FINDING, PLACE_OTHER } report_p
 
 static void skip_ws(report_reader *r) {
   r->p += strspn(r->p, " \t\r\n");
+}
+
+/* Past the character when it stands here; never past the end */
+static bool take_char(report_reader *r, char c) {
+  if (*r->p != c) return false;
+  r->p++;
+  return true;
 }
 
 static bool text_is(json_text text, const char *want) {
@@ -140,7 +149,7 @@ static bool read_scalar(report_reader *r) {
     return true;
   }
   if (*r->p == '-') r->p++;
-  if (!read_digits(r)) return false;
+  if (!take_char(r, '0') && !read_digits(r)) return false; /* no 01: the 1 is left over */
   if (*r->p == '.') {
     r->p++;
     if (!read_digits(r)) return false;
@@ -183,7 +192,7 @@ static bool read_array(report_reader *r, report_place place, int depth) {
   r->p++;
   skip_ws(r);
   for (bool first = true; *r->p != ']'; first = false) {
-    if (!first && *r->p++ != ',') return false;
+    if (!first && !take_char(r, ',')) return false;
     if (!read_value(r, place == PLACE_FINDINGS ? PLACE_FINDING : PLACE_OTHER, depth + 1)) return false;
   }
   r->p++;
@@ -191,31 +200,39 @@ static bool read_array(report_reader *r, report_place place, int depth) {
 }
 
 static bool read_object(report_reader *r, report_place place, int depth) {
-  json_text id = {0}, verdict = {0}, type = {0}, ignored;
-  bool whole_report = false;
+  json_text id = {0}, verdict = {0}, type = {0};
+  bool has_id = false, has_verdict = false, has_findings = false;
   r->p++;
   skip_ws(r);
   for (bool first = true; *r->p != '}'; first = false) {
     json_text key;
-    if (!first && *r->p++ != ',') return false;
+    if (!first && !take_char(r, ',')) return false;
     skip_ws(r);
     if (!read_string(r, &key)) return false;
     skip_ws(r);
-    if (*r->p++ != ':') return false;
+    if (!take_char(r, ':')) return false;
     skip_ws(r);
-    if (*r->p == '"') {
-      json_text *into = text_is(key, "id") ? &id : text_is(key, "verdict") ? &verdict :
-                        text_is(key, "type") ? &type : &ignored;
+    const bool is_id = text_is(key, "id"), is_verdict = text_is(key, "verdict");
+    const bool is_findings = place == PLACE_ROOT && text_is(key, "findings");
+    if (place != PLACE_OTHER && ((is_id && has_id) || (is_verdict && has_verdict) || (is_findings && has_findings))) {
+      r->why = "gives an id, a verdict or its findings twice";
+      return false;
+    }
+    has_id |= is_id;
+    has_verdict |= is_verdict;
+    has_findings |= is_findings;
+    if (is_findings && *r->p != '[') return false;
+    json_text *into = is_id ? &id : is_verdict ? &verdict : text_is(key, "type") ? &type : NULL;
+    if (into && *r->p == '"') {
       if (!read_string(r, into)) return false;
       skip_ws(r);
-      continue;
+    } else if (!read_value(r, is_findings ? PLACE_FINDINGS : PLACE_OTHER, depth + 1)) {
+      return false;
     }
-    const bool findings = place == PLACE_ROOT && *r->p == '[' && text_is(key, "findings");
-    whole_report |= findings;
-    if (!read_value(r, findings ? PLACE_FINDINGS : PLACE_OTHER, depth + 1)) return false;
   }
   r->p++;
-  if (place == PLACE_OTHER || whole_report) return true;
+  if (has_findings) r->whole = true;
+  if (place == PLACE_OTHER || has_findings) return true;
   if (place == PLACE_ROOT && text_is(type, "summary")) return true; /* the first line of a jsonl report */
   return take_finding(r, id, verdict);
 }
@@ -226,6 +243,7 @@ static bool read_value(report_reader *r, report_place place, int depth) {
   bool ok;
   if (depth >= REPORT_DEPTH_MAX) return false;
   skip_ws(r);
+  if (!*r->p) return false;
   if (*r->p == '{') {
     ok = read_object(r, place, depth);
   } else if (place == PLACE_FINDING) {
@@ -235,14 +253,16 @@ static bool read_value(report_reader *r, report_place place, int depth) {
   } else {
     ok = *r->p == '"' ? read_string(r, &text) : read_scalar(r);
   }
-  skip_ws(r);
+  if (ok) skip_ws(r);
   return ok;
 }
 
 static int load_report(tmt_config *cfg, const char *path, const char *buf, char *err, size_t err_cap) {
   report_reader r = { .p = buf, .cfg = cfg };
-  for (skip_ws(&r); *r.p; skip_ws(&r)) {
-    if (*r.p == '{' && read_value(&r, PLACE_ROOT, 0)) continue;
+  skip_ws(&r);
+  for (bool first = true; *r.p; first = false) {
+    const bool apart = first || (!r.whole && r.p[-1] == '\n');
+    if (apart && *r.p == '{' && read_value(&r, PLACE_ROOT, 0) && (first || !r.whole)) continue;
     snprintf(err, err_cap, "--candidates-from: '%.300s' %s", path,
              r.why ? r.why : "is not a complete tmtc JSON or JSONL report");
     return -1;

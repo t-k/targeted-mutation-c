@@ -16,6 +16,7 @@ tmtc = str(Path(sys.argv.pop(1)).resolve())
 table = Path(sys.argv.pop(1)).resolve()
 FUNCTIONS = 300
 STALE = "0" * 16
+SETTLED = ("killed", "ignored", "non-viable")
 
 
 def run(root, *args, **kwargs):
@@ -47,7 +48,7 @@ class Candidates(unittest.TestCase):
             assert first.returncode in (0, 2), first
             cls.reports[fmt] = (cls.root / f"first.{fmt}").read_text()
         cls.first = json.loads(cls.reports["json"])["findings"]
-        cls.killed = {m["id"] for m in cls.first if m["verdict"] == "killed"}
+        cls.killed = {m["id"] for m in cls.first if m["verdict"] in SETTLED}
         cls.open = {m["id"] for m in cls.first} - cls.killed
         verdicts = {m["verdict"] for m in cls.first}
         assert cls.killed and "unreached" in verdicts and len(verdicts) > 2, cls.first
@@ -125,7 +126,7 @@ class Candidates(unittest.TestCase):
 
     def test_more_than_256_different(self):
         first = self.analyze("many", "--deterministic", "--format", "json")
-        left = {i: v for i, v in self.judged(first).items() if v != "killed"}
+        left = {i: v for i, v in self.judged(first).items() if v not in SETTLED}
         self.assertGreater(len(left), 256)
         again = self.analyze("many", "--deterministic", "--format", "json", "--candidates-from", self.write(first.stdout))
         self.assertEqual(self.judged(again), left)
@@ -143,7 +144,7 @@ class Candidates(unittest.TestCase):
 
     def test_other_fields(self):
         # What surrounds the findings is read past, also when it looks like one
-        other = {"id": STALE, "verdict": "input-gap", "n": [-1.5e+3, 0, 2E-1, True, False, None, [], {}, [[1], {"a": "}"}]],
+        other = {"id": STALE, "verdict": "input-gap", "n": [-1.5e+3, 0, -0.0, 0.1, 10, 2E-1, True, False, None, [], {}, [[1], {"a": "}"}]],
                  "s": "\"\\/\b\f\n\r\t\u0001]"}
         one = sorted(self.killed)[0]
         report = {"x": other, "findings": [{"x": other, "id": one, "verdict": "input-gap"}], "y": [other]}
@@ -192,16 +193,27 @@ class Candidates(unittest.TestCase):
         good = '{"id":"%s","verdict":"killed"}' % one
         for finding in ('{"id":"x y","verdict":"input-gap"}', '{"id":"%s","verdict":"input-gap"}' % one[:15],
                         '{"id":"%s","verdict":null}' % one, '{"id":"%s"}' % one, '{"verdict":"killed"}', '"text"', "[]",
-                        '{"id":"%s","verdict":"survived"}' % one, '{"id":"%s","verdict":"\\u006billed"}' % one):
-            bad[f"finding {finding}"] = ('{"findings":[%s,%s]}' % (good, finding), ["has a finding without"])
+                        '{"id":"%s","verdict":"survived"}' % one, '{"id":"%s","verdict":"killed","verdict":null}' % one,
+                        '{"id":"%s","id":"%s","verdict":"killed"}' % (one, one), '{"id":"%s","verdict":"\\u006billed"}' % one):
+            bad[f"finding {finding}"] = ('{"findings":[%s,%s]}' % (good, finding), ["gives an id" if finding.count('"id"') + finding.count('"verdict"') > 2 else "has a finding without"])
             if finding[0] == "{":
-                bad[f"line {finding}"] = (f"{good}\n{finding}\n", ["has a finding without"])
-        for value in ("garbage", '"\\q"', '"\\u00g0"', '"a\nb"', "-", "1.", "1e", "truefalse", "[1 2]", "[1,]", "{1:2}",
+                bad[f"line {finding}"] = (f"{good}\n{finding}\n", bad[f"finding {finding}"][1])
+        for value in ("garbage", '"\\q"', '"\\u00g0"', '"a\nb"', "-", "1.", "1e", "01", "00", "-01", ".5", "truefalse", "[1 2]", "[1,]", "{1:2}",
                       '{"a" 1}', '{"a":1 "b":2}', ""):
             bad[f"value {value}"] = ('{"findings":[%s],"x":%s}' % (good, value), ["not a complete tmtc"])
+        whole = '{"findings":[%s]}' % good
+        bad["findings null"] = ('{"findings":null,"id":"%s","verdict":"input-gap"}' % one, ["not a complete tmtc"])
+        bad["findings twice"] = ('{"findings":[%s],"findings":[]}' % good, ["findings twice"])
+        for name, text in (("one line", good + good), ("after", f"{whole}\n{good}"), ("before", f"{good}\n{whole}"),
+                           ("two", f"{whole}\n{whole}"), ("rest", f"{whole}\nx")):
+            bad[f"joined {name}"] = (text, ["not a complete tmtc"])
         for name, (text, says) in bad.items():
             with self.subTest(name=name):
                 self.refused("--candidates-from", self.write(text), says=says)
+        # Cut at every byte, the end of the text standing at the end of a 256-byte buffer too
+        for end in range(1, len(whole)):
+            for text in (whole[:end], whole[:end].rjust(255)):
+                self.refused("--candidates-from", self.write(text), says=["not a complete tmtc JSON or JSONL report"])
         self.refused("--candidates-from", str(self.root / "missing"), says=["cannot read", "missing"])
         self.refused("--candidates-from", str(self.root), says=["cannot read"])
         self.refused("--candidates-from", self.write(one), "--candidates-from", self.write(one), says=["once"])
