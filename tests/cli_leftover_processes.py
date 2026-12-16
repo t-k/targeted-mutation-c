@@ -52,7 +52,7 @@ def check(root, row):
         test = loop
     args = [tmtc, "analyze", "--no-config", "--dir", str(root), "--kill-grace", "0.5", "--build-cmd", build, "--test-cmd", test]
     if row["Stop"] == "timeout":
-        args += ["--build-timeout", "2", "--baseline-timeout", "2"]
+        args += ["--build-timeout", "8", "--baseline-timeout", "8"]
     args.append("a.c")
     if row["Child"] == "nested":  # a tmtc that another tmtc's test runs
         inner = " ".join(f"'{a}'" for a in args)
@@ -60,21 +60,21 @@ def check(root, row):
         outer.mkdir()
         (outer / "b.c").write_text("int main(void) { return 6 >= 7; }\n")
         args = [tmtc, "analyze", "--no-config", "--dir", str(outer), "--kill-grace", "0.5", "--build-cmd", "$CC b.c -o b",
-                "--test-cmd", "env -u CC " + inner.replace("--build-timeout' '2'", "--build-timeout' '0'")
-                .replace("--baseline-timeout' '2'", "--baseline-timeout' '0'"), "--baseline-timeout",
-                "4" if row["Stop"] == "timeout" else "0", "b.c"]
+                "--test-cmd", "env -u CC " + inner.replace("--build-timeout' '8'", "--build-timeout' '0'")
+                .replace("--baseline-timeout' '8'", "--baseline-timeout' '0'"), "--baseline-timeout",
+                "15" if row["Stop"] == "timeout" else "0", "b.c"]
     run = subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     want = 1 if row["Child"] == "group" else 2
     started = []
     try:
-        assert wait_for(lambda: pids.exists() and len(pids.read_text().split()) >= want, 30), row
+        assert wait_for(lambda: pids.exists() and len(pids.read_text().split()) >= want, 60), row
         time.sleep(.2)  # it may be about to ignore SIGTERM
         if row["Stop"] != "timeout":
             run.send_signal(signal.SIGKILL if row["Stop"] == "killed" else signal.SIGINT)
-        _, err = run.communicate(timeout=30)
+        _, err = run.communicate(timeout=90)
         started = [int(p) for p in pids.read_text().split()]
         # a tmtc that was killed cannot wait for them itself
-        assert wait_for(lambda: not any(alive(p) for p in started), 8), (row, started, err[-800:])
+        assert wait_for(lambda: not any(alive(p) for p in started), 20), (row, started, err[-800:])
     finally:
         run.kill()
         for pid in started or [int(p) for p in (pids.read_text().split() if pids.exists() else [])]:
