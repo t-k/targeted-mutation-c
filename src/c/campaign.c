@@ -3603,14 +3603,22 @@ static void saved_output_path(const char *log_path, const char *path, char out[1
   snprintf(out, 1200, "%s.saved/%s", log_path, key);
 }
 
-/* Remove the file *st describes from dirfd. The name may have gone to another one since the look: it
-   is moved aside first, and what turns out to be another file goes back, unless yet another one
-   stands there by then. 1: removed, 0: it was another file, -1: errno */
-static int remove_that_file(int dirfd, const char *name, const struct stat *st) {
-  char aside[64];
+static void report_aside(const char *path, const char *aside, const char *why) {
+  char clean[PATH_MAX];
+  tmt_sanitize_terminal(path, clean, sizeof(clean));
+  fprintf(stderr, "targeted-mutation-c: warning: the file that stood at %s is kept beside it as %s (%s)\n", clean, aside, why);
+}
+
+/* Move the file *st describes to another name in its directory. The name may have gone to another
+   one since the look: that one goes back, or is kept aside and reported when yet another one stands
+   there by then. Nothing is deleted or written over. 1: moved, 0: it was another file, -1: errno */
+static int take_aside(int dirfd, const char *path, const struct stat *st, char aside[64]) {
+  const char *name = strrchr(path, '/') + 1;
   struct stat moved;
-  snprintf(aside, sizeof(aside), ".tmtc-remove-%ld", (long)getpid());
-  if (fstatat(dirfd, aside, &moved, AT_SYMLINK_NOFOLLOW) == 0) {
+  int n = 0;
+  do snprintf(aside, 64, ".tmtc-aside-%ld-%d", (long)getpid(), n++);
+  while (n < 10000 && fstatat(dirfd, aside, &moved, AT_SYMLINK_NOFOLLOW) == 0);
+  if (n == 10000) {
     errno = EEXIST;
     return -1;
   }
@@ -3619,10 +3627,10 @@ static int remove_that_file(int dirfd, const char *name, const struct stat *st) 
   if (moved.st_dev == st->st_dev && moved.st_ino == st->st_ino && moved.st_size == st->st_size &&
       TMT_STAT_MTIME(moved).tv_sec == TMT_STAT_MTIME(*st).tv_sec &&
       TMT_STAT_MTIME(moved).tv_nsec == TMT_STAT_MTIME(*st).tv_nsec) {
-    return unlinkat(dirfd, aside, 0) == 0 ? 1 : -1;
+    return 1;
   }
-  if (linkat(dirfd, aside, dirfd, name, 0) == 0 || errno == EEXIST) (void)unlinkat(dirfd, aside, 0);
-  else if (renameat(dirfd, aside, dirfd, name) != 0) return -1;
+  if (linkat(dirfd, aside, dirfd, name, 0) == 0) (void)unlinkat(dirfd, aside, 0);
+  else report_aside(path, aside, "another file took its name");
   return 0;
 }
 
@@ -3635,12 +3643,13 @@ typedef struct {
 } replaced_output;
 
 /* Put a replaced program back with its mode and times: no newer than it was, so the next build
-   still sees what is out of date. What stands there goes only if it is the remains of a link: of
-   one that was cut, or the very file a failed one left. Written beside its place, then linked to its name,
+   still sees what is out of date. What stands there gives way only if it can be the remains of a
+   link: the very file a failed one left is deleted, and after one that was cut it is moved aside. Written beside its place, then linked to its name,
    never over a file something else put there. The path was resolved when it was saved: when its
    directory is another one by now, a link, or gone, nothing is written and the copy is kept */
 static bool restore_output(const char *log_path, const char *path, const replaced_output *r, bool cut) {
-  char saved[1200], dir[PATH_MAX], real_dir[PATH_MAX], temp[64];
+  char saved[1200], dir[PATH_MAX], real_dir[PATH_MAX], temp[64], aside[64];
+  bool sure = false;
   saved_output_path(log_path, path, saved);
   struct stat st;
   if (lstat(saved, &st) != 0) return false;
@@ -3659,13 +3668,17 @@ static bool restore_output(const char *log_path, const char *path, const replace
       close(dirfd);
       return false;
     }
-    int removed = remove_that_file(dirfd, name, &st);
-    if (removed == 0) {
+    /* Only the very file a failed link is known to have left is deleted below */
+    sure = r->remains.link == 'F' && entry_is(&r->remains, &st);
+    int moved = take_aside(dirfd, path, &st, aside);
+    if (moved == 0) {
       unlink(saved); /* another one took the name just now: it counts as well */
       close(dirfd);
       return false;
     }
-    ok = removed > 0;
+    ok = moved > 0;
+    if (ok && sure) (void)unlinkat(dirfd, aside, 0);
+    else if (ok) report_aside(path, aside, "a link that was cut short may have left it, or another program written it");
   }
   snprintf(temp, sizeof(temp), ".tmtc-restore-%ld", (long)getpid());
   if (ok && tmt_copy_file(saved, dirfd, temp) == 0) {
@@ -3879,7 +3892,9 @@ static size_t settle_instrumented_outputs(const tmt_config *cfg, const char *log
       snprintf(dir, sizeof(dir), "%.*s", (int)(name - e->path - 1), e->path);
       int dirfd = open(dir, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
       if (dirfd >= 0 && fstatat(dirfd, name, &st, AT_SYMLINK_NOFOLLOW) == 0) {
-        gone_now = entry_is(e, &st) ? remove_that_file(dirfd, name, &st) : 0;
+        char aside[64];
+        gone_now = entry_is(e, &st) ? take_aside(dirfd, e->path, &st, aside) : 0;
+        if (gone_now > 0 && unlinkat(dirfd, aside, 0) != 0) gone_now = -1;
       }
       if (dirfd >= 0) close(dirfd);
     }
@@ -4133,9 +4148,6 @@ static int run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_s
   memset(stats, 0, sizeof(*stats));
   double t_start = tmt_now_sec();
   tmt_runner_install_signal_handlers();
-  if (!tmt_guard_start() && !cfg->quiet) {
-    fprintf(stderr, "[tmtc] note: the guard process could not start: if tmtc is killed, its running commands go on\n");
-  }
   tmt_runner_set_private_tmpdir(!cfg->shared_tmpdir);
   note_machine_load(cfg);
 

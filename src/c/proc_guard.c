@@ -24,8 +24,8 @@
 #include <time.h>
 #include <unistd.h>
 #ifdef __APPLE__
+#include <libproc.h>
 #include <sys/sysctl.h>
-#include <sys/time.h>
 #else
 #include <sys/syscall.h>
 #endif
@@ -35,23 +35,6 @@ typedef struct {
   uint64_t start; /* macOS: microseconds since 1970; Linux: clock ticks since boot */
   bool zombie, stopped;
 } proc_row;
-
-#ifndef __APPLE__
-static long g_ticks = 100;
-#endif
-
-/* The time as proc_row.start counts it (no more than clock_gettime: called between fork and exec) */
-static uint64_t start_clock(void) {
-#ifdef __APPLE__
-  struct timeval tv;
-  gettimeofday(&tv, NULL);
-  return (uint64_t)tv.tv_sec * 1000000u + (uint64_t)tv.tv_usec;
-#else
-  struct timespec ts;
-  clock_gettime(CLOCK_BOOTTIME, &ts);
-  return (uint64_t)ts.tv_sec * (uint64_t)g_ticks + (uint64_t)ts.tv_nsec * (uint64_t)g_ticks / 1000000000u;
-#endif
-}
 
 #ifdef __APPLE__
 static proc_row row_from(const struct kinfo_proc *k) {
@@ -92,6 +75,19 @@ static bool look_up(pid_t pid, proc_row *row) {
 #endif
 }
 
+/* Whether /proc tells of the same processes as kill(): not when it is missing, or another PID namespace's */
+static bool table_is_ours(void) {
+#ifdef __APPLE__
+  return true;
+#else
+  char self[32];
+  ssize_t n = readlink("/proc/self", self, sizeof(self) - 1);
+  if (n <= 0) return false;
+  self[n] = '\0';
+  return atol(self) == (long)getpid();
+#endif
+}
+
 /* Every process, NULL when the table cannot be read */
 static proc_row *process_table(size_t *count) {
   *count = 0;
@@ -118,7 +114,7 @@ static proc_row *process_table(size_t *count) {
   }
   return NULL;
 #else
-  DIR *d = opendir("/proc");
+  DIR *d = table_is_ours() ? opendir("/proc") : NULL;
   if (!d) return NULL;
   proc_row *rows = NULL;
   size_t cap = 0;
@@ -144,7 +140,8 @@ static bool still_runs(const tmt_proc_id *p, proc_row *row) {
   return look_up(p->pid, row) && !row->zombie && row->start == p->start;
 }
 
-/* Signal that very process. Linux: a pidfd keeps naming it between the look and the signal */
+/* Signal that very process. Linux: a pidfd keeps naming it between the look and the signal. macOS has
+   no such thing: the look comes right before the signal */
 static void signal_process(const tmt_proc_id *p, int sig) {
   proc_row row;
 #if !defined(__APPLE__) && defined(SYS_pidfd_open) && defined(SYS_pidfd_send_signal)
@@ -154,7 +151,7 @@ static void signal_process(const tmt_proc_id *p, int sig) {
     close(fd);
     return;
   }
-  if (errno == ESRCH) return;
+  if (errno != ENOSYS && errno != EPERM) return; /* EPERM: an older container's filter */
 #endif
   if (still_runs(p, &row)) kill(p->pid, sig);
 }
@@ -166,16 +163,18 @@ static bool tree_has(const tmt_proc_tree *tree, const proc_row *row) {
   return false;
 }
 
-/* Add the process root, its group, what runs below it, and below those already in the tree. root
-   must be known to be the command's still. True when any was new */
+/* Add the process root, its group, what runs below it, and below those already in the tree. The
+   number must be the command's still: it is while the command is not reaped, or its guard is in the
+   group (no process gets the number of a group that exists). True when any was new */
 bool tmt_proc_tree_add(tmt_proc_tree *tree, pid_t root) {
   size_t n = 0, before = tree->count;
   proc_row *rows = process_table(&n);
   for (bool more = rows != NULL; more;) {
     more = false;
     for (size_t i = 0; i < n; i++) {
-      if (rows[i].zombie || rows[i].pid <= 1 || rows[i].pid == getpid() || tree_has(tree, &rows[i])) continue;
-      bool below = root > 0 && (rows[i].pid == root || rows[i].pgid == root || rows[i].ppid == root);
+      if (rows[i].zombie || rows[i].pid <= 1 || rows[i].pid == getpid() || rows[i].pid == tree->guard ||
+          tree_has(tree, &rows[i])) continue;
+      bool below = rows[i].pid == root || rows[i].pgid == root || rows[i].ppid == root;
       for (size_t k = 0; k < n && !below; k++) {
         below = rows[k].pid == rows[i].ppid && !rows[k].zombie && tree_has(tree, &rows[k]);
       }
@@ -195,25 +194,31 @@ bool tmt_proc_tree_add(tmt_proc_tree *tree, pid_t root) {
   return tree->count > before;
 }
 
-/* Send sig (0: none) to those still running, aside from the group skip, which the caller signals as
-   one: none gets it twice. Returns how many run, those of the group too */
-size_t tmt_proc_tree_signal(const tmt_proc_tree *tree, int sig, pid_t skip) {
-  size_t running = 0;
-  for (size_t i = 0; i < tree->count; i++) {
-    proc_row row;
-    if (!still_runs(&tree->items[i], &row)) continue;
-    running++;
-    if (sig != 0 && (skip <= 0 || row.pgid != skip)) signal_process(&tree->items[i], sig);
+/* SIGTERM, once for each of the tree, also for what joined it since the last call */
+void tmt_proc_tree_term(tmt_proc_tree *tree, pid_t root) {
+  tmt_proc_tree_add(tree, root);
+  if (tree->count == 0 && !tree->blind) {
+    tree->blind = true; /* no process table: the group at least. The guard ignores it */
+    kill(-root, SIGTERM);
   }
-  return running;
+  for (size_t i = 0; i < tree->count; i++) {
+    if (tree->items[i].told) continue;
+    tree->items[i].told = true;
+    signal_process(&tree->items[i], SIGTERM);
+  }
 }
 
-/* Kill the tree, and the group pgid unless it is 0 (then root may be gone, and its number another's).
-   They are stopped first, and looked for until all are: none starts another one unseen */
-void tmt_proc_tree_kill(tmt_proc_tree *tree, pid_t pgid) {
-  if (pgid > 0) kill(-pgid, SIGSTOP);
+bool tmt_proc_tree_runs(const tmt_proc_tree *tree) {
+  proc_row row;
+  for (size_t i = 0; i < tree->count; i++) if (still_runs(&tree->items[i], &row)) return true;
+  return false;
+}
+
+/* Kill the tree, then the group, the guard too. The tree is stopped first, and looked for until all
+   of it is: none starts another one unseen */
+void tmt_proc_tree_kill(tmt_proc_tree *tree, pid_t root) {
   for (int round = 0; round < 50; round++) {
-    bool settled = !tmt_proc_tree_add(tree, pgid);
+    bool settled = !tmt_proc_tree_add(tree, root);
     for (size_t i = 0; i < tree->count; i++) {
       proc_row row;
       if (!still_runs(&tree->items[i], &row) || row.stopped) continue;
@@ -223,8 +228,8 @@ void tmt_proc_tree_kill(tmt_proc_tree *tree, pid_t pgid) {
     if (settled) break;
     poll(NULL, 0, 2);
   }
-  (void)tmt_proc_tree_signal(tree, SIGKILL, 0);
-  if (pgid > 0) kill(-pgid, SIGKILL);
+  for (size_t i = 0; i < tree->count; i++) signal_process(&tree->items[i], SIGKILL);
+  kill(-root, SIGKILL);
 }
 
 void tmt_proc_tree_free(tmt_proc_tree *tree) {
@@ -232,162 +237,85 @@ void tmt_proc_tree_free(tmt_proc_tree *tree) {
   memset(tree, 0, sizeof(*tree));
 }
 
-/* ---- the guard: a process that outlives tmtc for as long as it takes to stop its commands ---- */
-
-static int g_guard_fd = -1;
-
-typedef struct {
-  pid_t pid;
-  int running;  /* 1: started, 0: ended */
-  uint64_t now; /* start_clock: a process that started later is another one */
-} guard_note;
+/* ---- the guard: one for each command, in its process group ---- */
 
 #define GUARD_GRACE_SEC 3.0
 
-/* Stop the commands still running. One that ended by itself is left alone with what it left, and so
-   is whatever has its number now */
-static void guard_stop(const tmt_proc_id *commands, size_t n) {
-  tmt_proc_tree tree = {0};
-  for (size_t i = 0; i < n; i++) {
-    proc_row row;
-    if (still_runs(&commands[i], &row)) tmt_proc_tree_add(&tree, commands[i].pid);
-  }
-  (void)tmt_proc_tree_signal(&tree, SIGTERM, 0);
-  double start = tmt_now_sec();
-  while (tmt_proc_tree_signal(&tree, 0, 0) > 0 && tmt_now_sec() - start < GUARD_GRACE_SEC) {
-    poll(NULL, 0, 20);
-    tmt_proc_tree_add(&tree, 0);
-  }
-  if (tmt_proc_tree_signal(&tree, 0, 0) > 0) tmt_proc_tree_kill(&tree, 0);
-  tmt_proc_tree_free(&tree);
-}
+static volatile sig_atomic_t g_stopping;
+static void on_stopping(int sig) { (void)sig; g_stopping = 1; }
 
-static void guard_main(int fd, const tmt_proc_id *tmtc) {
-  tmt_proc_id *commands = NULL;
-  size_t n = 0, cap = 0;
-  for (bool dead = false;;) {
-    struct pollfd pfd = { .fd = fd, .events = POLLIN };
-    int ready = poll(&pfd, 1, dead ? 50 : 1000);
-    if (ready < 0 && errno == EINTR) continue;
-    if (ready <= 0) {
-      /* The pipe alone does not tell: a child stopped before exec holds it open */
-      proc_row row;
-      dead = dead || !still_runs(tmtc, &row);
-      if (!dead) continue;
-      guard_stop(commands, n);
-      n = 0;
-      continue;
-    }
-    guard_note note;
-    ssize_t got = read(fd, &note, sizeof(note)); /* whole: shorter than PIPE_BUF */
-    if (got < 0 && errno == EINTR) continue;
-    if (got != (ssize_t)sizeof(note)) break; /* tmtc is gone, and no child is left before exec */
-    for (size_t i = 0; i < n; i++) if (commands[i].pid == note.pid) commands[i--] = commands[--n];
-    proc_row row;
-    if (!note.running || !look_up(note.pid, &row) || row.start > note.now) continue;
-    if (n == cap) {
-      size_t ncap = cap ? cap * 2 : 64;
-      tmt_proc_id *grown = (tmt_proc_id *)realloc(commands, ncap * sizeof(*grown));
-      if (!grown) continue;
-      commands = grown;
-      cap = ncap;
-    }
-    commands[n++] = (tmt_proc_id){ .pid = row.pid, .start = row.start };
+/* Close every descriptor but keep. No malloc on the usual ways: this runs after a fork of a threaded tmtc */
+static void close_others(int keep) {
+#ifdef __APPLE__
+  struct proc_fdinfo fds[256];
+  for (int round = 0; round < 1024; round++) {
+    int got = proc_pidinfo(getpid(), PROC_PIDLISTFDS, 0, fds, (int)sizeof(fds));
+    int n = got > 0 ? got / (int)sizeof(fds[0]) : 0, closed = 0;
+    for (int i = 0; i < n; i++) if (fds[i].proc_fd != keep && close(fds[i].proc_fd) == 0) closed++;
+    if (closed == 0) return;
   }
-  guard_stop(commands, n);
-  free(commands);
-}
-
-/* Close every descriptor but a and b */
-static void close_others(int a, int b) {
-  DIR *d = opendir("/dev/fd");
-  if (d) {
-    int fds[256];
-    size_t n;
-    do { /* closing while reading the directory could skip some */
-      n = 0;
-      rewinddir(d);
-      for (struct dirent *e; n < 256 && (e = readdir(d)) != NULL;) {
-        int fd = isdigit((unsigned char)e->d_name[0]) ? atoi(e->d_name) : -1;
-        if (fd >= 0 && fd != a && fd != b && fd != dirfd(d) && fcntl(fd, F_GETFD) != -1) fds[n++] = fd;
-      }
-      for (size_t i = 0; i < n; i++) close(fds[i]);
-    } while (n == 256);
-    closedir(d);
-    return;
-  }
-  long max = sysconf(_SC_OPEN_MAX);
-  for (int fd = 0; fd < (max > 0 && max < 65536 ? (int)max : 65536); fd++) if (fd != a && fd != b) close(fd);
-}
-
-/* Before any thread starts. False when there is none: the run goes on as it is */
-bool tmt_guard_start(void) {
-  if (g_guard_fd >= 0) return true;
-  proc_row self;
-  int notes[2], ready[2];
-#ifndef __APPLE__
-  long ticks = sysconf(_SC_CLK_TCK);
-  if (ticks > 0) g_ticks = ticks;
+#else
+#ifdef SYS_close_range
+  if ((keep == 0 || syscall(SYS_close_range, 0u, (unsigned)keep - 1u, 0u) == 0) &&
+      syscall(SYS_close_range, (unsigned)keep + 1u, ~0u, 0u) == 0) return;
 #endif
-  if (!look_up(getpid(), &self) || pipe(notes) != 0) return false;
-  if (pipe(ready) != 0) {
-    close(notes[0]);
-    close(notes[1]);
-    return false;
+  long max = sysconf(_SC_OPEN_MAX);
+  DIR *d = opendir("/proc/self/fd");
+  if (d) {
+    /* The highest one first known, then all below it */
+    for (struct dirent *e; (e = readdir(d)) != NULL;) if (atol(e->d_name) >= max) max = atol(e->d_name) + 1;
+    closedir(d);
   }
-  for (int i = 0; i < 2; i++) {
-    fcntl(notes[i], F_SETFD, FD_CLOEXEC);
-    fcntl(ready[i], F_SETFD, FD_CLOEXEC);
-  }
-  fflush(NULL);
-  pid_t pid = fork();
-  if (pid == 0) {
-    /* A session of its own, and no child of tmtc: what stops tmtc, or the tree it is in, must not
-       stop the guard */
-    setsid();
-    if (fork() != 0) _exit(0); /* when it failed, nobody says ready */
-    static const int ignored[] = { SIGHUP, SIGINT, SIGQUIT, SIGTERM, SIGPIPE };
-    for (size_t i = 0; i < sizeof(ignored) / sizeof(ignored[0]); i++) signal(ignored[i], SIG_IGN);
-    if (chdir("/") != 0) { /* it stays where it is */ }
-    /* None of tmtc's descriptors: whoever reads its output waits for the last one to close */
-    int in = fcntl(notes[0], F_DUPFD_CLOEXEC, 3), say = fcntl(ready[1], F_DUPFD_CLOEXEC, 3);
-    if (in < 0 || say < 0) _exit(1);
-    close_others(in, say);
-    for (int null = open("/dev/null", O_RDWR); null >= 0 && null < 2;) null = dup(null);
-    if (write(say, "", 1) != 1) _exit(1);
-    close(say);
-    guard_main(in, &(tmt_proc_id){ .pid = self.pid, .start = self.start });
-    _exit(0);
-  }
-  close(notes[0]);
-  close(ready[1]);
-  if (pid > 0) while (waitpid(pid, NULL, 0) < 0 && errno == EINTR) {}
-  char byte;
-  ssize_t got;
-  do { got = read(ready[0], &byte, 1); } while (got < 0 && errno == EINTR);
-  close(ready[0]);
-  if (got != 1) {
-    close(notes[1]);
-    return false;
-  }
-  g_guard_fd = notes[1];
-  return true;
+  for (long fd = 0; fd < (max > 0 ? max : 65536); fd++) if (fd != keep) close((int)fd);
+#endif
 }
 
-static void guard_tell(pid_t pid, int running) {
-  if (g_guard_fd < 0) return;
-  guard_note note;
-  memset(&note, 0, sizeof(note));
-  note.pid = pid;
-  note.running = running;
-  note.now = start_clock();
-  ssize_t w;
-  do { w = write(g_guard_fd, &note, sizeof(note)); } while (w < 0 && errno == EINTR);
+/* The command runs, unless it ended by itself: what it left is the project's then */
+static bool command_runs(pid_t command) {
+  proc_row row;
+  return table_is_ours() ? look_up(command, &row) && !row.zombie : kill(command, 0) == 0;
 }
 
-/* In the child, between setpgid and exec (it calls only what is safe there): said by the process
-   itself, it is known however soon tmtc dies */
-void tmt_guard_started(void) { guard_tell(getpid(), 1); }
+static void guard_main(pid_t tmtc, pid_t command) {
+  tmt_proc_tree tree = {0};
+  while (getppid() == tmtc) {
+    poll(NULL, 0, 100);
+    if (g_stopping) tmt_proc_tree_add(&tree, command); /* tmtc may die while it stops the command */
+  }
+  tmt_proc_tree_add(&tree, command);
+  if (!g_stopping && !command_runs(command)) return;
+  double start = tmt_now_sec();
+  do {
+    tmt_proc_tree_term(&tree, command);
+    poll(NULL, 0, 20);
+  } while ((tmt_proc_tree_runs(&tree) || (tree.blind && command_runs(command))) && tmt_now_sec() - start < GUARD_GRACE_SEC);
+  tmt_proc_tree_kill(&tree, command); /* this process too */
+}
 
-/* In tmtc, before the ended process is reaped: until then its number is no other's */
-void tmt_guard_ended(pid_t pid) { guard_tell(pid, 0); }
+/* Start the guard of a command that waits for a byte from go before it execs. The guard is in the
+   command's group, so the group's number stays its own, and it outlives tmtc for as long as it takes
+   to stop the command. Returns its pid, or -1: the command then runs without one */
+pid_t tmt_guard_start(pid_t command, int go) {
+  pid_t tmtc = getpid(), pid = fork();
+  if (pid != 0) return pid;
+  static const int ignored[] = { SIGHUP, SIGINT, SIGQUIT, SIGTERM, SIGPIPE, SIGTSTP, SIGTTIN, SIGTTOU };
+  for (size_t i = 0; i < sizeof(ignored) / sizeof(ignored[0]); i++) signal(ignored[i], SIG_IGN);
+  signal(SIGUSR1, on_stopping);
+  /* None of tmtc's descriptors: whoever reads its output waits for the last one to close */
+  close_others(go);
+  if (chdir("/") != 0) { /* it stays where it is */ }
+  if (setpgid(0, command) == 0) (void)!write(go, "", 1);
+  close(go); /* without the byte, the command does not start */
+  guard_main(tmtc, command);
+  _exit(0);
+}
+
+/* tmtc begins to stop the command: from now on its end is no reason to leave the rest alone */
+void tmt_guard_stopping(pid_t guard) { if (guard > 0) kill(guard, SIGUSR1); }
+
+/* The command has ended. The guard is a child of tmtc, so its pid is its own until it is reaped here */
+void tmt_guard_end(pid_t guard) {
+  if (guard <= 0) return;
+  kill(guard, SIGKILL);
+  while (waitpid(guard, NULL, 0) < 0 && errno == EINTR) {}
+}

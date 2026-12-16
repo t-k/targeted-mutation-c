@@ -917,12 +917,14 @@ static int runner_exec(tmt_setup_progress *phase, const char *cmd, const char *c
     out->elapsed_sec = tmt_now_sec() - t0;
     return 0;
   }
-  int err_pipe[2], launch[2] = {-1, -1};
+  int err_pipe[2], launch[2] = {-1, -1}, go[2] = {-1, -1};
   if (pipe(launch) != 0 || fcntl(launch[1], F_SETFD, FD_CLOEXEC) != 0 ||
-      fcntl(launch[0], F_SETFD, FD_CLOEXEC) != 0 || pipe(err_pipe) != 0) {
+      fcntl(launch[0], F_SETFD, FD_CLOEXEC) != 0 || pipe(go) != 0 || fcntl(go[0], F_SETFD, FD_CLOEXEC) != 0 ||
+      fcntl(go[1], F_SETFD, FD_CLOEXEC) != 0 || pipe(err_pipe) != 0) {
     out->failure_errno = errno;
     out->failure_step = "pipe";
     if (launch[0] >= 0) { close(launch[0]); close(launch[1]); }
+    if (go[0] >= 0) { close(go[0]); close(go[1]); }
     pthread_mutex_unlock(&g_spawn_mu);
     free(child_envp);
     out->spawn_failed = true;
@@ -942,6 +944,8 @@ static int runner_exec(tmt_setup_progress *phase, const char *cmd, const char *c
     out->failure_step = "fork";
     close(launch[0]);
     close(launch[1]);
+    close(go[0]);
+    close(go[1]);
     pthread_mutex_unlock(&g_spawn_mu);
     free(child_envp);
     close(err_pipe[0]);
@@ -954,8 +958,14 @@ static int runner_exec(tmt_setup_progress *phase, const char *cmd, const char *c
   if (pid == 0) {
     /* Dedicated process group so timeout/interrupt reaps all grandchildren */
     setpgid(0, 0);
-    tmt_guard_started();
     close(err_pipe[0]);
+    /* Until the guard is there. Neither it nor tmtc is when the pipe ends */
+    char byte;
+    ssize_t said;
+    close(go[1]);
+    do { said = read(go[0], &byte, 1); } while (said < 0 && errno == EINTR);
+    if (said != 1) _exit(126);
+    close(go[0]);
     int devnull = open("/dev/null", O_RDONLY);
     if (devnull >= 0) { dup2(devnull, STDIN_FILENO); close(devnull); }
     if (out_fd >= 0) {
@@ -991,9 +1001,13 @@ static int runner_exec(tmt_setup_progress *phase, const char *cmd, const char *c
 
   close(err_pipe[1]);
   close(launch[1]);
+  setpgid(pid, pid);
+  pid_t guard = tmt_guard_start(pid, go[1]);
+  if (guard < 0) (void)!write(go[1], "", 1); /* no process to spare: the command runs without it */
+  close(go[0]);
+  close(go[1]);
   pthread_mutex_unlock(&g_spawn_mu);
   free(child_envp);
-  setpgid(pid, pid);
 
   int kq = -1;
 #ifdef __APPLE__
@@ -1019,7 +1033,7 @@ static int runner_exec(tmt_setup_progress *phase, const char *cmd, const char *c
   int status = 0;
   bool reaped = false;
   bool status_valid = false;
-  tmt_proc_tree tree = {0}; /* what it had started when it was told to stop */
+  tmt_proc_tree tree = { .guard = guard }; /* what it had started when it was told to stop */
   double grace = kill_grace_sec > 0.0 ? kill_grace_sec : 0.1;
 
   while (!reaped) {
@@ -1062,14 +1076,13 @@ static int runner_exec(tmt_setup_progress *phase, const char *cmd, const char *c
       if (sent_term || (g_interrupted_sig != 0 && si.si_code != CLD_EXITED)) {
         /* The shell may end at once: what it started has the same grace */
         while (sent_term && tmt_now_sec() - term_sent_at < grace) {
-          tmt_proc_tree_add(&tree, pid);
-          if (tmt_proc_tree_signal(&tree, 0, 0) == 0) break;
+          tmt_proc_tree_term(&tree, pid);
+          if (!tmt_proc_tree_runs(&tree)) break;
           poll(NULL, 0, 20);
         }
         /* Ensure no orphan grandchildren survive while PGID is still valid */
         tmt_proc_tree_kill(&tree, pid);
       }
-      tmt_guard_ended(pid);
       pid_t wr;
       while ((wr = waitpid(pid, &status, 0)) < 0 && errno == EINTR) {}
       status_valid = (wr == pid);
@@ -1093,15 +1106,17 @@ static int runner_exec(tmt_setup_progress *phase, const char *cmd, const char *c
     }
     bool need_kill = (g_interrupted_sig != 0) || (timeout_sec > 0.0 && (now - t0) >= timeout_sec);
     if (need_kill && !sent_term) {
-      if (timeout_sec > 0.0 && (now - t0) >= timeout_sec) out->timed_out = true;
       tmt_proc_tree_add(&tree, pid);
-      kill(-pid, SIGTERM);
-      (void)tmt_proc_tree_signal(&tree, SIGTERM, pid);
+      /* Looking took a while: one that has ended by itself meanwhile is not stopped */
+      memset(&si, 0, sizeof(si));
+      if (waitid(P_PID, (id_t)pid, &si, WEXITED | WNOHANG | WNOWAIT) == 0 && si.si_pid == pid) continue;
+      if (timeout_sec > 0.0 && (now - t0) >= timeout_sec) out->timed_out = true;
+      tmt_guard_stopping(guard);
+      tmt_proc_tree_term(&tree, pid);
       sent_term = true;
       term_sent_at = tmt_now_sec();
     } else if (sent_term && (now - term_sent_at) >= grace) {
       tmt_proc_tree_kill(&tree, pid);
-      tmt_guard_ended(pid);
       out->forced_kill = true;
       pid_t wr;
       while ((wr = waitpid(pid, &status, 0)) < 0 && errno == EINTR) {}
@@ -1110,7 +1125,7 @@ static int runner_exec(tmt_setup_progress *phase, const char *cmd, const char *c
       reaped = true;
       break;
     } else if (sent_term) {
-      tmt_proc_tree_add(&tree, pid); /* what it starts while it ends */
+      tmt_proc_tree_term(&tree, pid); /* also what it starts while it ends */
     }
 
     int wait_ms = 20;
@@ -1135,6 +1150,7 @@ static int runner_exec(tmt_setup_progress *phase, const char *cmd, const char *c
   }
 
   tmt_proc_tree_free(&tree);
+  tmt_guard_end(guard);
 
   /* Drain remaining buffered stderr until EAGAIN/EOF (capped at 1 MiB so orphan writers cannot starve parent) */
   if (!err_eof && err_pipe[0] >= 0) {

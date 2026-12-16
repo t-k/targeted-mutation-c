@@ -1,55 +1,53 @@
 ---- MODULE ProcessGuard ----
-\* Two commands of a run and the guard (proc_guard.c), with tmtc killed at any moment. A child can be
-\* stopped for good before exec: it then holds the pipe open, and the guard sees only that tmtc died.
-EXTENDS FiniteSets
-Cmds == {"a", "b"}
+\* One command and its guard (proc_guard.c), with tmtc killed at any moment. The guard is in the
+\* command's group: while either of them is there, the group's number is no other's.
 VARIABLES tmtc,  \* tmtc is running
-  cmd,           \* none, forked (before exec), frozen (stopped there), running, zombie, gone, other: its number is another process's
-  below,         \* what the command started: none, its (found below it), left (by one that ended by itself)
-  notes,         \* commands the guard knows as started and not ended
-  guard,         \* reading, done
-  harmed         \* the guard or tmtc signalled what is not a stopped command's
-vars == <<tmtc, cmd, below, notes, guard, harmed>>
-Init == /\ tmtc = TRUE /\ cmd = [c \in Cmds |-> "none"] /\ below = [c \in Cmds |-> "none"]
-        /\ notes = {} /\ guard = "reading" /\ harmed = FALSE
-Set(c, s) == cmd' = [cmd EXCEPT ![c] = s]
-Fork(c) == tmtc /\ cmd[c] = "none" /\ Set(c, "forked") /\ UNCHANGED <<tmtc, below, notes, guard, harmed>>
-Freeze(c) == cmd[c] = "forked" /\ Set(c, "frozen") /\ UNCHANGED <<tmtc, below, notes, guard, harmed>>
-\* The child says so itself, and only then runs the command
-Exec(c) == cmd[c] = "forked" /\ Set(c, "running") /\ notes' = notes \cup {c} /\ UNCHANGED <<tmtc, below, guard, harmed>>
-Spawn(c) == /\ cmd[c] = "running" /\ below[c] = "none" /\ below' = [below EXCEPT ![c] = "its"]
-            /\ UNCHANGED <<tmtc, cmd, notes, guard, harmed>>
-\* It ends by itself, and what it started goes on. Without tmtc, init reaps it at once
-Exit(c) == /\ cmd[c] = "running" /\ Set(c, IF tmtc THEN "zombie" ELSE "gone")
-           /\ below' = [below EXCEPT ![c] = IF @ = "its" THEN "left" ELSE @] /\ UNCHANGED <<tmtc, notes, guard, harmed>>
-Ended(c) == tmtc /\ cmd[c] = "zombie" /\ notes' = notes \ {c} /\ UNCHANGED <<tmtc, cmd, below, guard, harmed>>
-Reap(c) == tmtc /\ cmd[c] = "zombie" /\ c \notin notes /\ Set(c, "gone") /\ UNCHANGED <<tmtc, below, notes, guard, harmed>>
-Reuse(c) == cmd[c] = "gone" /\ Set(c, "other") /\ UNCHANGED <<tmtc, below, notes, guard, harmed>>
-\* A timeout: the tree is killed before the note
-Timeout(c) == /\ tmtc /\ cmd[c] = "running" /\ Set(c, "zombie") /\ below' = [below EXCEPT ![c] = "none"]
-              /\ UNCHANGED <<tmtc, notes, guard, harmed>>
-Die == /\ tmtc /\ tmtc' = FALSE /\ cmd' = [c \in Cmds |-> IF cmd[c] = "zombie" THEN "gone" ELSE cmd[c]]
-       /\ UNCHANGED <<below, notes, guard, harmed>>
-\* The guard looks whether the number is still that process before it signals
-Same(c) == cmd[c] = "running"
-Detects == ~tmtc
-Stop(c) == /\ guard = "reading" /\ Detects /\ c \in notes /\ notes' = notes \ {c}
-           /\ IF Same(c) THEN /\ harmed' = (harmed \/ cmd[c] # "running")
-                              /\ Set(c, "gone") /\ below' = [below EXCEPT ![c] = "none"]
-                         ELSE UNCHANGED <<cmd, below, harmed>>
-           /\ UNCHANGED <<tmtc, guard>>
-\* The end of the pipe
-Finish == /\ guard = "reading" /\ ~tmtc /\ notes = {} /\ \A c \in Cmds : cmd[c] \notin {"forked", "frozen"}
-          /\ guard' = "done" /\ UNCHANGED <<tmtc, cmd, below, notes, harmed>>
-Next == Die \/ Finish \/ \E c \in Cmds : \/ Fork(c) \/ Freeze(c) \/ Exec(c) \/ Spawn(c) \/ Exit(c) \/ Ended(c)
-                                        \/ Reap(c) \/ Reuse(c) \/ Timeout(c) \/ Stop(c)
-Spec == Init /\ [][Next]_vars /\ WF_vars(Finish) /\ \A c \in Cmds : WF_vars(Exec(c)) /\ WF_vars(Stop(c))
-Safe == /\ ~harmed
-        /\ guard = "done" => \A c \in Cmds : cmd[c] \notin {"forked", "running"} /\ below[c] # "its"
-\* While tmtc runs, the note is gone before the number can be another's
-Known == tmtc => \A c \in notes : cmd[c] \notin {"gone", "other"}
-\* Also while the other child stays frozen
-Cleared == \A c \in Cmds : ~tmtc ~> (cmd[c] # "running" /\ below[c] # "its")
-\* What a command that ended by itself left is never stopped
-LeftAlone == [][\A c \in Cmds : below[c] = "left" => below'[c] = "left"]_vars
+  cmd,           \* none, waiting (before exec), frozen (stopped there), running, zombie, gone
+  guard,         \* none, forked, watching (in the group), done
+  group,         \* others in the group: none, its (the command's), left (by one that ended by itself), other (the number went to another group)
+  stopping,      \* tmtc has begun to stop the command, and said so to the guard
+  harmed         \* a signal went to what is not the stopped command's
+vars == <<tmtc, cmd, guard, group, stopping, harmed>>
+Init == tmtc = TRUE /\ cmd = "none" /\ guard = "none" /\ group = "none" /\ stopping = FALSE /\ harmed = FALSE
+Fork == tmtc /\ cmd = "none" /\ cmd' = "waiting" /\ UNCHANGED <<tmtc, guard, group, stopping, harmed>>
+Guard == tmtc /\ cmd # "none" /\ guard = "none" /\ guard' = "forked" /\ UNCHANGED <<tmtc, cmd, group, stopping, harmed>>
+Join == guard = "forked" /\ cmd # "gone" /\ guard' = "watching" /\ UNCHANGED <<tmtc, cmd, group, stopping, harmed>>
+Freeze == cmd = "waiting" /\ cmd' = "frozen" /\ UNCHANGED <<tmtc, guard, group, stopping, harmed>>
+\* Only once the guard is in the group
+Exec == cmd = "waiting" /\ guard = "watching" /\ cmd' = "running" /\ UNCHANGED <<tmtc, guard, group, stopping, harmed>>
+\* The end of the pipe: nobody is left to say go
+Abandoned == /\ cmd = "waiting" /\ ~tmtc /\ guard \in {"none", "done"} /\ cmd' = "gone"
+             /\ UNCHANGED <<tmtc, guard, group, stopping, harmed>>
+Spawn == cmd = "running" /\ group = "none" /\ group' = "its" /\ UNCHANGED <<tmtc, cmd, guard, stopping, harmed>>
+\* It ends: by itself, and what it started goes on, or told to, and that is to be stopped still.
+\* It may also start one more as its last act. Without tmtc, init reaps it at once
+Exit == /\ cmd = "running" /\ cmd' = (IF tmtc THEN "zombie" ELSE "gone")
+        /\ group' \in (IF stopping THEN {group, "its"} ELSE {IF group = "its" THEN "left" ELSE group})
+        /\ UNCHANGED <<tmtc, guard, stopping, harmed>>
+Tell == tmtc /\ cmd = "running" /\ stopping' = TRUE /\ UNCHANGED <<tmtc, cmd, guard, group, harmed>>
+\* tmtc kills the tree and the group, the guard too
+Kill == /\ tmtc /\ stopping /\ cmd \in {"running", "zombie"} /\ cmd' = "zombie" /\ guard' = "done"
+        /\ harmed' = (harmed \/ group = "left") /\ group' = "none" /\ UNCHANGED <<tmtc, stopping>>
+\* Reaped, and then the guard is sent away. A stopped command is killed first
+Reap == tmtc /\ cmd = "zombie" /\ (stopping => guard = "done") /\ cmd' = "gone" /\ UNCHANGED <<tmtc, guard, group, stopping, harmed>>
+Dismiss == /\ tmtc /\ cmd = "gone" /\ guard \in {"forked", "watching"} /\ guard' = "done"
+           /\ UNCHANGED <<tmtc, cmd, group, stopping, harmed>>
+Pinned == guard = "watching" \/ cmd # "gone" \/ group # "none"
+Reuse == ~Pinned /\ group' = "other" /\ UNCHANGED <<tmtc, cmd, guard, stopping, harmed>>
+Die == tmtc /\ tmtc' = FALSE /\ cmd' = (IF cmd = "zombie" THEN "gone" ELSE cmd) /\ UNCHANGED <<guard, group, stopping, harmed>>
+\* The guard sees that its parent is gone, whatever holds a pipe open
+Stop == /\ ~tmtc /\ guard = "watching" /\ guard' = "done"
+        /\ IF stopping \/ cmd # "gone"
+           THEN cmd' = "gone" /\ group' = "none" /\ harmed' = (harmed \/ group \in {"left", "other"})
+           ELSE UNCHANGED <<cmd, group, harmed>>
+        /\ UNCHANGED <<tmtc, stopping>>
+JoinFails == guard = "forked" /\ cmd = "gone" /\ guard' = "done" /\ UNCHANGED <<tmtc, cmd, group, stopping, harmed>>
+Next == \/ Fork \/ Guard \/ Join \/ JoinFails \/ Freeze \/ Exec \/ Abandoned \/ Spawn \/ Exit \/ Tell \/ Kill
+        \/ Reap \/ Dismiss \/ Reuse \/ Die \/ Stop
+Spec == Init /\ [][Next]_vars /\ WF_vars(Join) /\ WF_vars(JoinFails) /\ WF_vars(Abandoned) /\ WF_vars(Stop)
+Safe == ~harmed
+\* tmtc's death ends the command, what it started, and the guard. One frozen before the guard exists
+\* goes when it is resumed
+Cleared == ~tmtc ~> (cmd \in {"none", "gone"} \/ (cmd = "frozen" /\ guard = "none")) /\ group # "its" /\ guard \in {"none", "done"}
+LeftAlone == [][group = "left" => group' = "left"]_vars
 ====

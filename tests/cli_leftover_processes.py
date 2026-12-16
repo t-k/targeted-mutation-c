@@ -17,14 +17,21 @@ with open(pids, "a") as f:
 if kind == "own_group":
     subprocess.Popen([sys.executable, __file__, pids, "group", term], start_new_session=True).wait()
     sys.exit()
-if kind == "late":  # told to stop, it starts one more in a session of its own
+if kind.startswith("late"):  # told to stop, it starts one more: in a session of its own, or in the group
     def stop(*_):
-        subprocess.Popen([sys.executable, __file__, pids, "group", term], start_new_session=True)
-        time.sleep(.3)
+        subprocess.Popen([sys.executable, __file__, pids, "group", term], start_new_session=kind == "late")
+        time.sleep(.3 if kind == "late" else 0)
         os._exit(0)
     signal.signal(signal.SIGTERM, stop)
 elif term == "ignored":
     signal.signal(signal.SIGTERM, signal.SIG_IGN)
+else:
+    def told(*_):
+        with open(pids + ".told", "a") as f:
+            print(os.getpid(), file=f)
+        time.sleep(.15)
+        os._exit(0)
+    signal.signal(signal.SIGTERM, told)
 while True:
     time.sleep(.05)
 """
@@ -76,22 +83,29 @@ def check(root, row):
                 .replace("--baseline-timeout' '8'", "--baseline-timeout' '0'"), "--baseline-timeout",
                 "15" if row["Stop"] == "timeout" else "0", "b.c"]
     run = subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-    want = 1 if row["Child"] in ("group", "late") else 2
-    started = []
+    want = 1 if row["Child"] in ("group", "late", "late_group") else 2
+
+    def started():
+        return [int(p) for p in pids.read_text().split()] if pids.exists() else []
+
     try:
         assert wait_for(lambda: pids.exists() and len(pids.read_text().split()) >= want, 60), row
         time.sleep(.2)  # it may be about to ignore SIGTERM
         if row["Stop"] != "timeout":
             run.send_signal(signal.SIGKILL if row["Stop"] == "killed" else signal.SIGINT)
         _, err = run.communicate(timeout=90)
-        started = [int(p) for p in pids.read_text().split()]
         # a tmtc that was killed cannot wait for them itself
-        assert wait_for(lambda: not any(alive(p) for p in started), 20), (row, started, err[-800:])
-        # nor the guard, whose command line is that of its tmtc
+        assert wait_for(lambda: not any(alive(p) for p in started()), 20), (row, started(), err[-800:])
+        # nor a guard, whose command line is that of its tmtc
         assert wait_for(lambda: not commands(root), 10), (row, commands(root))
+        # One that a stopped command started last may have been about to write its pid
+        time.sleep(.3)
+        assert not any(alive(p) for p in started()), (row, started())
+        told = (root / "pids.told").read_text().split() if (root / "pids.told").exists() else []
+        assert len(told) == len(set(told)), (row, told)  # SIGTERM comes once
     finally:
         run.kill()
-        for pid in started or [int(p) for p in (pids.read_text().split() if pids.exists() else [])]:
+        for pid in started():
             if alive(pid):
                 os.kill(pid, signal.SIGKILL)
 

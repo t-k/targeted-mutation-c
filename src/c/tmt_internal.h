@@ -5,6 +5,7 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <stddef.h>
+#include <sys/types.h>
 
 #include "Custard.h"
 #include "tmt_c_rt.h"
@@ -611,18 +612,22 @@ void tmt_runner_set_private_tmpdir(bool on);
 typedef struct {
   pid_t pid;
   uint64_t start; /* with the pid, names one process for good */
+  bool told;      /* it got SIGTERM */
 } tmt_proc_id;
 typedef struct {
   tmt_proc_id *items;
   size_t count, cap;
+  pid_t guard; /* in the group, and not one of these */
+  bool blind;  /* no process table: only the group is known */
 } tmt_proc_tree;
 bool tmt_proc_tree_add(tmt_proc_tree *tree, pid_t root);
-size_t tmt_proc_tree_signal(const tmt_proc_tree *tree, int sig, pid_t skip);
-void tmt_proc_tree_kill(tmt_proc_tree *tree, pid_t pgid);
+void tmt_proc_tree_term(tmt_proc_tree *tree, pid_t root);
+bool tmt_proc_tree_runs(const tmt_proc_tree *tree);
+void tmt_proc_tree_kill(tmt_proc_tree *tree, pid_t root);
 void tmt_proc_tree_free(tmt_proc_tree *tree);
-bool tmt_guard_start(void);
-void tmt_guard_started(void);
-void tmt_guard_ended(pid_t pid);
+pid_t tmt_guard_start(pid_t command, int go);
+void tmt_guard_stopping(pid_t guard);
+void tmt_guard_end(pid_t guard);
 
 void tmt_runner_spawn_lock(void);
 void tmt_runner_spawn_unlock(void);

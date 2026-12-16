@@ -2,12 +2,15 @@
 
 ## 0.19.1 (2026-12-16)
 
+### Changed
+
+- With `--restore-outputs`, a link whose end cannot be recorded fails.
+
 ### Fixed
 
-- A command stopped by a timeout or a signal no longer leaves running what it had moved to another process group, such as the builds of a nested tmtc. These processes get the same `--kill-grace` after `SIGTERM`. A process that detaches itself from its parent (a daemon) can still escape.
-- When tmtc itself is killed (`SIGKILL` included), its running builds and tests are stopped instead of continuing without it. A small guard process does this and ends with the run.
-- `--restore-outputs` no longer overwrites a file that takes the program's place while the link is being recorded or the program restored. It also copes with an incomplete record in its log, and follows up to 64 symbolic links to a missing output (it was 31).
-- With `--restore-outputs`, a link whose end cannot be recorded fails.
+- A command stopped by a timeout or a signal no longer leaves running what it had moved to another process group, such as the builds of a nested tmtc. These processes get the same `--kill-grace` after `SIGTERM`. A process that leaves both the group and its parent (a daemon) can still escape.
+- When tmtc itself is killed (`SIGKILL` included), its running builds and tests are stopped instead of continuing without it. Each command has a small guard process for this.
+- `--restore-outputs` does not delete or overwrite a file it cannot tell to be a link's own: after a link that was cut short, the file that stood in the program's place is kept beside it as `.tmtc-aside-*`, with a warning. It also copes with an incomplete record in its log, and follows up to 64 symbolic links to a missing output (it was 31).
 
 ## 0.19.0 (2026-12-16)
 

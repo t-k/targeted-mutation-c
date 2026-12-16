@@ -6,9 +6,12 @@ interrupt	group	obeyed	test
 timeout	group	obeyed	test
 timeout	late	obeyed	test
 killed	late	obeyed	build
+killed	late_group	obeyed	test
 timeout	own_group	ignored	build
 interrupt	late	ignored	build
+interrupt	nested	obeyed	build
+timeout	late_group	ignored	build
 killed	own_group	ignored	test
-interrupt	own_group	obeyed	test
-interrupt	nested	obeyed	test
+interrupt	own_group	obeyed	build
 timeout	group	ignored	test
+interrupt	late_group	obeyed	build

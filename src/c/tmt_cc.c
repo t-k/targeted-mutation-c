@@ -695,7 +695,7 @@ static bool absent_output_path(const char *link_out, char out[PATH_MAX]) {
   struct stat st;
   if (strlen(link_out) >= sizeof(copy)) return false;
   strcpy(copy, link_out);
-  for (int hops = 0; hops < 64; hops++) {
+  for (int hops = 0; hops <= 64; hops++) {
     char *slash = strrchr(copy, '/');
     const char *name = slash ? slash + 1 : copy;
     if (slash) *slash = '\0';

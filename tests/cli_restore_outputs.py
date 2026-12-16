@@ -10,6 +10,8 @@ import time
 
 tmtc, scratch, table = sys.argv[1:]
 CC = os.environ.get("TMT_REAL_CC") or ("/usr/bin/clang" if sys.platform == "darwin" else "cc")
+# Still read, but tmt-cc adds nothing through a symbolic link; a mode would not stop root
+UNWRITABLE = 'mv "$TMT_OUTPUTS_LOG" outputs.log && ln -s "$PWD/outputs.log" "$TMT_OUTPUTS_LOG"'
 BUILD = "$CC -c a.c -o a.o && $CC main.c a.o -o bin/app"
 OLD = 1_600_000_000_123_456_789
 
@@ -219,9 +221,12 @@ def check_driver(root):
     app.unlink()
     original = plain_program(root, app)
     # A link whose end cannot be logged counts as unfinished
-    env = driver(root, f'case "$target" in bin/app) {CC} "$@"; r=$?; chmod 400 "$TMT_OUTPUTS_LOG"; exit $r;; esac')
+    env = driver(root, f'case "$target" in bin/app) {CC} "$@"; r=$?; {UNWRITABLE}; exit $r;; esac')
     unlogged, _ = analyze(root, tmp, "--no-config", "--restore-outputs", env=env)
     assert app.read_bytes() == original and not list(tmp.iterdir()), (unlogged, list(tmp.iterdir()))
+    # What stood there may be another program's by then: kept beside it, and said
+    aside = list((root / "bin").glob(".tmtc-aside-*"))
+    assert len(aside) == 1 and f"as {aside[0].name}" in unlogged.stderr, (aside, unlogged)
 
 
 def check_moved_directory(root, swap):
@@ -241,7 +246,7 @@ def check_unrecorded(root):
     """A link that cannot be logged, and so could not be undone, is refused."""
     app, tmp = project(root)
     original = plain_program(root, app)
-    result, _ = analyze(root, tmp, "--no-config", "--restore-outputs", build='chmod 400 "$TMT_OUTPUTS_LOG"; ' + BUILD)
+    result, _ = analyze(root, tmp, "--no-config", "--restore-outputs", build=UNWRITABLE + '; ' + BUILD)
     assert result.returncode == 1 and "not linking over it" in result.stderr, result
     assert app.read_bytes() == original and app.stat().st_mtime_ns // 1000 == OLD // 1000, result
 
