@@ -1061,7 +1061,7 @@ static int runner_exec(tmt_setup_progress *phase, const char *cmd, const char *c
   bool status_valid = false;
   char asked = 0; /* the stop: s, or S when what an ended command left is to go too */
   tmt_stop stop = TMT_STOP_GOING;
-  tmt_proc_tree tree = {0};
+  tmt_proc_tree tree = { .not_before = tmt_proc_start(pid) }; /* not reaped yet: it is the command's */
   pid_t holder = 0; /* only where the command cannot be asked whether it ended without reaping it */
   bool taken = false; /* it is reaped, and status is known */
 
