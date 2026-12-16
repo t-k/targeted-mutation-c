@@ -54,12 +54,19 @@ static proc_row row_from(const struct kinfo_proc *k) {
 }
 #endif
 
+/* Why look_up failed: the process has ended, or (the others) it could not be read just now, or never can */
+static bool gone(int why) { return why == ENOENT || why == ESRCH; }
+
 static bool look_up(pid_t pid, proc_row *row) {
 #ifdef __APPLE__
   int mib[] = { CTL_KERN, KERN_PROC, KERN_PROC_PID, pid };
   struct kinfo_proc k;
   size_t len = sizeof(k);
-  if (sysctl(mib, 4, &k, &len, NULL, 0) != 0 || len < sizeof(k) || k.kp_proc.p_pid != pid) return false;
+  if (sysctl(mib, 4, &k, &len, NULL, 0) != 0) return false;
+  if (len < sizeof(k) || k.kp_proc.p_pid != pid) {
+    errno = ESRCH;
+    return false;
+  }
   *row = row_from(&k);
   return true;
 #else
@@ -68,7 +75,9 @@ static bool look_up(pid_t pid, proc_row *row) {
   int fd = open(path, O_RDONLY | O_CLOEXEC);
   if (fd < 0) return false;
   ssize_t got = read(fd, buf, sizeof(buf) - 1);
+  int why = got < 0 ? errno : ESRCH;
   close(fd);
+  errno = why;
   if (got <= 0) return false;
   buf[got] = '\0';
   char *p = strrchr(buf, ')'); /* the name before it may hold anything */
@@ -76,7 +85,10 @@ static bool look_up(pid_t pid, proc_row *row) {
   int ppid, pgid;
   unsigned long long start;
   if (!p || sscanf(p + 1, " %c %d %d %*d %*d %*d %*u %*u %*u %*u %*u %*u %*u %*d %*d %*d %*d %*d %*d %llu",
-                   &state, &ppid, &pgid, &start) != 4) return false;
+                   &state, &ppid, &pgid, &start) != 4) {
+    errno = EIO;
+    return false;
+  }
   *row = (proc_row){ .pid = pid, .ppid = (pid_t)ppid, .pgid = (pid_t)pgid, .start = start,
                      .zombie = state == 'Z' || state == 'X', .stopped = state == 'T' || state == 't' };
   return true;
@@ -146,10 +158,10 @@ static proc_row *read_table(size_t *count, bool *missed) {
       break;
     }
     if (!isdigit((unsigned char)e->d_name[0])) continue;
-    errno = 0;
     if (!look_up((pid_t)atol(e->d_name), &row)) {
       if (no_descriptor(errno) || errno == ENOMEM) break;
-      *missed = true;
+      /* (another user's where /proc hides those: never to be read, and none of the command's) */
+      if (errno != EACCES && errno != EPERM) *missed = true;
       continue;
     }
     if (*count == cap) {
@@ -176,20 +188,36 @@ static int by_pid(const void *a, const void *b) {
   return x < y ? -1 : x > y;
 }
 
+/* Now in the unit of proc_row.start */
+static uint64_t start_clock(void) {
+#ifdef __APPLE__
+  struct timeval now;
+  gettimeofday(&now, NULL);
+  return (uint64_t)now.tv_sec * 1000000u + (uint64_t)now.tv_usec;
+#else
+  uint64_t hz = (uint64_t)sysconf(_SC_CLK_TCK);
+  struct timespec now;
+  clock_gettime(CLOCK_BOOTTIME, &now);
+  return (uint64_t)now.tv_sec * hz + (uint64_t)now.tv_nsec / (1000000000u / hz);
+#endif
+}
+
 /* A copy of the table as it was read after the call, by pid. Commands that run in parallel often stop
    together: those that wait here share the next reading. missed: a process ended while the table was
-   read, and may have started one that is not in it */
-static proc_row *process_table(size_t *count, bool *missed) {
+   read, and may have started one that is not in it. since: when the reading began */
+static proc_row *process_table(size_t *count, bool *missed, uint64_t *since) {
   static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
   static proc_row *last;
   static size_t last_count;
   static bool last_missed;
+  static uint64_t last_since;
   static double last_began = -1.0;
   double asked = tmt_now_sec();
   pthread_mutex_lock(&mu);
   if (last_began <= asked) {
     free(last);
     last_began = tmt_now_sec();
+    last_since = start_clock();
     last = read_table(&last_count, &last_missed);
     if (last) qsort(last, last_count, sizeof(*last), by_pid);
   }
@@ -197,6 +225,7 @@ static proc_row *process_table(size_t *count, bool *missed) {
   if (rows) memcpy(rows, last, last_count * sizeof(*rows));
   *count = rows ? last_count : 0;
   *missed = last_missed;
+  *since = last_since;
   pthread_mutex_unlock(&mu);
   return rows;
 }
@@ -206,60 +235,40 @@ static proc_row *row_of(proc_row *rows, size_t n, pid_t pid) {
   return (proc_row *)bsearch(&key, rows, n, sizeof(*rows), by_pid);
 }
 
-/* Whether p still runs: its pid may name another process by now. With no descriptor to look with, any
-   process of that pid counts */
+/* Whether p still runs: its pid may name another process by now. When it cannot be looked at just now,
+   any process of that pid that can be signalled counts */
 static bool still_runs(const tmt_proc_id *p, proc_row *row) {
-  errno = 0;
   if (look_up(p->pid, row)) return !row->zombie && row->start == p->start;
-#ifndef __APPLE__
-  if (no_descriptor(errno)) {
-    memset(row, 0, sizeof(*row));
-    return kill(p->pid, 0) == 0;
-  }
-#endif
-  return false;
+  if (gone(errno)) return false;
+  memset(row, 0, sizeof(*row));
+  return kill(p->pid, 0) == 0;
 }
 
 /* Signal that very process. Linux: a pidfd keeps naming it between the look and the signal. macOS has
-   no such thing: the look comes right before the signal. False when it could not be sent just now */
+   no such thing: the look comes right before the signal. True when it got it, or has ended; false when
+   it could not be sent just now */
 static bool signal_process(const tmt_proc_id *p, int sig, pid_t root) {
   proc_row row;
-#ifdef __APPLE__
-  (void)root;
-  if (!still_runs(p, &row)) return true;
-  return kill(p->pid, sig) == 0 || errno == ESRCH;
-#else
-  int why = ENOSYS;
-#if defined(SYS_pidfd_open) && defined(SYS_pidfd_send_signal)
+#if !defined(__APPLE__) && defined(SYS_pidfd_open) && defined(SYS_pidfd_send_signal)
   int fd = (int)syscall(SYS_pidfd_open, p->pid, 0);
-  why = errno;
+  if (fd < 0 && errno == ESRCH) return true;
   if (fd >= 0) {
-    errno = 0;
     bool found = look_up(p->pid, &row);
-    why = errno;
-    if (found || !no_descriptor(why)) {
-      bool sent = !found || row.zombie || row.start != p->start || syscall(SYS_pidfd_send_signal, fd, sig, NULL, 0) == 0;
-      why = errno;
-      close(fd);
-      if (sent) return true;
-    } else {
-      close(fd);
-    }
+    bool over = found ? row.zombie || row.start != p->start : gone(errno);
+    if (!over && found) over = syscall(SYS_pidfd_send_signal, fd, sig, NULL, 0) == 0 || errno == ESRCH;
+    close(fd);
+    if (over) return true;
   }
+  /* An old kernel, a container's filter, or no descriptor */
 #endif
-  if (why == ESRCH) return true;
-  if (!no_descriptor(why)) { /* an old kernel, or a container's filter */
-    errno = 0;
-    bool found = look_up(p->pid, &row);
-    if (found || !no_descriptor(errno)) {
-      if (!found || row.zombie || row.start != p->start) return true;
-      return kill(p->pid, sig) == 0 || errno == ESRCH;
-    }
+  if (look_up(p->pid, &row)) {
+    if (row.zombie || row.start != p->start) return true;
+    return kill(p->pid, sig) == 0 || errno == ESRCH;
   }
-  /* No descriptor to look with: whatever is in the command's group is the command's, whoever has the pid */
+  if (gone(errno)) return true;
+  /* It cannot be looked at: whatever is in the command's group is the command's, whoever has the pid */
   if (getpgid(p->pid) != root) return false;
   return kill(p->pid, sig) == 0 || errno == ESRCH;
-#endif
 }
 
 /* The row of the first one above row in another group than its own, 0 without one in the tree. Each row
@@ -332,12 +341,27 @@ static bool belongs(proc_row *rows, size_t n, proc_row *row, pid_t root) {
   return row->mark == INSIDE;
 }
 
+/* The table is not read in one moment: a parent may have ended after its row was read, and its number gone
+   to a stranger that started one before that one's row was read. Nothing that had started when the
+   reading began can be such a one: it was the first parent's. The others are looked at once more */
+static bool child_of_strangers(proc_row *rows, size_t n, const proc_row *row, pid_t root, uint64_t since) {
+  for (size_t steps = 0; row && steps <= n; steps++) {
+    if (row->item > 0 || row->pid == root || row->pgid == root || row->ppid == root) return false;
+    proc_row now;
+    const proc_row *up = row_of(rows, n, row->ppid);
+    if (up && row->start >= since && look_up(up->pid, &now) && now.start != up->start) return true;
+    row = up;
+  }
+  return false;
+}
+
 /* Add the process root, its group, what runs below it, and below those already in the tree. The
    number must be the command's still: it is while the command is not reaped. All that is new, or
    nothing: blind then. True when any was new */
 static bool tree_add(tmt_proc_tree *tree, pid_t root) {
   size_t n = 0, before = tree->count;
-  proc_row *rows = process_table(&n, &tree->missed);
+  uint64_t since = 0;
+  proc_row *rows = process_table(&n, &tree->missed, &since);
   tree->blind = rows == NULL;
   if (!rows) return false;
   tree->seen_at = tmt_now_sec();
@@ -350,6 +374,10 @@ static bool tree_add(tmt_proc_tree *tree, pid_t root) {
   }
   for (size_t i = 0; i < n; i++) {
     if (!belongs(rows, n, &rows[i], root) || rows[i].item > 0) continue;
+    if (child_of_strangers(rows, n, &rows[i], root, since)) {
+      tree->missed = true; /* what the first parent started is for the next look */
+      continue;
+    }
     if (tree->count == tree->cap) {
       size_t ncap = tree->cap ? tree->cap * 2 : 16;
       tmt_proc_id *grown = (tmt_proc_id *)realloc(tree->items, ncap * sizeof(*grown));
@@ -373,19 +401,11 @@ static bool tree_add(tmt_proc_tree *tree, pid_t root) {
 /* A moment in the unit of proc_row.start: what starts from now on has no smaller one, what runs has */
 static uint64_t start_of_now(void) {
 #ifdef __APPLE__
-  struct timeval now;
-  gettimeofday(&now, NULL);
-  return (uint64_t)now.tv_sec * 1000000u + (uint64_t)now.tv_usec;
+  return start_clock();
 #else
-  long hz = sysconf(_SC_CLK_TCK);
-  uint64_t ticks[2] = {0, 0};
-  do { /* to the beginning of a tick */
-    struct timespec now;
-    clock_gettime(CLOCK_BOOTTIME, &now);
-    ticks[1] = (uint64_t)now.tv_sec * (uint64_t)hz + (uint64_t)now.tv_nsec / (1000000000u / (uint64_t)hz);
-    if (ticks[0] == 0) ticks[0] = ticks[1];
-  } while (ticks[0] == ticks[1]);
-  return ticks[1];
+  uint64_t first = start_clock(), now;
+  while ((now = start_clock()) == first) {} /* to the beginning of a tick */
+  return now;
 #endif
 }
 
@@ -398,12 +418,15 @@ static void tree_term(tmt_proc_tree *tree, pid_t root, double grace) {
   if (tree->blind && tree->group_told == 0 && now - tree->seen_at >= (grace < .4 ? grace / 4 : .1)) {
     tree->group_told = start_of_now();
     kill(-root, SIGTERM);
-    if (tree->count == 0) tree->begun_at = now; /* the first signal at all */
+    if (!tree->signalled) tree->begun_at = tmt_now_sec();
+    tree->signalled = true;
   }
   for (size_t i = 0; i < tree->count; i++) {
     tmt_proc_id *p = &tree->items[i];
     if (p->told || p->left_to_other) continue;
     p->told = (p->in_group && p->start < tree->group_told) || signal_process(p, SIGTERM, root);
+    if (p->told && !tree->signalled) tree->begun_at = tmt_now_sec(); /* the grace is counted from the first signal */
+    tree->signalled = tree->signalled || p->told;
   }
 }
 
@@ -428,10 +451,9 @@ static void tree_kill(tmt_proc_tree *tree, pid_t root) {
     if (settled) break;
     poll(NULL, 0, 2);
   }
-  for (size_t i = 0; i < tree->count; i++) {
-    if (tree->blind || !tree->items[i].in_group) (void)signal_process(&tree->items[i], SIGKILL, root);
-  }
   kill(-root, SIGKILL);
+  /* Those in other groups by now, wherever they were at the last look */
+  for (size_t i = 0; i < tree->count; i++) (void)signal_process(&tree->items[i], SIGKILL, root);
 }
 
 /* One step of stopping a command, a child that is not reaped, to be repeated every few milliseconds
@@ -442,9 +464,11 @@ tmt_stop tmt_stop_step(tmt_proc_tree *tree, pid_t command, double grace, bool en
   if (!tree->begun) {
     siginfo_t si;
     memset(&si, 0, sizeof(si));
-    /* (an error: it is reaped already, and its number may be another one's) */
-    if (!ended_too && (waitid(P_PID, (id_t)command, &si, WEXITED | WNOHANG | WNOWAIT) != 0 || si.si_pid == command)) {
-      return TMT_STOP_LEFT;
+    if (!ended_too) {
+      int asked = waitid(P_PID, (id_t)command, &si, WEXITED | WNOHANG | WNOWAIT);
+      /* ECHILD: it is reaped already, and its number may be another one's. Any other error (a container's
+         filter) tells nothing about it: it is stopped */
+      if (asked == 0 ? si.si_pid == command : errno == ECHILD) return TMT_STOP_LEFT;
     }
     tree->begun = true;
     tree->begun_at = tmt_now_sec();
@@ -455,9 +479,9 @@ tmt_stop tmt_stop_step(tmt_proc_tree *tree, pid_t command, double grace, bool en
   /* The last ones may have started another one after the look, and ended: what they started is there
      now, or one of those that had ended before its row was read started it, and one more look is due */
   bool runs = tree_runs(tree) || tree_add(tree, command) || tree_runs(tree);
-  if ((runs || tree->missed) && tmt_now_sec() - tree->begun_at < grace) {
-    tree_term(tree, command, grace); /* also what it starts while it ends */
-    return TMT_STOP_GOING;
+  if (runs || tree->missed) {
+    tree_term(tree, command, grace); /* also what it starts while it ends. It may begin the grace */
+    if (tmt_now_sec() - tree->begun_at < grace) return TMT_STOP_GOING;
   }
   tree_kill(tree, command);
   return runs ? TMT_STOP_FORCED : TMT_STOP_DONE;

@@ -415,6 +415,9 @@ int tmt_mkdir_p(const char *path);
 /* A copy of a regular file with its mode and times, at a path (relative to dirfd, as for openat)
    that must not exist yet */
 int tmt_copy_file(int srcfd, const char *src, int dirfd, const char *dst);
+/* The same from a file that is open; and into one, its content, mode and times, from the beginning */
+int tmt_copy_open_file(int in, int dirfd, const char *dst);
+int tmt_copy_into(int in, int out);
 void tmt_sha256(const uint8_t *data, size_t len, uint8_t out[32]);
 void tmt_sha256_hex(const uint8_t *data, size_t len, char out[65]);
 int tmt_sha256_file_hex(const char *path, char out[65]);
@@ -637,10 +640,11 @@ typedef struct {
   size_t count, cap;
   bool blind;     /* no process table just now: only the group is known, and what was found before */
   uint64_t group_told; /* when the group got SIGTERM as one, in the unit of start */
-  bool missed;    /* one ended while the table was read */
+  bool missed;    /* one ended while the table was read, or could not be read just then */
   double seen_at; /* the last process table, or the beginning */
   bool begun;     /* the stop has begun */
-  double begun_at;
+  double begun_at; /* the first SIGTERM, or the beginning until there is one */
+  bool signalled;
 } tmt_proc_tree;  /* what a command that is to be stopped had started */
 typedef enum {
   TMT_STOP_GOING,

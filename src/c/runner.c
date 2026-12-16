@@ -1104,6 +1104,16 @@ static int runner_exec(tmt_setup_progress *phase, const char *cmd, const char *c
       break;
     }
 
+    if (wid < 0 && errno != EINTR && asked == 0) {
+      /* It cannot be asked without reaping (a container's filter). Nothing is to be stopped so far, so the
+         number is not needed any more */
+      pid_t wr = waitpid(pid, &status, WNOHANG);
+      if (wr == pid) {
+        status_valid = reaped = true;
+        break;
+      }
+    }
+
     double now = tmt_now_sec();
     if (phase && phase->interval > 0 && now - phase->last >= phase->interval) {
       fprintf(stderr, "[tmtc] setup %s %zu/%zu completed elapsed=%.2fs\n",

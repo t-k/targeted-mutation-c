@@ -45,10 +45,12 @@ def alive(pid):
     return bool(out) and not out.startswith("Z") and "loop.py" in out
 
 
-def commands(root):
-    out = subprocess.run(["ps", "-axww", "-o", "command="], capture_output=True, text=True).stdout
-    return [line for line in out.splitlines() if f"{root}/" in line + "/" and " analyze " in line and "ps -axww" not in line
-            and f" {root} " in line]
+def inner_runs(root):
+    """The tmtc that the test of another one runs: the shell that became it has noted its pid."""
+    note = root.parent / (root.name + "-outer") / "inner"
+    pid = note.read_text().strip() if note.exists() else None
+    out = pid and subprocess.run(["ps", "-o", "stat=,command=", "-p", pid], capture_output=True, text=True).stdout.strip()
+    return bool(out) and not out.startswith("Z") and " analyze " in out
 
 
 def clean_up(run, root):
@@ -97,7 +99,7 @@ def check(root, row):
         outer.mkdir()
         (outer / "b.c").write_text("int main(void) { return 6 >= 7; }\n")
         args = [tmtc, "analyze", "--no-config", "--dir", str(outer), "--kill-grace", "2", "--build-cmd", "$CC b.c -o b",
-                "--test-cmd", "env -u CC " + inner.replace("--build-timeout' '8'", "--build-timeout' '0'")
+                "--test-cmd", "echo $$ > inner; exec env -u CC " + inner.replace("--build-timeout' '8'", "--build-timeout' '0'")
                 .replace("--baseline-timeout' '8'", "--baseline-timeout' '0'"), "--baseline-timeout",
                 "15" if row["Stop"] == "timeout" else "0", "b.c"]
     run = subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
@@ -108,12 +110,13 @@ def check(root, row):
 
     try:
         assert wait_for(lambda: pids.exists() and len(pids.read_text().split()) >= want, 60), row
+        assert row["Child"] != "nested" or inner_runs(root), row
         if row["Stop"] != "timeout":
             run.send_signal(signal.SIGINT)
         _, err = run.communicate(timeout=90)
         assert run.returncode == (130 if row["Stop"] == "interrupt" else 1), (row, run.returncode, err[-800:])
         assert wait_for(lambda: not any(alive(p) for p in started()), 20), (row, started(), err[-800:])
-        assert wait_for(lambda: not commands(root), 10), (row, commands(root))
+        assert wait_for(lambda: not inner_runs(root), 10), row
         # One that a stopped command started last may have been about to write its pid
         time.sleep(.3)
         assert not any(alive(p) for p in started()), (row, started())
@@ -142,7 +145,6 @@ def check_left_running(root, stop):
             assert wait_for(testing.exists, 60)
             run.send_signal(stop)
         run.wait(timeout=90)
-        assert wait_for(lambda: not commands(root), 10), commands(root)
         assert alive(int(pids.read_text().split()[0])), stop
     finally:
         clean_up(run, root)

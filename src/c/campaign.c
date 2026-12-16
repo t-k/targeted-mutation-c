@@ -3655,12 +3655,7 @@ static int take_aside(int dirfd, const char *path, const struct stat *st, char a
     /* Not on this filesystem: a new directory is ours alone as well */
     if (mkdirat(dirfd, aside, 0700) != 0) {
       if (errno == EEXIST) continue;
-      if (errno != ENOSPC && errno != EDQUOT) return -1;
-      /* No room for one: a name that is free just now, with the pid of this run in it */
-      if (fstatat(dirfd, aside, &moved, AT_SYMLINK_NOFOLLOW) == 0) continue;
-      done = renameat(dirfd, name, dirfd, aside);
-      if (done != 0) return errno == ENOENT ? 2 : -1;
-      continue;
+      return -1;
     }
     size_t len = strlen(aside);
     snprintf(aside + len, PATH_MAX - len, "/%s", name);
@@ -3719,6 +3714,55 @@ static bool put_back(const char *saved, int dirfd, const char *name) {
   return ok;
 }
 
+static bool no_room(int why) { return why == ENOSPC || why == EDQUOT; }
+
+static void report_deleted(const char *path) {
+  char clean[PATH_MAX];
+  tmt_sanitize_terminal(path, clean, sizeof(clean));
+  fprintf(stderr, "targeted-mutation-c: warning: the content of the file that stood at %s is lost, which a link that did not finish "
+                  "may have left: there is no room to keep it and the program it replaced\n", clean);
+}
+
+/* Without room for so much as another name, the saved program goes into the very file *st describes, once
+   what that one held is at elsewhere, or gone if there is no room there either. It is open: whatever
+   takes its name meanwhile is not touched. 1: done, 0: another file has the name, -1: errno */
+static int write_in_place(const char *saved, int dirfd, const char *path, const struct stat *st, const char *elsewhere) {
+  const char *name = strrchr(path, '/') + 1;
+  struct stat now;
+  int in = open(saved, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+  int fd = in >= 0 ? openat(dirfd, name, O_RDWR | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC) : -1;
+  int done = -1, why = errno;
+  if (fd >= 0 && fstat(fd, &now) != 0) {
+    why = errno;
+  } else if (fd >= 0 && (now.st_dev != st->st_dev || now.st_ino != st->st_ino || now.st_size != st->st_size ||
+                         TMT_STAT_MTIME(now).tv_sec != TMT_STAT_MTIME(*st).tv_sec ||
+                         TMT_STAT_MTIME(now).tv_nsec != TMT_STAT_MTIME(*st).tv_nsec)) {
+    done = 0;
+  } else if (fd >= 0 && now.st_nlink != 1) {
+    why = EMLINK; /* another name is not the link's to change */
+  } else if (fd >= 0) {
+    bool there = tmt_copy_open_file(fd, AT_FDCWD, elsewhere) == 0;
+    if (there || no_room(errno)) {
+      bool emptied = ftruncate(fd, 0) == 0;
+      why = errno;
+      if (emptied && there) report_aside(path, elsewhere, "a link that did not finish may have left it, or another program written it");
+      else if (emptied) report_deleted(path);
+      else if (there) (void)unlink(elsewhere);
+      if (emptied) {
+        done = lseek(fd, 0, SEEK_SET) == 0 && tmt_copy_into(in, fd) == 0 ? 1 : -1;
+        why = errno;
+      }
+      if (done == 1 && (fstat(fd, &now) != 0 || now.st_nlink == 0)) done = 0; /* its name went to another one */
+    } else {
+      why = errno;
+    }
+  }
+  if (fd >= 0) close(fd);
+  if (in >= 0) close(in);
+  errno = why;
+  return done;
+}
+
 /* Put a replaced program back with its mode and times: no newer than it was, so the next build
    still sees what is out of date. What stands there gives way only if it can be the remains of a
    link: the very file seen after a failed one, or any after one that was cut. It is moved aside, not
@@ -3761,6 +3805,15 @@ static bool restore_output(const char *log_path, const char *path, const replace
       return false;
     }
     int moved = take_aside(dirfd, path, &st, aside);
+    if (moved < 0 && no_room(errno)) {
+      snprintf(elsewhere, sizeof(elsewhere), "%s.replaced", saved);
+      moved = write_in_place(saved, dirfd, path, &st, elsewhere);
+      if (moved == 1) {
+        unlink(saved);
+        close(dirfd);
+        return true;
+      }
+    }
     if (moved == 0) {
       unlink(saved); /* another one took the name just now: it counts as well */
       close(dirfd);
@@ -3771,21 +3824,16 @@ static bool restore_output(const char *log_path, const char *path, const replace
   }
   bool copied = ok && put_back(saved, dirfd, name);
   snprintf(elsewhere, sizeof(elsewhere), "%s.replaced", saved);
-  if (ok && !copied && aside[0] && (errno == ENOSPC || errno == EDQUOT)) {
+  if (ok && !copied && aside[0] && no_room(errno)) {
     /* A half written program may hold the very room the saved one needs: it goes to where that one is,
        or away when there is none there either */
     int why = errno;
     bool there = tmt_copy_file(dirfd, aside, AT_FDCWD, elsewhere) == 0;
-    bool full = !there && (errno == ENOSPC || errno == EDQUOT);
+    bool full = !there && no_room(errno);
     errno = why;
     if ((there || full) && remove_aside(dirfd, aside)) {
       snprintf(aside, sizeof(aside), "%s", there ? elsewhere : "");
-      if (!there) {
-        char clean[PATH_MAX];
-        tmt_sanitize_terminal(path, clean, sizeof(clean));
-        fprintf(stderr, "targeted-mutation-c: warning: deleted the file that stood at %s, which a link that did not finish "
-                        "may have left: there is no room to keep it and the program it replaced\n", clean);
-      }
+      if (!there) report_deleted(path);
       copied = put_back(saved, dirfd, name);
     } else if (there) {
       (void)unlink(elsewhere);

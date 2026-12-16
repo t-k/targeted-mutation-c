@@ -178,15 +178,9 @@ int tmt_write_file_atomic(const char *path, const void *data, size_t len) {
   return 0;
 }
 
-int tmt_copy_file(int srcfd, const char *src, int dirfd, const char *dst) {
-  int in = openat(srcfd, src, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
-  if (in < 0) return -1;
+int tmt_copy_into(int in, int out) {
   struct stat st;
-  int out = fstat(in, &st) == 0 && S_ISREG(st.st_mode) ? openat(dirfd, dst, O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC, 0600) : -1;
-  if (out < 0) {
-    close(in);
-    return -1;
-  }
+  if (fstat(in, &st) != 0 || lseek(in, 0, SEEK_SET) != 0) return -1;
   char buf[65536];
   ssize_t got = 0;
   bool ok = true;
@@ -205,15 +199,36 @@ int tmt_copy_file(int srcfd, const char *src, int dirfd, const char *dst) {
 #else
   struct timespec times[2] = { st.st_atim, st.st_mtim };
 #endif
-  ok = ok && fchmod(out, st.st_mode & 07777) == 0 && futimens(out, times) == 0;
-  close(in);
-  ok = close(out) == 0 && ok;
-  if (!ok) {
-    int saved = errno;
-    (void)unlinkat(dirfd, dst, 0);
-    errno = saved;
+  return ok && fchmod(out, st.st_mode & 07777) == 0 && futimens(out, times) == 0 ? 0 : -1;
+}
+
+int tmt_copy_open_file(int in, int dirfd, const char *dst) {
+  int out = openat(dirfd, dst, O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC, 0600);
+  if (out < 0) return -1;
+  bool ok = tmt_copy_into(in, out) == 0;
+  int why = errno;
+  if (close(out) != 0 && ok) {
+    ok = false;
+    why = errno;
   }
+  if (!ok) (void)unlinkat(dirfd, dst, 0);
+  errno = why;
   return ok ? 0 : -1;
+}
+
+int tmt_copy_file(int srcfd, const char *src, int dirfd, const char *dst) {
+  int in = openat(srcfd, src, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+  if (in < 0) return -1;
+  struct stat st;
+  int done = -1;
+  if (fstat(in, &st) == 0) {
+    if (S_ISREG(st.st_mode)) done = tmt_copy_open_file(in, dirfd, dst);
+    else errno = EINVAL;
+  }
+  int why = errno;
+  close(in);
+  errno = why;
+  return done;
 }
 
 #ifdef __APPLE__

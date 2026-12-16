@@ -244,23 +244,52 @@ def check_shell_killed(root):
     assert app.read_bytes() == original and not list(tmp.iterdir()), result
 
 
-def check_replaced_after_link(root):
-    """tmtc is interrupted while tmt-cc still reads an archive after the link, and another step has put a program there."""
+HOLD = """import fcntl, os, time
+log = open(os.environ["TMT_OUTPUTS_LOG"], "a")
+fcntl.lockf(log, fcntl.LOCK_EX)
+open("held", "w")
+time.sleep(60)
+"""
+
+
+def check_replaced_after_link(root, when):
+    """Another step puts an instrumented program of its own there after the linker ended, and before the command that ran it
+    has: that one stays. tmt-cc is held there by a FIFO in place of the archive it reads, or before it can log anything."""
     app, tmp = project(root)
-    plain_program(root, app)
-    (root / "other").write_text("another program\n")
+    original = plain_program(root, app)
+    other = b"tmt-c-instrumented-tu of another program\n"
+    (root / "other").write_bytes(other)
+    (root / "hold.py").write_text(HOLD)
+    hold = (f"{sys.executable} hold.py > /dev/null 2>&1 & while [ ! -f held ]; do sleep .02; done" if when == "unlogged"
+            else "rm liba.a; mkfifo liba.a")
+    env = driver(root, f'case "$target" in bin/app) {CC} "$@"; r=$?; {hold}; exit $r;; esac')
+    ended = ('[ -f held ] && ! ls "$TMT_SAVED_OUTPUTS"/*.linking' if when == "unlogged"
+             else "grep -q \"$(printf '\\tD\\t')\" \"$TMT_OUTPUTS_LOG\"")
+    then = ": > liba.a; wait $!" if when == "goes on" else "touch started; sleep 60"
     build = ("$CC -c a.c -o a.o && ar rc liba.a a.o && { $CC main.c a.o liba.a -o bin/app & "
-             "while ! grep -q \"$(printf '\\tD\\t')\" \"$TMT_OUTPUTS_LOG\"; do :; done; kill -STOP $!; cp other bin/new && mv bin/new bin/app; "
-             "touch started; sleep 30; }")
-    run = subprocess.Popen([tmtc, "analyze", "--dir", str(root), "--no-config", "--restore-outputs", "--build-cmd", build,
-                            "--test-cmd", "true", "a.c"], env=dict(os.environ, TMPDIR=str(tmp)), stdout=subprocess.PIPE,
+             f"until {ended}; do sleep .02; done > /dev/null 2>&1; kill -0 $! && cp other bin/new && mv bin/new bin/app && {{ {then}; }}; }}")
+    run = subprocess.Popen([tmtc, "analyze", "--dir", str(root), "--no-config", "--restore-outputs", "--report-only", "--build-cmd", build,
+                            "--test-cmd", "touch tested", "a.c"], env=dict(os.environ, TMPDIR=str(tmp), **env), stdout=subprocess.PIPE,
                            stderr=subprocess.PIPE, text=True)
-    deadline = time.time() + 60
-    while not (root / "started").exists() and run.poll() is None and time.time() < deadline:
-        time.sleep(.02)
-    run.send_signal(signal.SIGINT)
-    _, err = run.communicate(timeout=60)
-    assert run.returncode == 130 and app.read_bytes() == b"another program\n", (run.returncode, (root / "started").exists(), app.read_bytes()[:40], err)
+    try:
+        if when != "goes on":
+            deadline = time.time() + 60
+            while not (root / "started").exists() and run.poll() is None and time.time() < deadline:
+                time.sleep(.02)
+            assert (root / "started").exists(), run.poll()
+            run.send_signal(signal.SIGINT)
+        _, err = run.communicate(timeout=60)
+    finally:
+        run.kill()
+        run.wait()
+    ctx = when, run.returncode, app.exists() and app.read_bytes()[:40], err
+    assert (root / "tested").exists() if when == "goes on" else run.returncode == 130, ctx
+    assert app.exists() and app.read_bytes() == other, ctx
+    kept = [p for p in tmp.rglob("*") if p.is_file()]
+    if when == "unlogged":
+        assert len(kept) == 1 and kept[0].read_bytes() == original and kept[0].name in err, (kept, ctx)
+    else:
+        assert not kept, (kept, ctx)
 
 
 def check_odd_name(root):
@@ -455,7 +484,8 @@ check_unlogged_then_stopped(Path(scratch).resolve() / "unlogged-stopped", False)
 check_unlogged_then_stopped(Path(scratch).resolve() / "unlogged-stopped-same", True)
 check_killed_outside(Path(scratch).resolve() / "killed-outside")
 check_shell_killed(Path(scratch).resolve() / "shell-killed")
-check_replaced_after_link(Path(scratch).resolve() / "replaced-after-link")
+for when in "logged", "unlogged", "goes on":
+    check_replaced_after_link(Path(scratch).resolve() / ("replaced-" + when.replace(" ", "-")), when)
 check_odd_name(Path(scratch).resolve() / "odd-name")
 check_staged(Path(scratch).resolve() / "staged")
 check_unlogged_then_cut(Path(scratch).resolve() / "unlogged-cut")
