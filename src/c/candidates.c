@@ -86,46 +86,90 @@ typedef struct report_reader_s {
   const char *p; /* NUL-terminated */
   tmt_config *cfg;
   size_t findings, selected;
-  const char *why; /* a finding that cannot be taken, or no memory */
+  const char *why; /* what is wrong with a finding; NULL: the text is no JSON */
 } report_reader;
 
+typedef struct json_text_s {
+  const char *at; /* between the quotes, as written; NULL: no string was there */
+  size_t len;
+} json_text;
+
+/* What a value is in the report. Only a finding may select a mutant: scan diagnostics and fields a
+   later version adds are read past, whatever they hold */
+typedef enum { PLACE_ROOT, PLACE_FINDINGS, PLACE_FINDING, PLACE_OTHER } report_place;
+
 static void skip_ws(report_reader *r) {
-  while (*r->p == ' ' || *r->p == '\t' || *r->p == '\n' || *r->p == '\r') r->p++;
+  r->p += strspn(r->p, " \t\r\n");
 }
 
-/* The text between the quotes as written; IDs and verdicts hold no escapes */
-static bool read_string(report_reader *r, const char **text, size_t *len) {
+static bool text_is(json_text text, const char *want) {
+  return text.at && text.len == strlen(want) && memcmp(text.at, want, text.len) == 0;
+}
+
+static bool read_string(report_reader *r, json_text *text) {
   if (*r->p != '"') return false;
-  const char *start = ++r->p;
-  while (*r->p != '"') {
-    if (!*r->p) return false;
-    if (*r->p == '\\' && !*++r->p) return false;
+  text->at = ++r->p;
+  for (; *r->p != '"'; r->p++) {
+    if ((unsigned char)*r->p < 0x20) return false; /* the end of the text too */
+    if (*r->p != '\\') continue;
     r->p++;
+    if (*r->p == 'u') {
+      for (int i = 0; i < 4; i++) {
+        if (!isxdigit((unsigned char)*++r->p)) return false;
+      }
+    } else if (!*r->p || !strchr("\"\\/bfnrt", *r->p)) {
+      return false;
+    }
   }
-  *text = start;
-  *len = (size_t)(r->p++ - start);
+  text->len = (size_t)(r->p++ - text->at);
   return true;
 }
 
-static bool text_is(const char *text, size_t len, const char *want) {
-  return len == strlen(want) && memcmp(text, want, len) == 0;
+static bool read_digits(report_reader *r) {
+  size_t n = strspn(r->p, "0123456789");
+  r->p += n;
+  return n > 0;
 }
 
-/* A verdict that another suite would not change; whatever else there is was left open */
-static bool is_settled(const char *verdict, size_t len) {
-  return text_is(verdict, len, tmt_verdict_name(TMT_V_KILLED)) ||
-         text_is(verdict, len, tmt_verdict_name(TMT_V_IGNORED)) ||
-         text_is(verdict, len, tmt_verdict_name(TMT_V_NON_VIABLE));
+/* A number, true, false or null */
+static bool read_scalar(report_reader *r) {
+  static const char *const words[] = { "true", "false", "null" };
+  for (size_t i = 0; i < sizeof(words) / sizeof(words[0]); i++) {
+    if (strncmp(r->p, words[i], strlen(words[i])) != 0) continue;
+    r->p += strlen(words[i]);
+    return true;
+  }
+  if (*r->p == '-') r->p++;
+  if (!read_digits(r)) return false;
+  if (*r->p == '.') {
+    r->p++;
+    if (!read_digits(r)) return false;
+  }
+  if (*r->p == 'e' || *r->p == 'E') {
+    r->p++;
+    if (*r->p == '+' || *r->p == '-') r->p++;
+    if (!read_digits(r)) return false;
+  }
+  return true;
 }
 
-static bool take_finding(report_reader *r, const char *id, size_t id_len, const char *verdict, size_t verdict_len) {
+static uint32_t verdict_of(json_text name) {
+  for (uint32_t v = TMT_V_KILLED; v <= TMT_V_UNEVALUATED; v++) {
+    if (text_is(name, tmt_verdict_name(v))) return v;
+  }
+  return 0;
+}
+
+static bool take_finding(report_reader *r, json_text id, json_text verdict_name) {
   r->findings++;
-  if (!is_id_prefix(id, id_len)) {
-    r->why = "has a finding whose id is not one of tmtc";
+  const uint32_t verdict = verdict_of(verdict_name);
+  if (!id.at || id.len != ID_MAX || !is_id_prefix(id.at, id.len) || !verdict) {
+    r->why = "has a finding without an ID and a verdict of tmtc";
     return false;
   }
-  if (is_settled(verdict, verdict_len)) return true;
-  if (add_candidate(r->cfg, id, id_len) != 0) {
+  /* Another suite changes none of these; whatever else there is was left open */
+  if (verdict == TMT_V_KILLED || verdict == TMT_V_IGNORED || verdict == TMT_V_NON_VIABLE) return true;
+  if (add_candidate(r->cfg, id.at, id.len) != 0) {
     r->why = "does not fit in memory";
     return false;
   }
@@ -133,53 +177,72 @@ static bool take_finding(report_reader *r, const char *id, size_t id_len, const 
   return true;
 }
 
-static bool read_value(report_reader *r, int depth) {
-  skip_ws(r);
-  const char *text;
-  size_t len;
-  if (*r->p == '"') return read_string(r, &text, &len);
-  if (*r->p != '{' && *r->p != '[') {
-    size_t n = strspn(r->p, "+-.0123456789abcdefghijklmnopqrstuvwxyzE");
-    r->p += n;
-    return n > 0;
-  }
-  if (depth >= REPORT_DEPTH_MAX) return false;
-  const bool object = *r->p == '{';
-  const char close = object ? '}' : ']';
-  const char *id = NULL, *verdict = NULL;
-  size_t id_len = 0, verdict_len = 0;
+static bool read_value(report_reader *r, report_place place, int depth);
+
+static bool read_array(report_reader *r, report_place place, int depth) {
   r->p++;
   skip_ws(r);
-  for (bool first = true; *r->p != close; first = false) {
-    if (!first) {
-      if (*r->p != ',') return false;
-      r->p++;
-      skip_ws(r);
-    }
-    if (object) {
-      if (!read_string(r, &text, &len)) return false;
-      skip_ws(r);
-      if (*r->p != ':') return false;
-      r->p++;
-      skip_ws(r);
-      const bool is_id = text_is(text, len, "id"), is_verdict = text_is(text, len, "verdict");
-      if ((is_id || is_verdict) && *r->p == '"') {
-        if (!read_string(r, is_id ? &id : &verdict, is_id ? &id_len : &verdict_len)) return false;
-        skip_ws(r);
-        continue;
-      }
-    }
-    if (!read_value(r, depth + 1)) return false;
+  for (bool first = true; *r->p != ']'; first = false) {
+    if (!first && *r->p++ != ',') return false;
+    if (!read_value(r, place == PLACE_FINDINGS ? PLACE_FINDING : PLACE_OTHER, depth + 1)) return false;
+  }
+  r->p++;
+  return true;
+}
+
+static bool read_object(report_reader *r, report_place place, int depth) {
+  json_text id = {0}, verdict = {0}, type = {0}, ignored;
+  bool whole_report = false;
+  r->p++;
+  skip_ws(r);
+  for (bool first = true; *r->p != '}'; first = false) {
+    json_text key;
+    if (!first && *r->p++ != ',') return false;
     skip_ws(r);
+    if (!read_string(r, &key)) return false;
+    skip_ws(r);
+    if (*r->p++ != ':') return false;
+    skip_ws(r);
+    if (*r->p == '"') {
+      json_text *into = text_is(key, "id") ? &id : text_is(key, "verdict") ? &verdict :
+                        text_is(key, "type") ? &type : &ignored;
+      if (!read_string(r, into)) return false;
+      skip_ws(r);
+      continue;
+    }
+    const bool findings = place == PLACE_ROOT && *r->p == '[' && text_is(key, "findings");
+    whole_report |= findings;
+    if (!read_value(r, findings ? PLACE_FINDINGS : PLACE_OTHER, depth + 1)) return false;
   }
   r->p++;
-  return !id || !verdict || take_finding(r, id, id_len, verdict, verdict_len);
+  if (place == PLACE_OTHER || whole_report) return true;
+  if (place == PLACE_ROOT && text_is(type, "summary")) return true; /* the first line of a jsonl report */
+  return take_finding(r, id, verdict);
+}
+
+/* One value and the space around it */
+static bool read_value(report_reader *r, report_place place, int depth) {
+  json_text text;
+  bool ok;
+  if (depth >= REPORT_DEPTH_MAX) return false;
+  skip_ws(r);
+  if (*r->p == '{') {
+    ok = read_object(r, place, depth);
+  } else if (place == PLACE_FINDING) {
+    ok = take_finding(r, (json_text){0}, (json_text){0});
+  } else if (*r->p == '[') {
+    ok = read_array(r, place, depth);
+  } else {
+    ok = *r->p == '"' ? read_string(r, &text) : read_scalar(r);
+  }
+  skip_ws(r);
+  return ok;
 }
 
 static int load_report(tmt_config *cfg, const char *path, const char *buf, char *err, size_t err_cap) {
   report_reader r = { .p = buf, .cfg = cfg };
   for (skip_ws(&r); *r.p; skip_ws(&r)) {
-    if (*r.p == '{' && read_value(&r, 0)) continue;
+    if (*r.p == '{' && read_value(&r, PLACE_ROOT, 0)) continue;
     snprintf(err, err_cap, "--candidates-from: '%.300s' %s", path,
              r.why ? r.why : "is not a complete tmtc JSON or JSONL report");
     return -1;
@@ -275,42 +338,73 @@ void tmt_candidates_warn_unmatched(const tmt_config *cfg) {
 
 /* ---- Targets that send signals ---- */
 
-const char *tmt_source_signal_call(const char *src) {
-  static const char *const calls[] = { "kill", "killpg", "tgkill", "sigqueue", "pidfd_send_signal" };
-  char before = 0, before2 = 0; /* the last two characters that are no space */
-  for (const char *p = src; *p;) {
-    if (p[0] == '/' && p[1] == '/') {
-      p += strcspn(p, "\n");
-    } else if (p[0] == '/' && p[1] == '*') {
-      const char *end = strstr(p + 2, "*/");
-      if (!end) return NULL;
-      p = end + 2;
-    } else if (*p == '"' || *p == '\'') {
-      const char quote = *p++;
-      while (*p && *p != quote && *p != '\n') p += p[0] == '\\' && p[1] ? 2 : 1;
-      if (*p) p++;
-      before2 = 0;
-      before = quote;
-    } else if (isalnum((unsigned char)*p) || *p == '_') {
-      const char *word = p;
-      while (isalnum((unsigned char)*p) || *p == '_') p++;
-      const size_t len = (size_t)(p - word);
-      const bool member = before == '.' || (before == '>' && before2 == '-');
-      before2 = 0;
-      before = p[-1];
-      if (member || p[strspn(p, " \t\r\n")] != '(') continue;
-      for (size_t i = 0; i < sizeof(calls) / sizeof(calls[0]); i++) {
-        if (text_is(word, len, calls[i])) return calls[i];
-      }
+typedef struct c_token_s {
+  const char *at;
+  size_t len; /* 0 at the end; a string or character literal is one token */
+} c_token;
+
+static bool is_word_char(char c) {
+  return isalnum((unsigned char)c) || c == '_';
+}
+
+static bool token_is(c_token t, const char *want) {
+  return t.len == strlen(want) && memcmp(t.at, want, t.len) == 0;
+}
+
+/* The next token from *p on, comments left out; moves *p past it */
+static c_token next_token(const char **p) {
+  const char *s = *p;
+  for (;;) {
+    while (isspace((unsigned char)*s)) s++;
+    if (s[0] == '/' && s[1] == '/') {
+      s += strcspn(s, "\n");
+    } else if (s[0] == '/' && s[1] == '*') {
+      const char *end = strstr(s + 2, "*/");
+      s = end ? end + 2 : s + strlen(s);
     } else {
-      if (!isspace((unsigned char)*p)) {
-        before2 = before;
-        before = *p;
-      }
-      p++;
+      break;
     }
   }
-  return NULL;
+  const char *start = s;
+  if (*s == '"' || *s == '\'') {
+    s++;
+    while (*s && *s != *start && *s != '\n') s += s[0] == '\\' && s[1] ? 2 : 1;
+    if (*s) s++;
+  } else if (is_word_char(*s)) {
+    while (is_word_char(*s)) s++;
+  } else if (s[0] == '-' && s[1] == '>') {
+    s += 2;
+  } else if (*s) {
+    s++;
+  }
+  *p = s;
+  return (c_token){ start, (size_t)(s - start) };
+}
+
+/* `int kill(`: a word before the name makes it a declaration, but for the few that start an expression */
+static bool starts_declaration(c_token before) {
+  return before.len && is_word_char(*before.at) && !token_is(before, "return") && !token_is(before, "else") &&
+         !token_is(before, "do");
+}
+
+const char *tmt_source_signal_call(const char *src) {
+  static const char *const calls[] = { "kill", "killpg", "tgkill", "sigqueue", "pidfd_send_signal" };
+  c_token before = {0};
+  for (const char *p = src;;) {
+    const c_token word = next_token(&p);
+    if (!word.len) return NULL;
+    const char *name = NULL;
+    for (size_t i = 0; i < sizeof(calls) / sizeof(calls[0]); i++) {
+      if (token_is(word, calls[i])) name = calls[i];
+    }
+    if (name && !token_is(before, ".") && !token_is(before, "->") && !starts_declaration(before)) {
+      const char *ahead = p;
+      c_token after = next_token(&ahead);
+      if (token_is(before, "(") && token_is(after, ")")) after = next_token(&ahead); /* (kill)(pid, 9) */
+      if (token_is(after, "(")) return name;
+    }
+    before = word;
+  }
 }
 
 void tmt_warn_signal_targets(const char *abs_proj, const tmt_mutant_list *mutants) {

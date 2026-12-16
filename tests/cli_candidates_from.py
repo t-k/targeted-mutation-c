@@ -141,6 +141,18 @@ class Candidates(unittest.TestCase):
                 got = self.analyze("few", "--format", "json", "--candidates-from", self.write(json.dumps(report)))
                 self.assertEqual(set(self.judged(got)), {sorted(self.killed)[0]})
 
+    def test_other_fields(self):
+        # What surrounds the findings is read past, also when it looks like one
+        other = {"id": STALE, "verdict": "input-gap", "n": [-1.5e+3, 0, 2E-1, True, False, None, [], {}, [[1], {"a": "}"}]],
+                 "s": "\"\\/\b\f\n\r\t\u0001]"}
+        one = sorted(self.killed)[0]
+        report = {"x": other, "findings": [{"x": other, "id": one, "verdict": "input-gap"}], "y": [other]}
+        for text in (json.dumps(report, indent=1), json.dumps({"type": "summary", "x": other}) + "\n"
+                     + json.dumps(report["findings"][0]) + "\n"):
+            got = self.analyze("few", "--format", "json", "--candidates-from", self.write(text))
+            self.assertEqual(set(self.judged(got)), {one})
+            self.assertNotIn("matched no mutant", got.stderr)
+
     def test_nothing_left(self):
         # Every mutant settled: none is judged, rather than all
         report = {"findings": [{"id": m["id"], "verdict": v} for m, v in
@@ -148,6 +160,9 @@ class Candidates(unittest.TestCase):
         got = self.analyze("few", "--format", "json", "--candidates-from", self.write(json.dumps(report)))
         self.assertEqual(self.judged(got), {})
         self.assertIn("selected 0 of 3 mutants", got.stderr)
+        one = sorted(self.open)[0]
+        got = self.analyze("few", "--format", "json", "--candidates-from", self.write(json.dumps(report)), "--candidate", one)
+        self.assertEqual(set(self.judged(got)), {one})
 
     def test_selected_by_rule_or_shard_is_matched(self):
         ids = self.write("".join(i + "\n" for i in self.open))
@@ -169,10 +184,21 @@ class Candidates(unittest.TestCase):
             "cut": (self.reports["json"][:-40], ["not a complete tmtc JSON or JSONL report"]),
             "cut line": (self.reports["jsonl"][:-5], ["not a complete tmtc JSON or JSONL report"]),
             "no findings": ('{"findings": []}', ["holds no findings"]),
-            "other": ('{"a": 1}', ["holds no findings"]),
+            "summary only": ('{"type": "summary"}', ["holds no findings"]),
+            "other": ('{"a": 1}', ["has a finding without"]),
+            "elsewhere": (json.dumps({"findings": [], "x": {"id": one, "verdict": "input-gap"}}), ["holds no findings"]),
             "deep": ('{"a":' + "[" * 100000, ["not a complete tmtc JSON or JSONL report"]),
-            "bad id": ('{"findings":[{"id":"x y","verdict":"input-gap"}]}', ["finding"]),
         }
+        good = '{"id":"%s","verdict":"killed"}' % one
+        for finding in ('{"id":"x y","verdict":"input-gap"}', '{"id":"%s","verdict":"input-gap"}' % one[:15],
+                        '{"id":"%s","verdict":null}' % one, '{"id":"%s"}' % one, '{"verdict":"killed"}', '"text"', "[]",
+                        '{"id":"%s","verdict":"survived"}' % one, '{"id":"%s","verdict":"\\u006billed"}' % one):
+            bad[f"finding {finding}"] = ('{"findings":[%s,%s]}' % (good, finding), ["has a finding without"])
+            if finding[0] == "{":
+                bad[f"line {finding}"] = (f"{good}\n{finding}\n", ["has a finding without"])
+        for value in ("garbage", '"\\q"', '"\\u00g0"', '"a\nb"', "-", "1.", "1e", "truefalse", "[1 2]", "[1,]", "{1:2}",
+                      '{"a" 1}', '{"a":1 "b":2}', ""):
+            bad[f"value {value}"] = ('{"findings":[%s],"x":%s}' % (good, value), ["not a complete tmtc"])
         for name, (text, says) in bad.items():
             with self.subTest(name=name):
                 self.refused("--candidates-from", self.write(text), says=says)
@@ -184,18 +210,17 @@ class Candidates(unittest.TestCase):
         self.assertIn("--candidates-from requires a path", result.stderr)
 
     def test_signal_warning(self):
-        cases = {
-            "int kill(int, int);\nint f(int a) { if (a < 3) return kill (a, 0); return 0; }\n": "kill",
-            "int killpg(int, int);\nint f(int a) { return a < 3 ? killpg(a, 0) : 0; }\n": "killpg",
-            "int kill(int, int);\nint f(int a) { return a < 3 ? 1 : a > kill(a, 0); }\n": "kill",
-            "int f(int a) { return a < 3; } // kill(a, 9)\n": None,
-            "struct s { int (*kill)(int); };\nint f(struct s t, int a) { return a < 3 ? t.kill(a) : 0; }\n": None,
-            "/* kill(1, 9) */ int f(int a) { return a < 3; }\n": None,
-            'const char *s = "\\"kill(1)";\nint f(int a) { return a < 3; }\n': None,
-            "int overkill(int a) { return a < 3; }\n": None,
-            "int kill_all(int a) { return a < 3; }\n": None,
-            "struct s { int (*kill)(int); };\nint f(struct s *p, int a) { return a < 3 ? p->kill(a) : 0; }\n": None,
-        }
+        names = ("kill", "killpg", "tgkill", "sigqueue", "pidfd_send_signal")
+        declared = "".join(f"int {name}(int, int);\n" for name in names)
+        test = declared + "int f(int a) { if (a < 3) %s; return 0; }\n"
+        cases = {test % f"{call}(a, 0)": call for call in names}
+        for text in ("return kill (a, 0)", "(void)kill(a, 0)", "(kill)(a, 0)", "kill /* x */ (a, 0)", "kill // x\n(a, 0)",
+                     "return a > kill(a, 0)", "{} else kill(a, 0)", "do kill(a, 0); while (0)", "f('\"'); kill(a, 0)"):
+            cases[test % text] = "kill"
+        for text in ("p->kill(a)", "q.kill(a)", "f(a) // kill(a, 9)\n", "f(a) /* kill(a, 9) */", "(void)\"\\\"kill(1)\"",
+                     "overkill(a)", "kill_all(a)", "(void)kill"):
+            cases["struct s { int (*kill)(int); } *p, q; int overkill(int), kill_all(int);\n"
+                  + test % text] = None
         for source, name in cases.items():
             with self.subTest(source=source):
                 (self.proj / "sig.c").write_text(source)
@@ -209,9 +234,10 @@ class Candidates(unittest.TestCase):
                     self.assertNotIn("PID namespace", got.stderr)
         # analyze says so too (signal 0 to itself), and only for a file that has a selected mutant
         (self.proj / "sig.c").write_text(
-            "#include <signal.h>\n#include <unistd.h>\nint f(int a) { return a < 3 ? kill(getpid(), 0) : 1; }\n")
+            "#define _POSIX_C_SOURCE 200809L\n#include <signal.h>\n#include <unistd.h>\nint f(int a) { return a < 3 ? kill(getpid(), 0) : 1; }\n")
         (self.proj / "sig_test.c").write_text("int f(int); int main(void) { return 0; }\n")
-        got = self.analyze("sig", "--format", "json")
+        got = self.analyze("sig", "--format", "json", "--quiet")
+        self.assertTrue(self.judged(got))
         self.assertIn("sig.c calls kill()", got.stderr)
         got = self.analyze("sig", "--format", "json", "--candidate", STALE)
         self.assertNotIn("PID namespace", got.stderr)
