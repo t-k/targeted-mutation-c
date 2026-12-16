@@ -954,6 +954,7 @@ static int runner_exec(tmt_setup_progress *phase, const char *cmd, const char *c
   if (pid == 0) {
     /* Dedicated process group so timeout/interrupt reaps all grandchildren */
     setpgid(0, 0);
+    tmt_guard_started();
     close(err_pipe[0]);
     int devnull = open("/dev/null", O_RDONLY);
     if (devnull >= 0) { dup2(devnull, STDIN_FILENO); close(devnull); }
@@ -1018,6 +1019,8 @@ static int runner_exec(tmt_setup_progress *phase, const char *cmd, const char *c
   int status = 0;
   bool reaped = false;
   bool status_valid = false;
+  tmt_proc_tree tree = {0}; /* what it had started when it was told to stop */
+  double grace = kill_grace_sec > 0.0 ? kill_grace_sec : 0.1;
 
   while (!reaped) {
     /* Drain stderr pipe with bounded chunks per iteration so waitpid/timeout are never starved */
@@ -1056,9 +1059,12 @@ static int runner_exec(tmt_setup_progress *phase, const char *cmd, const char *c
     int wid = waitid(P_PID, (id_t)pid, &si, WEXITED | WNOHANG | WNOWAIT);
     if (wid == 0 && si.si_pid == pid) {
       if (sent_term || g_interrupted_sig != 0) {
-        /* Ensure no orphan grandchildren survive in the process group while PGID is still valid */
-        kill(-pid, SIGKILL);
+        /* The shell may end at once: what it started has the same grace */
+        while (sent_term && tmt_now_sec() - term_sent_at < grace && tmt_proc_tree_signal(&tree, 0) > 0) poll(NULL, 0, 20);
+        /* Ensure no orphan grandchildren survive while PGID is still valid */
+        tmt_proc_tree_kill(&tree, pid);
       }
+      tmt_guard_ended(pid);
       pid_t wr;
       while ((wr = waitpid(pid, &status, 0)) < 0 && errno == EINTR) {}
       status_valid = (wr == pid);
@@ -1083,11 +1089,14 @@ static int runner_exec(tmt_setup_progress *phase, const char *cmd, const char *c
     bool need_kill = (g_interrupted_sig != 0) || (timeout_sec > 0.0 && (now - t0) >= timeout_sec);
     if (need_kill && !sent_term) {
       if (timeout_sec > 0.0 && (now - t0) >= timeout_sec) out->timed_out = true;
+      tmt_proc_tree_add(&tree, pid);
       kill(-pid, SIGTERM);
+      (void)tmt_proc_tree_signal(&tree, SIGTERM);
       sent_term = true;
       term_sent_at = now;
-    } else if (sent_term && (now - term_sent_at) >= (kill_grace_sec > 0.0 ? kill_grace_sec : 0.1)) {
-      kill(-pid, SIGKILL);
+    } else if (sent_term && (now - term_sent_at) >= grace) {
+      tmt_proc_tree_kill(&tree, pid);
+      tmt_guard_ended(pid);
       out->forced_kill = true;
       pid_t wr;
       while ((wr = waitpid(pid, &status, 0)) < 0 && errno == EINTR) {}
@@ -1117,6 +1126,8 @@ static int runner_exec(tmt_setup_progress *phase, const char *cmd, const char *c
       poll(NULL, 0, wait_ms);
     }
   }
+
+  tmt_proc_tree_free(&tree);
 
   /* Drain remaining buffered stderr until EAGAIN/EOF (capped at 1 MiB so orphan writers cannot starve parent) */
   if (!err_eof && err_pipe[0] >= 0) {

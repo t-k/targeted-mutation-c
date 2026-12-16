@@ -607,6 +607,23 @@ void tmt_runner_install_signal_handlers(void);
 /* Each command gets a TMPDIR of its own under the inherited one, removed once it ends (the default),
    or the inherited TMPDIR itself */
 void tmt_runner_set_private_tmpdir(bool on);
+/* proc_guard.c */
+typedef struct {
+  pid_t pid;
+  uint64_t start; /* with the pid, names one process for good */
+} tmt_proc_id;
+typedef struct {
+  tmt_proc_id *items;
+  size_t count, cap;
+} tmt_proc_tree;
+bool tmt_proc_tree_add(tmt_proc_tree *tree, pid_t root);
+size_t tmt_proc_tree_signal(const tmt_proc_tree *tree, int sig);
+void tmt_proc_tree_kill(tmt_proc_tree *tree, pid_t pgid);
+void tmt_proc_tree_free(tmt_proc_tree *tree);
+void tmt_guard_start(void);
+void tmt_guard_started(void);
+void tmt_guard_ended(pid_t pgid);
+
 void tmt_runner_spawn_lock(void);
 void tmt_runner_spawn_unlock(void);
 bool tmt_runner_shared_tmpdir_in_project(const char *abs_proj);

@@ -1,0 +1,112 @@
+"""No process of a stopped command outlives the run: timeouts, signals, and tmtc itself killed."""
+import csv
+import os
+from pathlib import Path
+import signal
+import subprocess
+import sys
+import time
+
+tmtc, scratch, table = sys.argv[1:]
+
+# argv: pid file, kind, term. Each writes its pid. The last process of the chain loops, as a mutant that never ends does
+LOOP = """import os, signal, subprocess, sys, time
+pids, kind, term = sys.argv[1:]
+with open(pids, "a") as f:
+    print(os.getpid(), file=f)
+if kind == "own_group":
+    subprocess.Popen([sys.executable, __file__, pids, "group", term], start_new_session=True).wait()
+    sys.exit()
+if term == "ignored":
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+while True:
+    time.sleep(.05)
+"""
+
+
+def alive(pid):
+    out = subprocess.run(["ps", "-o", "stat=,command=", "-p", str(pid)], capture_output=True, text=True).stdout.strip()
+    return bool(out) and not out.startswith("Z") and "loop.py" in out
+
+
+def wait_for(what, seconds):
+    deadline = time.time() + seconds
+    while time.time() < deadline:
+        if what():
+            return True
+        time.sleep(.05)
+    return False
+
+
+def check(root, row):
+    root.mkdir()
+    (root / "a.c").write_text("int hit(int x) { return x >= 6; }\n")
+    (root / "main.c").write_text("int hit(int);\nint main(void) { return !hit(6) || hit(5); }\n")
+    (root / "loop.py").write_text(LOOP)
+    pids = root / "pids"
+    loop = f"{sys.executable} loop.py {pids} {'own_group' if row['Child'] == 'nested' else row['Child']} {row['Term']}"
+    build, test = "$CC main.c a.c -o app", "./app"
+    if row["Command"] == "build":
+        build += " && " + loop
+    else:
+        test = loop
+    args = [tmtc, "analyze", "--no-config", "--dir", str(root), "--kill-grace", "0.5", "--build-cmd", build, "--test-cmd", test]
+    if row["Stop"] == "timeout":
+        args += ["--build-timeout", "2", "--baseline-timeout", "2"]
+    args.append("a.c")
+    if row["Child"] == "nested":  # a tmtc that another tmtc's test runs
+        inner = " ".join(f"'{a}'" for a in args)
+        outer = root.parent / (root.name + "-outer")
+        outer.mkdir()
+        (outer / "b.c").write_text("int main(void) { return 6 >= 7; }\n")
+        args = [tmtc, "analyze", "--no-config", "--dir", str(outer), "--kill-grace", "0.5", "--build-cmd", "$CC b.c -o b",
+                "--test-cmd", "env -u CC " + inner.replace("--build-timeout' '2'", "--build-timeout' '0'")
+                .replace("--baseline-timeout' '2'", "--baseline-timeout' '0'"), "--baseline-timeout",
+                "4" if row["Stop"] == "timeout" else "0", "b.c"]
+    run = subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    want = 1 if row["Child"] == "group" else 2
+    started = []
+    try:
+        assert wait_for(lambda: pids.exists() and len(pids.read_text().split()) >= want, 30), row
+        time.sleep(.2)  # it may be about to ignore SIGTERM
+        if row["Stop"] != "timeout":
+            run.send_signal(signal.SIGKILL if row["Stop"] == "killed" else signal.SIGINT)
+        _, err = run.communicate(timeout=30)
+        started = [int(p) for p in pids.read_text().split()]
+        # a tmtc that was killed cannot wait for them itself
+        assert wait_for(lambda: not any(alive(p) for p in started), 8), (row, started, err[-800:])
+    finally:
+        run.kill()
+        for pid in started or [int(p) for p in (pids.read_text().split() if pids.exists() else [])]:
+            if alive(pid):
+                os.kill(pid, signal.SIGKILL)
+
+
+def check_left_running(root):
+    """A program that a command which ends by itself leaves running is the project's own."""
+    root.mkdir()
+    (root / "a.c").write_text("int main(void) { return 6 >= 7; }\n")
+    (root / "loop.py").write_text(LOOP)
+    pids = root / "pids"
+    build = f"$CC a.c -o app && {{ [ -f {pids} ] || {sys.executable} loop.py {pids} group obeyed > /dev/null 2>&1 & }} && while [ ! -s {pids} ]; do sleep .05; done"
+    subprocess.run([tmtc, "analyze", "--no-config", "--dir", str(root), "--build-cmd", build, "--test-cmd", "./app", "a.c"],
+                   capture_output=True, timeout=60)
+    time.sleep(.5)
+    pid = int(pids.read_text().split()[0])
+    assert alive(pid)
+    os.kill(pid, signal.SIGKILL)
+
+
+base = Path(scratch).resolve()
+base.mkdir(parents=True, exist_ok=True)
+with open(table) as cases:
+    rows = list(csv.DictReader(cases, delimiter="\t"))
+failed = []
+for i, row in enumerate(rows):
+    try:
+        check(base / str(i), row)
+    except AssertionError as error:
+        failed.append(error)
+assert not failed, "\n".join(str(f)[:700] for f in failed)
+check_left_running(base / "left-running")
+print(f"[cli] No process of a stopped command is left ({len(rows)} cases).")

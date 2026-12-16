@@ -1,0 +1,6 @@
+Stop	Child	Term	Command
+killed	group	obeyed	build
+killed	nested	obeyed	build
+timeout	nested	ignored	test
+interrupt	group	obeyed	test
+timeout	group	obeyed	test

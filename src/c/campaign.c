@@ -4089,6 +4089,7 @@ static int run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_s
   memset(stats, 0, sizeof(*stats));
   double t_start = tmt_now_sec();
   tmt_runner_install_signal_handlers();
+  tmt_guard_start();
   tmt_runner_set_private_tmpdir(!cfg->shared_tmpdir);
   note_machine_load(cfg);
 
