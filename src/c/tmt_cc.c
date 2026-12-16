@@ -734,7 +734,7 @@ static int begin_link(const char *link_out, link_target *t) {
   errno = 0;
   if (restore && kind == 'R') {
     /* The first one saved is what stood there before the run */
-    made = tmt_copy_file(t->path, AT_FDCWD, saved) == 0;
+    made = tmt_copy_file(AT_FDCWD, t->path, AT_FDCWD, saved) == 0;
   }
   bool kept = !restore || kind == 'B' || made || errno == EEXIST;
   if ((!kept || !log_link_target(t, kind)) && restore) {

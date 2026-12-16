@@ -260,6 +260,54 @@ def check_unlogged(root, build, test="./bin/app"):
     assert kept[0].name in result.stderr, result
 
 
+def check_unlogged_then_stopped(root):
+    """The same, and then the second try of the build, after a stale object was removed, runs out of time."""
+    app, tmp = project(root)
+    kept, _ = analyze(root, tmp, "--no-config", "--keep-instrumented-outputs")
+    assert kept.returncode == 0 and (root / "a.o").exists(), kept
+    app.unlink()
+    original = plain_program(root, app)
+    other = b"another program\n"
+    (root / "other").write_bytes(other)
+    env = driver(root, f'case "$target" in bin/app) {CC} "$@"; r=$?; {UNWRITABLE}; exit $r;; esac')
+    build = ("if [ -f tried ]; then sleep 60; fi; touch tried; [ -f a.o ] || $CC -c a.c -o a.o; $CC main.c a.o -o tool; "
+             f"$CC main.c a.c -o bin/app || {{ {REPLACE}; }}")
+    result, _ = analyze(root, tmp, "--no-config", "--restore-outputs", "--build-timeout", "8", env=env, build=build)
+    assert result.returncode == 1 and "retrying the build once" in result.stderr, result
+    saved = [p for p in tmp.rglob("*") if p.is_file() and p.read_bytes() == original]
+    assert app.read_bytes() == other and len(saved) == 1 and saved[0].name in result.stderr, (saved, result)
+
+
+def check_unlogged_then_cut(root):
+    """The end of a first link could not be logged; a second one is stopped before it writes anything."""
+    app, tmp = project(root)
+    original = plain_program(root, app)
+    env = driver(root, f'case "$target" in bin/app) [ -f second ] && {{ touch started; sleep 30; }}; touch second; echo partial > bin/app; '
+                       f'{UNWRITABLE}; exit 1;; esac')
+    build = BUILD + ' || { rm "$TMT_OUTPUTS_LOG"; mv outputs.log "$TMT_OUTPUTS_LOG"; $CC main.c a.o -o bin/app; }'
+    run = subprocess.Popen([tmtc, "analyze", "--dir", str(root), "--no-config", "--restore-outputs", "--build-cmd", build,
+                            "--test-cmd", "true", "a.c"], env=dict(os.environ, TMPDIR=str(tmp), **env), stdout=subprocess.PIPE,
+                           stderr=subprocess.PIPE, text=True)
+    deadline = time.time() + 60
+    while not (root / "started").exists() and run.poll() is None and time.time() < deadline:
+        time.sleep(.02)
+    run.send_signal(signal.SIGINT)
+    _, err = run.communicate(timeout=60)
+    saved = [p for p in tmp.rglob("*") if p.is_file() and p.read_bytes() == original]
+    assert app.read_text() == "partial\n" and len(saved) == 1 and saved[0].name in err, (saved, err)
+
+
+def check_other_directory(root):
+    """The program was moved into a new directory at the old path: that is another place, left as it is."""
+    app, tmp = project(root)
+    original = plain_program(root, app)
+    result, _ = analyze(root, tmp, "--no-config", "--restore-outputs", "--report-only",
+                        test="./bin/app && mv bin old && mkdir bin && mv old/app bin/app")
+    saved = [p for p in tmp.rglob("*") if p.is_file()]
+    assert app.exists() and "still instrumented (bin/app)" in result.stderr, result
+    assert len(saved) == 1 and saved[0].read_bytes() == original and saved[0].name in result.stderr, (saved, result)
+
+
 def check_unremovable(root):
     """When the instrumented program cannot be removed, the saved one is kept and named."""
     app, tmp = project(root)
@@ -340,6 +388,9 @@ REPLACE = "cp other bin/new && mv bin/new bin/app"
 check_unlogged(Path(scratch).resolve() / "unlogged", BUILD)
 check_unlogged(Path(scratch).resolve() / "unlogged-fallback", f"{BUILD} || {{ {REPLACE}; false; }}")
 check_unlogged(Path(scratch).resolve() / "unlogged-replaced", BUILD + " || true", REPLACE)
+check_unlogged_then_stopped(Path(scratch).resolve() / "unlogged-stopped")
+check_unlogged_then_cut(Path(scratch).resolve() / "unlogged-cut")
+check_other_directory(Path(scratch).resolve() / "other-directory")
 check_unremovable(Path(scratch).resolve() / "unremovable")
 check_unrecorded(Path(scratch).resolve() / "unrecorded")
 check_several(Path(scratch).resolve() / "several")

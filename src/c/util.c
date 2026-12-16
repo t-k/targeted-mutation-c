@@ -178,8 +178,8 @@ int tmt_write_file_atomic(const char *path, const void *data, size_t len) {
   return 0;
 }
 
-int tmt_copy_file(const char *src, int dirfd, const char *dst) {
-  int in = open(src, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+int tmt_copy_file(int srcfd, const char *src, int dirfd, const char *dst) {
+  int in = openat(srcfd, src, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
   if (in < 0) return -1;
   struct stat st;
   int out = fstat(in, &st) == 0 && S_ISREG(st.st_mode) ? openat(dirfd, dst, O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC, 0600) : -1;

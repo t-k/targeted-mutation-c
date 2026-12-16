@@ -413,7 +413,7 @@ int tmt_write_file_atomic(const char *path, const void *data, size_t len);
 int tmt_mkdir_p(const char *path);
 /* A copy of a regular file with its mode and times, at a path (relative to dirfd, as for openat)
    that must not exist yet */
-int tmt_copy_file(const char *src, int dirfd, const char *dst);
+int tmt_copy_file(int srcfd, const char *src, int dirfd, const char *dst);
 void tmt_sha256(const uint8_t *data, size_t len, uint8_t out[32]);
 void tmt_sha256_hex(const uint8_t *data, size_t len, char out[65]);
 int tmt_sha256_file_hex(const char *path, char out[65]);
@@ -589,6 +589,7 @@ typedef struct tmt_proc_result_s {
   bool timed_out;
   bool grace_exited;
   bool forced_kill;
+  bool stopped; /* by tmtc, or never begun: the limit had passed, or a signal come */
   bool spawn_failed;
   int failure_errno;
   const char *failure_step;
@@ -617,25 +618,27 @@ typedef struct {
   bool told;      /* it got SIGTERM */
   bool left_to_other; /* that one stops it, or one above */
   bool in_group;  /* the command's own */
-  bool shared, shared_told; /* the guard knows of it, and that it was told */
 } tmt_proc_id;
 typedef struct {
   tmt_proc_id *items;
   size_t count, cap;
-  pid_t guard; /* in the group, and not one of these */
-  bool blind;  /* no process table just now: only the group is known */
-  bool group_told; /* the group got SIGTERM as one */
-  bool begun;  /* the guard was told that the stop has begun */
-  int note;    /* a socket to the guard, when guard is set: what the tree holds */
-} tmt_proc_tree;
-bool tmt_proc_tree_add(tmt_proc_tree *tree, pid_t root);
-void tmt_proc_tree_hand(tmt_proc_tree *tree);
-void tmt_proc_tree_term(tmt_proc_tree *tree, pid_t root);
-bool tmt_proc_tree_runs(const tmt_proc_tree *tree);
-void tmt_proc_tree_kill(tmt_proc_tree *tree, pid_t root);
+  bool blind;     /* no process table just now: only the group is known, and what was found before */
+  uint64_t group_told; /* when the group got SIGTERM as one, in the unit of start */
+  bool begun;     /* the stop has begun */
+  double begun_at;
+} tmt_proc_tree;  /* what a command that is to be stopped had started */
+typedef enum {
+  TMT_STOP_GOING,
+  TMT_STOP_LEFT,  /* the command had ended by itself: nothing was done */
+  TMT_STOP_DONE,
+  TMT_STOP_FORCED /* some of it ran on until SIGKILL */
+} tmt_stop;
+tmt_stop tmt_stop_step(tmt_proc_tree *tree, pid_t command, double grace, bool ended_too);
 void tmt_proc_tree_free(tmt_proc_tree *tree);
 bool tmt_guard_room(void);
-pid_t tmt_guard_start(pid_t command, int go, int notes);
+pid_t tmt_guard_start(pid_t command, int go, int ctl, double grace);
+void tmt_guard_tell(int ctl, char what);
+int tmt_guard_said(int ctl);
 void tmt_guard_end(pid_t guard);
 
 void tmt_runner_spawn_lock(void);

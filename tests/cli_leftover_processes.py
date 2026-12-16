@@ -119,6 +119,19 @@ def check(root, row):
                 os.kill(pid, signal.SIGKILL)
 
 
+def has_guard(root):
+    """Whether commands run with one: not in most containers, where limits on processes may be out of sight."""
+    root.mkdir()
+    (root / "a.c").write_text("int main(void) { return 6 >= 7; }\n")
+    run = subprocess.Popen([tmtc, "analyze", "--no-config", "--dir", str(root), "--build-cmd", "$CC a.c -o app",
+                            "--test-cmd", f"touch {root}/testing; sleep 30", "a.c"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    assert wait_for((root / "testing").exists, 60)
+    count = len(commands(root))
+    run.send_signal(signal.SIGINT)
+    run.wait(timeout=60)
+    return count > 1
+
+
 def check_left_running(root, stop):
     """A program that a command which ended by itself left running is the project's own, however tmtc ends."""
     root.mkdir()
@@ -144,6 +157,10 @@ base = Path(scratch).resolve()
 base.mkdir(parents=True, exist_ok=True)
 with open(table) as cases:
     rows = list(csv.DictReader(cases, delimiter="\t"))
+if not has_guard(base / "guard"):
+    assert sys.platform != "darwin" and not os.environ.get("GITHUB_ACTIONS")
+    rows = [row for row in rows if row["Stop"] not in ("killed", "both")]
+    print("[cli] No guard here: tmtc being killed is not tested.")
 failed = []
 for i, row in enumerate(rows):
     try:

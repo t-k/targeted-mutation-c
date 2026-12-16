@@ -3,46 +3,60 @@
 \* "partial" is what a link left that failed, or whose output could not be recorded; with no program there before, it stays as after any build.
 \* A link is logged before it starts and after it ends; an interrupt can stop it in between.
 VARIABLES path, first, saved, log, instr, linking, done,
-  base \* what stood at the path when the last link began
-vars == <<path, first, saved, log, instr, linking, done, base>>
+  base,    \* what stood at the path when the last link began
+  unlogged, \* that link ended, and its end could not be logged: the build may go on
+  doubt,   \* what stood there when the last link began may be what an unlogged one left
+  aside,   \* what was moved out of the way at the end
+  kept,    \* the saved program was not put back, and its copy is named
+  stopped  \* the build that logged last was stopped. A link that runs at the end was stopped with it
+vars == <<path, first, saved, log, instr, linking, done, base, unlogged, doubt, aside, kept, stopped>>
 Init == /\ path \in {"none", "plain", "instrumented-before"} /\ first = path
         /\ saved = "none" /\ log = "none" /\ instr = FALSE /\ linking = FALSE /\ done = FALSE /\ base = path
-Begin == /\ ~done /\ ~linking /\ linking' = TRUE
+        /\ unlogged = FALSE /\ doubt = FALSE /\ aside = "none" /\ kept = FALSE /\ stopped = FALSE
+Begin == /\ ~done /\ ~stopped /\ ~linking /\ linking' = TRUE
          /\ saved' = IF saved = "none" /\ path \in {"plain", "foreign"} THEN path ELSE saved
          /\ log' = IF path = "none" /\ saved = "none" THEN log ELSE "begin"
          \* the next output is another file (inode, time) than the one standing there
          /\ base' = IF path = "instrumented" THEN "earlier" ELSE path
-         /\ UNCHANGED <<path, first, instr, done>>
+         /\ doubt' = (unlogged \/ (doubt /\ path = base)) /\ unlogged' = FALSE /\ UNCHANGED <<path, first, instr, done, aside, kept, stopped>>
 \* The linker deletes its output, then writes it piece by piece
-Work == /\ ~done /\ linking /\ path' \in {"none", "partial"} /\ UNCHANGED <<first, saved, log, instr, linking, done, base>>
-Linked == /\ ~done /\ linking /\ path' = "instrumented" /\ instr' = FALSE \* a new file: not the one an earlier link recorded
-          /\ UNCHANGED <<first, saved, log, linking, done, base>>
+Work == /\ ~done /\ ~stopped /\ linking /\ path' \in {"none", "partial"} /\ UNCHANGED <<first, saved, log, instr, linking, done, base, unlogged, doubt, aside, kept, stopped>>
+Linked == /\ ~done /\ ~stopped /\ linking /\ path' = "instrumented" /\ instr' = FALSE \* a new file: not the one an earlier link recorded
+          /\ UNCHANGED <<first, saved, log, linking, done, base, unlogged, doubt, aside, kept, stopped>>
 \* The output is recorded first, the end of the link after it
-Record == /\ ~done /\ linking /\ path = "instrumented" /\ instr' = TRUE
-          /\ UNCHANGED <<path, first, saved, log, linking, done, base>>
-Succeed == /\ ~done /\ linking /\ path = "instrumented" /\ instr /\ linking' = FALSE /\ log' = "ok"
-           /\ UNCHANGED <<path, first, saved, instr, done, base>>
-Unrecorded == /\ ~done /\ linking /\ path = "instrumented" /\ ~instr /\ linking' = FALSE
+Record == /\ ~done /\ ~stopped /\ linking /\ path = "instrumented" /\ instr' = TRUE
+          /\ UNCHANGED <<path, first, saved, log, linking, done, base, unlogged, doubt, aside, kept, stopped>>
+Succeed == /\ ~done /\ ~stopped /\ linking /\ path = "instrumented" /\ instr /\ linking' = FALSE /\ log' = "ok"
+           /\ UNCHANGED <<path, first, saved, instr, done, base, unlogged, doubt, aside, kept, stopped>>
+Unrecorded == /\ ~done /\ ~stopped /\ linking /\ path = "instrumented" /\ ~instr /\ linking' = FALSE
               \* what is logged is the file the link left, even when another one took its place
-              /\ path' \in {"partial", "foreign"} /\ log' = "failed" /\ UNCHANGED <<first, saved, instr, done, base>>
+              /\ path' \in {"partial", "foreign"} /\ log' = "failed" /\ UNCHANGED <<first, saved, instr, done, base, unlogged, doubt, aside, kept, stopped>>
 \* Also recorded first: a command may link and then fail a later step (signing)
-Fail == /\ ~done /\ linking /\ (path = "instrumented" => instr) /\ linking' = FALSE /\ log' = (IF path = "partial" THEN "failed" ELSE "ok")
-        /\ UNCHANGED <<path, first, saved, instr, done, base>>
-\* When the end cannot be logged either, the link fails and the run ends as after an interrupt: linking stays TRUE.
-Rewrite == /\ ~done /\ ~linking /\ path' = "foreign" /\ UNCHANGED <<first, saved, log, instr, linking, done, base>>
-\* Also while a link runs: an interrupt stops the build
+Fail == /\ ~done /\ ~stopped /\ linking /\ (path = "instrumented" => instr) /\ linking' = FALSE /\ log' = (IF path = "partial" THEN "failed" ELSE "ok")
+        /\ UNCHANGED <<path, first, saved, instr, done, base, unlogged, doubt, aside, kept, stopped>>
+\* When the end cannot be logged either, the link fails, and the build ends or goes on
+Unlogged == /\ ~done /\ ~stopped /\ linking /\ linking' = FALSE /\ unlogged' = TRUE
+            /\ UNCHANGED <<path, first, saved, log, instr, done, base, doubt, aside, kept, stopped>>
+Rewrite == /\ ~done /\ ~linking /\ path' = "foreign" /\ UNCHANGED <<first, saved, log, instr, linking, done, base, unlogged, doubt, aside, kept, stopped>>
+Stop == ~done /\ ~stopped /\ stopped' = TRUE /\ UNCHANGED <<path, first, saved, log, instr, linking, done, base, unlogged, doubt, aside, kept>>
+\* Only a file a failed link is known to have left, or a cut one may have, gives way
 Settle ==
   LET left == IF instr /\ path = "instrumented" THEN "none" ELSE path
-      ours == (log = "begin" /\ linking /\ path # base) \/ path = "partial"
-  IN /\ ~done /\ done' = TRUE
-     /\ path' = IF saved # "none" /\ (left = "none" \/ ours) THEN saved ELSE left
-     /\ UNCHANGED <<first, saved, log, instr, linking, base>>
-Next == Begin \/ Work \/ Linked \/ Record \/ Succeed \/ Unrecorded \/ Fail \/ Rewrite \/ Settle
+      cut == log = "begin" /\ path # base /\ (linking \/ unlogged)
+      ours == (cut /\ stopped) \/ (path = "partial" /\ ~(doubt /\ path = base))
+      unknown == ((cut /\ ~stopped) \/ (doubt /\ path = base)) /\ left # "none"
+      back == saved # "none" /\ ~unknown /\ (left = "none" \/ ours)
+  IN /\ ~done /\ done' = TRUE /\ (linking => stopped)
+     /\ path' = IF back THEN saved ELSE left
+     /\ aside' = IF back THEN left ELSE "none"
+     /\ kept' = (saved # "none" /\ unknown)
+     /\ UNCHANGED <<first, saved, log, instr, linking, base, unlogged, doubt, stopped>>
+Next == Begin \/ Work \/ Linked \/ Record \/ Succeed \/ Unrecorded \/ Fail \/ Unlogged \/ Rewrite \/ Stop \/ Settle
 Safe == /\ saved \notin {"instrumented", "instrumented-before", "partial"}
         \* An interrupt before the record leaves the output only where no program stood
-        /\ (done /\ path = "instrumented") => (linking /\ saved = "none")
+        /\ (done /\ path = "instrumented") => (((linking \/ unlogged) /\ saved = "none") \/ kept)
         \* The user's program is there again unless something else wrote the path
-        /\ (done /\ first = "plain") => path \in {"plain", "foreign"}
-\* What something else wrote stays
-Kept == [][(Settle /\ path = "foreign") => path' = "foreign"]_vars
+        /\ (done /\ first = "plain") => path \in {"plain", "foreign"} \/ kept
+\* What something else wrote stays, or is kept beside its place when the build was stopped after a link without a logged end
+Kept == [][(Settle /\ path = "foreign") => (path' = "foreign" \/ (aside' = "foreign" /\ stopped /\ (linking \/ unlogged)))]_vars
 ====
