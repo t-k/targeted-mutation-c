@@ -90,7 +90,7 @@ static bool table_is_ours(void) {
   const char *pid = strstr(buf, "\nPid:"), *ns = strstr(buf, "\nNSpid:");
   long outer = 0, inner = 0;
   if (!pid || sscanf(pid + 5, "%ld", &outer) != 1 || outer != (long)getpid()) return false;
-  if (!ns) return true; /* before Linux 4.1 */
+  if (!ns) return false; /* it does not tell: then only the group is stopped */
   char line[64];
   snprintf(line, sizeof(line), "%.*s", (int)strcspn(ns + 1, "\n"), ns + 1);
   return sscanf(line + 6, "%ld %ld", &outer, &inner) == 1;
@@ -162,7 +162,7 @@ static void signal_process(const tmt_proc_id *p, int sig) {
     if (sent) return;
     errno = why;
   }
-  if (errno != ENOSYS && errno != EPERM) return; /* EPERM: an older container's filter */
+  if (errno != ENOSYS && errno != EPERM && errno != EACCES) return; /* a container's filter */
 #endif
   if (still_runs(p, &row)) kill(p->pid, sig);
 }
@@ -303,6 +303,10 @@ static bool hear(int notes, tmt_proc_tree *tree) {
   tmt_proc_id p;
   ssize_t got;
   while ((got = read(notes, &p, sizeof(p))) == (ssize_t)sizeof(p)) { /* whole: shorter than PIPE_BUF */
+    if (p.pid == 0) { /* tmtc has no process table, and has signalled the group */
+      tree->blind = true;
+      continue;
+    }
     if (tree->count == tree->cap) {
       size_t ncap = tree->cap ? tree->cap * 2 : 16;
       tmt_proc_id *grown = (tmt_proc_id *)realloc(tree->items, ncap * sizeof(*grown));
@@ -326,7 +330,7 @@ static void guard_main(pid_t tmtc, pid_t command, int notes) {
     }
   }
   (void)hear(notes, &tree);
-  bool stopping = tree.count > 0; /* tmtc had begun: the command's end is no reason to leave the rest alone */
+  bool stopping = tree.count > 0 || tree.blind; /* tmtc had begun: the command's end is no reason to leave the rest alone */
   tmt_proc_tree_add(&tree, command);
   if (!stopping && !command_runs(command)) return;
   double start = tmt_now_sec();
