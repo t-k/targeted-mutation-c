@@ -11,6 +11,9 @@ import subprocess
 import sys
 
 tmtc, scratch, pict_tsv = sys.argv[1], sys.argv[2], sys.argv[3]
+# Of its own: stderr names what other programs leave in a shared one during a run (parser-1a2b.o)
+os.environ["TMPDIR"] = os.path.join(os.path.abspath(scratch), "tmp")
+os.makedirs(os.environ["TMPDIR"], exist_ok=True)
 
 DIAG_TEXT = "fixture parser-only failure"
 BUILD_CMD = "$CC -std=c11 a.c -o a_bin"
