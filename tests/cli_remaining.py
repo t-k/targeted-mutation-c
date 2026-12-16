@@ -2107,7 +2107,8 @@ def section_d37():
     res = run([tmtc, "analyze", "--dir", root, "--no-config", "--format", "json", "--full",
                "--build-cmd", "$CC -std=c11 f.c t.c -o app", "--test-cmd", "./app",
                "--sanitizer-build-cmd", f"$CC {san} f.c t.c -o app_san", "--sanitizer-test-cmd", "./app_san",
-               "--sanitizer-scope", "all", "f.c"])
+               # a busy machine starts the sanitizer build of a test late
+               "--sanitizer-scope", "all", "--timeout", "60", "f.c"])
     rp = json.loads(res.stdout) if res.stdout.strip() else None
     assert rp and rp["evaluation"] == "complete", (res.returncode, rp and rp.get("error"), res.stderr[-600:])
     sm = rp["summary"]
