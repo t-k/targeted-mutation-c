@@ -616,20 +616,25 @@ typedef struct {
   uint64_t by_start;
   bool told;      /* it got SIGTERM */
   bool left_to_other; /* that one stops it, or one above */
-  bool shared;    /* the guard knows of it */
+  bool in_group;  /* the command's own */
+  bool shared, shared_told; /* the guard knows of it, and that it was told */
 } tmt_proc_id;
 typedef struct {
   tmt_proc_id *items;
   size_t count, cap;
   pid_t guard; /* in the group, and not one of these */
-  bool blind;  /* no process table: only the group is known */
+  bool blind;  /* no process table just now: only the group is known */
+  bool group_told; /* the group got SIGTERM as one */
+  bool begun;  /* the guard was told that the stop has begun */
   int note;    /* a socket to the guard, when guard is set: what the tree holds */
 } tmt_proc_tree;
 bool tmt_proc_tree_add(tmt_proc_tree *tree, pid_t root);
+void tmt_proc_tree_hand(tmt_proc_tree *tree);
 void tmt_proc_tree_term(tmt_proc_tree *tree, pid_t root);
 bool tmt_proc_tree_runs(const tmt_proc_tree *tree);
 void tmt_proc_tree_kill(tmt_proc_tree *tree, pid_t root);
 void tmt_proc_tree_free(tmt_proc_tree *tree);
+bool tmt_guard_room(void);
 pid_t tmt_guard_start(pid_t command, int go, int notes);
 void tmt_guard_end(pid_t guard);
 

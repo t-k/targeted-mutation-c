@@ -221,15 +221,6 @@ def check_driver(root):
     assert app.read_bytes() == other and not list(tmp.iterdir()), app.read_bytes()[:40]
     app.unlink()
     original = plain_program(root, app)
-    # A link whose end cannot be logged counts as unfinished
-    env = driver(root, f'case "$target" in bin/app) {CC} "$@"; r=$?; {UNWRITABLE}; exit $r;; esac')
-    unlogged, _ = analyze(root, tmp, "--no-config", "--restore-outputs", env=env)
-    assert app.read_bytes() == original and not list(tmp.iterdir()), (unlogged, list(tmp.iterdir()))
-    # What stood there may be another program's by then: kept beside it, and said
-    aside = [p for p in (root / "bin").glob(".tmtc-aside-*") if p.name in unlogged.stderr]
-    assert len(aside) == 1 and f"as {aside[0].name} " in unlogged.stderr, (aside, unlogged)
-
-
 def check_moved_directory(root, swap):
     """Another directory, or a link to one, stands where the program was: nothing is written there."""
     app, tmp = project(root)
@@ -255,17 +246,17 @@ def check_unreadable_directory(root):
         original = plain_program(root, app)
 
 
-def check_unlogged_and_replaced(root):
-    """The build goes on after a link whose end could not be logged: a program put there since stays, and so does the copy."""
+def check_unlogged(root, build, test="./bin/app"):
+    """The end of a link could not be logged, and it fails: who wrote what stands there is not known.
+    That stays, the program another step put there too, and so does the copy."""
     app, tmp = project(root)
     original = plain_program(root, app)
     other = b"another program\n"
     (root / "other").write_bytes(other)
     env = driver(root, f'case "$target" in bin/app) {CC} "$@"; r=$?; {UNWRITABLE}; exit $r;; esac')
-    result, _ = analyze(root, tmp, "--no-config", "--restore-outputs", "--report-only", env=env, build=BUILD + " || true",
-                        test="cp other bin/new && mv bin/new bin/app")
+    result, _ = analyze(root, tmp, "--no-config", "--restore-outputs", "--report-only", env=env, build=build, test=test)
     kept = [p for p in tmp.rglob("*") if p.is_file()]
-    assert app.read_bytes() == other and len(kept) == 1 and kept[0].read_bytes() == original, (kept, result)
+    assert (app.read_bytes() == other) == ("other" in build + test) and len(kept) == 1 and kept[0].read_bytes() == original, (kept, result)
     assert kept[0].name in result.stderr, result
 
 
@@ -345,7 +336,10 @@ check_driver(Path(scratch).resolve() / "driver")
 check_moved_directory(Path(scratch).resolve() / "moved-link", "ln -s {outside} bin")
 check_moved_directory(Path(scratch).resolve() / "moved-dir", "mkdir bin")
 check_unreadable_directory(Path(scratch).resolve() / "unreadable")
-check_unlogged_and_replaced(Path(scratch).resolve() / "unlogged-replaced")
+REPLACE = "cp other bin/new && mv bin/new bin/app"
+check_unlogged(Path(scratch).resolve() / "unlogged", BUILD)
+check_unlogged(Path(scratch).resolve() / "unlogged-fallback", f"{BUILD} || {{ {REPLACE}; false; }}")
+check_unlogged(Path(scratch).resolve() / "unlogged-replaced", BUILD + " || true", REPLACE)
 check_unremovable(Path(scratch).resolve() / "unremovable")
 check_unrecorded(Path(scratch).resolve() / "unrecorded")
 check_several(Path(scratch).resolve() / "several")

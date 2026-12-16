@@ -20,7 +20,10 @@
 #include <signal.h>
 #include <stdlib.h>
 #include <string.h>
+#include <limits.h>
+#include <sys/resource.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
@@ -102,6 +105,10 @@ static bool table_is_ours(void) {
 #endif
 }
 
+#ifndef __APPLE__
+static bool no_descriptor(int why) { return why == EMFILE || why == ENFILE; }
+#endif
+
 /* Every process, NULL when the table cannot be read */
 static proc_row *process_table(size_t *count) {
   *count = 0;
@@ -134,7 +141,15 @@ static proc_row *process_table(size_t *count) {
   size_t cap = 0;
   for (struct dirent *e; (e = readdir(d)) != NULL;) {
     proc_row row;
-    if (!isdigit((unsigned char)e->d_name[0]) || !look_up((pid_t)atol(e->d_name), &row)) continue;
+    if (!isdigit((unsigned char)e->d_name[0])) continue;
+    errno = 0;
+    if (!look_up((pid_t)atol(e->d_name), &row)) {
+      if (!no_descriptor(errno)) continue;
+      free(rows); /* half a table would hide some */
+      closedir(d);
+      *count = 0;
+      return NULL;
+    }
     if (*count == cap) {
       size_t ncap = cap ? cap * 2 : 256;
       proc_row *grown = (proc_row *)realloc(rows, ncap * sizeof(*grown));
@@ -149,27 +164,57 @@ static proc_row *process_table(size_t *count) {
 #endif
 }
 
-/* Whether p still runs: its pid may name another process by now */
+/* Whether p still runs: its pid may name another process by now. With no descriptor to look with, any
+   process of that pid counts */
 static bool still_runs(const tmt_proc_id *p, proc_row *row) {
-  return look_up(p->pid, row) && !row->zombie && row->start == p->start;
+  errno = 0;
+  if (look_up(p->pid, row)) return !row->zombie && row->start == p->start;
+#ifndef __APPLE__
+  if (no_descriptor(errno)) {
+    memset(row, 0, sizeof(*row));
+    return kill(p->pid, 0) == 0;
+  }
+#endif
+  return false;
 }
 
 /* Signal that very process. Linux: a pidfd keeps naming it between the look and the signal. macOS has
-   no such thing: the look comes right before the signal */
-static void signal_process(const tmt_proc_id *p, int sig) {
+   no such thing: the look comes right before the signal. False when it could not be sent just now */
+static bool signal_process(const tmt_proc_id *p, int sig, pid_t root) {
   proc_row row;
-#if !defined(__APPLE__) && defined(SYS_pidfd_open) && defined(SYS_pidfd_send_signal)
+#ifndef __APPLE__
+  int why = ENOSYS;
+#if defined(SYS_pidfd_open) && defined(SYS_pidfd_send_signal)
   int fd = (int)syscall(SYS_pidfd_open, p->pid, 0);
+  why = errno;
   if (fd >= 0) {
-    bool sent = !still_runs(p, &row) || syscall(SYS_pidfd_send_signal, fd, sig, NULL, 0) == 0;
-    int why = errno;
-    close(fd);
-    if (sent) return;
-    errno = why;
+    errno = 0;
+    bool found = look_up(p->pid, &row);
+    why = errno;
+    if (found || !no_descriptor(why)) {
+      bool sent = !found || row.zombie || row.start != p->start || syscall(SYS_pidfd_send_signal, fd, sig, NULL, 0) == 0;
+      why = errno;
+      close(fd);
+      if (sent) return true;
+    } else {
+      close(fd);
+    }
   }
-  if (errno != ENOSYS && errno != EPERM && errno != EACCES) return; /* a container's filter */
 #endif
-  if (still_runs(p, &row)) kill(p->pid, sig);
+  if (no_descriptor(why)) {
+    /* Without one: whatever is in the command's group is the command's, whoever has the pid */
+    if (getpgid(p->pid) != root) return false;
+    return kill(p->pid, sig) == 0 || errno == ESRCH;
+  }
+  if (why != ENOSYS && why != EPERM && why != EACCES) return true; /* the others: a container's filter */
+  errno = 0;
+  if (!look_up(p->pid, &row)) return !no_descriptor(errno);
+  if (row.zombie || row.start != p->start) return true;
+#else
+  (void)root;
+  if (!still_runs(p, &row)) return true;
+#endif
+  return kill(p->pid, sig) == 0 || errno == ESRCH;
 }
 
 static bool tree_has(const tmt_proc_tree *tree, const proc_row *row) {
@@ -191,7 +236,9 @@ static const proc_row *row_of(const proc_row *rows, size_t n, pid_t pid) {
 static void find_who_stops_it(tmt_proc_tree *tree, tmt_proc_id *p, pid_t root, const proc_row *rows, size_t n) {
   const proc_row *self = row_of(rows, n, p->pid), *up = self;
   p->left_to_other = false;
-  if (!self || self->start != p->start || self->pgid == root) return;
+  if (!self || self->start != p->start) return;
+  p->in_group = self->pgid == root;
+  if (p->in_group) return;
   for (size_t depth = 0; depth < n; depth++) {
     up = row_of(rows, n, up->ppid);
     if (!up || up->zombie || !tree_has(tree, up)) break;
@@ -242,33 +289,53 @@ bool tmt_proc_tree_add(tmt_proc_tree *tree, pid_t root) {
       more = true;
     }
   }
-  for (size_t i = 0; i < tree->count; i++) find_who_stops_it(tree, &tree->items[i], root, rows, n);
+  if (rows) tree->blind = false;
+  for (size_t i = 0; rows && i < tree->count; i++) find_who_stops_it(tree, &tree->items[i], root, rows, n);
   free(rows);
   return tree->count > before;
 }
 
-/* Before the signal: should tmtc die, the guard goes on from there, also when the parents of these
-   are gone by then and nobody could find them any more. A socket, for writing to it without SIGPIPE
-   when something killed the guard; when it is full, the next call tries again */
+/* A socket, for writing to it without SIGPIPE when something killed the guard. The guard reads at
+   once, so a full one is tried again for a moment */
 static bool tell_guard(const tmt_proc_tree *tree, const tmt_proc_id *p) {
-  return tree->guard <= 0 || send(tree->note, p, sizeof(*p), MSG_NOSIGNAL) == (ssize_t)sizeof(*p);
+  if (tree->guard <= 0) return true;
+  for (int tries = 0; tries < 50; tries++) {
+    if (send(tree->note, p, sizeof(*p), MSG_NOSIGNAL) == (ssize_t)sizeof(*p)) return true;
+    if (errno != EAGAIN && errno != EWOULDBLOCK && errno != ENOBUFS && errno != EINTR) return false;
+    poll(NULL, 0, 1);
+  }
+  return false;
 }
 
-/* SIGTERM, once for each of the tree that is not another one's to stop. It does not look for more: the caller may have checked since
-   that the command still runs */
+/* Before any signal: should tmtc die while it stops the tree, the guard goes on from there, also when
+   the parents of these are gone by then and nobody could find them any more */
+void tmt_proc_tree_hand(tmt_proc_tree *tree) {
+  for (size_t i = 0; i < tree->count; i++) {
+    tmt_proc_id *p = &tree->items[i], note = *p;
+    note.told = p->told || !p->left_to_other;
+    if (p->shared && p->shared_told == note.told) continue;
+    if (!tell_guard(tree, &note)) return;
+    p->shared = true;
+    p->shared_told = note.told;
+  }
+}
+
+/* SIGTERM, once for each of the tree that is not another one's to stop. It does not look for more: the
+   caller may have checked since that the command still runs */
 void tmt_proc_tree_term(tmt_proc_tree *tree, pid_t root) {
-  if (tree->count == 0 && !tree->blind) {
-    tree->blind = true; /* no process table: the group at least. The guard ignores it */
-    (void)tell_guard(tree, &(tmt_proc_id){0}); /* names none, but says that the stop has begun */
+  if (tree->count == 0) tree->blind = true; /* no process table: the group at least. The guard ignores it */
+  if (!tree->begun) {
+    tree->begun = true; /* from now on the command's end is no reason to leave the rest alone */
+    (void)tell_guard(tree, &(tmt_proc_id){ .told = tree->blind });
+  }
+  if (tree->blind && !tree->group_told && tree->count == 0) {
+    tree->group_told = true;
     kill(-root, SIGTERM);
   }
   for (size_t i = 0; i < tree->count; i++) {
     tmt_proc_id *p = &tree->items[i];
-    bool tell = !p->told && !p->left_to_other;
-    if (!tell && p->shared) continue;
-    p->told |= tell;
-    p->shared = tell_guard(tree, p);
-    if (tell) signal_process(p, SIGTERM);
+    if (p->told || p->left_to_other) continue;
+    p->told = (p->in_group && tree->group_told) || signal_process(p, SIGTERM, root);
   }
 }
 
@@ -288,13 +355,13 @@ void tmt_proc_tree_kill(tmt_proc_tree *tree, pid_t root) {
     for (size_t i = 0; i < tree->count; i++) {
       proc_row row;
       if (!still_runs(&tree->items[i], &row) || row.stopped) continue;
-      signal_process(&tree->items[i], SIGSTOP);
+      (void)signal_process(&tree->items[i], SIGSTOP, root);
       settled = false;
     }
     if (settled) break;
     poll(NULL, 0, 2);
   }
-  for (size_t i = 0; i < tree->count; i++) signal_process(&tree->items[i], SIGKILL);
+  for (size_t i = 0; i < tree->count; i++) (void)signal_process(&tree->items[i], SIGKILL, root);
   kill(-root, SIGKILL);
 }
 
@@ -349,8 +416,9 @@ static bool hear(int notes, tmt_proc_tree *tree) {
   tmt_proc_id p;
   ssize_t got;
   while ((got = read(notes, &p, sizeof(p))) == (ssize_t)sizeof(p)) { /* datagrams: whole */
-    if (p.pid == 0) { /* tmtc has no process table, and has signalled the group */
-      tree->blind = true;
+    if (p.pid == 0) { /* the stop has begun. told: without a process table, by a signal to the group */
+      tree->begun = true;
+      tree->blind = tree->group_told = p.told;
       continue;
     }
     size_t at = 0;
@@ -382,9 +450,8 @@ static void guard_main(pid_t tmtc, pid_t command, int notes) {
     }
   }
   (void)hear(notes, &tree);
-  bool stopping = tree.count > 0 || tree.blind; /* tmtc had begun: the command's end is no reason to leave the rest alone */
   tmt_proc_tree_add(&tree, command);
-  if (!stopping && !command_runs(command)) return;
+  if (!tree.begun && !command_runs(command)) return;
   double start = tmt_now_sec();
   do {
     tmt_proc_tree_term(&tree, command);
@@ -392,6 +459,83 @@ static void guard_main(pid_t tmtc, pid_t command, int notes) {
     tmt_proc_tree_add(&tree, command);
   } while (tmt_proc_tree_runs(&tree) && tmt_now_sec() - start < GUARD_GRACE_SEC);
   tmt_proc_tree_kill(&tree, command); /* this process too */
+}
+
+#ifndef __APPLE__
+static long number_in(const char *path) { /* -1: none, or no limit */
+  char buf[64];
+  int fd = open(path, O_RDONLY | O_CLOEXEC);
+  ssize_t n = fd >= 0 ? read(fd, buf, sizeof(buf) - 1) : -1;
+  if (fd >= 0) close(fd);
+  if (n <= 0 || !isdigit((unsigned char)buf[0])) return -1;
+  buf[n] = '\0';
+  return atol(buf);
+}
+#endif
+
+/* Whether the limits on processes leave enough that a guard takes none a command needs. Asked by one
+   thread at a time */
+bool tmt_guard_room(void) {
+  enum { SPARE = 64 };
+  static double asked = -1.0;
+  static bool room;
+  double now = tmt_now_sec();
+  if (asked >= 0.0 && now - asked < 0.1) return room;
+  asked = now;
+  room = true;
+#ifdef __APPLE__
+  int most = 0, mib[] = { CTL_KERN, KERN_PROC, KERN_PROC_RUID, (int)getuid() };
+  size_t len = sizeof(most);
+  struct rlimit lim;
+  if (sysctlbyname("kern.maxprocperuid", &most, &len, NULL, 0) != 0) most = INT_MAX;
+  if (getrlimit(RLIMIT_NPROC, &lim) == 0 && lim.rlim_cur < (rlim_t)most) most = (int)lim.rlim_cur;
+  len = 0; /* the size is an upper estimate */
+  if (sysctl(mib, 4, NULL, &len, NULL, 0) == 0) room = (long)(len / sizeof(struct kinfo_proc)) + SPARE <= (long)most;
+#else
+  /* cgroup v2: the limit of this group and of each above it */
+  char buf[4096], path[4400];
+  int fd = open("/proc/self/cgroup", O_RDONLY | O_CLOEXEC);
+  ssize_t n = fd >= 0 ? read(fd, buf, sizeof(buf) - 1) : -1;
+  if (fd >= 0) close(fd);
+  buf[n > 0 ? n : 0] = '\0';
+  char *at = strncmp(buf, "0::/", 4) == 0 ? buf : strstr(buf, "\n0::/");
+  if (at) {
+    char *dir = strchr(at, '/');
+    dir[strcspn(dir, "\n")] = '\0';
+    for (bool last = false; room && !last;) {
+      snprintf(path, sizeof(path), "/sys/fs/cgroup%s/pids.max", dir);
+      long most = number_in(path);
+      snprintf(path, sizeof(path), "/sys/fs/cgroup%s/pids.current", dir);
+      long have = number_in(path);
+      if (most >= 0 && have + SPARE > most) room = false;
+      char *slash = strrchr(dir, '/');
+      last = !slash;
+      if (slash) *slash = '\0';
+    }
+  }
+  struct rlimit lim;
+  if (room && geteuid() != 0 && getrlimit(RLIMIT_NPROC, &lim) == 0 && lim.rlim_cur < 4096) {
+    /* It counts the threads of the user. Larger limits are not worth the look */
+    long threads = 0;
+    DIR *d = opendir("/proc");
+    for (struct dirent *e; d && (e = readdir(d)) != NULL;) {
+      struct stat st;
+      if (!isdigit((unsigned char)e->d_name[0])) continue;
+      snprintf(path, sizeof(path), "/proc/%s", e->d_name);
+      if (stat(path, &st) != 0 || st.st_uid != getuid()) continue;
+      snprintf(path, sizeof(path), "/proc/%s/status", e->d_name);
+      fd = open(path, O_RDONLY | O_CLOEXEC);
+      n = fd >= 0 ? read(fd, buf, sizeof(buf) - 1) : -1;
+      if (fd >= 0) close(fd);
+      buf[n > 0 ? n : 0] = '\0';
+      const char *t = strstr(buf, "\nThreads:");
+      threads += t ? atol(t + 9) : 1;
+    }
+    if (d) closedir(d);
+    room = threads + SPARE <= (long)lim.rlim_cur;
+  }
+#endif
+  return room;
 }
 
 /* Start the guard of a command that waits for a byte from go before it execs. The guard is in the

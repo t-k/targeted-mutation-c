@@ -944,8 +944,8 @@ static int runner_exec(tmt_setup_progress *phase, const char *cmd, const char *c
      there), read after the build. A file, not a pipe: a program the build leaves running writes
      to it later without EPIPE */
   int out_fd = t_capture_stdout ? open_scratch_file() : -1;
-  /* With no descriptors to spare the command runs without a guard */
-  bool guarded = pipe(go) == 0 && socketpair(AF_UNIX, SOCK_DGRAM, 0, note) == 0;
+  /* With few processes or descriptors to spare the command runs without a guard */
+  bool guarded = tmt_guard_room() && pipe(go) == 0 && socketpair(AF_UNIX, SOCK_DGRAM, 0, note) == 0;
   for (int i = 0; i < 2; i++) {
     if (!guarded && go[i] >= 0) {
       close(go[i]);
@@ -1054,11 +1054,6 @@ static int runner_exec(tmt_setup_progress *phase, const char *cmd, const char *c
      that is stopped before its exec is asked again at the end */
   int launch_error = 0;
   ssize_t launch_bytes = -1;
-  struct pollfd started = { .fd = launch[0], .events = POLLIN };
-  if (poll(&started, 1, 1000) > 0) {
-    launch_bytes = read_launch(launch[0], &launch_error);
-    launch[0] = -1;
-  }
 
   size_t err_len = 0;
   size_t rt_err_pos = 0;
@@ -1104,6 +1099,12 @@ static int runner_exec(tmt_setup_progress *phase, const char *cmd, const char *c
       }
     }
 
+    struct pollfd started = { .fd = launch[0], .events = POLLIN }; /* -1 once read: ignored */
+    if (poll(&started, 1, 0) > 0) {
+      launch_bytes = read_launch(launch[0], &launch_error);
+      launch[0] = -1;
+    }
+
     /* Detect child exit without reaping first so its PID/PGID cannot be reused before group SIGKILL */
     siginfo_t si;
     memset(&si, 0, sizeof(si));
@@ -1114,6 +1115,7 @@ static int runner_exec(tmt_setup_progress *phase, const char *cmd, const char *c
         /* The shell may end at once: what it started has the same grace */
         while (sent_term && tmt_now_sec() - term_sent_at < grace) {
           tmt_proc_tree_add(&tree, pid);
+          tmt_proc_tree_hand(&tree);
           tmt_proc_tree_term(&tree, pid);
           if (!tmt_proc_tree_runs(&tree)) break;
           poll(NULL, 0, 20);
@@ -1147,6 +1149,7 @@ static int runner_exec(tmt_setup_progress *phase, const char *cmd, const char *c
     if (need_kill && !sent_term) {
       if (timeout_sec > 0.0 && (now - t0) >= timeout_sec) out->timed_out = true;
       tmt_proc_tree_add(&tree, pid);
+      tmt_proc_tree_hand(&tree);
       /* Looking took a while: one that has ended by itself meanwhile is not stopped */
       memset(&si, 0, sizeof(si));
       if (waitid(P_PID, (id_t)pid, &si, WEXITED | WNOHANG | WNOWAIT) == 0 && si.si_pid == pid) continue;
@@ -1164,6 +1167,7 @@ static int runner_exec(tmt_setup_progress *phase, const char *cmd, const char *c
       break;
     } else if (sent_term) {
       tmt_proc_tree_add(&tree, pid);
+      tmt_proc_tree_hand(&tree);
       tmt_proc_tree_term(&tree, pid); /* also what it starts while it ends */
     }
 
