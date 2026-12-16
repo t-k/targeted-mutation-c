@@ -132,20 +132,21 @@ def driver(root, body):
     return dict(TMT_REAL_CC=str(path))
 
 
-def check_cut_link(root, leaves, build=BUILD):
-    """The run is interrupted while the linker has deleted, or half written, the program."""
+def check_cut_link(root, leaves, build=BUILD, stop="signal"):
+    """The run is interrupted, or the build runs out of time, while the linker has deleted, or half written, the program."""
     app, tmp = project(root)
     original = plain_program(root, app)
     env = driver(root, f'case "$target" in bin/app) rm -f bin/app; {leaves}; touch started; sleep 30;; esac')
     args = [tmtc, "analyze", "--dir", str(root), "--no-config", "--restore-outputs", "--build-cmd", build,
-            "--test-cmd", "true", "a.c"]
+            "--test-cmd", "true", *(["--build-timeout", "8"] if stop == "timeout" else []), "a.c"]
     run = subprocess.Popen(args, env=dict(os.environ, TMPDIR=str(tmp), **env), stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     deadline = time.time() + 60
     while not (root / "started").exists() and run.poll() is None and time.time() < deadline:
         time.sleep(.02)
-    run.send_signal(signal.SIGINT)
+    if stop == "signal":
+        run.send_signal(signal.SIGINT)
     _, err = run.communicate(timeout=60)
-    assert run.returncode == 130 and app.read_bytes() == original, (run.returncode, err)
+    assert run.returncode == (130 if stop == "signal" else 1) and app.read_bytes() == original, (run.returncode, err)
     assert app.stat().st_mtime_ns // 1000 == OLD // 1000 and not list(tmp.iterdir()), (err, list(tmp.iterdir()))
 
 
@@ -330,6 +331,10 @@ check_interrupt(Path(scratch).resolve() / "interrupt")
 check_cut_link(Path(scratch).resolve() / "deleted", "true")
 check_cut_link(Path(scratch).resolve() / "half", "echo partial > bin/app")
 check_cut_link(Path(scratch).resolve() / "linked", CC + ' "$@"')
+# A build that says it went well when it is stopped did not
+for stop in "signal", "timeout":
+    check_cut_link(Path(scratch).resolve() / f"trapped-{stop}", "echo partial > bin/app", stop=stop,
+                   build=f"trap 'exit 0' TERM; ({BUILD}) & wait")
 # The first link deletes the program, or leaves an empty file, and fails. The build's second try is cut
 for name, left in ("retried", ":"), ("retried-empty", ": > bin/app"):
     check_cut_link(Path(scratch).resolve() / name, f'[ -f second ] || {{ touch second; {left}; exit 1; }}; {CC} "$@"',

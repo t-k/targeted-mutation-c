@@ -4473,7 +4473,7 @@ static int run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_s
     }
   }
   stats->link_args_limit = access(link_warning, F_OK) == 0;
-  g_build_passed = brc == 0 && bres.exit_code == 0;
+  g_build_passed = brc == 0 && bres.exit_code == 0 && !bres.timed_out && !tmt_runner_interrupted(NULL);
   if (!is_source_only && !cfg->quiet && g_build_passed) note_replaced_outputs(cfg, abs_proj);
   /* Only this build reads the target list: a kept --work-dir does not collect one per run */
   bool targets_changed = false;

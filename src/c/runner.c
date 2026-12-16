@@ -928,15 +928,10 @@ static int runner_exec(tmt_setup_progress *phase, const char *cmd, const char *c
   }
   int err_pipe[2], launch[2] = {-1, -1}, go[2] = {-1, -1}, note[2] = {-1, -1};
   if (pipe(launch) != 0 || fcntl(launch[1], F_SETFD, FD_CLOEXEC) != 0 ||
-      fcntl(launch[0], F_SETFD, FD_CLOEXEC) != 0 || pipe(go) != 0 || fcntl(go[0], F_SETFD, FD_CLOEXEC) != 0 ||
-      fcntl(go[1], F_SETFD, FD_CLOEXEC) != 0 || socketpair(AF_UNIX, SOCK_STREAM, 0, note) != 0 || fcntl(note[0], F_SETFD, FD_CLOEXEC) != 0 ||
-      fcntl(note[1], F_SETFD, FD_CLOEXEC) != 0 || fcntl(note[0], F_SETFL, O_NONBLOCK) != 0 ||
-      fcntl(note[1], F_SETFL, O_NONBLOCK) != 0 || pipe(err_pipe) != 0) {
+      fcntl(launch[0], F_SETFD, FD_CLOEXEC) != 0 || pipe(err_pipe) != 0) {
     out->failure_errno = errno;
     out->failure_step = "pipe";
     if (launch[0] >= 0) { close(launch[0]); close(launch[1]); }
-    if (go[0] >= 0) { close(go[0]); close(go[1]); }
-    if (note[0] >= 0) { close(note[0]); close(note[1]); }
     pthread_mutex_unlock(&g_spawn_mu);
     free(child_envp);
     out->spawn_failed = true;
@@ -949,6 +944,18 @@ static int runner_exec(tmt_setup_progress *phase, const char *cmd, const char *c
      there), read after the build. A file, not a pipe: a program the build leaves running writes
      to it later without EPIPE */
   int out_fd = t_capture_stdout ? open_scratch_file() : -1;
+  /* With no descriptors to spare the command runs without a guard */
+  bool guarded = pipe(go) == 0 && socketpair(AF_UNIX, SOCK_DGRAM, 0, note) == 0;
+  for (int i = 0; i < 2; i++) {
+    if (!guarded && go[i] >= 0) {
+      close(go[i]);
+      go[i] = -1;
+    }
+    if (!guarded) continue;
+    fcntl(go[i], F_SETFD, FD_CLOEXEC);
+    fcntl(note[i], F_SETFD, FD_CLOEXEC);
+    fcntl(note[i], F_SETFL, O_NONBLOCK);
+  }
 
   pid_t pid = fork();
   if (pid < 0) {
@@ -956,10 +963,10 @@ static int runner_exec(tmt_setup_progress *phase, const char *cmd, const char *c
     out->failure_step = "fork";
     close(launch[0]);
     close(launch[1]);
-    close(go[0]);
-    close(go[1]);
-    close(note[0]);
-    close(note[1]);
+    for (int i = 0; guarded && i < 2; i++) {
+      close(go[i]);
+      close(note[i]);
+    }
     pthread_mutex_unlock(&g_spawn_mu);
     free(child_envp);
     close(err_pipe[0]);
@@ -975,11 +982,11 @@ static int runner_exec(tmt_setup_progress *phase, const char *cmd, const char *c
     close(err_pipe[0]);
     /* Until the guard is there. Neither it nor tmtc is when the pipe ends */
     char byte;
-    ssize_t said;
-    close(go[1]);
-    do { said = read(go[0], &byte, 1); } while (said < 0 && errno == EINTR);
+    ssize_t said = 1;
+    if (guarded) close(go[1]);
+    if (guarded) do { said = read(go[0], &byte, 1); } while (said < 0 && errno == EINTR);
     if (said != 1) child_launch_failure(launch[1], EAGAIN, 126);
-    close(go[0]);
+    if (guarded) close(go[0]);
     int devnull = open("/dev/null", O_RDONLY);
     if (devnull >= 0) { dup2(devnull, STDIN_FILENO); close(devnull); }
     if (out_fd >= 0) {
@@ -1016,14 +1023,16 @@ static int runner_exec(tmt_setup_progress *phase, const char *cmd, const char *c
   close(err_pipe[1]);
   close(launch[1]);
   setpgid(pid, pid);
-  pid_t guard = tmt_guard_start(pid, go[1], note[0]);
-  if (guard < 0) (void)!write(go[1], "", 1); /* no process to spare: the command runs without it */
-  close(go[0]);
-  close(go[1]);
-  close(note[0]);
+  pid_t guard = guarded ? tmt_guard_start(pid, go[1], note[0]) : -1;
+  if (guarded) {
+    if (guard < 0) (void)!write(go[1], "", 1); /* no process to spare: without one, too */
+    close(go[0]);
+    close(go[1]);
+    close(note[0]);
 #ifdef SO_NOSIGPIPE
-  setsockopt(note[1], SOL_SOCKET, SO_NOSIGPIPE, &(int){1}, sizeof(int));
+    setsockopt(note[1], SOL_SOCKET, SO_NOSIGPIPE, &(int){1}, sizeof(int));
 #endif
+  }
   pthread_mutex_unlock(&g_spawn_mu);
   free(child_envp);
 
@@ -1109,7 +1118,7 @@ static int runner_exec(tmt_setup_progress *phase, const char *cmd, const char *c
           if (!tmt_proc_tree_runs(&tree)) break;
           poll(NULL, 0, 20);
         }
-        if (sent_term && !tree.blind && tmt_proc_tree_runs(&tree)) out->forced_kill = true;
+        if (sent_term && tmt_proc_tree_runs(&tree)) out->forced_kill = true;
         /* Ensure no orphan grandchildren survive while PGID is still valid */
         tmt_proc_tree_kill(&tree, pid);
       }
@@ -1136,11 +1145,11 @@ static int runner_exec(tmt_setup_progress *phase, const char *cmd, const char *c
     }
     bool need_kill = (g_interrupted_sig != 0) || (timeout_sec > 0.0 && (now - t0) >= timeout_sec);
     if (need_kill && !sent_term) {
+      if (timeout_sec > 0.0 && (now - t0) >= timeout_sec) out->timed_out = true;
       tmt_proc_tree_add(&tree, pid);
       /* Looking took a while: one that has ended by itself meanwhile is not stopped */
       memset(&si, 0, sizeof(si));
       if (waitid(P_PID, (id_t)pid, &si, WEXITED | WNOHANG | WNOWAIT) == 0 && si.si_pid == pid) continue;
-      if (timeout_sec > 0.0 && (now - t0) >= timeout_sec) out->timed_out = true;
       tmt_proc_tree_term(&tree, pid);
       sent_term = true;
       term_sent_at = tmt_now_sec();
@@ -1181,7 +1190,7 @@ static int runner_exec(tmt_setup_progress *phase, const char *cmd, const char *c
 
   tmt_proc_tree_free(&tree);
   tmt_guard_end(guard);
-  close(note[1]);
+  if (note[1] >= 0) close(note[1]);
 
   /* Drain remaining buffered stderr until EAGAIN/EOF (capped at 1 MiB so orphan writers cannot starve parent) */
   if (!err_eof && err_pipe[0] >= 0) {

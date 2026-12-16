@@ -249,9 +249,9 @@ bool tmt_proc_tree_add(tmt_proc_tree *tree, pid_t root) {
 
 /* Before the signal: should tmtc die, the guard goes on from there, also when the parents of these
    are gone by then and nobody could find them any more. A socket, for writing to it without SIGPIPE
-   when something killed the guard; when it is full the guard has to find that one itself */
-static void tell_guard(const tmt_proc_tree *tree, const tmt_proc_id *p) {
-  if (tree->guard > 0) (void)!send(tree->note, p, sizeof(*p), MSG_NOSIGNAL);
+   when something killed the guard; when it is full, the next call tries again */
+static bool tell_guard(const tmt_proc_tree *tree, const tmt_proc_id *p) {
+  return tree->guard <= 0 || send(tree->note, p, sizeof(*p), MSG_NOSIGNAL) == (ssize_t)sizeof(*p);
 }
 
 /* SIGTERM, once for each of the tree that is not another one's to stop. It does not look for more: the caller may have checked since
@@ -259,7 +259,7 @@ static void tell_guard(const tmt_proc_tree *tree, const tmt_proc_id *p) {
 void tmt_proc_tree_term(tmt_proc_tree *tree, pid_t root) {
   if (tree->count == 0 && !tree->blind) {
     tree->blind = true; /* no process table: the group at least. The guard ignores it */
-    tell_guard(tree, &(tmt_proc_id){0}); /* names none, but says that the stop has begun */
+    (void)tell_guard(tree, &(tmt_proc_id){0}); /* names none, but says that the stop has begun */
     kill(-root, SIGTERM);
   }
   for (size_t i = 0; i < tree->count; i++) {
@@ -267,8 +267,7 @@ void tmt_proc_tree_term(tmt_proc_tree *tree, pid_t root) {
     bool tell = !p->told && !p->left_to_other;
     if (!tell && p->shared) continue;
     p->told |= tell;
-    p->shared = true;
-    tell_guard(tree, p);
+    p->shared = tell_guard(tree, p);
     if (tell) signal_process(p, SIGTERM);
   }
 }
@@ -349,7 +348,7 @@ static bool command_runs(pid_t command) {
 static bool hear(int notes, tmt_proc_tree *tree) {
   tmt_proc_id p;
   ssize_t got;
-  while ((got = read(notes, &p, sizeof(p))) == (ssize_t)sizeof(p)) { /* whole: shorter than PIPE_BUF */
+  while ((got = read(notes, &p, sizeof(p))) == (ssize_t)sizeof(p)) { /* datagrams: whole */
     if (p.pid == 0) { /* tmtc has no process table, and has signalled the group */
       tree->blind = true;
       continue;
