@@ -153,6 +153,51 @@ def check_left_running(root, stop):
         clean_up(run, root)
 
 
+# Told to stop, it starts others without end, each in a session of its own. Limited, should the stop fail
+SPREAD = """import os, signal, sys, time
+def spread(*_):
+    for _ in range(3):  # four of them, not in one group: they cannot be killed at once
+        if os.fork() == 0:
+            os.setsid()
+            break
+    for _ in range(100):
+        if os.fork() == 0:
+            os.setsid()
+            time.sleep(20)
+            os._exit(0)
+        time.sleep(.0005)
+    open(sys.argv[1] + ".all", "w").close()
+    time.sleep(20)
+signal.signal(signal.SIGTERM, spread)
+open(sys.argv[1], "w").close()
+time.sleep(60)
+"""
+
+
+def check_spreading(root):
+    """What starts others until it is killed is stopped before it is killed: none is started unseen."""
+    root.mkdir()
+    (root / "a.c").write_text("int main(void) { return 6 >= 7; }\n")
+    (root / "loop.py").write_text(SPREAD)
+    ready = root / "ready"
+    run = subprocess.Popen([tmtc, "analyze", "--no-config", "--dir", str(root), "--kill-grace", "0.05", "--build-cmd", "$CC a.c -o app",
+                            "--test-cmd", f"exec {sys.executable} {root}/loop.py {ready}", "a.c"],
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+    def left():
+        out = subprocess.run(["ps", "-axww", "-o", "pid=,stat=,command="], capture_output=True, text=True).stdout
+        rows = [line.split(None, 2) for line in out.splitlines()]
+        return [r[0] for r in rows if len(r) == 3 and f"{root}/loop.py" in r[2] and not r[1].startswith("Z") and int(r[0]) != run.pid]
+
+    try:
+        assert wait_for(ready.exists, 60)
+        run.send_signal(signal.SIGINT)
+        run.wait(timeout=90)
+        assert wait_for(lambda: not left(), 5), f"{len(left())} left"
+    finally:
+        clean_up(run, root)
+
+
 base = Path(scratch).resolve()
 base.mkdir(parents=True, exist_ok=True)
 with open(table) as cases:
@@ -166,4 +211,5 @@ for i, row in enumerate(rows):
 assert not failed, "\n".join(str(f)[:700] for f in failed)
 for name, stop in ("ends", None), ("interrupt", signal.SIGINT):
     check_left_running(base / f"left-running-{name}", stop)
+check_spreading(base / "spreading")
 print(f"[cli] No process of a stopped command is left ({len(rows)} cases).")
