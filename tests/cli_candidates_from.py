@@ -125,9 +125,10 @@ class Candidates(unittest.TestCase):
 
     def test_more_than_256_different(self):
         first = self.analyze("many", "--deterministic", "--format", "json")
-        self.assertGreater(len(self.judged(first)), 256)
+        left = {i: v for i, v in self.judged(first).items() if v != "killed"}
+        self.assertGreater(len(left), 256)
         again = self.analyze("many", "--deterministic", "--format", "json", "--candidates-from", self.write(first.stdout))
-        self.assertEqual(self.judged(again), self.judged(first))
+        self.assertEqual(self.judged(again), left)
         self.assertNotIn("matched no mutant", again.stderr)
 
     def test_verdicts(self):
