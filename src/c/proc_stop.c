@@ -258,9 +258,7 @@ static bool still_runs(const tmt_proc_id *p, proc_row *row) {
 /* Signal that very process. Linux: a pidfd keeps naming it between the look and the signal. macOS has
    no such thing: the look comes right before the signal. NOT_NOW: it could not be sent */
 typedef enum { NOT_NOW, SENT, ENDED } sent;
-static sent signal_process(const tmt_proc_tree *tree, const tmt_proc_id *p, int sig, pid_t root) {
-  /* Whatever was wrong with the search: nothing that ran before the command did is of its making */
-  if (p->start < tree->not_before || p->pid <= 1 || p->pid == getpid()) return ENDED;
+static sent signal_process(const tmt_proc_id *p, int sig, pid_t root) {
   proc_row row;
 #if !defined(__APPLE__) && defined(SYS_pidfd_open) && defined(SYS_pidfd_send_signal)
   int fd = (int)syscall(SYS_pidfd_open, p->pid, 0);
@@ -372,6 +370,25 @@ static bool child_of_strangers(proc_row *rows, size_t n, const proc_row *row, pi
   return false;
 }
 
+/* Whatever was wrong with the search above: what ran before the command did is not of its making, and gets
+   no signal. The clock may have been set back since the command started (macOS): so one that looks older is
+   looked at again, and each one above it, until one that is the command's for certain */
+static bool not_ours(const tmt_proc_tree *tree, const proc_row *row, pid_t root) {
+  if (row->pid <= 1 || row->pid == getpid()) return true;
+  if (row->start >= tree->not_before) return false;
+  pid_t pid = row->pid;
+  for (int depth = 0; depth < 256 && pid > 1 && pid != getpid(); depth++) {
+    proc_row now;
+    if (!look_up(pid, &now)) return true;
+    if (pid == root || now.ppid == root || now.pgid == root) return false;
+    for (size_t i = 0; i < tree->count; i++) {
+      if (tree->items[i].pid == pid && tree->items[i].start == now.start) return false;
+    }
+    pid = now.ppid;
+  }
+  return true;
+}
+
 /* Add the process root, its group, what runs below it, and below those already in the tree. The
    number must be the command's still: it is while the command is not reaped. All that is new, or
    nothing: blind then. True when any was new */
@@ -396,6 +413,7 @@ static bool tree_add(tmt_proc_tree *tree, pid_t root) {
   }
   for (size_t i = 0; i < n; i++) {
     if (!belongs(rows, n, &rows[i], root) || rows[i].item > 0 || rows[i].unread) continue;
+    if (not_ours(tree, &rows[i], root)) continue;
     if (child_of_strangers(rows, n, &rows[i], root, since)) {
       tree->missed = true; /* what the first parent started is for the next look */
       continue;
@@ -451,7 +469,7 @@ static void tree_term(tmt_proc_tree *tree, pid_t root, double grace) {
     if (p->told || p->left_to_other) continue;
     p->told = p->in_group && p->start < tree->group_told;
     if (p->told) continue;
-    sent did = signal_process(tree, p, SIGTERM, root);
+    sent did = signal_process(p, SIGTERM, root);
     p->told = did != NOT_NOW;
     sent_any = sent_any || did == SENT;
   }
@@ -477,7 +495,7 @@ static void tree_kill(tmt_proc_tree *tree, pid_t root) {
     for (size_t i = 0; i < tree->count; i++) {
       proc_row row;
       if (!still_runs(&tree->items[i], &row) || row.stopped) continue;
-      (void)signal_process(tree, &tree->items[i], SIGSTOP, root);
+      (void)signal_process(&tree->items[i], SIGSTOP, root);
       all_stopped = false;
     }
     if (!all_stopped) poll(NULL, 0, 2);
@@ -485,7 +503,7 @@ static void tree_kill(tmt_proc_tree *tree, pid_t root) {
   }
   kill(-root, SIGKILL);
   /* Those in other groups by now, wherever they were at the last look */
-  for (size_t i = 0; i < tree->count; i++) (void)signal_process(tree, &tree->items[i], SIGKILL, root);
+  for (size_t i = 0; i < tree->count; i++) (void)signal_process(&tree->items[i], SIGKILL, root);
 }
 
 /* One step of stopping a command, a child that is not reaped, to be repeated every few milliseconds
