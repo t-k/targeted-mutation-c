@@ -226,7 +226,7 @@ def check_driver(root):
     assert app.read_bytes() == original and not list(tmp.iterdir()), (unlogged, list(tmp.iterdir()))
     # What stood there may be another program's by then: kept beside it, and said
     aside = [p for p in (root / "bin").glob(".tmtc-aside-*") if p.name in unlogged.stderr]
-    assert len(aside) == 1 and f"as {aside[0].name}/app" in unlogged.stderr, (aside, unlogged)
+    assert len(aside) == 1 and f"as {aside[0].name} " in unlogged.stderr, (aside, unlogged)
 
 
 def check_moved_directory(root, swap):
@@ -252,6 +252,18 @@ def check_unreadable_directory(root):
         (root / "bin").chmod(0o700)
         assert (app.read_bytes() if app.exists() else None) == left and len(list((root / "bin").iterdir())) == bool(left), result
         original = plain_program(root, app)
+
+
+def check_unremovable(root):
+    """When the instrumented program cannot be removed, the saved one is kept and named."""
+    app, tmp = project(root)
+    original = plain_program(root, app)
+    result, _ = analyze(root, tmp, "--no-config", "--restore-outputs", "--report-only", test="./bin/app && chmod 0500 bin")
+    (root / "bin").chmod(0o700)
+    if os.geteuid() == 0:
+        return  # a mode does not stop root
+    kept = [p for p in tmp.rglob("*") if p.is_file()]
+    assert len(kept) == 1 and kept[0].read_bytes() == original and kept[0].name in result.stderr, (kept, result)
 
 
 def check_unrecorded(root):
@@ -314,6 +326,7 @@ check_driver(Path(scratch).resolve() / "driver")
 check_moved_directory(Path(scratch).resolve() / "moved-link", "ln -s {outside} bin")
 check_moved_directory(Path(scratch).resolve() / "moved-dir", "mkdir bin")
 check_unreadable_directory(Path(scratch).resolve() / "unreadable")
+check_unremovable(Path(scratch).resolve() / "unremovable")
 check_unrecorded(Path(scratch).resolve() / "unrecorded")
 check_several(Path(scratch).resolve() / "several")
 print(f"[cli] Replaced program notice and --restore-outputs verified ({len(rows)} cases).")

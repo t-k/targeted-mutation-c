@@ -612,7 +612,11 @@ void tmt_runner_set_private_tmpdir(bool on);
 typedef struct {
   pid_t pid;
   uint64_t start; /* with the pid, names one process for good */
+  pid_t by;       /* what put it in another group than the command's, or 0 */
+  uint64_t by_start;
   bool told;      /* it got SIGTERM */
+  bool left_to_other; /* that one stops it, or one above */
+  bool shared;    /* the guard knows of it */
 } tmt_proc_id;
 typedef struct {
   tmt_proc_id *items;

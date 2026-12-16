@@ -12,9 +12,11 @@ tmtc, scratch, table = sys.argv[1:]
 # argv: pid file, kind, term. Each writes its pid. The last process of the chain loops, as a mutant that never ends does
 LOOP = """import os, signal, subprocess, sys, time
 pids, kind, term = sys.argv[1:]
-with open(pids, "a") as f:
-    print(os.getpid(), file=f)
+def say(name):
+    with open(name, "a") as f:
+        print(os.getpid(), file=f)
 if kind == "own_group":
+    say(pids)
     subprocess.Popen([sys.executable, __file__, pids, "group", term], start_new_session=True).wait()
     sys.exit()
 if kind.startswith("late"):  # told to stop, it starts one more: in a session of its own, or in the group
@@ -27,11 +29,12 @@ elif term == "ignored":
     signal.signal(signal.SIGTERM, signal.SIG_IGN)
 else:
     def told(*_):
-        with open(pids + ".told", "a") as f:
-            print(os.getpid(), file=f)
+        say(pids + ".told")
         time.sleep(.15)
+        say(pids + ".done")
         os._exit(0)
     signal.signal(signal.SIGTERM, told)
+say(pids)  # only now: it can be told to stop
 while True:
     time.sleep(.05)
 """
@@ -69,7 +72,7 @@ def check(root, row):
         build += " && " + loop
     else:
         test = loop
-    args = [tmtc, "analyze", "--no-config", "--dir", str(root), "--kill-grace", "0.5", "--build-cmd", build, "--test-cmd", test]
+    args = [tmtc, "analyze", "--no-config", "--dir", str(root), "--kill-grace", "2", "--build-cmd", build, "--test-cmd", test]
     if row["Stop"] == "timeout":
         args += ["--build-timeout", "8", "--baseline-timeout", "8"]
     args.append("a.c")
@@ -78,7 +81,7 @@ def check(root, row):
         outer = root.parent / (root.name + "-outer")
         outer.mkdir()
         (outer / "b.c").write_text("int main(void) { return 6 >= 7; }\n")
-        args = [tmtc, "analyze", "--no-config", "--dir", str(outer), "--kill-grace", "0.5", "--build-cmd", "$CC b.c -o b",
+        args = [tmtc, "analyze", "--no-config", "--dir", str(outer), "--kill-grace", "2", "--build-cmd", "$CC b.c -o b",
                 "--test-cmd", "env -u CC " + inner.replace("--build-timeout' '8'", "--build-timeout' '0'")
                 .replace("--baseline-timeout' '8'", "--baseline-timeout' '0'"), "--baseline-timeout",
                 "15" if row["Stop"] == "timeout" else "0", "b.c"]
@@ -90,7 +93,6 @@ def check(root, row):
 
     try:
         assert wait_for(lambda: pids.exists() and len(pids.read_text().split()) >= want, 60), row
-        time.sleep(.2)  # it may be about to ignore SIGTERM
         if row["Stop"] != "timeout":
             run.send_signal(signal.SIGKILL if row["Stop"] == "killed" else signal.SIGINT)
         if row["Stop"] == "both":  # killed while it stops them: the guard goes on from there
@@ -105,8 +107,11 @@ def check(root, row):
         # One that a stopped command started last may have been about to write its pid
         time.sleep(.3)
         assert not any(alive(p) for p in started()), (row, started())
-        told = (root / "pids.told").read_text().split() if (root / "pids.told").exists() else []
-        assert len(told) == len(set(told)), (row, told)  # SIGTERM comes once
+        # SIGTERM comes once, and there is time to clean up. A late one may get it before it can handle it
+        told, done = ((root / f"pids.{n}").read_text().split() if (root / f"pids.{n}").exists() else [] for n in ("told", "done"))
+        assert len(told) == len(set(told)) and set(done) == set(told), (row, told, done)
+        if row["Term"] == "obeyed" and not row["Child"].startswith("late"):
+            assert told == [str(started()[-1])], (row, told, started())
     finally:
         run.kill()
         for pid in started():

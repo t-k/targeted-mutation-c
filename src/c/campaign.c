@@ -23,6 +23,9 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/file.h>
+#ifndef __APPLE__
+#include <sys/syscall.h>
+#endif
 #include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
@@ -3624,36 +3627,61 @@ static void report_aside(const char *path, const char *aside, const char *why) {
   fprintf(stderr, "targeted-mutation-c: warning: the file that stood at %s is kept beside it as %s (%s)\n", clean, name, why);
 }
 
-/* The directory of an aside goes with its file */
+/* Rename in a directory, never over another file */
+static int rename_new(int dirfd, const char *from, const char *to) {
+#ifdef __APPLE__
+  return renameatx_np(dirfd, from, dirfd, to, RENAME_EXCL);
+#elif defined(SYS_renameat2)
+  return (int)syscall(SYS_renameat2, dirfd, from, dirfd, to, 1u /* RENAME_NOREPLACE */);
+#else
+  (void)dirfd; (void)from; (void)to;
+  errno = ENOSYS;
+  return -1;
+#endif
+}
+
+/* Deletes an aside, and the directory that was made for it, if any */
 static bool remove_aside(int dirfd, char *aside) {
   if (unlinkat(dirfd, aside, 0) != 0) return false;
-  *strchr(aside, '/') = '\0';
-  (void)unlinkat(dirfd, aside, AT_REMOVEDIR);
+  char *slash = strchr(aside, '/');
+  if (slash) {
+    *slash = '\0';
+    (void)unlinkat(dirfd, aside, AT_REMOVEDIR);
+  }
   return true;
 }
 
-/* Move the file *st describes into a directory of its own beside it, aside (name and all). The name
-   may have gone to another one since the look: that one goes back, or is kept aside and reported
-   when yet another one stands there by then. Nothing is deleted or written over.
-   1: moved, 0: it was another file, -1: errno */
+/* Move the file *st describes to a name of its own beside it, aside. The name may have gone to
+   another file since the look: that one goes back, or is kept aside and reported when yet another
+   one stands there by then. Nothing is deleted or written over, and no inode is needed: the disk may
+   be out of them. 1: moved, 0: it was another file, -1: errno */
 static int take_aside(int dirfd, const char *path, const struct stat *st, char aside[PATH_MAX]) {
   const char *name = strrchr(path, '/') + 1;
-  char own[64];
   struct stat moved;
-  int made = -1;
-  for (int n = 0; n < 10000 && made != 0; n++) {
-    snprintf(own, sizeof(own), ".tmtc-aside-%ld-%d", (long)getpid(), n);
-    made = mkdirat(dirfd, own, 0700); /* ours alone, also when another run has the same pid */
-    if (made != 0 && errno != EEXIST) return -1;
+  int done = -1;
+  for (int n = 0; n < 10000 && done != 0; n++) {
+    snprintf(aside, PATH_MAX, ".tmtc-aside-%ld-%d", (long)getpid(), n);
+    done = rename_new(dirfd, name, aside);
+    if (done == 0 || errno == EEXIST) continue;
+    if (errno == ENOENT) return 0;
+    if (errno != ENOSYS && errno != EINVAL && errno != ENOTSUP && errno != EPERM) return -1;
+    /* Not on this filesystem: a new directory is ours alone as well */
+    if (mkdirat(dirfd, aside, 0700) != 0) {
+      if (errno == EEXIST) continue;
+      return -1;
+    }
+    size_t len = strlen(aside);
+    snprintf(aside + len, PATH_MAX - len, "/%s", name);
+    done = renameat(dirfd, name, dirfd, aside);
+    if (done != 0) {
+      int why = errno;
+      aside[len] = '\0';
+      (void)unlinkat(dirfd, aside, AT_REMOVEDIR);
+      errno = why;
+      return why == ENOENT ? 0 : -1;
+    }
   }
-  if (made != 0) return -1;
-  snprintf(aside, PATH_MAX, "%s/%s", own, name);
-  if (renameat(dirfd, name, dirfd, aside) != 0) {
-    int why = errno;
-    (void)unlinkat(dirfd, own, AT_REMOVEDIR);
-    errno = why;
-    return why == ENOENT ? 0 : -1;
-  }
+  if (done != 0) return -1;
   if (fstatat(dirfd, aside, &moved, AT_SYMLINK_NOFOLLOW) == 0 && moved.st_dev == st->st_dev &&
       moved.st_ino == st->st_ino && moved.st_size == st->st_size &&
       TMT_STAT_MTIME(moved).tv_sec == TMT_STAT_MTIME(*st).tv_sec &&
@@ -3670,7 +3698,8 @@ typedef struct {
   out_entry original; /* as it was before the first link */
   out_entry last;     /* the last thing a link logged about it */
   out_entry remains;  /* what the last failed link left, when link is F */
-  bool instrumented;  /* an instrumented output was recorded at its path */
+  out_entry output;   /* the last instrumented output recorded at its path, */
+  bool instrumented;  /* if any */
 } replaced_output;
 
 /* Put a replaced program back with its mode and times: no newer than it was, so the next build
@@ -3692,6 +3721,10 @@ static bool restore_output(const char *log_path, const char *path, const replace
              (unsigned long long)st.st_ino != r->original.dir_ino)) {
     ok = false;
     errno = ESTALE; /* another directory took its place */
+  }
+  if (ok && fstatat(dirfd, name, &st, AT_SYMLINK_NOFOLLOW) == 0 && r->instrumented && entry_is(&r->output, &st)) {
+    ok = false;
+    errno = EEXIST; /* the instrumented output could not be removed: nobody wrote another one */
   }
   if (ok && fstatat(dirfd, name, &st, AT_SYMLINK_NOFOLLOW) == 0) {
     if (!S_ISREG(st.st_mode) || !(cut || (r->remains.link == 'F' && entry_is(&r->remains, &st)))) {
@@ -3785,7 +3818,10 @@ static replaced_output *replaced_outputs(const char *log_path, const char *abs_p
     }
     if (e.link == 'F') items[i].remains = e;
     if (e.link) items[i].last = e;
-    else items[i].instrumented = true;
+    else {
+      items[i].instrumented = true;
+      items[i].output = e;
+    }
   }
   return items;
 }

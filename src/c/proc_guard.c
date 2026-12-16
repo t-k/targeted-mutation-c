@@ -174,6 +174,42 @@ static bool tree_has(const tmt_proc_tree *tree, const proc_row *row) {
   return false;
 }
 
+static const proc_row *row_of(const proc_row *rows, size_t n, pid_t pid) {
+  for (size_t i = 0; i < n; i++) if (rows[i].pid == pid) return &rows[i];
+  return NULL;
+}
+
+/* A process in another group than the command's was put there by one above it, which may stop it
+   itself when it is told to (a nested tmtc does): it must not get SIGTERM from both. Who that is stays
+   known when it ends. The process is this one's to stop once that one is gone, and whoever would
+   stop that one, and so on */
+static void find_who_stops_it(tmt_proc_tree *tree, tmt_proc_id *p, pid_t root, const proc_row *rows, size_t n) {
+  const proc_row *self = row_of(rows, n, p->pid), *up = self;
+  p->left_to_other = false;
+  if (!self || self->start != p->start || self->pgid == root) return;
+  for (size_t depth = 0; depth < n; depth++) {
+    up = row_of(rows, n, up->ppid);
+    if (!up || up->zombie || !tree_has(tree, up)) break;
+    if (up->pgid == self->pgid) continue;
+    p->by = up->pid;
+    p->by_start = up->start;
+    break;
+  }
+  const tmt_proc_id *q = p;
+  for (size_t depth = 0; q && q->by > 0 && depth <= tree->count; depth++) {
+    const proc_row *by = row_of(rows, n, q->by);
+    if (by && by->start == q->by_start && !by->zombie) {
+      p->left_to_other = true;
+      return;
+    }
+    const tmt_proc_id *next = NULL;
+    for (size_t i = 0; i < tree->count && !next; i++) {
+      if (tree->items[i].pid == q->by && tree->items[i].start == q->by_start) next = &tree->items[i];
+    }
+    q = next;
+  }
+}
+
 /* Add the process root, its group, what runs below it, and below those already in the tree. The
    number must be the command's still: it is while the command is not reaped, or its guard is in the
    group (no process gets the number of a group that exists). True when any was new */
@@ -201,6 +237,7 @@ bool tmt_proc_tree_add(tmt_proc_tree *tree, pid_t root) {
       more = true;
     }
   }
+  for (size_t i = 0; i < tree->count; i++) find_who_stops_it(tree, &tree->items[i], root, rows, n);
   free(rows);
   return tree->count > before;
 }
@@ -212,7 +249,7 @@ static void tell_guard(const tmt_proc_tree *tree, const tmt_proc_id *p) {
   if (tree->guard > 0) (void)!write(tree->note[1], p, sizeof(*p));
 }
 
-/* SIGTERM, once for each of the tree. It does not look for more: the caller may have checked since
+/* SIGTERM, once for each of the tree that is not another one's to stop. It does not look for more: the caller may have checked since
    that the command still runs */
 void tmt_proc_tree_term(tmt_proc_tree *tree, pid_t root) {
   if (tree->count == 0 && !tree->blind) {
@@ -221,14 +258,19 @@ void tmt_proc_tree_term(tmt_proc_tree *tree, pid_t root) {
     kill(-root, SIGTERM);
   }
   for (size_t i = 0; i < tree->count; i++) {
-    if (tree->items[i].told) continue;
-    tree->items[i].told = true;
-    tell_guard(tree, &tree->items[i]);
-    signal_process(&tree->items[i], SIGTERM);
+    tmt_proc_id *p = &tree->items[i];
+    bool tell = !p->told && !p->left_to_other;
+    if (!tell && p->shared) continue;
+    p->told |= tell;
+    p->shared = true;
+    tell_guard(tree, p);
+    if (tell) signal_process(p, SIGTERM);
   }
 }
 
+/* Without a process table nobody knows: the whole grace has to pass then */
 bool tmt_proc_tree_runs(const tmt_proc_tree *tree) {
+  if (tree->blind) return true;
   proc_row row;
   for (size_t i = 0; i < tree->count; i++) if (still_runs(&tree->items[i], &row)) return true;
   return false;
@@ -307,6 +349,12 @@ static bool hear(int notes, tmt_proc_tree *tree) {
       tree->blind = true;
       continue;
     }
+    size_t at = 0;
+    while (at < tree->count && (tree->items[at].pid != p.pid || tree->items[at].start != p.start)) at++;
+    if (at < tree->count) {
+      tree->items[at] = p;
+      continue;
+    }
     if (tree->count == tree->cap) {
       size_t ncap = tree->cap ? tree->cap * 2 : 16;
       tmt_proc_id *grown = (tmt_proc_id *)realloc(tree->items, ncap * sizeof(*grown));
@@ -338,7 +386,7 @@ static void guard_main(pid_t tmtc, pid_t command, int notes) {
     tmt_proc_tree_term(&tree, command);
     poll(NULL, 0, 20);
     tmt_proc_tree_add(&tree, command);
-  } while ((tmt_proc_tree_runs(&tree) || (tree.blind && command_runs(command))) && tmt_now_sec() - start < GUARD_GRACE_SEC);
+  } while (tmt_proc_tree_runs(&tree) && tmt_now_sec() - start < GUARD_GRACE_SEC);
   tmt_proc_tree_kill(&tree, command); /* this process too */
 }
 
