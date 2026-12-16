@@ -623,7 +623,7 @@ typedef struct {
   size_t count, cap;
   pid_t guard; /* in the group, and not one of these */
   bool blind;  /* no process table: only the group is known */
-  int note[2]; /* a pipe to the guard, when guard is set: what the tree holds */
+  int note;    /* a socket to the guard, when guard is set: what the tree holds */
 } tmt_proc_tree;
 bool tmt_proc_tree_add(tmt_proc_tree *tree, pid_t root);
 void tmt_proc_tree_term(tmt_proc_tree *tree, pid_t root);

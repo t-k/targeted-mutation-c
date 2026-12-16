@@ -254,6 +254,20 @@ def check_unreadable_directory(root):
         original = plain_program(root, app)
 
 
+def check_unlogged_and_replaced(root):
+    """The build goes on after a link whose end could not be logged: a program put there since stays, and so does the copy."""
+    app, tmp = project(root)
+    original = plain_program(root, app)
+    other = b"another program\n"
+    (root / "other").write_bytes(other)
+    env = driver(root, f'case "$target" in bin/app) {CC} "$@"; r=$?; {UNWRITABLE}; exit $r;; esac')
+    result, _ = analyze(root, tmp, "--no-config", "--restore-outputs", "--report-only", env=env, build=BUILD + " || true",
+                        test="cp other bin/new && mv bin/new bin/app")
+    kept = [p for p in tmp.rglob("*") if p.is_file()]
+    assert app.read_bytes() == other and len(kept) == 1 and kept[0].read_bytes() == original, (kept, result)
+    assert kept[0].name in result.stderr, result
+
+
 def check_unremovable(root):
     """When the instrumented program cannot be removed, the saved one is kept and named."""
     app, tmp = project(root)
@@ -326,6 +340,7 @@ check_driver(Path(scratch).resolve() / "driver")
 check_moved_directory(Path(scratch).resolve() / "moved-link", "ln -s {outside} bin")
 check_moved_directory(Path(scratch).resolve() / "moved-dir", "mkdir bin")
 check_unreadable_directory(Path(scratch).resolve() / "unreadable")
+check_unlogged_and_replaced(Path(scratch).resolve() / "unlogged-replaced")
 check_unremovable(Path(scratch).resolve() / "unremovable")
 check_unrecorded(Path(scratch).resolve() / "unrecorded")
 check_several(Path(scratch).resolve() / "several")

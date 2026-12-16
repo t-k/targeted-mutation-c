@@ -20,6 +20,7 @@
 #include <signal.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/socket.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
@@ -28,6 +29,10 @@
 #include <sys/sysctl.h>
 #else
 #include <sys/syscall.h>
+#endif
+
+#ifndef MSG_NOSIGNAL
+#define MSG_NOSIGNAL 0 /* SO_NOSIGPIPE, set where the socket is made */
 #endif
 
 typedef struct {
@@ -243,10 +248,10 @@ bool tmt_proc_tree_add(tmt_proc_tree *tree, pid_t root) {
 }
 
 /* Before the signal: should tmtc die, the guard goes on from there, also when the parents of these
-   are gone by then and nobody could find them any more. tmtc keeps both ends, so this never gets
-   SIGPIPE; when the pipe is full the guard has to find that one itself */
+   are gone by then and nobody could find them any more. A socket, for writing to it without SIGPIPE
+   when something killed the guard; when it is full the guard has to find that one itself */
 static void tell_guard(const tmt_proc_tree *tree, const tmt_proc_id *p) {
-  if (tree->guard > 0) (void)!write(tree->note[1], p, sizeof(*p));
+  if (tree->guard > 0) (void)!send(tree->note, p, sizeof(*p), MSG_NOSIGNAL);
 }
 
 /* SIGTERM, once for each of the tree that is not another one's to stop. It does not look for more: the caller may have checked since

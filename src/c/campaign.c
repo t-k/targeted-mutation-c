@@ -3654,7 +3654,7 @@ static bool remove_aside(int dirfd, char *aside) {
 /* Move the file *st describes to a name of its own beside it, aside. The name may have gone to
    another file since the look: that one goes back, or is kept aside and reported when yet another
    one stands there by then. Nothing is deleted or written over, and no inode is needed: the disk may
-   be out of them. 1: moved, 0: it was another file, -1: errno */
+   be out of them. 1: moved, 0: it was another file, 2: nothing is there any more, -1: errno */
 static int take_aside(int dirfd, const char *path, const struct stat *st, char aside[PATH_MAX]) {
   const char *name = strrchr(path, '/') + 1;
   struct stat moved;
@@ -3663,7 +3663,7 @@ static int take_aside(int dirfd, const char *path, const struct stat *st, char a
     snprintf(aside, PATH_MAX, ".tmtc-aside-%ld-%d", (long)getpid(), n);
     done = rename_new(dirfd, name, aside);
     if (done == 0 || errno == EEXIST) continue;
-    if (errno == ENOENT) return 0;
+    if (errno == ENOENT) return 2;
     if (errno != ENOSYS && errno != EINVAL && errno != ENOTSUP && errno != EPERM) return -1;
     /* Not on this filesystem: a new directory is ours alone as well */
     if (mkdirat(dirfd, aside, 0700) != 0) {
@@ -3678,7 +3678,7 @@ static int take_aside(int dirfd, const char *path, const struct stat *st, char a
       aside[len] = '\0';
       (void)unlinkat(dirfd, aside, AT_REMOVEDIR);
       errno = why;
-      return why == ENOENT ? 0 : -1;
+      return why == ENOENT ? 2 : -1;
     }
   }
   if (done != 0) return -1;
@@ -3701,6 +3701,9 @@ typedef struct {
   out_entry output;   /* the last instrumented output recorded at its path, */
   bool instrumented;  /* if any */
 } replaced_output;
+
+/* The instrumented build ended well: what stands at a program's path may have been written since */
+static bool g_build_passed;
 
 /* Put a replaced program back with its mode and times: no newer than it was, so the next build
    still sees what is out of date. What stands there gives way only if it can be the remains of a
@@ -3726,6 +3729,10 @@ static bool restore_output(const char *log_path, const char *path, const replace
     ok = false;
     errno = EEXIST; /* the instrumented output could not be removed: nobody wrote another one */
   }
+  if (ok && cut && g_build_passed && fstatat(dirfd, name, &st, AT_SYMLINK_NOFOLLOW) == 0) {
+    ok = false;
+    errno = EEXIST; /* the end of the link could not be logged, and the build went on: whose file this is, is not known */
+  }
   if (ok && fstatat(dirfd, name, &st, AT_SYMLINK_NOFOLLOW) == 0) {
     if (!S_ISREG(st.st_mode) || !(cut || (r->remains.link == 'F' && entry_is(&r->remains, &st)))) {
       unlink(saved); /* something wrote it after the build: that one counts */
@@ -3739,7 +3746,7 @@ static bool restore_output(const char *log_path, const char *path, const replace
       return false;
     }
     ok = moved > 0;
-    if (ok) report_aside(path, aside, "a link that did not finish may have left it, or another program written it");
+    if (moved == 1) report_aside(path, aside, "a link that did not finish may have left it, or another program written it");
   }
   snprintf(temp, sizeof(temp), ".tmtc-restore-%ld", (long)getpid());
   if (ok && tmt_copy_file(saved, dirfd, temp) == 0) {
@@ -3958,7 +3965,15 @@ static size_t settle_instrumented_outputs(const tmt_config *cfg, const char *log
       if (dirfd >= 0 && fstatat(dirfd, name, &st, AT_SYMLINK_NOFOLLOW) == 0) {
         char aside[PATH_MAX];
         gone_now = entry_is(e, &st) ? take_aside(dirfd, e->path, &st, aside) : 0;
-        if (gone_now > 0 && !remove_aside(dirfd, aside)) gone_now = -1;
+        if (gone_now == 1) {
+          if (!remove_aside(dirfd, aside)) gone_now = -1;
+        } else if (gone_now < 0 && (errno == ENOSPC || errno == EDQUOT) &&
+                   fstatat(dirfd, name, &st, AT_SYMLINK_NOFOLLOW) == 0 && entry_is(e, &st)) {
+          /* Neither such a rename nor a directory: deleting it makes room for what is put back */
+          gone_now = unlinkat(dirfd, name, 0) == 0 ? 1 : -1;
+        } else if (gone_now == 2) {
+          gone_now = 0;
+        }
       }
       if (dirfd >= 0) close(dirfd);
     }
@@ -4210,6 +4225,7 @@ static int run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_s
   eff_cfg = *cfg_in;
   const tmt_config *cfg = &eff_cfg;
   memset(stats, 0, sizeof(*stats));
+  g_build_passed = false;
   double t_start = tmt_now_sec();
   tmt_runner_install_signal_handlers();
   tmt_runner_set_private_tmpdir(!cfg->shared_tmpdir);
@@ -4457,7 +4473,8 @@ static int run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_s
     }
   }
   stats->link_args_limit = access(link_warning, F_OK) == 0;
-  if (!is_source_only && !cfg->quiet && brc == 0 && bres.exit_code == 0) note_replaced_outputs(cfg, abs_proj);
+  g_build_passed = brc == 0 && bres.exit_code == 0;
+  if (!is_source_only && !cfg->quiet && g_build_passed) note_replaced_outputs(cfg, abs_proj);
   /* Only this build reads the target list: a kept --work-dir does not collect one per run */
   bool targets_changed = false;
   if (env_targets[0]) {

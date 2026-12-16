@@ -20,6 +20,7 @@
 #include <signal.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -886,6 +887,14 @@ int tmt_runner_exec_setup(tmt_setup_progress *phase, const char *cmd, const char
   return rc;
 }
 
+/* What the child says when it cannot start the command; nothing once it has */
+static ssize_t read_launch(int fd, int *error) {
+  ssize_t got;
+  do { got = read(fd, error, sizeof(*error)); } while (got < 0 && errno == EINTR);
+  close(fd);
+  return got;
+}
+
 static int runner_exec(tmt_setup_progress *phase, const char *cmd, const char *cwd, const char *const *extra_env, double timeout_sec,
                        double kill_grace_sec, bool network_none, tmt_proc_result *out, double t0) {
   /* After a signal no command starts (one that trapped it and exited 0 lets the run go on to the
@@ -920,7 +929,7 @@ static int runner_exec(tmt_setup_progress *phase, const char *cmd, const char *c
   int err_pipe[2], launch[2] = {-1, -1}, go[2] = {-1, -1}, note[2] = {-1, -1};
   if (pipe(launch) != 0 || fcntl(launch[1], F_SETFD, FD_CLOEXEC) != 0 ||
       fcntl(launch[0], F_SETFD, FD_CLOEXEC) != 0 || pipe(go) != 0 || fcntl(go[0], F_SETFD, FD_CLOEXEC) != 0 ||
-      fcntl(go[1], F_SETFD, FD_CLOEXEC) != 0 || pipe(note) != 0 || fcntl(note[0], F_SETFD, FD_CLOEXEC) != 0 ||
+      fcntl(go[1], F_SETFD, FD_CLOEXEC) != 0 || socketpair(AF_UNIX, SOCK_STREAM, 0, note) != 0 || fcntl(note[0], F_SETFD, FD_CLOEXEC) != 0 ||
       fcntl(note[1], F_SETFD, FD_CLOEXEC) != 0 || fcntl(note[0], F_SETFL, O_NONBLOCK) != 0 ||
       fcntl(note[1], F_SETFL, O_NONBLOCK) != 0 || pipe(err_pipe) != 0) {
     out->failure_errno = errno;
@@ -1011,6 +1020,10 @@ static int runner_exec(tmt_setup_progress *phase, const char *cmd, const char *c
   if (guard < 0) (void)!write(go[1], "", 1); /* no process to spare: the command runs without it */
   close(go[0]);
   close(go[1]);
+  close(note[0]);
+#ifdef SO_NOSIGPIPE
+  setsockopt(note[1], SOL_SOCKET, SO_NOSIGPIPE, &(int){1}, sizeof(int));
+#endif
   pthread_mutex_unlock(&g_spawn_mu);
   free(child_envp);
 
@@ -1028,6 +1041,16 @@ static int runner_exec(tmt_setup_progress *phase, const char *cmd, const char *c
   }
 #endif
 
+  /* Closed as soon as the command has started: many run at a time, and descriptors may be few. One
+     that is stopped before its exec is asked again at the end */
+  int launch_error = 0;
+  ssize_t launch_bytes = -1;
+  struct pollfd started = { .fd = launch[0], .events = POLLIN };
+  if (poll(&started, 1, 1000) > 0) {
+    launch_bytes = read_launch(launch[0], &launch_error);
+    launch[0] = -1;
+  }
+
   size_t err_len = 0;
   size_t rt_err_pos = 0;
   char sig_carry[64];
@@ -1038,7 +1061,7 @@ static int runner_exec(tmt_setup_progress *phase, const char *cmd, const char *c
   int status = 0;
   bool reaped = false;
   bool status_valid = false;
-  tmt_proc_tree tree = { .guard = guard, .note = {note[0], note[1]} }; /* what it had started when it was told to stop */
+  tmt_proc_tree tree = { .guard = guard, .note = note[1] }; /* what it had started when it was told to stop */
   double grace = kill_grace_sec > 0.0 ? kill_grace_sec : 0.1;
 
   while (!reaped) {
@@ -1086,6 +1109,7 @@ static int runner_exec(tmt_setup_progress *phase, const char *cmd, const char *c
           if (!tmt_proc_tree_runs(&tree)) break;
           poll(NULL, 0, 20);
         }
+        if (sent_term && !tree.blind && tmt_proc_tree_runs(&tree)) out->forced_kill = true;
         /* Ensure no orphan grandchildren survive while PGID is still valid */
         tmt_proc_tree_kill(&tree, pid);
       }
@@ -1157,7 +1181,6 @@ static int runner_exec(tmt_setup_progress *phase, const char *cmd, const char *c
 
   tmt_proc_tree_free(&tree);
   tmt_guard_end(guard);
-  close(note[0]);
   close(note[1]);
 
   /* Drain remaining buffered stderr until EAGAIN/EOF (capped at 1 MiB so orphan writers cannot starve parent) */
@@ -1197,12 +1220,9 @@ static int runner_exec(tmt_setup_progress *phase, const char *cmd, const char *c
   if (kq >= 0) close(kq);
 
   /* Only pre-exec failures write here. The shell can itself return 126 or 127. */
-  int launch_error = 0;
-  ssize_t bytes;
-  do { bytes = read(launch[0], &launch_error, sizeof(launch_error)); } while (bytes < 0 && errno == EINTR);
-  close(launch[0]);
+  if (launch[0] >= 0) launch_bytes = read_launch(launch[0], &launch_error);
   out->elapsed_sec = tmt_now_sec() - t0;
-  if (bytes == sizeof(launch_error)) {
+  if (launch_bytes == (ssize_t)sizeof(launch_error)) {
     out->failure_step = launch_error < 0 ? "chdir" : "execve";
     out->failure_errno = abs(launch_error);
     out->spawn_failed = true;
