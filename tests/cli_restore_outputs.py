@@ -321,6 +321,18 @@ def check_cut_after_plain_link(root):
     assert started and run.returncode == 130 and app.stat().st_mtime_ns != before and not list(tmp.iterdir()), (run.returncode, err)
 
 
+def check_many_sources(root):
+    """One command that compiles many sources holds no descriptors for those it is done with."""
+    app, tmp = project(root)
+    more = [f"f{i}.c" for i in range(60)]
+    for i, name in enumerate(more):
+        (root / name).write_text(f"int f{i}(int x) {{ return x >= {i}; }}\n")
+    for build in ("$CC -c a.c {0} && $CC main.c *.o -o bin/app", "$CC main.c a.c {0} -o bin/app"):
+        result, report = analyze(root, tmp, "--no-config", *more, build="ulimit -n 40; " + build.format(" ".join(more)))
+        assert result.returncode in (0, 3) and report["summary"]["sites"] == 61 and report["summary"]["killed"] > 0, (build, result)
+        assert not app.exists() and not list(root.glob("*.o")), (build, result)
+
+
 def check_odd_name(root):
     """A program, not an instrumented one, whose name cannot be logged is not linked over."""
     app, tmp = project(root)
@@ -518,6 +530,7 @@ check_shell_killed(Path(scratch).resolve() / "shell-killed")
 check_cut_after_plain_link(Path(scratch).resolve() / "cut-after-plain-link")
 for when in "logged", "unlogged", "goes on":
     check_replaced_after_link(Path(scratch).resolve() / ("replaced-" + when.replace(" ", "-")), when)
+check_many_sources(Path(scratch).resolve() / "many-sources")
 check_odd_name(Path(scratch).resolve() / "odd-name")
 check_staged(Path(scratch).resolve() / "staged")
 check_unlogged_then_cut(Path(scratch).resolve() / "unlogged-cut")

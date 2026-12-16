@@ -2582,6 +2582,7 @@ int tmt_cc_main(int argc, char **argv, bool is_cxx, bool record_only) {
                 if (lang) av_push(&final_cmd, "-x"), av_push(&final_cmd, lang);
                 av_push(&linked_objs, tmp_o);
               }
+              unsee(&made);
               tmt_site_list_free(&sites);
               av_free(&in_parse);
               continue;
