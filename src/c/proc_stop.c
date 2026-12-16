@@ -39,6 +39,7 @@ typedef struct {
   pid_t pid, ppid, pgid;
   uint64_t start; /* macOS: microseconds since 1970; Linux: clock ticks since boot */
   bool zombie, stopped;
+  bool unread; /* only its group is known */
   char mark;   /* while the tree is looked for: where it belongs */
   size_t item; /* and its place in the tree, from 1 */
   size_t outer; /* the first one above it in another group, from 1; n + 1 for none */
@@ -160,9 +161,14 @@ static proc_row *read_table(size_t *count, bool *missed) {
     if (!isdigit((unsigned char)e->d_name[0])) continue;
     if (!look_up((pid_t)atol(e->d_name), &row)) {
       if (no_descriptor(errno) || errno == ENOMEM) break;
-      /* (another user's where /proc hides those: never to be read, and none of the command's) */
-      if (errno != EACCES && errno != EPERM) *missed = true;
-      continue;
+      if (gone(errno)) {
+        *missed = true;
+        continue;
+      }
+      /* It cannot be read just now, or never (another user's, where /proc hides those) */
+      row = (proc_row){ .pid = (pid_t)atol(e->d_name), .unread = true };
+      row.pgid = getpgid(row.pid);
+      if (row.pgid < 0) continue;
     }
     if (*count == cap) {
       size_t ncap = cap ? cap * 2 : 256;
@@ -245,30 +251,32 @@ static bool still_runs(const tmt_proc_id *p, proc_row *row) {
 }
 
 /* Signal that very process. Linux: a pidfd keeps naming it between the look and the signal. macOS has
-   no such thing: the look comes right before the signal. True when it got it, or has ended; false when
-   it could not be sent just now */
-static bool signal_process(const tmt_proc_id *p, int sig, pid_t root) {
+   no such thing: the look comes right before the signal. NOT_NOW: it could not be sent */
+typedef enum { NOT_NOW, SENT, ENDED } sent;
+static sent signal_process(const tmt_proc_id *p, int sig, pid_t root) {
   proc_row row;
 #if !defined(__APPLE__) && defined(SYS_pidfd_open) && defined(SYS_pidfd_send_signal)
   int fd = (int)syscall(SYS_pidfd_open, p->pid, 0);
-  if (fd < 0 && errno == ESRCH) return true;
+  if (fd < 0 && errno == ESRCH) return ENDED;
   if (fd >= 0) {
     bool found = look_up(p->pid, &row);
-    bool over = found ? row.zombie || row.start != p->start : gone(errno);
-    if (!over && found) over = syscall(SYS_pidfd_send_signal, fd, sig, NULL, 0) == 0 || errno == ESRCH;
+    sent did = (found ? row.zombie || row.start != p->start : gone(errno)) ? ENDED : NOT_NOW;
+    if (did == NOT_NOW && found) {
+      did = syscall(SYS_pidfd_send_signal, fd, sig, NULL, 0) == 0 ? SENT : errno == ESRCH ? ENDED : NOT_NOW;
+    }
     close(fd);
-    if (over) return true;
+    if (did != NOT_NOW) return did;
   }
   /* An old kernel, a container's filter, or no descriptor */
 #endif
   if (look_up(p->pid, &row)) {
-    if (row.zombie || row.start != p->start) return true;
-    return kill(p->pid, sig) == 0 || errno == ESRCH;
+    if (row.zombie || row.start != p->start) return ENDED;
+    return kill(p->pid, sig) == 0 ? SENT : errno == ESRCH ? ENDED : NOT_NOW;
   }
-  if (gone(errno)) return true;
+  if (gone(errno)) return ENDED;
   /* It cannot be looked at: whatever is in the command's group is the command's, whoever has the pid */
-  if (getpgid(p->pid) != root) return false;
-  return kill(p->pid, sig) == 0 || errno == ESRCH;
+  if (getpgid(p->pid) != root) return NOT_NOW;
+  return kill(p->pid, sig) == 0 ? SENT : errno == ESRCH ? ENDED : NOT_NOW;
 }
 
 /* The row of the first one above row in another group than its own, 0 without one in the tree. Each row
@@ -326,7 +334,7 @@ static bool belongs(proc_row *rows, size_t n, proc_row *row, pid_t root) {
       mark = at->mark;
       break;
     }
-    if (at->zombie || at->pid <= 1 || at->pid == getpid()) {
+    if (at->zombie || at->pid <= 1 || at->pid == getpid() || (at->unread && at->pgid != root)) {
       at->mark = OUTSIDE;
       break;
     }
@@ -350,6 +358,8 @@ static bool child_of_strangers(proc_row *rows, size_t n, const proc_row *row, pi
     proc_row now;
     const proc_row *up = row_of(rows, n, row->ppid);
     if (up && row->start >= since && look_up(up->pid, &now) && now.start != up->start) return true;
+    /* (When that parent has ended by now, it is taken to be the first one: numbers are handed out in turn, and
+       would have to come around, by tens of thousands of processes, while the table was read once) */
     row = up;
   }
   return false;
@@ -363,17 +373,22 @@ static bool tree_add(tmt_proc_tree *tree, pid_t root) {
   uint64_t since = 0;
   proc_row *rows = process_table(&n, &tree->missed, &since);
   tree->blind = rows == NULL;
+  for (size_t i = 0; i < n; i++) {
+    /* One of the command's that cannot be looked at: the rest is found, and the group told as one */
+    if (rows[i].unread && rows[i].pgid == root) tree->blind = true;
+  }
+  if (!tree->blind) tree->blind_since = 0;
+  else if (tree->blind_since <= 0) tree->blind_since = tmt_now_sec();
   if (!rows) return false;
-  tree->seen_at = tmt_now_sec();
   for (size_t k = 0; k < tree->count; k++) {
     proc_row *row = row_of(rows, n, tree->items[k].pid);
-    tree->items[k].there = row && row->start == tree->items[k].start && !row->zombie;
+    tree->items[k].there = row && !row->zombie && (row->unread || row->start == tree->items[k].start);
     if (!tree->items[k].there) continue;
     row->item = k + 1;
     row->mark = INSIDE;
   }
   for (size_t i = 0; i < n; i++) {
-    if (!belongs(rows, n, &rows[i], root) || rows[i].item > 0) continue;
+    if (!belongs(rows, n, &rows[i], root) || rows[i].item > 0 || rows[i].unread) continue;
     if (child_of_strangers(rows, n, &rows[i], root, since)) {
       tree->missed = true; /* what the first parent started is for the next look */
       continue;
@@ -384,6 +399,7 @@ static bool tree_add(tmt_proc_tree *tree, pid_t root) {
       if (!grown) {
         tree->blind = true;
         tree->count = before;
+        if (tree->blind_since <= 0) tree->blind_since = tmt_now_sec();
         free(rows);
         return false;
       }
@@ -409,24 +425,32 @@ static uint64_t start_of_now(void) {
 #endif
 }
 
-/* SIGTERM, once for each of the tree that is not another one's to stop. While there is no process table
-   to find more in, the group gets it as one after a moment. Nobody knows then who got it: what is found
-   later and had started before is taken to have, the others get their own. One that had its own before,
-   or that started in the very moment of the signal, may so get a second one: better than none for the rest */
+/* SIGTERM, once for each of the tree that is not another one's to stop. While some cannot be looked at,
+   the group gets it as one: at once when that is known at the first signal, otherwise after a moment, in
+   which the table may be read again. Nobody knows then who got it: what is found later and had started
+   before is taken to have, the others get their own. One that had its own before, or that started in the
+   very moment of the signal, may so get a second one: better than none for the rest. The grace is counted
+   from the first one sent */
 static void tree_term(tmt_proc_tree *tree, pid_t root, double grace) {
-  double now = tmt_now_sec();
-  if (tree->blind && tree->group_told == 0 && now - tree->seen_at >= (grace < .4 ? grace / 4 : .1)) {
+  bool some_known = tree->count > 0 && !tree->signalled;
+  bool sent_any = false;
+  if (tree->blind && tree->group_told == 0 &&
+      (some_known || tmt_now_sec() - tree->blind_since >= (grace < .4 ? grace / 4 : .1))) {
     tree->group_told = start_of_now();
-    kill(-root, SIGTERM);
-    if (!tree->signalled) tree->begun_at = tmt_now_sec();
-    tree->signalled = true;
+    sent_any = kill(-root, SIGTERM) == 0;
   }
   for (size_t i = 0; i < tree->count; i++) {
     tmt_proc_id *p = &tree->items[i];
     if (p->told || p->left_to_other) continue;
-    p->told = (p->in_group && p->start < tree->group_told) || signal_process(p, SIGTERM, root);
-    if (p->told && !tree->signalled) tree->begun_at = tmt_now_sec(); /* the grace is counted from the first signal */
-    tree->signalled = tree->signalled || p->told;
+    p->told = p->in_group && p->start < tree->group_told;
+    if (p->told) continue;
+    sent did = signal_process(p, SIGTERM, root);
+    p->told = did != NOT_NOW;
+    sent_any = sent_any || did == SENT;
+  }
+  if (sent_any && !tree->signalled) {
+    tree->signalled = true;
+    tree->begun_at = tmt_now_sec();
   }
 }
 
@@ -438,18 +462,19 @@ static bool tree_runs(const tmt_proc_tree *tree) {
   return false;
 }
 
-/* Kill the tree and the group. It is stopped first, and looked for until all of it is: none starts another one unseen */
+/* Kill the tree and the group. It is stopped first: over is a look that began when all that was known had
+   stopped already, and that found no other one. None of them starts another one unseen then */
 static void tree_kill(tmt_proc_tree *tree, pid_t root) {
   for (int round = 0; round < 50; round++) {
-    bool settled = !tree_add(tree, root);
+    bool all_stopped = true;
     for (size_t i = 0; i < tree->count; i++) {
       proc_row row;
       if (!still_runs(&tree->items[i], &row) || row.stopped) continue;
       (void)signal_process(&tree->items[i], SIGSTOP, root);
-      settled = false;
+      all_stopped = false;
     }
-    if (settled) break;
-    poll(NULL, 0, 2);
+    if (!all_stopped) poll(NULL, 0, 2);
+    if (!tree_add(tree, root) && all_stopped && !tree->missed) break;
   }
   kill(-root, SIGKILL);
   /* Those in other groups by now, wherever they were at the last look */
@@ -472,7 +497,6 @@ tmt_stop tmt_stop_step(tmt_proc_tree *tree, pid_t command, double grace, bool en
     }
     tree->begun = true;
     tree->begun_at = tmt_now_sec();
-    if (tree->blind) tree->seen_at = tree->begun_at;
     tree_term(tree, command, grace);
     return TMT_STOP_GOING;
   }

@@ -638,10 +638,10 @@ typedef struct {
 typedef struct {
   tmt_proc_id *items;
   size_t count, cap;
-  bool blind;     /* no process table just now: only the group is known, and what was found before */
+  bool blind;     /* no process table just now, or not all of the command's in it: the rest is known by the group only */
   uint64_t group_told; /* when the group got SIGTERM as one, in the unit of start */
   bool missed;    /* one ended while the table was read, or could not be read just then */
-  double seen_at; /* the last process table, or the beginning */
+  double blind_since;
   bool begun;     /* the stop has begun */
   double begun_at; /* the first SIGTERM, or the beginning until there is one */
   bool signalled;

@@ -375,9 +375,10 @@ static bool see_file(const char *path, seen_file *f) {
   return false;
 }
 
+/* (1, 0, or -1 when it cannot be read) */
 /* Whether a file holds instrumented code: every instrumented translation unit carries the
    marker instrument.c writes (a program of plain sources does not, whatever it links) */
-static bool holds_instrumented_code(const seen_file *f) {
+static int look_for_instrumented_code(const seen_file *f) {
   /* Put together at run time: tmtc's own binary must not hold the marker */
   static const char part1[] = "tmt-c-", part2[] = "instrumented-tu";
   char mark[32];
@@ -385,21 +386,42 @@ static bool holds_instrumented_code(const seen_file *f) {
   memcpy(mark, part1, l1);
   memcpy(mark + l1, part2, l2);
   size_t ml = l1 + l2;
-  if (f->fd < 0 || lseek(f->fd, 0, SEEK_SET) != 0) return false;
+  if (f->fd < 0 || lseek(f->fd, 0, SEEK_SET) != 0) return -1;
   char buf[65536 + 32];
   size_t keep = 0;
   bool found = false;
   for (;;) {
     ssize_t r = read(f->fd, buf + keep, sizeof(buf) - 32 - keep);
     if (r < 0 && errno == EINTR) continue;
-    if (r <= 0) break;
+    if (r < 0) return -1;
+    if (r == 0) break;
     size_t have = keep + (size_t)r;
     for (size_t i = 0; i + ml <= have && !found; i++) found = buf[i] == 't' && memcmp(buf + i, mark, ml) == 0;
     if (found) break;
     keep = have < ml - 1 ? have : ml - 1; /* a marker split between two reads */
     memmove(buf, buf + have - keep, keep);
   }
-  return found;
+  return found ? 1 : 0;
+}
+
+static bool holds_instrumented_code(const seen_file *f) { return look_for_instrumented_code(f) == 1; }
+
+/* The bytes of that very file, NULL when it cannot be read */
+static char *read_seen(const seen_file *f, size_t *len) {
+  char *data = f->fd >= 0 && lseek(f->fd, 0, SEEK_SET) == 0 ? (char *)malloc((size_t)f->st.st_size + 1) : NULL;
+  size_t got = 0;
+  while (data && got < (size_t)f->st.st_size) {
+    ssize_t r = read(f->fd, data + got, (size_t)f->st.st_size - got);
+    if (r < 0 && errno == EINTR) continue;
+    if (r <= 0) {
+      free(data);
+      return NULL;
+    }
+    got += (size_t)r;
+  }
+  if (data) data[got] = '\0';
+  *len = got;
+  return data;
 }
 
 static bool record_seen(const seen_file *f, char kind);
@@ -612,7 +634,7 @@ static void collect_link_archives(const arg_vec *args, arg_vec *out) {
 /* An archive that holds instrumented code was put together by the build from instrumented objects
    (ar runs without tmt-cc): it is recorded like an output. Left in place, it is newer than its
    sources, so the next plain build would link it and miss tmt_rt_* */
-static int add_archive_members(const char *workdir, const char *archive, tmt_strbuf *manifest, arg_vec *added,
+static int add_archive_members(const char *workdir, const char *archive, char *ar, size_t alen, tmt_strbuf *manifest, arg_vec *added,
                                int *foreign);
 
 /* Whether an archive holds instrumented objects: the marker, or a member that is an object tmt-cc
@@ -620,7 +642,9 @@ static int add_archive_members(const char *workdir, const char *archive, tmt_str
 static bool archive_instrumented(const char *workdir, const char *path, int *foreign, seen_file *f) {
   if (!see_file(path, f)) return false;
   bool marked = holds_instrumented_code(f);
-  int found = add_archive_members(workdir, path, NULL, NULL, foreign);
+  size_t len = 0;
+  char *data = read_seen(f, &len);
+  int found = add_archive_members(workdir, path, data, len, NULL, NULL, foreign);
   return marked || found > 0;
 }
 
@@ -654,22 +678,22 @@ static bool append_outputs_log(const char *data, size_t len) {
   return close(fd) == 0 && ok;
 }
 
+static bool seen_record(const seen_file *f, char kind, tmt_strbuf *line) {
+  return sb_appendf(line, "%llu\t%llu\t%lld\t%lld\t%ld\t%c\t%llu\t%llu\t%s", (unsigned long long)f->st.st_dev,
+                    (unsigned long long)f->st.st_ino, (long long)f->st.st_size, (long long)TMT_STAT_MTIME(f->st).tv_sec,
+                    (long)TMT_STAT_MTIME(f->st).tv_nsec, kind, (unsigned long long)f->dir.st_dev,
+                    (unsigned long long)f->dir.st_ino, f->path) == 0;
+}
+
 /* O is any output. K keeps mixed archives. S identifies a stale object seen as a link input.
    False when the record could not be written */
 static bool record_seen(const seen_file *f, char kind) {
   if (!f->exists || strpbrk(f->path, "\t\n\r")) return false;
-  char line[PATH_MAX + 220];
-  int n = snprintf(line, sizeof(line), "%llu\t%llu\t%lld\t%lld\t%ld\t%c\t%llu\t%llu\t%s", (unsigned long long)f->st.st_dev,
-                   (unsigned long long)f->st.st_ino, (long long)f->st.st_size, (long long)TMT_STAT_MTIME(f->st).tv_sec,
-                   (long)TMT_STAT_MTIME(f->st).tv_nsec, kind, (unsigned long long)f->dir.st_dev,
-                   (unsigned long long)f->dir.st_ino, f->path);
-  return n > 0 && (size_t)n < sizeof(line) && append_outputs_log(line, (size_t)n);
-}
-
-static void record_output(const char *path) {
-  seen_file f;
-  if (see_file(path, &f)) (void)record_seen(&f, 'O');
-  unsee(&f);
+  tmt_strbuf line;
+  sb_init(&line);
+  bool ok = seen_record(f, kind, &line) && append_outputs_log(line.data, line.len);
+  sb_free(&line);
+  return ok;
 }
 
 /* Options of the platform's linker (ld64, or GNU ld and lld) whose value is the next argument, -o aside */
@@ -696,10 +720,9 @@ static bool linker_option_takes_value(const char *arg) {
         (TMT_SAVED_OUTPUTS) it is first copied there, under the name restore_output (campaign.c)
         looks for
      B  about to link over an instrumented one, an empty file, or the place of a saved program
-     D  the linker ended, and this is what it wrote: more of the work of the command is to come
      C  the link ended, and what it wrote is recorded: it succeeded, or failed without writing there
      F  what the link left is to be undone: it failed part way, or its output could not be recorded
-   each with the identity of the file at the path before the link (R, B) or right after it (D, C, F),
+   each with the identity of the file at the path before the link (R, B) or right after it (C, F),
    zeros for none. It is written before the link too: an interrupt stops the wrapper together with the
    linker. With --restore-outputs a file beside the saved program stands for as long as the linker runs: so
    tmtc tells one that was stopped from one that ended, but could not log that (deleting needs no room) */
@@ -709,18 +732,37 @@ typedef struct {
   out_state before, after; /* around the link */
 } link_target;
 
+static bool link_record(const link_target *t, char kind, tmt_strbuf *line) {
+  out_state o = kind == 'C' || kind == 'F' ? t->after : t->before;
+  if (!o.exists) memset(&o.st, 0, sizeof(o.st));
+  return sb_appendf(line, "%llu\t%llu\t%lld\t%lld\t%ld\t%c\t%llu\t%llu\t%s", (unsigned long long)o.st.st_dev,
+                    (unsigned long long)o.st.st_ino, (long long)o.st.st_size, (long long)TMT_STAT_MTIME(o.st).tv_sec,
+                    (long)TMT_STAT_MTIME(o.st).tv_nsec, kind, (unsigned long long)t->dir.st_dev,
+                    (unsigned long long)t->dir.st_ino, t->path) == 0;
+}
+
 /* False when the whole record could not be written */
 static bool log_link_target(const link_target *t, char kind) {
   if (!t->path[0]) return true;
-  out_state o = kind == 'C' || kind == 'F' || kind == 'D' ? t->after : t->before;
-  if (!o.exists) memset(&o.st, 0, sizeof(o.st));
   tmt_strbuf line;
   sb_init(&line);
-  bool ok = sb_appendf(&line, "%llu\t%llu\t%lld\t%lld\t%ld\t%c\t", (unsigned long long)o.st.st_dev,
-                       (unsigned long long)o.st.st_ino, (long long)o.st.st_size, (long long)TMT_STAT_MTIME(o.st).tv_sec,
-                       (long)TMT_STAT_MTIME(o.st).tv_nsec, kind) == 0;
-  ok = ok && sb_appendf(&line, "%llu\t%llu\t%s", (unsigned long long)t->dir.st_dev, (unsigned long long)t->dir.st_ino, t->path) == 0;
-  ok = ok && append_outputs_log(line.data, line.len);
+  bool ok = link_record(t, kind, &line) && append_outputs_log(line.data, line.len);
+  sb_free(&line);
+  return ok;
+}
+
+/* What a link left, all of it or nothing: the instrumented output, if it is one, and the end of the link.
+   Half of it would say something else */
+static bool log_link_end(const link_target *t, char kind, const seen_file *instrumented) {
+  tmt_strbuf line;
+  sb_init(&line);
+  bool ok = true;
+  if (instrumented && !strpbrk(instrumented->path, "\t\n\r")) {
+    ok = seen_record(instrumented, 'O', &line);
+    if (t->path[0]) ok = ok && sb_appendf(&line, "\t.\n\n") == 0;
+  }
+  if (t->path[0]) ok = ok && link_record(t, kind, &line);
+  ok = ok && (line.len == 0 || append_outputs_log(line.data, line.len));
   sb_free(&line);
   return ok;
 }
@@ -1156,12 +1198,12 @@ static void record_compile_failure(const char *workdir, const char *rel_src, con
   record_inst_failure(workdir, rel_src, reason);
 }
 
-static void write_obj_sidecar(const char *workdir, const char *obj_path, int profile,
+static void write_obj_sidecar(const char *workdir, const char *obj_path, const seen_file *obj, int profile,
                               uint64_t build_id, const tmt_site_list *sites) {
   clear_probe_export(workdir, obj_path);
   char obj_sha[65];
   size_t obj_len = 0;
-  char *obj_data = tmt_read_file(obj_path, &obj_len);
+  char *obj_data = read_seen(obj, &obj_len);
   if (!obj_data) return;
   tmt_sha256_hex((const uint8_t *)obj_data, obj_len, obj_sha);
   char slice_shas[16][65];
@@ -1522,7 +1564,8 @@ static bool archive_index_member(const char *hdr, const char *data, size_t clen)
          memcmp(hdr, "__.SYMDEF", 9) == 0;
 }
 
-/* foreign (may be NULL): the number of members that hold no instrumented code (a prebuilt object
+/* ar: the bytes of the archive, freed here (NULL: could not be read).
+   foreign (may be NULL): the number of members that hold no instrumented code (a prebuilt object
    the build added its own to) */
 /* The output of the link being recorded (NULL: not read); an archive member goes into the manifest
    only when the output holds its marker, so a member the linker left out is not expected to run */
@@ -1561,11 +1604,9 @@ static bool member_in_link_output(const char *data, size_t len) {
   return true;
 }
 
-static int add_archive_members(const char *workdir, const char *archive, tmt_strbuf *manifest, arg_vec *added,
+static int add_archive_members(const char *workdir, const char *archive, char *ar, size_t alen, tmt_strbuf *manifest, arg_vec *added,
                                int *foreign) {
   if (foreign) *foreign = 0;
-  size_t alen = 0;
-  char *ar = tmt_read_file(archive, &alen);
   if (!ar) {
     if (foreign) *foreign = 1; /* not read: what it holds is not known */
     return 0;
@@ -1749,7 +1790,8 @@ static bool has_only_old_registration(const char *path, uint64_t build_id) {
    archives the link takes */
 /* Returns the number of instrumented objects (with a matching sidecar) linked */
 static int finalize_link_manifest(const char *workdir, uint64_t build_id,
-                                  const arg_vec *linked_objs, const arg_vec *archives, const char *out_bin) {
+                                  const arg_vec *linked_objs, const arg_vec *archives, const char *out_bin,
+                                  const seen_file *made) {
   char mdir[1024];
   snprintf(mdir, sizeof(mdir), "%s/manifests", workdir);
   tmt_mkdir_p(mdir);
@@ -1800,11 +1842,13 @@ static int finalize_link_manifest(const char *workdir, uint64_t build_id,
     fprintf(stderr, "[tmt-cc] WARNING: %d linked object(s) differed from instrumented sidecar\n", mismatched);
   }
   size_t out_len = 0;
-  char *out_data = out_bin ? tmt_read_file(out_bin, &out_len) : tmt_read_file("a.out", &out_len);
+  char *out_data = read_seen(made, &out_len);
   g_link_out_data = out_data;
   g_link_out_len = out_len;
   for (int i = 0; archives && i < archives->count; i++) {
-    instrumented += add_archive_members(workdir, archives->items[i], &manifest, &added, NULL);
+    size_t len = 0;
+    char *data = tmt_read_file(archives->items[i], &len);
+    instrumented += add_archive_members(workdir, archives->items[i], data, len, &manifest, &added, NULL);
   }
   g_link_out_data = NULL;
   g_link_out_len = 0;
@@ -2320,7 +2364,8 @@ int tmt_cc_main(int argc, char **argv, bool is_cxx, bool record_only) {
             av_push(&cc_cmd, "-o");
             av_push(&cc_cmd, obj_path);
           }
-          out_state obj_before = output_state(obj_path);
+          out_state obj_before = { .exists = false };
+          obj_before.exists = stat(obj_path, &obj_before.st) == 0;
           char first_err[512];
           int rc = run_argv_first_error(cc_cmd.items, first_err, sizeof(first_err));
           av_free(&cc_cmd);
@@ -2329,10 +2374,9 @@ int tmt_cc_main(int argc, char **argv, bool is_cxx, bool record_only) {
              instrumented object, and gets no sidecar either */
           if (rc == 0) {
             seen_file made;
-            bool seen = see_file(obj_path, &made);
-            if (output_written(&obj_before, obj_path)) {
-              write_obj_sidecar(workdir, obj_path, profile, build_id, &sites);
-              if (seen) (void)record_seen(&made, 'O');
+            if (see_file(obj_path, &made) && state_changed(&obj_before, &made.st)) {
+              write_obj_sidecar(workdir, obj_path, &made, profile, build_id, &sites);
+              (void)record_seen(&made, 'O');
             }
             unsee(&made);
             if (has_dep_gen) {
@@ -2506,7 +2550,9 @@ int tmt_cc_main(int argc, char **argv, bool is_cxx, bool record_only) {
             free(inst_src); free(src);
 
             if (crc == 0) {
-              write_obj_sidecar(workdir, tmp_o, profile, build_id, &sites);
+              seen_file made;
+              (void)see_file(tmp_o, &made);
+              write_obj_sidecar(workdir, tmp_o, &made, profile, build_id, &sites);
               if (has_dep_gen && dep_path[0]) fix_depfile(dep_path, tmp_c, a, rt_dir);
               if (has_dep_gen && dep_path[0] && !compile_only && !dep_to_stdout && last_source &&
                   strcmp(a, last_source) == 0) {
@@ -2527,7 +2573,7 @@ int tmt_cc_main(int argc, char **argv, bool is_cxx, bool record_only) {
               }
               if (compile_only) {
                 n_compiled_here++; /* written already; the rest of the command compiles the others */
-                record_output(tmp_o); /* instrumented: removed at the end */
+                (void)record_seen(&made, 'O'); /* instrumented: removed at the end */
               } else {
                 /* an object in place of the source: not read in the -x language still in effect */
                 const char *lang = lang_at(&args, i);
@@ -2607,9 +2653,8 @@ int tmt_cc_main(int argc, char **argv, bool is_cxx, bool record_only) {
   out_state link_before = { .exists = false };
   link_before.exists = stat(link_out, &link_before.st) == 0; /* what the driver writes through a link, too */
   seen_file made = { .dirfd = -1, .fd = -1 };
-  bool wrote = false;
+  bool unlogged = false;
   link_target target = { .path = "" };
-  char link_end = 'C';
   arg_vec archives = {0};
   if (!compile_only) collect_link_archives(&args, &archives);
   int rc = 0;
@@ -2622,13 +2667,26 @@ int tmt_cc_main(int argc, char **argv, bool is_cxx, bool record_only) {
     /* At once, and only here: from now on another step of the build may write the output. All that is
        logged, and looked at, is what the linker left */
     bool seen = see_file(link_out, &made);
-    if (seen && strcmp(made.path, target.path) == 0) target.after = (out_state){ .exists = true, .st = made.st };
-    else target.after = output_state(target.path);
+    if (seen && strcmp(made.path, target.path) == 0) {
+      target.after = (out_state){ .exists = true, .st = made.st };
+      target.dir = made.dir;
+    } else if (target.path[0]) { /* the linker put a file in the place of a symbolic link */
+      seen_file f;
+      see_resolved(target.path, &f);
+      target.after = (out_state){ .exists = f.exists, .st = f.st };
+      target.dir = f.dir;
+      unsee(&f);
+    }
     (void)link_runs(target.path, false);
-    wrote = seen && state_changed(&link_before, &made.st);
-    bool target_written = target.path[0] && target.after.exists && state_changed(&target.before, &target.after.st);
-    if (target_written) (void)log_link_target(&target, 'D');
-    if (rc != 0 && target_written) link_end = 'F';
+    bool failed = rc != 0 && target.path[0] && target.after.exists && state_changed(&target.before, &target.after.st);
+    /* Only a program that holds instrumented code (from an object, or an archive member the link
+       pulled in): one of plain sources, such as a generator, is left whatever it links. Also after
+       a failed command: a launcher may link and then fail a later step (signing) */
+    int holds = seen && state_changed(&link_before, &made.st) ? look_for_instrumented_code(&made) : 0;
+    if ((holds < 0 || !log_link_end(&target, failed ? 'F' : 'C', holds > 0 ? &made : NULL)) && getenv("TMT_SAVED_OUTPUTS") && rc == 0) {
+      fprintf(stderr, "tmt-cc: --restore-outputs: cannot record the end of the link of %s\n", link_out);
+      unlogged = true; /* the command fails, once the manifest is written */
+    }
     /* the command's last source was split out, yet the link compiled others after it into the
        same dependency file: the last source's dependencies are what the plain build leaves */
     if (last_dep_text && final_keeps_dep_flags) tmt_write_file_atomic(last_dep_path, last_dep_text, last_dep_len);
@@ -2638,21 +2696,12 @@ int tmt_cc_main(int argc, char **argv, bool is_cxx, bool record_only) {
      linker alone (-Wl,-o,app): the manifest is written all the same, and only an output seen
      written is recorded for removal */
   /* a -c links nothing: the manifest of an earlier link (a.out) is kept */
-  if (rc == 0 && !compile_only) finalize_link_manifest(workdir, build_id, &linked_objs, &archives, out_path);
-  /* Only a program that holds instrumented code (from an object, or an archive member the link
-     pulled in): one of plain sources, such as a generator, is left whatever it links. Also after
-     a failed command: a launcher may link and then fail a later step (signing) */
-  if (wrote && holds_instrumented_code(&made) && !record_seen(&made, 'O')) link_end = 'F';
+  if (rc == 0 && !compile_only) finalize_link_manifest(workdir, build_id, &linked_objs, &archives, out_path, &made);
+  if (unlogged) rc = 1;
   unsee(&made);
   /* Also after a failed link: the archive was made all the same, and its target depends on the
      sources alone, so the next plain build would take it */
   if (!compile_only) record_instrumented_archives(workdir, &archives);
-  /* Last: until then an interrupt leaves the output as that of an unfinished link, to be undone */
-  if (!log_link_target(&target, link_end) && getenv("TMT_SAVED_OUTPUTS") && rc == 0) {
-    /* The run must end here, while what stands there is known to be this link's */
-    fprintf(stderr, "tmt-cc: --restore-outputs: cannot record the end of the link of %s\n", target.path);
-    rc = 1;
-  }
   av_free(&archives);
 
   if (capture_headers && rc == 0) record_header_contexts(workdir, build_id, &args, &clang_parse_flags, NULL);

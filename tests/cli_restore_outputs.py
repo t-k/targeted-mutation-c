@@ -143,11 +143,14 @@ def check_cut_link(root, leaves, build=BUILD, stop="signal"):
     deadline = time.time() + 60
     while not (root / "started").exists() and run.poll() is None and time.time() < deadline:
         time.sleep(.02)
+    assert (root / "started").exists(), run.poll()
     if stop == "signal":
         run.send_signal(signal.SIGINT)
     _, err = run.communicate(timeout=60)
     assert run.returncode == (130 if stop == "signal" else 1) and app.read_bytes() == original, (run.returncode, err)
     assert app.stat().st_mtime_ns // 1000 == OLD // 1000 and not list(tmp.iterdir()), (err, list(tmp.iterdir()))
+    aside = [p.read_bytes() for p in (root / "bin").iterdir() if p.name.startswith(".tmtc-aside-")]
+    assert len(aside) == (leaves != "true") and (leaves != "echo partial > bin/app" or aside == [b"partial\n"]), aside
 
 
 def check_untouched(root, ending):
@@ -162,6 +165,7 @@ def check_untouched(root, ending):
     deadline = time.time() + 60
     while not (root / "started").exists() and run.poll() is None and time.time() < deadline:
         time.sleep(.02)
+    assert (root / "started").exists(), run.poll()
     if "sleep" in ending:
         run.send_signal(signal.SIGINT)
     _, err = run.communicate(timeout=60)
@@ -176,6 +180,8 @@ def check_driver(root):
     env = driver(root, 'case "$target" in bin/app) echo partial > bin/app; exit 1;; esac')
     partial, _ = analyze(root, tmp, "--no-config", "--restore-outputs", env=env)
     assert partial.returncode == 1 and app.read_bytes() == original and not list(tmp.iterdir()), partial
+    aside = [p for p in (root / "bin").iterdir() if p != app]
+    assert len(aside) == 1 and aside[0].read_bytes() == b"partial\n" and aside[0].name in partial.stderr, aside
     # The build then puts a program of its own there: that one stays
     (root / "other").write_text("#!/bin/sh\nexit 0\n")
     (root / "other").chmod(0o755)
@@ -264,7 +270,7 @@ def check_replaced_after_link(root, when):
             else "rm liba.a; mkfifo liba.a")
     env = driver(root, f'case "$target" in bin/app) {CC} "$@"; r=$?; {hold}; exit $r;; esac')
     ended = ('[ -f held ] && ! ls "$TMT_SAVED_OUTPUTS"/*.linking' if when == "unlogged"
-             else "grep -q \"$(printf '\\tD\\t')\" \"$TMT_OUTPUTS_LOG\"")
+             else "grep -q \"$(printf '\\tC\\t')\" \"$TMT_OUTPUTS_LOG\"")
     then = ": > liba.a; wait $!" if when == "goes on" else "touch started; sleep 60"
     build = ("$CC -c a.c -o a.o && ar rc liba.a a.o && { $CC main.c a.o liba.a -o bin/app & "
              f"until {ended}; do sleep .02; done > /dev/null 2>&1; kill -0 $! && cp other bin/new && mv bin/new bin/app && {{ {then}; }}; }}")
@@ -290,6 +296,29 @@ def check_replaced_after_link(root, when):
         assert len(kept) == 1 and kept[0].read_bytes() == original and kept[0].name in err, (kept, ctx)
     else:
         assert not kept, (kept, ctx)
+
+
+def check_cut_after_plain_link(root):
+    """A link without instrumented code went well, and the build is stopped before its command ended: what it made stays."""
+    app, tmp = project(root)
+    plain_program(root, app)
+    subprocess.run([CC, "-DPLAIN", "-c", "a.c", "-o", "plain.o"], cwd=root, check=True)
+    subprocess.run(["ar", "rc", "liba.a", "plain.o"], cwd=root, check=True)
+    subprocess.run([CC, "-c", "main.c", "-o", "main.o"], cwd=root, check=True)
+    env = driver(root, f'case "$target" in bin/app) {CC} "$@"; r=$?; rm liba.a; mkfifo liba.a; exit $r;; esac')
+    build = ("$CC -c a.c -o a.o && { $CC main.o liba.a -o bin/app & "
+             "until grep -q \"$(printf '\\tC\\t')\" \"$TMT_OUTPUTS_LOG\"; do sleep .02; done; touch started; sleep 60; }")
+    before = app.stat().st_mtime_ns
+    run = subprocess.Popen([tmtc, "analyze", "--dir", str(root), "--no-config", "--restore-outputs", "--build-cmd", build,
+                            "--test-cmd", "true", "a.c"], env=dict(os.environ, TMPDIR=str(tmp), **env), stdout=subprocess.PIPE,
+                           stderr=subprocess.PIPE, text=True)
+    deadline = time.time() + 60
+    while not (root / "started").exists() and run.poll() is None and time.time() < deadline:
+        time.sleep(.02)
+    started = (root / "started").exists()
+    run.send_signal(signal.SIGINT)
+    _, err = run.communicate(timeout=60)
+    assert started and run.returncode == 130 and app.stat().st_mtime_ns != before and not list(tmp.iterdir()), (run.returncode, err)
 
 
 def check_odd_name(root):
@@ -383,8 +412,10 @@ def check_unlogged_then_cut(root):
     deadline = time.time() + 60
     while not (root / "started").exists() and run.poll() is None and time.time() < deadline:
         time.sleep(.02)
+    assert (root / "started").exists(), run.poll()
     run.send_signal(signal.SIGINT)
     _, err = run.communicate(timeout=60)
+    assert run.returncode == 130, (run.returncode, err)
     saved = [p for p in tmp.rglob("*") if p.is_file() and p.read_bytes() == original]
     assert app.read_bytes() == b"partial\n" and len(saved) == 1 and saved[0].name in err, (saved, err)
 
@@ -484,6 +515,7 @@ check_unlogged_then_stopped(Path(scratch).resolve() / "unlogged-stopped", False)
 check_unlogged_then_stopped(Path(scratch).resolve() / "unlogged-stopped-same", True)
 check_killed_outside(Path(scratch).resolve() / "killed-outside")
 check_shell_killed(Path(scratch).resolve() / "shell-killed")
+check_cut_after_plain_link(Path(scratch).resolve() / "cut-after-plain-link")
 for when in "logged", "unlogged", "goes on":
     check_replaced_after_link(Path(scratch).resolve() / ("replaced-" + when.replace(" ", "-")), when)
 check_odd_name(Path(scratch).resolve() / "odd-name")

@@ -890,6 +890,15 @@ int tmt_runner_exec_setup(tmt_setup_progress *phase, const char *cmd, const char
    the child. (One that is held up between the two starts still, and is stopped as any other) */
 #define WAIT_WHEN_LATE() while (timeout_sec > 0.0 && tmt_now_sec() - t0 >= timeout_sec) pause()
 
+/* A process that ended in the group of the command and is not reaped: as long as it is there, the number
+   of the group names no other one, also when the command itself is reaped. -1: none could be made */
+static pid_t hold_group(pid_t group) {
+  pid_t pid = fork();
+  if (pid == 0) _exit(setpgid(0, group) == 0 ? 0 : 1);
+  if (pid > 0) (void)setpgid(pid, group); /* here as well: whichever comes first */
+  return pid;
+}
+
 /* What the child says when it cannot start the command; nothing once it has */
 static ssize_t read_launch(int fd, int *error) {
   ssize_t got;
@@ -1053,6 +1062,8 @@ static int runner_exec(tmt_setup_progress *phase, const char *cmd, const char *c
   char asked = 0; /* the stop: s, or S when what an ended command left is to go too */
   tmt_stop stop = TMT_STOP_GOING;
   tmt_proc_tree tree = {0};
+  pid_t holder = 0; /* only where the command cannot be asked whether it ended without reaping it */
+  bool taken = false; /* it is reaped, and status is known */
 
   while (!reaped) {
     /* Drain stderr pipe with bounded chunks per iteration so waitpid/timeout are never starved */
@@ -1094,7 +1105,17 @@ static int runner_exec(tmt_setup_progress *phase, const char *cmd, const char *c
     /* Detect child exit without reaping first so its PID/PGID cannot be reused before group SIGKILL */
     siginfo_t si;
     memset(&si, 0, sizeof(si));
-    int wid = waitid(P_PID, (id_t)pid, &si, WEXITED | WNOHANG | WNOWAIT);
+    int wid = taken ? 0 : waitid(P_PID, (id_t)pid, &si, WEXITED | WNOHANG | WNOWAIT);
+    if (wid < 0 && errno != ECHILD && errno != EINTR) { /* a container's filter */
+      if (holder == 0) holder = hold_group(pid);
+      taken = waitpid(pid, &status, WNOHANG) == pid;
+      wid = 0;
+    }
+    if (taken) {
+      si.si_pid = pid;
+      si.si_code = WIFSIGNALED(status) ? CLD_KILLED : CLD_EXITED;
+      si.si_status = WIFSIGNALED(status) ? WTERMSIG(status) : WEXITSTATUS(status);
+    }
     bool ended = wid == 0 && si.si_pid == pid;
     if (wid < 0 && errno == ECHILD) {
       /* Child was already reaped externally; exit status is unknown, do not signal PGID */
@@ -1102,16 +1123,6 @@ static int runner_exec(tmt_setup_progress *phase, const char *cmd, const char *c
       status_valid = false;
       reaped = true;
       break;
-    }
-
-    if (wid < 0 && errno != EINTR && asked == 0) {
-      /* It cannot be asked without reaping (a container's filter). Nothing is to be stopped so far, so the
-         number is not needed any more */
-      pid_t wr = waitpid(pid, &status, WNOHANG);
-      if (wr == pid) {
-        status_valid = reaped = true;
-        break;
-      }
     }
 
     double now = tmt_now_sec();
@@ -1138,8 +1149,8 @@ static int runner_exec(tmt_setup_progress *phase, const char *cmd, const char *c
     bool over = stop == TMT_STOP_DONE || stop == TMT_STOP_FORCED;
     if (over) out->forced_kill = stop == TMT_STOP_FORCED;
     if (over || (ended && (asked == 0 || stop == TMT_STOP_LEFT))) {
-      pid_t wr;
-      while ((wr = waitpid(pid, &status, 0)) < 0 && errno == EINTR) {}
+      pid_t wr = taken ? pid : -1;
+      while (!taken && (wr = waitpid(pid, &status, 0)) < 0 && errno == EINTR) {}
       status_valid = (wr == pid);
       if (!status_valid) out->failure_errno = errno;
       reaped = true;
@@ -1155,6 +1166,7 @@ static int runner_exec(tmt_setup_progress *phase, const char *cmd, const char *c
   }
 
   tmt_proc_tree_free(&tree);
+  if (holder > 0) while (waitpid(holder, NULL, 0) < 0 && errno == EINTR) {}
 
   /* Drain remaining buffered stderr until EAGAIN/EOF (capped at 1 MiB so orphan writers cannot starve parent) */
   if (!err_eof && err_pipe[0] >= 0) {

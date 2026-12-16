@@ -3570,7 +3570,7 @@ typedef struct {
   long nsec;
   bool keep, stale;
   unsigned long long dir_dev, dir_ino; /* its directory */
-  char link; /* what a link did to the program at path (begin_link in tmt_cc.c): R, B, D, C or F */
+  char link; /* what a link did to the program at path (begin_link in tmt_cc.c): R, B, C or F */
   const char *path;
 } out_entry;
 
@@ -3613,6 +3613,8 @@ static void report_aside(const char *path, const char *aside, const char *why) {
   tmt_sanitize_terminal(full, name, sizeof(name));
   fprintf(stderr, "targeted-mutation-c: warning: the file that stood at %s is kept as %s (%s)\n", clean, name, why);
 }
+
+static bool no_room(int why) { return why == ENOSPC || why == EDQUOT; }
 
 /* Rename in a directory, never over another file */
 static int rename_new(int dirfd, const char *from, const char *to) {
@@ -3714,8 +3716,6 @@ static bool put_back(const char *saved, int dirfd, const char *name) {
   return ok;
 }
 
-static bool no_room(int why) { return why == ENOSPC || why == EDQUOT; }
-
 static void report_deleted(const char *path) {
   char clean[PATH_MAX];
   tmt_sanitize_terminal(path, clean, sizeof(clean));
@@ -3723,41 +3723,54 @@ static void report_deleted(const char *path) {
                   "may have left: there is no room to keep it and the program it replaced\n", clean);
 }
 
+/* Whether the open file is the one *st describes, unchanged, with this name and no other */
+static bool holds_that_name(int fd, int dirfd, const char *name, const struct stat *st) {
+  struct stat now, named;
+  return fstat(fd, &now) == 0 && fstatat(dirfd, name, &named, AT_SYMLINK_NOFOLLOW) == 0 && now.st_nlink == 1 &&
+         now.st_dev == named.st_dev && now.st_ino == named.st_ino && now.st_dev == st->st_dev && now.st_ino == st->st_ino &&
+         now.st_size == st->st_size && TMT_STAT_MTIME(now).tv_sec == TMT_STAT_MTIME(*st).tv_sec &&
+         TMT_STAT_MTIME(now).tv_nsec == TMT_STAT_MTIME(*st).tv_nsec;
+}
+
 /* Without room for so much as another name, the saved program goes into the very file *st describes, once
    what that one held is at elsewhere, or gone if there is no room there either. It is open: whatever
    takes its name meanwhile is not touched. 1: done, 0: another file has the name, -1: errno */
 static int write_in_place(const char *saved, int dirfd, const char *path, const struct stat *st, const char *elsewhere) {
   const char *name = strrchr(path, '/') + 1;
-  struct stat now;
   int in = open(saved, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
   int fd = in >= 0 ? openat(dirfd, name, O_RDWR | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC) : -1;
   int done = -1, why = errno;
-  if (fd >= 0 && fstat(fd, &now) != 0) {
-    why = errno;
-  } else if (fd >= 0 && (now.st_dev != st->st_dev || now.st_ino != st->st_ino || now.st_size != st->st_size ||
-                         TMT_STAT_MTIME(now).tv_sec != TMT_STAT_MTIME(*st).tv_sec ||
-                         TMT_STAT_MTIME(now).tv_nsec != TMT_STAT_MTIME(*st).tv_nsec)) {
+  if (fd >= 0 && !holds_that_name(fd, dirfd, name, st)) {
     done = 0;
-  } else if (fd >= 0 && now.st_nlink != 1) {
-    why = EMLINK; /* another name is not the link's to change */
   } else if (fd >= 0) {
     bool there = tmt_copy_open_file(fd, AT_FDCWD, elsewhere) == 0;
-    if (there || no_room(errno)) {
-      bool emptied = ftruncate(fd, 0) == 0;
-      why = errno;
-      if (emptied && there) report_aside(path, elsewhere, "a link that did not finish may have left it, or another program written it");
-      else if (emptied) report_deleted(path);
-      else if (there) (void)unlink(elsewhere);
-      if (emptied) {
-        done = lseek(fd, 0, SEEK_SET) == 0 && tmt_copy_into(in, fd) == 0 ? 1 : -1;
+    why = errno;
+    if (there || no_room(why)) {
+      /* Another program may have written it, or given it another name, during the copy */
+      if (!holds_that_name(fd, dirfd, name, st)) {
+        done = 0;
+      } else if (ftruncate(fd, 0) == 0) {
+        if (there) report_aside(path, elsewhere, "a link that did not finish may have left it, or another program written it");
+        else report_deleted(path);
+        there = false;
+        done = lseek(fd, 0, SEEK_SET) == 0 && tmt_copy_into(in, fd) == 0 && fsync(fd) == 0 ? 1 : -1;
+        why = errno;
+        struct stat now, named;
+        if (done == 1 && (fstat(fd, &now) != 0 || fstatat(dirfd, name, &named, AT_SYMLINK_NOFOLLOW) != 0 ||
+                          now.st_dev != named.st_dev || now.st_ino != named.st_ino)) {
+          done = -1; /* its name went to another one: the copy stays */
+          why = ESTALE;
+        }
+      } else {
         why = errno;
       }
-      if (done == 1 && (fstat(fd, &now) != 0 || now.st_nlink == 0)) done = 0; /* its name went to another one */
-    } else {
-      why = errno;
+      if (there) (void)unlink(elsewhere);
     }
   }
-  if (fd >= 0) close(fd);
+  if (fd >= 0 && close(fd) != 0 && done == 1) {
+    done = -1;
+    why = errno;
+  }
   if (in >= 0) close(in);
   errno = why;
   return done;
@@ -3798,8 +3811,7 @@ static bool restore_output(const char *log_path, const char *path, const replace
     errno = EEXIST; /* whose file this is, is not known */
   }
   if (ok && fstatat(dirfd, name, &st, AT_SYMLINK_NOFOLLOW) == 0) {
-    if (!S_ISREG(st.st_mode) || !(cut || (r->last.link == 'D' && entry_is(&r->last, &st)) ||
-                                  (r->remains.link == 'F' && entry_is(&r->remains, &st)))) {
+    if (!S_ISREG(st.st_mode) || !(cut || (r->remains.link == 'F' && entry_is(&r->remains, &st)))) {
       unlink(saved); /* something wrote it after the build: that one counts */
       close(dirfd);
       return false;
@@ -3812,6 +3824,10 @@ static bool restore_output(const char *log_path, const char *path, const replace
         unlink(saved);
         close(dirfd);
         return true;
+      }
+      if (moved == 0) { /* changed, or with other names: neither it nor the copy is given up */
+        moved = -1;
+        errno = EBUSY;
       }
     }
     if (moved == 0) {
@@ -3870,7 +3886,7 @@ static bool parse_output_record(char *line, out_entry *e) {
   if (!at[0] || at[1] != '\t') return false;
   if (at[0] == 'K') e->keep = true;
   else if (at[0] == 'S') e->stale = true;
-  else if (strchr("RBDCF", at[0])) e->link = at[0];
+  else if (strchr("RBCF", at[0])) e->link = at[0];
   else if (at[0] != 'O') return false;
   at += 2;
   if (sscanf(at, "%llu\t%llu\t%n", &e->dir_dev, &e->dir_ino, &more) != 2 || more <= 0) return false;
@@ -4052,6 +4068,11 @@ static size_t settle_instrumented_outputs(const tmt_config *cfg, const char *log
       if (same_dir && fstatat(dirfd, name, &st, AT_SYMLINK_NOFOLLOW) == 0) {
         char aside[PATH_MAX];
         gone_now = entry_is(e, &st) ? take_aside(dirfd, e->path, &st, aside) : 0;
+        if (gone_now < 0 && no_room(errno)) {
+          /* Not even for another name. It was to be deleted: so it is, if it is this one still */
+          gone_now = fstatat(dirfd, name, &st, AT_SYMLINK_NOFOLLOW) != 0 || !entry_is(e, &st) ? 0
+                     : unlinkat(dirfd, name, 0) == 0 ? 3 : -1;
+        }
         if (gone_now == 1) {
           if (!remove_aside(dirfd, aside)) {
             report_aside(e->path, aside, "an instrumented output, which could not be deleted");

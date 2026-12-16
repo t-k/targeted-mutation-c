@@ -21,7 +21,9 @@ if kind == "own_group":
     sys.exit()
 if kind.startswith("late"):  # told to stop, it starts one more: in a session of its own, or in the group
     def stop(*_):
-        subprocess.Popen([sys.executable, __file__, pids, "group", term], start_new_session=kind == "late")
+        later = subprocess.Popen([sys.executable, __file__, pids, "group", term], start_new_session=kind == "late")
+        with open(pids + ".later", "a") as f:
+            print(later.pid, file=f)
         time.sleep(.3 if kind == "late" else 0)
         os._exit(0)
     signal.signal(signal.SIGTERM, stop)
@@ -105,8 +107,8 @@ def check(root, row):
     run = subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     want = 1 if row["Child"] in ("group", "late", "late_group") else 2
 
-    def started():
-        return [int(p) for p in pids.read_text().split()] if pids.exists() else []
+    def started(later=True):
+        return [int(p) for f in [pids] + [Path(f"{pids}.later")] * later if f.exists() for p in f.read_text().split()]
 
     try:
         assert wait_for(lambda: pids.exists() and len(pids.read_text().split()) >= want, 60), row
@@ -125,6 +127,7 @@ def check(root, row):
         assert len(told) == len(set(told)) and set(done) == set(told), (row, told, done)
         if row["Term"] == "obeyed" and not row["Child"].startswith("late"):
             assert told == [str(started()[-1])], (row, told, started())
+        assert row["Child"] not in ("late", "late_group") or Path(f"{pids}.later").exists() or row["Term"] == "ignored", row
     finally:
         clean_up(run, root)
 
