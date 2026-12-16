@@ -371,20 +371,16 @@ static bool child_of_strangers(proc_row *rows, size_t n, const proc_row *row, pi
 }
 
 /* Whatever was wrong with the search above: what ran before the command did is not of its making, and gets
-   no signal. The clock may have been set back since the command started (macOS): so one that looks older is
-   looked at again, and each one above it, until one that is the command's for certain */
-static bool not_ours(const tmt_proc_tree *tree, const proc_row *row, pid_t root) {
+   no signal. The clock may have been set back since the command started (macOS): so for one that looks older
+   the parents are climbed in the same table, up to one that is the command's for certain. (Not looked up
+   anew: one that left the group since the table was read would be lost) */
+static bool not_ours(const tmt_proc_tree *tree, proc_row *rows, size_t n, const proc_row *row, pid_t root) {
   if (row->pid <= 1 || row->pid == getpid()) return true;
   if (row->start >= tree->not_before) return false;
-  pid_t pid = row->pid;
-  for (int depth = 0; depth < 256 && pid > 1 && pid != getpid(); depth++) {
-    proc_row now;
-    if (!look_up(pid, &now)) return true;
-    if (pid == root || now.ppid == root || now.pgid == root) return false;
-    for (size_t i = 0; i < tree->count; i++) {
-      if (tree->items[i].pid == pid && tree->items[i].start == now.start) return false;
-    }
-    pid = now.ppid;
+  const proc_row *at = row;
+  for (int depth = 0; depth < 256 && at && at->pid > 1 && at->pid != getpid(); depth++) {
+    if (at->item > 0 || at->pid == root || at->ppid == root || at->pgid == root) return false;
+    at = row_of(rows, n, at->ppid);
   }
   return true;
 }
@@ -413,7 +409,7 @@ static bool tree_add(tmt_proc_tree *tree, pid_t root) {
   }
   for (size_t i = 0; i < n; i++) {
     if (!belongs(rows, n, &rows[i], root) || rows[i].item > 0 || rows[i].unread) continue;
-    if (not_ours(tree, &rows[i], root)) continue;
+    if (not_ours(tree, rows, n, &rows[i], root)) continue;
     if (child_of_strangers(rows, n, &rows[i], root, since)) {
       tree->missed = true; /* what the first parent started is for the next look */
       continue;
