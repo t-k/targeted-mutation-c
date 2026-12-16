@@ -296,6 +296,10 @@ static void collect_include(const char *path, void *data) {
 }
 
 static bool context_includes(tmt_header_context *ctx, const char *header) {
+  if (!ctx->scanned && !names_its_source(ctx)) {
+    /* The input is gone, or names another source by now: what this compile included is unknown */
+    ctx->incomplete = ctx->scanned = true;
+  }
   if (!ctx->scanned) {
     tmt_scan_opts opts = { .visit_include = collect_include, .include_data = ctx };
     tmt_site_list scan;
@@ -315,11 +319,10 @@ const tmt_header_context *tmt_header_context_find(tmt_header_context *contexts, 
                                                   const char *header) {
   for (size_t i = 0; i < count; i++) {
     tmt_header_context *ctx = &contexts[i];
-    if (!names_its_source(ctx) || !context_includes(ctx, header)) continue;
+    if (!context_includes(ctx, header)) continue;
     ctx->alternatives = 0;
     for (size_t j = i + 1; ctx->reused && j < count; j++) {
-      ctx->alternatives += !same_args(ctx, &contexts[j]) && names_its_source(&contexts[j]) &&
-                           context_includes(&contexts[j], header);
+      ctx->alternatives += !same_args(ctx, &contexts[j]) && context_includes(&contexts[j], header);
     }
     return ctx;
   }

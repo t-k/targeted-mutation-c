@@ -617,12 +617,16 @@ static bool record_output_kind(const char *path, const struct stat *checked, con
   return n > 0 && (size_t)n < sizeof(line) && append_outputs_log(line, (size_t)n);
 }
 
-/* Linker options (GNU ld, lld, ld64) whose value is the next argument, -o aside */
+/* Options of the platform's linker (ld64, or GNU ld and lld) whose value is the next argument, -o aside */
 static bool linker_option_takes_value(const char *arg) {
   static const char *const names[] = {
+#ifdef __APPLE__
+    "map", "e", "u", "install_name", "rpath", "framework", "exported_symbols_list", "order_file",
+#else
     "Map", "T", "L", "l", "e", "u", "z", "m", "h", "y", "R", "rpath", "rpath-link", "soname", "entry", "undefined",
     "dynamic-linker", "script", "version-script", "dynamic-list", "defsym", "section-start", "Ttext", "Tdata", "Tbss",
-    "wrap", "init", "fini", "plugin", "plugin-opt", "map", "install_name", "framework", "exported_symbols_list", "order_file",
+    "wrap", "init", "fini", "plugin", "plugin-opt",
+#endif
   };
   if (arg[0] != '-') return false;
   const char *name = arg + (arg[1] == '-' ? 2 : 1);

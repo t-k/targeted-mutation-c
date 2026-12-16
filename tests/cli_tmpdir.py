@@ -128,7 +128,10 @@ def pict_row(idx, row):
                 return os.path.dirname(p) == real_base
             assert all(under(p) and os.path.basename(p).startswith("tmt.") for p in seen), (seen, ctx)
             assert len(seen) >= 2 and len(set(seen)) == len(seen) and not any(os.path.exists(p) for p in seen), ctx
-            assert not os.path.exists(os.path.join(root, ".tmt-c-work")), f"{ctx}: .tmt-c-work was left"
+            # only the compile records a source-only run keeps for the next one stay there
+            work = os.path.join(root, ".tmt-c-work")
+            kept = {".gitignore", "compiles"} if profile == "source_only" else None
+            assert (set(os.listdir(work)) if os.path.exists(work) else None) == kept, f"{ctx}: .tmt-c-work was left"
             assert not os.path.exists(copied), f"{ctx}: a build copy holds another command's TMPDIR"
         else:
             # the inherited one, made absolute when it was relative
@@ -308,7 +311,7 @@ rep = json.loads(res.stdout)
 assert res.returncode in (0, 2) and rep["summary"]["incomplete"] == 0, f"inside: {res.stdout[:1200]} {res.stderr[-800:]}"
 assert rep["summary"]["source_replays"] > 0 and not os.path.exists(marker), "inside: another command's TMPDIR was copied"
 assert rep["summary"]["survived"] > 0, f"inside: the fixture under TMPDIR was missing from the copies: {rep['summary']}"
-assert sorted(os.listdir(inside)) == ["fixture"] and not os.path.exists(os.path.join(root, ".tmt-c-work")), os.listdir(root)
+assert sorted(os.listdir(inside)) == ["fixture"] and sorted(os.listdir(os.path.join(root, ".tmt-c-work"))) == [".gitignore", "compiles"], os.listdir(root)
 # TMPDIR is the project itself
 root = project("isroot")
 res = run([tmtc, "analyze", "--dir", root, "--no-config", "--format", "json", "--quiet", "--source-only", "-j", "4",
@@ -359,8 +362,10 @@ for pr in procs:
     out, err = pr.communicate(timeout=600)
     rep = json.loads(out)
     assert pr.returncode == 0 and rep["summary"]["killed"] == rep["summary"]["mutants_total"] > 0, f"twice: {out[:600]} {err[-600:]}"
-# what is left is at most the empty directories the run that ended first could not remove
-left = [os.path.join(d, f) for d, _, fs in os.walk(os.path.join(root, ".tmt-c-work")) for f in fs] + \
+# what is left is at most the empty directories the run that ended first could not remove, and the
+# compile records kept for the next source-only run
+left = [os.path.join(d, f) for d, _, fs in os.walk(os.path.join(root, ".tmt-c-work")) for f in fs
+        if os.path.basename(d) != "compiles" and f != ".gitignore"] + \
     [d for d, ds, _ in os.walk(os.path.join(root, ".tmt-c-work")) if os.path.basename(d).startswith("run.")]
 assert left == [], left
 print("[cli] S24 each command gets a TMPDIR of its own, and what a failing test leaves elsewhere is named.")
