@@ -782,10 +782,11 @@ static void record_macro_def(scan_ctx *ctx, unsigned s, unsigned e) {
   while (ne < e && is_ident_char(ctx->src[ne])) ne++;
   if (ne == ns || ne - ns >= 64) return;
   if (ctx->src[ns] == '_') return; /* skip reserved/annotation macros */
-  if (ne >= ctx->src_len || ctx->src[ne] != '(') return; /* function-like requires '(' immediately after name */
-  unsigned close_off = 0;
-  int arity = parse_paren_arity(ctx->src, ctx->src_len, ne, true, &close_off);
-  if (arity < 0) return;
+  int arity = -1;
+  if (ne < ctx->src_len && ctx->src[ne] == '(') {
+    unsigned close_off = 0;
+    arity = parse_paren_arity(ctx->src, ctx->src_len, ne, true, &close_off);
+  }
   if (ctx->n_mdefs == ctx->cap_mdefs) {
     size_t ncap = ctx->cap_mdefs ? ctx->cap_mdefs * 2 : 32;
     struct macro_def_s *nd = (struct macro_def_s *)realloc(ctx->mdefs, ncap * sizeof(*nd));
@@ -1438,6 +1439,57 @@ static enum CXChildVisitResult ast_visit(CXCursor cursor, CXCursor parent, CXCli
   return CXChildVisit_Continue;
 }
 
+/* Whether `#undef <name>` appears as a preprocessor directive in src[from..to). */
+static bool has_undef_between(const char *src, unsigned from, unsigned to, const char *name) {
+  size_t nlen = strlen(name);
+  unsigned i = from;
+  while (i < to) {
+    /* Advance to start of line or check if at line start */
+    bool at_sol = (i == 0 || src[i - 1] == '\n');
+    if (at_sol) {
+      unsigned p = i;
+      while (p < to && (src[p] == ' ' || src[p] == '\t')) p++;
+      if (p < to && src[p] == '#') {
+        p++;
+        while (p < to && (src[p] == ' ' || src[p] == '\t')) p++;
+        if (p + 5 <= to && memcmp(src + p, "undef", 5) == 0 &&
+            (p + 5 == to || !is_ident_char(src[p + 5]))) {
+          p += 5;
+          while (p < to && (src[p] == ' ' || src[p] == '\t')) p++;
+          if (p + nlen <= to && memcmp(src + p, name, nlen) == 0 &&
+              (p + nlen == to || !is_ident_char(src[p + nlen]))) {
+            return true;
+          }
+        }
+      }
+    }
+    while (i < to && src[i] != '\n') i++;
+    if (i < to) i++;
+  }
+  return false;
+}
+
+/* Return the active function-like arity of `name` at byte offset `at_off` in the main file,
+   or -1 if undefined (never defined, #undef'd after its last definition, or redefined differently). */
+static int macro_active_arity_at(const scan_ctx *ctx, const char *name, unsigned at_off) {
+  int best_arity = -1;
+  unsigned best_off = 0;
+  bool found = false;
+  for (size_t di = 0; di < ctx->n_mdefs; di++) {
+    const struct macro_def_s *md = &ctx->mdefs[di];
+    if (md->def_off >= at_off) continue;
+    if (strcmp(md->name, name) != 0) continue;
+    if (!found || md->def_off > best_off) {
+      found = true;
+      best_off = md->def_off;
+      best_arity = md->arity;
+    }
+  }
+  if (!found || best_arity < 0) return -1;
+  if (has_undef_between(ctx->src, best_off, at_off, name)) return -1;
+  return best_arity;
+}
+
 static void scan_macro_swaps(scan_ctx *ctx, unsigned fn_s, unsigned fn_e) {
   if (ctx->n_mdefs < 2 || ctx->n_mcalls == 0) return;
   if (ctx->opts->profile == TMT_PROFILE_TARGETED || ctx->opts->profile == TMT_PROFILE_LOGIC) return;
@@ -1445,15 +1497,7 @@ static void scan_macro_swaps(scan_ctx *ctx, unsigned fn_s, unsigned fn_e) {
     const struct macro_call_s *mc = &ctx->mcalls[ci];
     if (mc->s < fn_s || mc->e > fn_e) continue;
     if (span_has_directive(ctx->src, mc->s, mc->e)) continue;
-    bool self_defined = false;
-    for (size_t di = 0; di < ctx->n_mdefs; di++) {
-      if (ctx->mdefs[di].arity == mc->arity && ctx->mdefs[di].def_off < mc->s &&
-          strcmp(ctx->mdefs[di].name, mc->name) == 0) {
-        self_defined = true;
-        break;
-      }
-    }
-    if (!self_defined) continue;
+    if (macro_active_arity_at(ctx, mc->name, mc->s) != mc->arity) continue;
     unsigned s_off = mc->s, e_off = mc->e;
     if (e_off - s_off >= sizeof(((tmt_site *)0)->expr_text) || !span_records_whole(ctx, s_off, e_off)) {
       s_off = mc->name_s;
@@ -1468,18 +1512,18 @@ static void scan_macro_swaps(scan_ctx *ctx, unsigned fn_s, unsigned fn_e) {
     uint32_t added = 0;
     for (size_t di = 0; di < ctx->n_mdefs && added < 8; di++) {
       const struct macro_def_s *md = &ctx->mdefs[di];
-      if (md->arity != mc->arity || md->def_off >= mc->s) continue;
+      if (md->def_off >= mc->s) continue;
       if (strcmp(md->name, mc->name) == 0) continue;
-      /* Avoid duplicate target names if a macro was redefined */
+      /* Check each candidate name once */
       bool dup = false;
       for (size_t pj = 0; pj < di; pj++) {
-        if (ctx->mdefs[pj].arity == mc->arity && ctx->mdefs[pj].def_off < mc->s &&
-            strcmp(ctx->mdefs[pj].name, md->name) == 0) {
+        if (ctx->mdefs[pj].def_off < mc->s && strcmp(ctx->mdefs[pj].name, md->name) == 0) {
           dup = true;
           break;
         }
       }
       if (dup) continue;
+      if (macro_active_arity_at(ctx, md->name, mc->s) != mc->arity) continue;
       tmt_site site;
       memset(&site, 0, sizeof(site));
       site.rule = TMT_RULE_MACRO_SWAP;

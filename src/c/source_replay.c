@@ -674,8 +674,10 @@ int tmt_source_replay_check_copy(const tmt_config *cfg, const char *abs_proj, co
   g_check_sanitizer = false;
   if (rc == 0 && verdict == TMT_V_SOURCE_SURVIVOR) return 0;
   if (verdict == TMT_V_TIMEOUT) {
+    const char *flag = sanitizer ? "--sanitizer-baseline-timeout"
+                     : (cfg->timeout_sec > 0 ? "--timeout" : "--baseline-timeout");
     snprintf(detail, sizeof(detail), "the tests ran past their time limit of %g s (raise it with %s <SEC>)",
-             timeout_sec, sanitizer ? "--sanitizer-baseline-timeout" : "--timeout");
+             timeout_sec, flag);
   }
   const char *what = detail[0] ? detail
                      : verdict == TMT_V_NON_VIABLE ? "the build failed"

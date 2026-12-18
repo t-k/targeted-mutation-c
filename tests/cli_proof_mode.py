@@ -154,6 +154,11 @@ int main(void) {
 #include <stdbool.h>
 #define PJ_EMU_RES(x) ((x) + 1)
 #define PJ_TEN_RES(x) ((x) + 2)
+#define GONE_RES(x) ((x) + 3)
+#undef GONE_RES
+#define REDEF_RES(x) ((x) + 4)
+#undef REDEF_RES
+#define REDEF_RES(a, b) ((a) + (b))
 #define UNRELATED(a, b) ((a) + (b))
 #define BIG_CHECK(v) ((v) > 3)
 
@@ -175,9 +180,9 @@ int route(int x) {
     assert ("true", "false") in ret_bool and ("false", "true") in ret_bool, ret_bool
     swaps = [(fd["original"], fd["replacement"]) for fd in findings if fd["rule"] == "macro-swap"]
     assert ("PJ_EMU_RES(x)", "PJ_TEN_RES(x)") in swaps, swaps
-    assert all("UNRELATED" not in r for _, r in swaps), swaps
+    assert all("UNRELATED" not in r and "GONE_RES" not in r and "REDEF_RES" not in r for _, r in swaps), swaps
     mg_lines = rep["scan"].get("macro_generated_lines", [])
-    assert any(item["file"] == "scan.c" and item["line"] == 8 and item["count"] >= 1 for item in mg_lines), mg_lines
+    assert any(item["file"] == "scan.c" and item["line"] == 13 and item["count"] >= 1 for item in mg_lines), mg_lines
 
     # list in targeted mode must NOT produce macro-swap
     res_t = run([tmtc, "list", "--dir", macro_proj, "--no-config", "--mutators", "targeted", "--format", "json", "scan.c"])
@@ -187,27 +192,46 @@ int route(int x) {
     # list in text mode prints per-line macro-generated summary
     res_txt = run([tmtc, "list", "--dir", macro_proj, "--no-config", "--full", "--format", "text", "scan.c"])
     assert res_txt.returncode == 0, res_txt.stderr
-    assert "macro-generated (not mutated):" in res_txt.stdout and "scan.c:8" in res_txt.stdout, res_txt.stdout
-    print("[cli] stdbool return-value, macro-swap, and list macro_generated_lines verified.")
+    assert "macro-generated (not mutated):" in res_txt.stdout and "scan.c:13" in res_txt.stdout, res_txt.stdout
+    print("[cli] stdbool return-value, macro-swap (#undef/redef aware), and list macro_generated_lines verified.")
 
-    # 3. --source-only + --clone-exclude runs unmutated test only once (in build copy)
+    # 3. --source-only + --clone-exclude runs unmutated test only once (in build copy),
+    # and on full checkpoint resume still runs the unmutated baseline test once
     ce_proj = os.path.join(scratch, "ce-once")
     os.makedirs(os.path.join(ce_proj, "ignored_dir"), exist_ok=True)
     write(os.path.join(ce_proj, "ignored_dir", "junk.txt"), "x\n")
     write(os.path.join(ce_proj, "a.c"), "int f(int x) { return x < 3 ? 1 : 0; }\n")
     write(os.path.join(ce_proj, "main.c"), "int f(int); int main(void){ return (f(2)==1 && f(3)==0) ? 0 : 1; }\n")
     log_file = os.path.join(scratch, "unmutated_runs.log")
+    ckpt_file = os.path.join(scratch, "ce.ckpt")
     # Record every invocation whose a.c is unmutated
     test_script = f'if grep -q "x < 3" a.c; then echo "$PWD" >> "{log_file}"; fi; ./app'
-    res = run([tmtc, "analyze", "--dir", ce_proj, "--no-config", "--source-only", "--mutators", "targeted",
-               "--clone-exclude", "ignored_dir", "--build-cmd", "$CC -std=c11 a.c main.c -o app",
-               "--test-cmd", test_script, "--format", "json", "--quiet", "a.c"])
+    ce_args = [tmtc, "analyze", "--dir", ce_proj, "--no-config", "--source-only", "--mutators", "targeted",
+               "--clone-exclude", "ignored_dir", "--checkpoint", ckpt_file,
+               "--build-cmd", "$CC -std=c11 a.c main.c -o app",
+               "--test-cmd", test_script, "--format", "json", "--quiet", "a.c"]
+    res = run(ce_args)
     rep = json.loads(res.stdout)
     assert rep["evaluation"] == "complete" and rep["summary"]["killed"] > 0, (res.returncode, rep, res.stderr)
     with open(log_file) as f:
         unmutated_pwds = [line.strip() for line in f if line.strip()]
     assert len(unmutated_pwds) == 1 and "iso-" in unmutated_pwds[0], f"expected 1 copy run, got {unmutated_pwds}"
-    print("[cli] --source-only + --clone-exclude single unmutated baseline test verified.")
+
+    # Full checkpoint resume: must still run baseline once (in project dir since ncopy == 0)
+    open(log_file, "w").close()
+    res2 = run(ce_args)
+    rep2 = json.loads(res2.stdout)
+    assert rep2["evaluation"] == "complete" and rep2["summary"]["killed"] == rep["summary"]["killed"], (res2.returncode, rep2)
+    with open(log_file) as f:
+        resumed_pwds = [line.strip() for line in f if line.strip()]
+    assert len(resumed_pwds) == 1, f"expected 1 baseline run on full checkpoint resume, got {resumed_pwds}"
+
+    # Changing --test-killed-exit must mismatch checkpoint fingerprint
+    res3 = run(ce_args + ["--test-killed-exit", "1"])
+    rep3 = json.loads(res3.stdout)
+    assert res3.returncode == 1 and rep3["evaluation"] == "baseline-failed" and "fingerprint mismatch" in rep3.get("error", ""), \
+        (res3.returncode, rep3)
+    print("[cli] --source-only + --clone-exclude single baseline, full resume check, and exit-filter fingerprint verified.")
 
     # 4. Invalid --test-killed-exit / --test-error-exit options rejected
     for bad_args in (

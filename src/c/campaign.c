@@ -5372,10 +5372,16 @@ static int run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_s
                cfg->timeout_sec, cfg->baseline_timeout_sec, cfg->build_timeout_sec,
                cfg->kill_grace_sec, cfg->since_rev);
     /* A test may behave differently with a TMPDIR of its own */
-    sb_appendf(&fp_in, "|SO%d|TD%d|TKE%d:%016" PRIx64 ":%016" PRIx64 "|TEE%d:%016" PRIx64 ":%016" PRIx64,
-               is_source_only ? 1 : 0, cfg->shared_tmpdir ? 1 : 0,
-               cfg->has_test_killed_exit ? 1 : 0, cfg->test_killed_exit_mask[0], cfg->test_killed_exit_mask[1],
-               cfg->has_test_error_exit ? 1 : 0, cfg->test_error_exit_mask[0], cfg->test_error_exit_mask[1]);
+    sb_appendf(&fp_in, "|TD%d", cfg->shared_tmpdir ? 1 : 0);
+    if (is_source_only) sb_append_str(&fp_in, "|SO1");
+    if (cfg->has_test_killed_exit) {
+      sb_appendf(&fp_in, "|TKE:%016" PRIx64 ":%016" PRIx64,
+                 cfg->test_killed_exit_mask[0], cfg->test_killed_exit_mask[1]);
+    }
+    if (cfg->has_test_error_exit) {
+      sb_appendf(&fp_in, "|TEE:%016" PRIx64 ":%016" PRIx64,
+                 cfg->test_error_exit_mask[0], cfg->test_error_exit_mask[1]);
+    }
     /* What a rebuilt source mutant's copy leaves out can decide whether it builds */
     for (int ci = 0; ci < cfg->clone_exclude_count; ci++) {
       /* Length-prefixed: an exclusion may itself contain "|CX:" */
@@ -5434,9 +5440,6 @@ static int run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_s
   }
 
   double mutant_timeout = replay_timeout(cfg->timeout_sec, stats->baseline_sec);
-  if (cfg->progress && !cfg->quiet && !cfg->report_only)
-    fprintf(stderr, "[tmtc] full test limit %.3fs%s\n", mutant_timeout,
-            use_test_files && cfg->timeout_sec <= 0 ? " (probe limits use each file separately)" : "");
   double sanitizer_replay_timeout = 0.0;
 
   /* The baseline build and test have written every output the replays will clone */
@@ -5485,39 +5488,33 @@ static int run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_s
   bool check_copy = ncopy > 0;
   bool check_sanitizer = nsan > 0;
   /* Fallback: if checkpoint load judged all copy mutants (ncopy == 0) while we skipped the project
-     baseline, still run the project baseline if any unjudged mutant remains. */
+     baseline, still run the project baseline once so resumed runs always verify the unmutated tests. */
   if (skip_proj_baseline && !check_copy && !touch_oom) {
-    bool any_unjudged = false;
-    for (size_t mi = 0; mi < mutants->count; mi++) {
-      if (mutants->items[mi].verdict == 0) { any_unjudged = true; break; }
+    const char *base_env[] = { "TMT_C_TRACE_DIR=", NULL };
+    tmt_proc_result tres;
+    tmt_setup_progress suite = tmt_setup_start(cfg, "baseline-test", 1);
+    int trc = tmt_runner_exec_setup(&suite, cfg->test_cmd, abs_proj, base_env, cfg->baseline_timeout_sec,
+                                    cfg->kill_grace_sec, cfg->network_none, &tres);
+    stats->baseline_sec = tres.elapsed_sec;
+    if (trc != 0 || tres.spawn_failed || tres.exit_code != 0 || tres.timed_out) {
+      stats->baseline_failed = true;
+      char limit[200];
+      time_limit_note(tres.timed_out, cfg->baseline_timeout_sec, "--baseline-timeout", "baseline_timeout", limit,
+                      sizeof(limit));
+      snprintf(stats->baseline_error, sizeof(stats->baseline_error),
+               "baseline test suite failed (exit=%d, timed_out=%d%s): %s",
+               tres.exit_code, tres.timed_out ? 1 : 0, limit, tres.stderr_tail);
+      free(copy_touch);
+      free(san_touch);
+      free(sanitizer_cfg);
+      trace_summary_free(&base_ts);
+      sb_free(&formatted_tf_cmd);
+      free(tf_cov);
+      tmt_site_list_free(&sites);
+      if (temp_workdir) rm_rf_dir(workdir);
+      return 1;
     }
-    if (any_unjudged) {
-      const char *base_env[] = { "TMT_C_TRACE_DIR=", NULL };
-      tmt_proc_result tres;
-      tmt_setup_progress suite = tmt_setup_start(cfg, "baseline-test", 1);
-      int trc = tmt_runner_exec_setup(&suite, cfg->test_cmd, abs_proj, base_env, cfg->baseline_timeout_sec,
-                                      cfg->kill_grace_sec, cfg->network_none, &tres);
-      stats->baseline_sec = tres.elapsed_sec;
-      if (trc != 0 || tres.spawn_failed || tres.exit_code != 0 || tres.timed_out) {
-        stats->baseline_failed = true;
-        char limit[200];
-        time_limit_note(tres.timed_out, cfg->baseline_timeout_sec, "--baseline-timeout", "baseline_timeout", limit,
-                        sizeof(limit));
-        snprintf(stats->baseline_error, sizeof(stats->baseline_error),
-                 "baseline test suite failed (exit=%d, timed_out=%d%s): %s",
-                 tres.exit_code, tres.timed_out ? 1 : 0, limit, tres.stderr_tail);
-        free(copy_touch);
-        free(san_touch);
-        free(sanitizer_cfg);
-        trace_summary_free(&base_ts);
-        sb_free(&formatted_tf_cmd);
-        free(tf_cov);
-        tmt_site_list_free(&sites);
-        if (temp_workdir) rm_rf_dir(workdir);
-        return 1;
-      }
-      mutant_timeout = replay_timeout(cfg->timeout_sec, stats->baseline_sec);
-    }
+    mutant_timeout = replay_timeout(cfg->timeout_sec, stats->baseline_sec);
   }
   if (!check_copy && !check_sanitizer && !touch_oom) {
     free(copy_touch);
@@ -5586,6 +5583,10 @@ static int run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_s
     }
   }
 
+  if (cfg->progress && !cfg->quiet && !cfg->report_only) {
+    fprintf(stderr, "[tmtc] full test limit %.3fs%s\n", mutant_timeout,
+            use_test_files && cfg->timeout_sec <= 0 ? " (probe limits use each file separately)" : "");
+  }
   /* Notify when a slow baseline (>60s) determines timeout defaults */
   if (!cfg->quiet && !cfg->report_only && stats->baseline_sec > 60.0) {
     char slow_note[320];
