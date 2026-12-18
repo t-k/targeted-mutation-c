@@ -1851,7 +1851,7 @@ static void format_duration_eta(double sec, char *out, size_t cap) {
 }
 
 static bool source_margins_requested(const tmt_config *cfg) {
-  if (cfg->profile != TMT_PROFILE_SOURCE_ONLY) return false;
+  if (!cfg->source_only && cfg->profile != TMT_PROFILE_SOURCE_ONLY) return false;
   for (int i = 0; i < cfg->only_rule_count; i++) {
     if (strcmp(cfg->only_rules[i], "comparison-margin") == 0) return true;
   }
@@ -1886,6 +1886,7 @@ int tmt_run_list(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_stats *
   tmt_scan_opts sopts = {
     .project_root = abs_proj,
     .profile = cfg->profile,
+    .source_only = cfg->source_only || cfg->profile == TMT_PROFILE_SOURCE_ONLY,
     .include_headers = false,
     .line_ranges = cfg->line_ranges,
     .line_range_count = cfg->line_range_count
@@ -1921,7 +1922,9 @@ int tmt_run_list(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_stats *
     stats->total_sites += (uint32_t)sites.count;
     for (size_t k = 0; k < sites.count; k++) {
       sites.items[k].site_id = (uint32_t)k;
-      tmt_expand_site_mutants(&sites.items[k], 0, cfg->profile, source_margins_requested(cfg), mutants);
+      tmt_expand_site_mutants(&sites.items[k], 0, cfg->profile,
+                              cfg->source_only || cfg->profile == TMT_PROFILE_SOURCE_ONLY,
+                              source_margins_requested(cfg), mutants);
     }
     tmt_site_list_free(&sites);
   }
@@ -2785,7 +2788,7 @@ static void *eval_worker_fn(void *arg) {
     if (wp->equiv_rep && wp->equiv_rep[i] >= 0) continue;
 
     /* Isolated source replay path (--source-only, pr-revert, or non-probe-eligible candidates) */
-    if (!m->probe_eligible || wp->cfg->profile == TMT_PROFILE_SOURCE_ONLY || m->rule == TMT_RULE_PR_REVERT) {
+    if (!m->probe_eligible || wp->cfg->source_only || wp->cfg->profile == TMT_PROFILE_SOURCE_ONLY || m->rule == TMT_RULE_PR_REVERT) {
       double t0 = tmt_now_sec();
       uint32_t sv = TMT_V_ERROR;
       char sev[32] = {0}, sdet[256] = {0};
@@ -4347,7 +4350,7 @@ static int run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_s
     snprintf(stats->baseline_error, sizeof(stats->baseline_error), "--report-only with --test-files requires --test-file-cmd");
     return 1;
   }
-  if (!cfg->report_only && !cfg->test_cmd[0] && (cfg->profile == TMT_PROFILE_SOURCE_ONLY || cfg->audit_count > 0 || cfg->undo_changes)) {
+  if (!cfg->report_only && !cfg->test_cmd[0] && (cfg->source_only || cfg->profile == TMT_PROFILE_SOURCE_ONLY || cfg->audit_count > 0 || cfg->undo_changes)) {
     stats->baseline_failed = true;
     snprintf(stats->baseline_error, sizeof(stats->baseline_error),
              "--source-only, --audit, and --undo-changes require --test-cmd alongside --test-file-cmd");
@@ -4434,7 +4437,7 @@ static int run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_s
 
   /* 1. Build target (instrumented via CC=tmt-cc, or record flags only for --source-only) */
   bool empty_since = is_empty_since_sentinel(cfg);
-  bool is_source_only = (cfg->profile == TMT_PROFILE_SOURCE_ONLY);
+  bool is_source_only = (cfg->source_only || cfg->profile == TMT_PROFILE_SOURCE_ONLY);
   bool scan_headers = !empty_since && (cfg->include_count > 0 || cfg->line_range_count > 0 || cfg->include_headers);
   uint64_t build_id = tmt_fnv1a64(abs_proj, strlen(abs_proj)) ^ (uint64_t)getpid() ^ ((uint64_t)time(NULL) << 16);
   if (build_id == 0) build_id = 1ULL;
@@ -4637,6 +4640,7 @@ static int run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_s
   tmt_scan_opts direct_sopts = {
     .project_root = abs_proj,
     .profile = cfg->profile,
+    .source_only = is_source_only,
     .include_headers = false,
     .line_ranges = cfg->line_ranges,
     .line_range_count = cfg->line_range_count
@@ -4800,7 +4804,7 @@ static int run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_s
   size_t undo_count_before = undo_mutants.count;
   tmt_mutant_list all_mutants = {0};
   for (size_t i = 0; i < sites.count; i++) {
-    tmt_expand_site_mutants(&sites.items[i], manifest_bid, cfg->profile, source_margins_requested(cfg), &all_mutants);
+    tmt_expand_site_mutants(&sites.items[i], manifest_bid, cfg->profile, is_source_only, source_margins_requested(cfg), &all_mutants);
   }
   for (size_t i = 0; i < undo_mutants.count; i++) {
     tmt_mutant_list_push(&all_mutants, &undo_mutants.items[i]);
@@ -5201,7 +5205,7 @@ static int run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_s
   }
 
   bool baseline_trace_incomplete = tmt_baseline_is_incomplete(
-      cfg->profile == TMT_PROFILE_SOURCE_ONLY, has_probe_sites,
+      is_source_only, has_probe_sites,
       base_ts.expected_build_starts, base_ts.done_count,
       base_ts.any_missing_done, base_ts.any_corrupt_done,
       base_ts.any_error_marker, base_ts.any_overflow_or_reentrant);
@@ -5326,7 +5330,7 @@ static int run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_s
                cfg->timeout_sec, cfg->baseline_timeout_sec, cfg->build_timeout_sec,
                cfg->kill_grace_sec, cfg->since_rev);
     /* A test may behave differently with a TMPDIR of its own */
-    sb_appendf(&fp_in, "|TD%d", cfg->shared_tmpdir ? 1 : 0);
+    sb_appendf(&fp_in, "|SO%d|TD%d", is_source_only ? 1 : 0, cfg->shared_tmpdir ? 1 : 0);
     /* What a rebuilt source mutant's copy leaves out can decide whether it builds */
     for (int ci = 0; ci < cfg->clone_exclude_count; ci++) {
       /* Length-prefixed: an exclusion may itself contain "|CX:" */

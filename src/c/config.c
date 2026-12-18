@@ -431,7 +431,9 @@ int tmt_config_load_file(tmt_config *cfg, const char *path, char *err, size_t er
     else if (strcmp(k, "isolate_tmpdir") == 0) cfg->shared_tmpdir = (strcmp(v, "false") == 0);
     else if (strcmp(k, "restore_outputs") == 0) cfg->restore_outputs = (strcmp(v, "true") == 0);
     else if (strcmp(k, "keep_instrumented_outputs") == 0) cfg->keep_instrumented_outputs = (strcmp(v, "true") == 0);
+    else if (strcmp(k, "source_only") == 0) cfg->source_only = (strcmp(v, "true") == 0);
     else if (strcmp(k, "profile") == 0) {
+      cfg->profile_explicit = true;
       if (strcmp(v, "full") == 0) cfg->profile = TMT_PROFILE_FULL;
       else if (strcmp(v, "source-only") == 0) cfg->profile = TMT_PROFILE_SOURCE_ONLY;
       else if (strcmp(v, "conventional") == 0) cfg->profile = TMT_PROFILE_CONVENTIONAL;
@@ -719,18 +721,20 @@ static int parse_split_args(int argc, char **argv, tmt_config *cfg, char *err, s
       cfg->include_headers = true;
     } else if (strcmp(a, "--mutators") == 0 && i + 1 < argc) {
       const char *v = argv[++i];
-      if (strcmp(v, "targeted") == 0) cfg->profile = TMT_PROFILE_TARGETED;
-      else if (strcmp(v, "full") == 0) cfg->profile = TMT_PROFILE_FULL;
-      else if (strcmp(v, "conventional") == 0) cfg->profile = TMT_PROFILE_CONVENTIONAL;
-      else if (strcmp(v, "source-only") == 0) cfg->profile = TMT_PROFILE_SOURCE_ONLY;
-      else if (strcmp(v, "logic") == 0) cfg->profile = TMT_PROFILE_LOGIC;
+      if (strcmp(v, "targeted") == 0) { cfg->profile = TMT_PROFILE_TARGETED; cfg->profile_explicit = true; }
+      else if (strcmp(v, "full") == 0) { cfg->profile = TMT_PROFILE_FULL; cfg->profile_explicit = true; }
+      else if (strcmp(v, "conventional") == 0) { cfg->profile = TMT_PROFILE_CONVENTIONAL; cfg->profile_explicit = true; }
+      else if (strcmp(v, "source-only") == 0) { cfg->source_only = true; }
+      else if (strcmp(v, "logic") == 0) { cfg->profile = TMT_PROFILE_LOGIC; cfg->profile_explicit = true; }
       else { snprintf(err, err_cap, "unknown --mutators profile '%s'", v); return -1; }
     } else if (strcmp(a, "--full") == 0) {
       cfg->profile = TMT_PROFILE_FULL;
+      cfg->profile_explicit = true;
     } else if (strcmp(a, "--conventional") == 0) {
       cfg->profile = TMT_PROFILE_CONVENTIONAL;
+      cfg->profile_explicit = true;
     } else if (strcmp(a, "--source-only") == 0) {
-      cfg->profile = TMT_PROFILE_SOURCE_ONLY;
+      cfg->source_only = true;
     } else if ((strcmp(a, "--rule") == 0 || strcmp(a, "--exclude-rule") == 0) && i + 1 < argc) {
       /* A rule name --list-rules prints; one misspelt would leave out every mutant, or none */
       bool only = strcmp(a, "--rule") == 0;
@@ -953,6 +957,12 @@ static int parse_split_args(int argc, char **argv, tmt_config *cfg, char *err, s
     return -1;
   }
 
+  if (cfg->source_only && !cfg->profile_explicit) {
+    cfg->profile = TMT_PROFILE_FULL;
+  }
+  if (cfg->profile == TMT_PROFILE_SOURCE_ONLY) {
+    cfg->source_only = true;
+  }
   if (cfg->restore_outputs && cfg->keep_instrumented_outputs) {
     snprintf(err, err_cap, "--restore-outputs cannot be combined with --keep-instrumented-outputs");
     return -1;

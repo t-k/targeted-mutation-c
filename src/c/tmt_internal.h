@@ -282,6 +282,8 @@ typedef struct tmt_config_s {
   char clone_excludes[TMT_CLONE_EXCLUDE_MAX][TMT_CLONE_EXCLUDE_LEN]; /* normalized, relative */
   int clone_exclude_count;
   int profile;               /* TMT_PROFILE_* */
+  bool source_only;          /* rebuild/test source copies only (composable with --mutators) */
+  bool profile_explicit;     /* profile was explicitly set by config or CLI */
   int format;                /* TMT_FMT_* */
   int jobs;
   int sanitizer_jobs;
@@ -501,6 +503,7 @@ typedef struct tmt_scan_opts_s {
   const char *project_root;
   const char *translation_unit;
   int profile;
+  bool source_only;
   bool include_headers;
   const tmt_line_range *line_ranges;
   int line_range_count;
@@ -571,7 +574,7 @@ bool tmt_mutant_texts_whole(const tmt_mutant *m);
 int tmt_apply_single_source_mutant(const char *src, size_t src_len,
                                    const tmt_mutant *m, char **out_src, size_t *out_len);
 void tmt_expand_site_mutants(const tmt_site *s, uint64_t build_id, int profile,
-                             bool source_margins, tmt_mutant_list *out);
+                             bool source_only, bool source_margins, tmt_mutant_list *out);
 
 /* tmt_cc.c */
 bool tmt_cc_flag_rejected(const tmt_site_list *sites, const char *flag);

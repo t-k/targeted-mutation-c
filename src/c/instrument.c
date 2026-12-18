@@ -960,8 +960,8 @@ static void expand_source_rule(const tmt_site *s, uint64_t build_id, tmt_mutant_
 }
 
 void tmt_expand_site_mutants(const tmt_site *s, uint64_t build_id, int profile,
-                             bool source_margins, tmt_mutant_list *out) {
-  bool probe = (s->probe_eligible != 0 && profile != TMT_PROFILE_SOURCE_ONLY);
+                             bool source_only, bool source_margins, tmt_mutant_list *out) {
+  bool probe = (s->probe_eligible != 0 && !source_only && profile != TMT_PROFILE_SOURCE_ONLY);
   char repl[256];
   char desc[256];
 

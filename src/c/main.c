@@ -45,7 +45,7 @@ static void print_help(void) {
     "  --mutators <PROFILE>          targeted | logic | full | conventional | source-only\n"
     "  --rule <RULE>                 Only mutants of this rule (repeatable, max 16; --list-rules)\n"
     "  --exclude-rule <RULE>         Leave out mutants of this rule (repeatable, max 16)\n"
-    "  --full / --source-only        Profile shorthands. Source-only records CC flags without probes\n"
+    "  --full / --source-only        Profile shorthands. --source-only skips probes and combines with --mutators\n"
     "                                (CC=tmt-source-cc). A skipped compile uses the one an earlier\n"
     "                                run recorded while its output is unchanged, else pass --parse-arg\n"
     "  --deterministic               Skip provable survivors via F* interval algebra\n"

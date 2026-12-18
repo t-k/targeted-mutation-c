@@ -1548,7 +1548,7 @@ static enum CXChildVisitResult ast_visit_node(CXCursor cursor, CXCursor parent, 
                   snprintf(site.skip_reason, sizeof(site.skip_reason), "side-effect-or-volatile");
                   ctx->out->skipped_side_effect++;
                 } else {
-                  site.probe_eligible = (wide || ctx->opts->profile == TMT_PROFILE_SOURCE_ONLY) ? 0 : 1;
+                  site.probe_eligible = (wide || ctx->opts->source_only || ctx->opts->profile == TMT_PROFILE_SOURCE_ONLY) ? 0 : 1;
                 }
                 /* Evaluate constant RHS if integer domain */
                 if (dom >= TMT_DOM_I32 && dom <= TMT_DOM_U64) {
@@ -1574,7 +1574,7 @@ static enum CXChildVisitResult ast_visit_node(CXCursor cursor, CXCursor parent, 
             } else if (is_logic) {
               site.rule = TMT_RULE_LOGICAL_OP;
               site.op = (bk == CXBinaryOperator_LAnd) ? 1u : 2u;
-              site.probe_eligible = (ctx->opts->profile == TMT_PROFILE_SOURCE_ONLY) ? 0 : 1;
+              site.probe_eligible = (ctx->opts->source_only || ctx->opts->profile == TMT_PROFILE_SOURCE_ONLY) ? 0 : 1;
               apply_inline_ignore(&ctx->ignores, s_off, &site);
               tmt_site_list_push(ctx->out, &site);
             } else if (is_arith || is_bit) {
