@@ -45,7 +45,24 @@ typedef struct {
   size_t outer; /* the first one above it in another group, from 1; n + 1 for none */
 } proc_row;
 
-#ifdef __APPLE__
+#ifdef TMT_PROC_STOP_MOCK
+static int mock_kill(pid_t pid, int sig);
+static pid_t mock_getpgid(pid_t pid);
+static int mock_waitid(idtype_t idtype, id_t id, siginfo_t *infop, int options);
+static int mock_poll(struct pollfd *fds, nfds_t nfds, int timeout);
+static double mock_now_sec(void);
+static bool mock_look_up(pid_t pid, proc_row *row);
+static proc_row *mock_read_table(size_t *count, bool *missed);
+static uint64_t mock_start_clock(void);
+static uint64_t mock_start_of_now(void);
+#define kill mock_kill
+#define getpgid mock_getpgid
+#define waitid mock_waitid
+#define poll mock_poll
+#define tmt_now_sec mock_now_sec
+#endif
+
+#if defined(__APPLE__) && !defined(TMT_PROC_STOP_MOCK)
 static proc_row row_from(const struct kinfo_proc *k) {
   return (proc_row){
     .pid = k->kp_proc.p_pid, .ppid = k->kp_eproc.e_ppid, .pgid = k->kp_eproc.e_pgid,
@@ -59,7 +76,9 @@ static proc_row row_from(const struct kinfo_proc *k) {
 static bool gone(int why) { return why == ENOENT || why == ESRCH; }
 
 static bool look_up(pid_t pid, proc_row *row) {
-#ifdef __APPLE__
+#ifdef TMT_PROC_STOP_MOCK
+  return mock_look_up(pid, row);
+#elif defined(__APPLE__)
   int mib[] = { CTL_KERN, KERN_PROC, KERN_PROC_PID, pid };
   struct kinfo_proc k;
   size_t len = sizeof(k);
@@ -101,7 +120,7 @@ uint64_t tmt_proc_start(pid_t pid) {
   return look_up(pid, &row) ? row.start : 0;
 }
 
-#ifndef __APPLE__
+#if !defined(__APPLE__) && !defined(TMT_PROC_STOP_MOCK)
 /* Whether /proc tells of the same processes as kill(): not when it is missing, or another PID namespace's */
 static bool table_is_ours(void) {
   char buf[4096];
@@ -127,7 +146,9 @@ static bool no_descriptor(int why) { return why == EMFILE || why == ENFILE; }
 static proc_row *read_table(size_t *count, bool *missed) {
   *count = 0;
   *missed = false;
-#ifdef __APPLE__
+#ifdef TMT_PROC_STOP_MOCK
+  return mock_read_table(count, missed);
+#elif defined(__APPLE__)
   int mib[] = { CTL_KERN, KERN_PROC, KERN_PROC_ALL, 0 };
   for (int tries = 0; tries < 5; tries++) {
     size_t len = 0;
@@ -201,7 +222,9 @@ static int by_pid(const void *a, const void *b) {
 
 /* Now in the unit of proc_row.start */
 static uint64_t start_clock(void) {
-#ifdef __APPLE__
+#ifdef TMT_PROC_STOP_MOCK
+  return mock_start_clock();
+#elif defined(__APPLE__)
   struct timeval now;
   gettimeofday(&now, NULL);
   return (uint64_t)now.tv_sec * 1000000u + (uint64_t)now.tv_usec;
@@ -260,7 +283,7 @@ static bool still_runs(const tmt_proc_id *p, proc_row *row) {
 typedef enum { NOT_NOW, SENT, ENDED } sent;
 static sent signal_process(const tmt_proc_id *p, int sig, pid_t root) {
   proc_row row;
-#if !defined(__APPLE__) && defined(SYS_pidfd_open) && defined(SYS_pidfd_send_signal)
+#if !defined(__APPLE__) && !defined(TMT_PROC_STOP_MOCK) && defined(SYS_pidfd_open) && defined(SYS_pidfd_send_signal)
   int fd = (int)syscall(SYS_pidfd_open, p->pid, 0);
   if (fd < 0 && errno == ESRCH) return ENDED;
   if (fd >= 0) {
@@ -437,7 +460,9 @@ static bool tree_add(tmt_proc_tree *tree, pid_t root) {
 
 /* A moment in the unit of proc_row.start: what starts from now on has no smaller one, what runs has */
 static uint64_t start_of_now(void) {
-#ifdef __APPLE__
+#ifdef TMT_PROC_STOP_MOCK
+  return mock_start_of_now();
+#elif defined(__APPLE__)
   return start_clock();
 #else
   uint64_t first = start_clock(), now;

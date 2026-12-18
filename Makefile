@@ -62,6 +62,10 @@ $(BUILD)/test_scan_diag: tests/test_scan_diag.c src/c/scan_diag.c src/c/util.c s
 	@mkdir -p $(BUILD)
 	$(CC) $(CFLAGS) tests/test_scan_diag.c src/c/scan_diag.c src/c/util.c src/c/cc_flags.c $(LDFLAGS) -o $@
 
+$(BUILD)/test_proc_stop: tests/test_proc_stop.c src/c/proc_stop.c src/c/tmt_internal.h
+	@mkdir -p $(BUILD)
+	$(CC) $(CFLAGS) tests/test_proc_stop.c $(LDFLAGS) -o $@
+
 verify-fstar:
 	sh scripts/verify-fstar.sh
 
@@ -78,10 +82,11 @@ verify-tla:
 verify-all: verify-fstar verify-pal verify-tla
 
 # test_scan_diag works in a fresh directory under $(BUILD)
-test: build $(BUILD)/test_core $(BUILD)/test_scan_diag $(BUILD)/test_manifest
+test: build $(BUILD)/test_core $(BUILD)/test_scan_diag $(BUILD)/test_manifest $(BUILD)/test_proc_stop
 	./$(BUILD)/test_core
 	./$(BUILD)/test_scan_diag "$$(mktemp -d $(BUILD)/scan-diag-XXXXXX)"
 	./$(BUILD)/test_manifest "$$(mktemp -d $(BUILD)/manifest-XXXXXX)"
+	./$(BUILD)/test_proc_stop
 	TMT_BUILD_DIR=$(BUILD) sh tests/test_semantics.sh
 	TMT_BUILD_DIR=$(BUILD) sh tests/test_cli.sh
 	python3 tests/cli_bounds.py "$(abspath $(BUILD))/tmtc"
@@ -92,6 +97,7 @@ test: build $(BUILD)/test_core $(BUILD)/test_scan_diag $(BUILD)/test_manifest
 	python3 tests/cli_scan_cases.py "$(abspath $(BUILD))/tmtc"
 	python3 tests/cli_selector_cases.py "$(abspath $(BUILD))/tmtc"
 	python3 tests/cli_san_cases.py "$(abspath $(BUILD))/tmtc"
+	python3 tests/cli_proof_mode.py "$(abspath $(BUILD))/tmtc"
 
 # ---- Dynamic analysis (see README "Development") ----
 # ASan + UBSan over the whole test suite. UBSan aborts on the first finding.
