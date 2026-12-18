@@ -759,7 +759,8 @@ void tmt_source_replay_outputs_built(void);
    (project-relative) get a new modification time in the copy so an incremental build recompiles
    them, as it will for a mutant. sanitizer only selects the error message. */
 int tmt_source_replay_check_copy(const tmt_config *cfg, const char *abs_proj, const char *workdir,
-                                 double timeout_sec, const char *const *touch_files, size_t touch_count,
+                                 double timeout_sec, const char *timeout_flag,
+                                 const char *const *touch_files, size_t touch_count,
                                  bool sanitizer, double *test_sec, char *err, size_t err_cap);
 /* An expression comparing something named like an index or a length (i, idx, len, n_items, buf->size,
    sizeof ...): a survivor there may read or write out of bounds without any test noticing */

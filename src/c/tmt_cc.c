@@ -1233,7 +1233,7 @@ static void write_obj_sidecar(const char *workdir, const char *obj_path, const s
     const tmt_site *s = &sites->items[i];
     char expr_clean[256];
     tmt_sanitize_terminal(s->expr_text, expr_clean, sizeof(expr_clean));
-    sb_appendf(&sb, "SITE2\t%u\t%u\t%u\t%u\t%u\t%u\t%u\t%u\t%u\t%u\t%u\t%u\t%u\t%u\t%u\t%u\t%u\t%u\t%016" PRIx64 "\t%s\t%s\t%s\t%s\t%u\t%u\n",
+    sb_appendf(&sb, "SITE2\t%u\t%u\t%u\t%u\t%u\t%u\t%u\t%u\t%u\t%u\t%u\t%u\t%u\t%u\t%u\t%u\t%u\t%u\t%016" PRIx64 "\t%s\t%s\t%s\t%s\t%u\t%u\t%s\n",
                s->site_id,
                s->rule, s->dom, s->op,
                s->start_off, s->end_off, s->op_start_off, s->op_end_off,
@@ -1242,7 +1242,7 @@ static void write_obj_sidecar(const char *workdir, const char *obj_path, const s
                (unsigned)s->probe_eligible, (unsigned)s->rhs_is_const,
                (unsigned)s->is_unsigned, s->rhs_const_u64,
                s->file, s->enclosing_fn, expr_clean, s->ignore_spec[0] ? s->ignore_spec : "-",
-               s->format_min, s->format_max);
+               s->format_min, s->format_max, s->alt_text[0] ? s->alt_text : "-");
   }
   tmt_write_file_atomic(sc_path, sb.data ? sb.data : "", sb.len);
   sb_free(&sb);

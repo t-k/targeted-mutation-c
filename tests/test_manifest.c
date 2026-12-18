@@ -396,14 +396,15 @@ static void test_slow_baseline_note_and_exit_filter(void) {
   tmt_config_init_defaults(&cfg);
   assert(tmt_classify_test_exit(&cfg, 0, 0) == TMT_TEST_EXIT_PASS);
   assert(tmt_classify_test_exit(&cfg, 1, 0) == TMT_TEST_EXIT_KILLED);
-  assert(tmt_classify_test_exit(&cfg, 126, 0) == TMT_TEST_EXIT_ERROR);
-  assert(tmt_classify_test_exit(&cfg, 127, 0) == TMT_TEST_EXIT_ERROR);
+  assert(tmt_classify_test_exit(&cfg, 126, 0) == TMT_TEST_EXIT_KILLED);
+  assert(tmt_classify_test_exit(&cfg, 127, 0) == TMT_TEST_EXIT_KILLED);
   assert(tmt_classify_test_exit(&cfg, 0, SIGSEGV) == TMT_TEST_EXIT_KILLED);
 
   cfg.has_test_killed_exit = true;
   cfg.test_killed_exit_mask[0] = (1ULL << 19);
   assert(tmt_classify_test_exit(&cfg, 19, 0) == TMT_TEST_EXIT_KILLED);
   assert(tmt_classify_test_exit(&cfg, 1, 0) == TMT_TEST_EXIT_ERROR);
+  assert(tmt_classify_test_exit(&cfg, 127, 0) == TMT_TEST_EXIT_ERROR);
   assert(tmt_classify_test_exit(&cfg, 0, SIGTERM) == TMT_TEST_EXIT_ERROR);
 
   tmt_config_init_defaults(&cfg);

@@ -1439,23 +1439,33 @@ static enum CXChildVisitResult ast_visit(CXCursor cursor, CXCursor parent, CXCli
   return CXChildVisit_Continue;
 }
 
+static unsigned skip_pp_ws_and_comments(const char *src, unsigned p, unsigned to) {
+  while (p < to) {
+    if (src[p] == ' ' || src[p] == '\t') { p++; continue; }
+    if (src[p] == '/' && p + 1 < to && src[p + 1] == '*') {
+      p += 2;
+      while (p + 1 < to && !(src[p] == '*' && src[p + 1] == '/')) p++;
+      if (p + 1 < to) p += 2;
+      continue;
+    }
+    break;
+  }
+  return p;
+}
+
 /* Whether `#undef <name>` appears as a preprocessor directive in src[from..to). */
 static bool has_undef_between(const char *src, unsigned from, unsigned to, const char *name) {
   size_t nlen = strlen(name);
   unsigned i = from;
   while (i < to) {
-    /* Advance to start of line or check if at line start */
     bool at_sol = (i == 0 || src[i - 1] == '\n');
     if (at_sol) {
-      unsigned p = i;
-      while (p < to && (src[p] == ' ' || src[p] == '\t')) p++;
+      unsigned p = skip_pp_ws_and_comments(src, i, to);
       if (p < to && src[p] == '#') {
-        p++;
-        while (p < to && (src[p] == ' ' || src[p] == '\t')) p++;
+        p = skip_pp_ws_and_comments(src, p + 1, to);
         if (p + 5 <= to && memcmp(src + p, "undef", 5) == 0 &&
             (p + 5 == to || !is_ident_char(src[p + 5]))) {
-          p += 5;
-          while (p < to && (src[p] == ' ' || src[p] == '\t')) p++;
+          p = skip_pp_ws_and_comments(src, p + 5, to);
           if (p + nlen <= to && memcmp(src + p, name, nlen) == 0 &&
               (p + nlen == to || !is_ident_char(src[p + nlen]))) {
             return true;

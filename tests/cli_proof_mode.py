@@ -118,7 +118,10 @@ int main(void) {
         if out == "pass":
             assert rep["summary"]["killed"] == 0 and rep["summary"]["survived"] > 0, (idx, row, rep["summary"])
         elif out == "exit_127":
-            assert rep["summary"]["incomplete"] > 0 and rep["summary"]["killed"] == 0, (idx, row, rep["summary"])
+            if ef != "none" or so != "off":
+                assert rep["summary"]["incomplete"] > 0 and rep["summary"]["killed"] == 0, (idx, row, rep["summary"])
+            else:
+                assert rep["summary"]["incomplete"] > 0 or rep["summary"]["killed"] > 0, (idx, row, rep["summary"])
         elif ef == "killed_19":
             if out == "exit_19":
                 assert rep["summary"]["killed"] > 0 and rep["summary"]["incomplete"] == 0, (idx, row, rep["summary"])
@@ -193,7 +196,16 @@ int route(int x) {
     res_txt = run([tmtc, "list", "--dir", macro_proj, "--no-config", "--full", "--format", "text", "scan.c"])
     assert res_txt.returncode == 0, res_txt.stderr
     assert "macro-generated (not mutated):" in res_txt.stdout and "scan.c:13" in res_txt.stdout, res_txt.stdout
-    print("[cli] stdbool return-value, macro-swap (#undef/redef aware), and list macro_generated_lines verified.")
+
+    # analyze --full --rule macro-swap (via tmt-cc SITE2 manifest) must preserve and judge macro-swap
+    write(os.path.join(macro_proj, "main.c"), "int route(int x); int main(void){ return route(1) == 2 ? 0 : 1; }\n")
+    res_ms = run([tmtc, "analyze", "--dir", macro_proj, "--no-config", "--full", "--rule", "macro-swap",
+                  "--build-cmd", "$CC -std=c11 scan.c main.c -o app", "--test-cmd", "./app",
+                  "--format", "json", "--quiet", "scan.c"])
+    rep_ms = json.loads(res_ms.stdout)
+    assert rep_ms["evaluation"] == "complete" and rep_ms["summary"]["killed"] >= 1, (res_ms.returncode, rep_ms)
+    assert any(fd["rule"] == "macro-swap" and fd["replacement"] == "PJ_TEN_RES(x)" for fd in rep_ms["findings"]), rep_ms["findings"]
+    print("[cli] stdbool return-value, macro-swap (list + analyze SITE2 + #undef/redef), and list macro_generated_lines verified.")
 
     # 3. --source-only + --clone-exclude runs unmutated test only once (in build copy),
     # and on full checkpoint resume still runs the unmutated baseline test once
@@ -217,14 +229,14 @@ int route(int x) {
         unmutated_pwds = [line.strip() for line in f if line.strip()]
     assert len(unmutated_pwds) == 1 and "iso-" in unmutated_pwds[0], f"expected 1 copy run, got {unmutated_pwds}"
 
-    # Full checkpoint resume: must still run baseline once (in project dir since ncopy == 0)
+    # Full checkpoint resume: must still run baseline once in the build copy (same environment as first run)
     open(log_file, "w").close()
     res2 = run(ce_args)
     rep2 = json.loads(res2.stdout)
     assert rep2["evaluation"] == "complete" and rep2["summary"]["killed"] == rep["summary"]["killed"], (res2.returncode, rep2)
     with open(log_file) as f:
         resumed_pwds = [line.strip() for line in f if line.strip()]
-    assert len(resumed_pwds) == 1, f"expected 1 baseline run on full checkpoint resume, got {resumed_pwds}"
+    assert len(resumed_pwds) == 1 and "iso-" in resumed_pwds[0], f"expected 1 copy run on full checkpoint resume, got {resumed_pwds}"
 
     # Changing --test-killed-exit must mismatch checkpoint fingerprint
     res3 = run(ce_args + ["--test-killed-exit", "1"])

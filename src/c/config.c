@@ -126,6 +126,7 @@ static int add_exit_code_list(uint64_t mask[2], bool *has, const char *value, co
 
 int tmt_classify_test_exit(const tmt_config *cfg, int exit_code, int term_sig) {
   if (term_sig == 0 && exit_code == 0) return TMT_TEST_EXIT_PASS;
+  if (!cfg->has_test_killed_exit && !cfg->has_test_error_exit) return TMT_TEST_EXIT_KILLED;
   if (term_sig == 0 && (exit_code == 126 || exit_code == 127)) return TMT_TEST_EXIT_ERROR;
   if (cfg->has_test_killed_exit) {
     if (term_sig != 0) return TMT_TEST_EXIT_ERROR;

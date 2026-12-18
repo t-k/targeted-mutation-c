@@ -505,14 +505,15 @@ static int load_manifests(const char *workdir, uint64_t expected_build_id,
         memset(&s, 0, sizeof(s));
         unsigned sid, rule, dom, op, so, eo, oso, oeo, lso, leo, rso, reo, ln, cl, occ, pe, rc, isu;
         unsigned long long rconst = 0;
-        char file[512] = {0}, fn[128] = {0}, expr[256] = {0}, ign[TMT_IGNORE_SPEC_LEN] = {0};
+        char file[512] = {0}, fn[128] = {0}, expr[256] = {0}, ign[TMT_IGNORE_SPEC_LEN] = {0}, alt[64] = {0};
         int n;
         if (v2) {
           n = sscanf(fields,
-            "%u\t%u\t%u\t%u\t%u\t%u\t%u\t%u\t%u\t%u\t%u\t%u\t%u\t%u\t%u\t%u\t%u\t%u\t%llx\t%511[^\t]\t%127[^\t]\t%255[^\t]\t%255[^\t\n]\t%u\t%u",
+            "%u\t%u\t%u\t%u\t%u\t%u\t%u\t%u\t%u\t%u\t%u\t%u\t%u\t%u\t%u\t%u\t%u\t%u\t%llx\t%511[^\t]\t%127[^\t]\t%255[^\t]\t%255[^\t\n]\t%u\t%u\t%63[^\t\n]",
             &sid, &rule, &dom, &op, &so, &eo, &oso, &oeo, &lso, &leo, &rso, &reo, &ln, &cl, &occ,
-            &pe, &rc, &isu, &rconst, file, fn, expr, ign, &s.format_min, &s.format_max);
+            &pe, &rc, &isu, &rconst, file, fn, expr, ign, &s.format_min, &s.format_max, alt);
           if (n < 25 || s.format_min > s.format_max) s.format_min = s.format_max = 0;
+          if (n >= 26 && strcmp(alt, "-") != 0) snprintf(s.alt_text, sizeof(s.alt_text), "%s", alt);
         } else {
           /* Before 0.4.0: a reason other than "-" ignored every mutant of the site */
           n = sscanf(fields,
@@ -5485,37 +5486,8 @@ static int run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_s
   if (sanitizer_cfg) san_touch = touch_list(mutants, &nsan, keep_sanitizer, &sctx);
   /* Without its list a check cannot run, and a failure of the copy itself would be blamed on mutants */
   bool touch_oom = (want_copy && !copy_touch) || (sanitizer_cfg && !san_touch);
-  bool check_copy = ncopy > 0;
+  bool check_copy = ncopy > 0 || skip_proj_baseline;
   bool check_sanitizer = nsan > 0;
-  /* Fallback: if checkpoint load judged all copy mutants (ncopy == 0) while we skipped the project
-     baseline, still run the project baseline once so resumed runs always verify the unmutated tests. */
-  if (skip_proj_baseline && !check_copy && !touch_oom) {
-    const char *base_env[] = { "TMT_C_TRACE_DIR=", NULL };
-    tmt_proc_result tres;
-    tmt_setup_progress suite = tmt_setup_start(cfg, "baseline-test", 1);
-    int trc = tmt_runner_exec_setup(&suite, cfg->test_cmd, abs_proj, base_env, cfg->baseline_timeout_sec,
-                                    cfg->kill_grace_sec, cfg->network_none, &tres);
-    stats->baseline_sec = tres.elapsed_sec;
-    if (trc != 0 || tres.spawn_failed || tres.exit_code != 0 || tres.timed_out) {
-      stats->baseline_failed = true;
-      char limit[200];
-      time_limit_note(tres.timed_out, cfg->baseline_timeout_sec, "--baseline-timeout", "baseline_timeout", limit,
-                      sizeof(limit));
-      snprintf(stats->baseline_error, sizeof(stats->baseline_error),
-               "baseline test suite failed (exit=%d, timed_out=%d%s): %s",
-               tres.exit_code, tres.timed_out ? 1 : 0, limit, tres.stderr_tail);
-      free(copy_touch);
-      free(san_touch);
-      free(sanitizer_cfg);
-      trace_summary_free(&base_ts);
-      sb_free(&formatted_tf_cmd);
-      free(tf_cov);
-      tmt_site_list_free(&sites);
-      if (temp_workdir) rm_rf_dir(workdir);
-      return 1;
-    }
-    mutant_timeout = replay_timeout(cfg->timeout_sec, stats->baseline_sec);
-  }
   if (!check_copy && !check_sanitizer && !touch_oom) {
     free(copy_touch);
     free(san_touch);
@@ -5525,10 +5497,12 @@ static int run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_s
       snprintf(stats->baseline_error, sizeof(stats->baseline_error),
                "out of memory listing the sources to check in a build copy");
     } else if (check_copy) {
-      double copy_limit = cfg->timeout_sec > 0 ? cfg->timeout_sec
-                        : (skip_proj_baseline ? cfg->baseline_timeout_sec : mutant_timeout);
+      bool use_baseline_limit = skip_proj_baseline && cfg->timeout_sec <= 0;
+      double copy_limit = use_baseline_limit ? cfg->baseline_timeout_sec : mutant_timeout;
+      const char *copy_flag = use_baseline_limit ? "--baseline-timeout" : "--timeout";
       double copy_test_sec = 0.0;
-      copy_rc = tmt_source_replay_check_copy(cfg, abs_proj, workdir, copy_limit, copy_touch, ncopy,
+      copy_rc = tmt_source_replay_check_copy(cfg, abs_proj, workdir, copy_limit, copy_flag,
+                                             ncopy > 0 ? copy_touch : NULL, ncopy,
                                              false, &copy_test_sec, stats->baseline_error, sizeof(stats->baseline_error));
       if (copy_rc == 0 && skip_proj_baseline) {
         stats->baseline_sec = copy_test_sec;
@@ -5544,7 +5518,8 @@ static int run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_s
                 sanitizer_baseline_limit == 0 ? " (unlimited)" : "");
       }
       double test_sec = 0;
-      copy_rc = tmt_source_replay_check_copy(sanitizer_cfg, abs_proj, workdir, sanitizer_baseline_limit, san_touch, nsan, true,
+      copy_rc = tmt_source_replay_check_copy(sanitizer_cfg, abs_proj, workdir, sanitizer_baseline_limit,
+                                             "--sanitizer-baseline-timeout", san_touch, nsan, true,
                                              &test_sec, stats->baseline_error, sizeof(stats->baseline_error));
       if (copy_rc == 0) {
         sanitizer_replay_timeout = cfg->timeout_sec > 0 ? 3.0 * mutant_timeout : replay_timeout(0, test_sec);

@@ -660,7 +660,8 @@ static void keep_check_tail(const tmt_mutant *m, const tmt_proc_result *r) {
 }
 
 int tmt_source_replay_check_copy(const tmt_config *cfg, const char *abs_proj, const char *workdir,
-                                 double timeout_sec, const char *const *touch_files, size_t touch_count,
+                                 double timeout_sec, const char *timeout_flag,
+                                 const char *const *touch_files, size_t touch_count,
                                  bool sanitizer, double *test_sec, char *err, size_t err_cap) {
   uint32_t verdict = 0;
   char evidence[32] = "", detail[256] = "";
@@ -674,8 +675,8 @@ int tmt_source_replay_check_copy(const tmt_config *cfg, const char *abs_proj, co
   g_check_sanitizer = false;
   if (rc == 0 && verdict == TMT_V_SOURCE_SURVIVOR) return 0;
   if (verdict == TMT_V_TIMEOUT) {
-    const char *flag = sanitizer ? "--sanitizer-baseline-timeout"
-                     : (cfg->timeout_sec > 0 ? "--timeout" : "--baseline-timeout");
+    const char *flag = timeout_flag ? timeout_flag
+                     : (sanitizer ? "--sanitizer-baseline-timeout" : "--timeout");
     snprintf(detail, sizeof(detail), "the tests ran past their time limit of %g s (raise it with %s <SEC>)",
              timeout_sec, flag);
   }
