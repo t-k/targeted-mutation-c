@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.21.0 (2026-12-18)
+
+### Added
+
+- `--test-killed-exit <CODES>` (`test_killed_exit`) and `--test-error-exit <CODES>` (`test_error_exit`) classify non-zero test exit codes (1–125, comma-separated or repeatable) between `killed` and `error`, allowing proof or test wrappers to separate assertion/contract failures from tool errors.
+- `macro-swap` rule (in `full` and standalone `--source-only`): swaps a call to a same-file function-like macro with another active function-like macro of the same arity defined earlier in that file.
+- `return-value` now flips direct `<stdbool.h>` `return true;` / `return false;` literals.
+- `list` reports per-line `macro_generated` skip counts (`scan.macro_generated_lines` in JSON and `macro-generated (not mutated):` in text output).
+- A one-line stderr notice showing the effective `--timeout` and `--baseline-timeout` limits when the baseline test exceeds 60 seconds.
+- Host-safe unit test (`tests/test_proc_stop.c`) that mocks `kill()` to record signal destinations without signalling real processes.
+
+### Changed
+
+- `--source-only` (`source_only = true` in `tmt.toml`) now composes with `--mutators <PROFILE>` in either order (e.g., `--source-only --mutators targeted` runs the targeted rule set in source-only mode instead of silently overriding `--source-only`). Standalone `--source-only` keeps the `full` rule set.
+- With `--source-only` and `--clone-exclude`, the unmutated baseline test runs once in the build copy instead of running twice (in the project directory and again in the copy).
+
 ## 0.20.0 (2026-12-16)
 
 ### Added
