@@ -91,6 +91,10 @@ static void print_help(void) {
     "  --verify-unreached            Rebuild from source every mutant of a source in several programs\n"
     "  --audit <N>                   Rebuild up to N probe-judged mutants from source and check the verdict\n"
     "  --report-only                 Run selected --test-files with --test-file-cmd, or --test-cmd without a selection; skip mutant evaluation\n"
+    "  --test-killed-exit <CODES>    Only these non-zero test exit codes (1-125, comma-separated/repeatable)\n"
+    "                                count as killed; other non-zero exits and signals are error\n"
+    "  --test-error-exit <CODES>     These test exit codes (1-125, comma-separated/repeatable) count as\n"
+    "                                error instead of killed (incompatible with --test-killed-exit)\n"
     "  --baseline-timeout <SEC>      Time limit of each baseline test run (default 120; 0: none; tmt.toml:\n"
     "                                baseline_timeout)\n"
     "  --sanitizer-baseline-timeout <SEC>  Limit for the unmutated sanitizer test (defaults to\n"
@@ -114,7 +118,7 @@ static void print_help(void) {
 }
 
 static void print_rules(void) {
-  for (uint32_t r = 1; r <= TMT_RULE_MEMCPY_LENGTH; r++) {
+  for (uint32_t r = 1; r <= TMT_RULE_MACRO_SWAP; r++) {
     printf("%2u  %-22s  %s\n", r, tmt_rule_name(r), r <= 4 ? "targeted" : "full");
   }
 }

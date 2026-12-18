@@ -378,7 +378,44 @@ static void test_replay_eta(void) {
   assert(!strstr(line, "source ETA"));
 }
 
+static void test_slow_baseline_note_and_exit_filter(void) {
+  tmt_config cfg;
+  tmt_config_init_defaults(&cfg);
+  char buf[320];
+  tmt_format_slow_baseline_note(&cfg, 60.0, 305.0, buf, sizeof(buf));
+  assert(buf[0] == '\0');
+  tmt_format_slow_baseline_note(&cfg, 75.5, 382.5, buf, sizeof(buf));
+  assert(strstr(buf, "75.5s (>60s)") && strstr(buf, "382.5s (default 5s + 5x baseline)") &&
+         strstr(buf, "--baseline-timeout is 120s (default)"));
+  cfg.timeout_sec = 900.0;
+  cfg.baseline_timeout_sec = 0.0;
+  cfg.baseline_timeout_source = "--baseline-timeout";
+  tmt_format_slow_baseline_note(&cfg, 320.0, 900.0, buf, sizeof(buf));
+  assert(strstr(buf, "explicit --timeout") && strstr(buf, "unlimited (--baseline-timeout)"));
+
+  tmt_config_init_defaults(&cfg);
+  assert(tmt_classify_test_exit(&cfg, 0, 0) == TMT_TEST_EXIT_PASS);
+  assert(tmt_classify_test_exit(&cfg, 1, 0) == TMT_TEST_EXIT_KILLED);
+  assert(tmt_classify_test_exit(&cfg, 126, 0) == TMT_TEST_EXIT_ERROR);
+  assert(tmt_classify_test_exit(&cfg, 127, 0) == TMT_TEST_EXIT_ERROR);
+  assert(tmt_classify_test_exit(&cfg, 0, SIGSEGV) == TMT_TEST_EXIT_KILLED);
+
+  cfg.has_test_killed_exit = true;
+  cfg.test_killed_exit_mask[0] = (1ULL << 19);
+  assert(tmt_classify_test_exit(&cfg, 19, 0) == TMT_TEST_EXIT_KILLED);
+  assert(tmt_classify_test_exit(&cfg, 1, 0) == TMT_TEST_EXIT_ERROR);
+  assert(tmt_classify_test_exit(&cfg, 0, SIGTERM) == TMT_TEST_EXIT_ERROR);
+
+  tmt_config_init_defaults(&cfg);
+  cfg.has_test_error_exit = true;
+  cfg.test_error_exit_mask[0] = (1ULL << 2);
+  assert(tmt_classify_test_exit(&cfg, 2, 0) == TMT_TEST_EXIT_ERROR);
+  assert(tmt_classify_test_exit(&cfg, 1, 0) == TMT_TEST_EXIT_KILLED);
+  assert(tmt_classify_test_exit(&cfg, 0, SIGABRT) == TMT_TEST_EXIT_KILLED);
+}
+
 int main(int argc, char **argv) {
+  test_slow_baseline_note_and_exit_filter();
   tmt_proc_result child;
   assert(tmt_runner_exec("true", "/dev/null/missing", NULL, 5, 1, false, &child) != 0);
   assert(child.spawn_failed && child.failure_errno == ENOTDIR && strcmp(child.failure_step, "chdir") == 0);

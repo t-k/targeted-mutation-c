@@ -63,6 +63,107 @@ static int set_proof_exit(tmt_config *cfg, const char *value, char *err, size_t 
   return 0;
 }
 
+static int add_exit_code_list(uint64_t mask[2], bool *has, const char *value, const char *opt,
+                              char *err, size_t cap) {
+  if (!value || !value[0]) {
+    snprintf(err, cap, "%s expects comma-separated integers from 1 to 125", opt);
+    return -1;
+  }
+  const char *p = value;
+  while (*p == ' ' || *p == '\t') p++;
+  const char *end_all = value + strlen(value);
+  while (end_all > p && (end_all[-1] == ' ' || end_all[-1] == '\t')) end_all--;
+  if (p < end_all && *p == '[' && end_all[-1] == ']') {
+    p++;
+    end_all--;
+  }
+  bool added = false;
+  while (p < end_all) {
+    while (p < end_all && (*p == ' ' || *p == '\t')) p++;
+    if (p >= end_all) {
+      snprintf(err, cap, "%s expects comma-separated integers from 1 to 125", opt);
+      return -1;
+    }
+    const char *comma = (const char *)memchr(p, ',', (size_t)(end_all - p));
+    const char *tok_end = comma ? comma : end_all;
+    const char *te = tok_end;
+    while (te > p && (te[-1] == ' ' || te[-1] == '\t')) te--;
+    if (te == p) {
+      snprintf(err, cap, "%s expects comma-separated integers from 1 to 125", opt);
+      return -1;
+    }
+    char num[32];
+    size_t nlen = (size_t)(te - p);
+    if (nlen >= sizeof(num)) {
+      snprintf(err, cap, "%s expects comma-separated integers from 1 to 125", opt);
+      return -1;
+    }
+    memcpy(num, p, nlen);
+    num[nlen] = '\0';
+    char *ep = NULL;
+    errno = 0;
+    long code = strtol(num, &ep, 10);
+    if (ep == num || *ep != '\0' || errno == ERANGE || code < 1 || code > 125) {
+      snprintf(err, cap, "%s expects comma-separated integers from 1 to 125 (got '%s')", opt, num);
+      return -1;
+    }
+    mask[(unsigned)code / 64u] |= (1ULL << ((unsigned)code % 64u));
+    added = true;
+    if (!comma) break;
+    p = comma + 1;
+    if (p == end_all) {
+      snprintf(err, cap, "%s expects comma-separated integers from 1 to 125", opt);
+      return -1;
+    }
+  }
+  if (!added) {
+    snprintf(err, cap, "%s expects comma-separated integers from 1 to 125", opt);
+    return -1;
+  }
+  *has = true;
+  return 0;
+}
+
+int tmt_classify_test_exit(const tmt_config *cfg, int exit_code, int term_sig) {
+  if (term_sig == 0 && exit_code == 0) return TMT_TEST_EXIT_PASS;
+  if (term_sig == 0 && (exit_code == 126 || exit_code == 127)) return TMT_TEST_EXIT_ERROR;
+  if (cfg->has_test_killed_exit) {
+    if (term_sig != 0) return TMT_TEST_EXIT_ERROR;
+    if (exit_code >= 1 && exit_code <= 125 &&
+        (cfg->test_killed_exit_mask[(unsigned)exit_code / 64u] & (1ULL << ((unsigned)exit_code % 64u))) != 0) {
+      return TMT_TEST_EXIT_KILLED;
+    }
+    return TMT_TEST_EXIT_ERROR;
+  }
+  if (cfg->has_test_error_exit) {
+    if (term_sig == 0 && exit_code >= 1 && exit_code <= 125 &&
+        (cfg->test_error_exit_mask[(unsigned)exit_code / 64u] & (1ULL << ((unsigned)exit_code % 64u))) != 0) {
+      return TMT_TEST_EXIT_ERROR;
+    }
+    return TMT_TEST_EXIT_KILLED;
+  }
+  return TMT_TEST_EXIT_KILLED;
+}
+
+void tmt_format_slow_baseline_note(const tmt_config *cfg, double baseline_sec, double mutant_timeout,
+                                   char *out, size_t cap) {
+  if (!out || cap == 0) return;
+  out[0] = '\0';
+  if (!cfg || baseline_sec <= 60.0) return;
+  const char *mut_src = cfg->timeout_sec > 0 ? "explicit --timeout" : "default 5s + 5x baseline";
+  if (cfg->baseline_timeout_sec == 0) {
+    snprintf(out, cap,
+             "[tmtc] baseline test took %.1fs (>60s): mutant --timeout is %.1fs (%s), --baseline-timeout is unlimited (%s)",
+             baseline_sec, mutant_timeout, mut_src,
+             cfg->baseline_timeout_source ? cfg->baseline_timeout_source : "default");
+  } else {
+    snprintf(out, cap,
+             "[tmtc] baseline test took %.1fs (>60s): mutant --timeout is %.1fs (%s), --baseline-timeout is %gs (%s)",
+             baseline_sec, mutant_timeout, mut_src, cfg->baseline_timeout_sec,
+             cfg->baseline_timeout_source ? cfg->baseline_timeout_source : "default");
+  }
+}
+
 static int set_min_score(tmt_config *cfg, const char *value, const char *source, char *err, size_t err_cap) {
   char *end;
   errno = 0;
@@ -112,7 +213,7 @@ static const char *known_flags[] = {
   "--rule", "--exclude-rule", "--candidate", "--candidates-from",
   "--deterministic", "--verify-survivors", "--verify-unreached",
   "--audit", "--audit-ignores", "--sanitizer-build-cmd", "--sanitizer-test-cmd",
-  "--proof-cmd", "--proof-failure-exit", "--sanitizer-scope", "--sanitizer-jobs", "--jobs", "-j", "--timeout", "--baseline-timeout", "--sanitizer-baseline-timeout", "--build-timeout",
+  "--proof-cmd", "--proof-failure-exit", "--test-killed-exit", "--test-error-exit", "--sanitizer-scope", "--sanitizer-jobs", "--jobs", "-j", "--timeout", "--baseline-timeout", "--sanitizer-baseline-timeout", "--build-timeout",
   "--kill-grace", "--timeout-as-killed", "--timeout-recheck",
   "--after-abnormal-exit", "--after-failed-trial", "--network", "--shared-tmpdir",
   "--keep-instrumented-outputs", "--restore-outputs", "--allow-concurrent-runs",
@@ -350,6 +451,16 @@ int tmt_config_load_file(tmt_config *cfg, const char *path, char *err, size_t er
         free(buf);
         return -1;
       }
+    } else if (strcmp(k, "test_killed_exit") == 0) {
+      if (add_exit_code_list(cfg->test_killed_exit_mask, &cfg->has_test_killed_exit, v, "test_killed_exit", err, err_cap) != 0) {
+        free(buf);
+        return -1;
+      }
+    } else if (strcmp(k, "test_error_exit") == 0) {
+      if (add_exit_code_list(cfg->test_error_exit_mask, &cfg->has_test_error_exit, v, "test_error_exit", err, err_cap) != 0) {
+        free(buf);
+        return -1;
+      }
     } else if (strcmp(k, "sanitizer_build_cmd") == 0) {
       if (copy_cmd_value(cfg->sanitizer_build_cmd, sizeof(cfg->sanitizer_build_cmd), v, path, lineno,
                          "sanitizer_build_cmd", err, err_cap) != 0) {
@@ -503,7 +614,7 @@ static const char *value_flags[] = {
   "--include", "--exclude", "--lines", "--since", "--parse-arg", "--clone-exclude",
   "--mutators", "--rule", "--exclude-rule", "--candidate", "--candidates-from",
   "--audit", "--sanitizer-build-cmd", "--sanitizer-test-cmd",
-  "--proof-cmd", "--proof-failure-exit", "--sanitizer-scope", "--sanitizer-jobs", "--jobs", "--timeout", "--baseline-timeout", "--sanitizer-baseline-timeout", "--build-timeout",
+  "--proof-cmd", "--proof-failure-exit", "--test-killed-exit", "--test-error-exit", "--sanitizer-scope", "--sanitizer-jobs", "--jobs", "--timeout", "--baseline-timeout", "--sanitizer-baseline-timeout", "--build-timeout",
   "--kill-grace", "--timeout-recheck", "--after-abnormal-exit", "--after-failed-trial", "--network",
   "--shard", "--checkpoint", "--baseline", "--write-baseline",
   "--skip-killed-from", "--sample-prior-killed",
@@ -785,6 +896,10 @@ static int parse_split_args(int argc, char **argv, tmt_config *cfg, char *err, s
       if (cfg->jobs < 1) cfg->jobs = 1;
     } else if (strcmp(a, "--sanitizer-scope") == 0 && i + 1 < argc) {
       if (set_sanitizer_scope(cfg, argv[++i], "--sanitizer-scope", err, err_cap) != 0) return -1;
+    } else if (strcmp(a, "--test-killed-exit") == 0 && i + 1 < argc) {
+      if (add_exit_code_list(cfg->test_killed_exit_mask, &cfg->has_test_killed_exit, argv[++i], "--test-killed-exit", err, err_cap) != 0) return -1;
+    } else if (strcmp(a, "--test-error-exit") == 0 && i + 1 < argc) {
+      if (add_exit_code_list(cfg->test_error_exit_mask, &cfg->has_test_error_exit, argv[++i], "--test-error-exit", err, err_cap) != 0) return -1;
     } else if (strcmp(a, "--sanitizer-jobs") == 0 && i + 1 < argc) {
       const char *value = argv[++i];
       char *end;
@@ -962,6 +1077,10 @@ static int parse_split_args(int argc, char **argv, tmt_config *cfg, char *err, s
   }
   if (cfg->profile == TMT_PROFILE_SOURCE_ONLY) {
     cfg->source_only = true;
+  }
+  if (cfg->has_test_killed_exit && cfg->has_test_error_exit) {
+    snprintf(err, err_cap, "--test-killed-exit cannot be combined with --test-error-exit");
+    return -1;
   }
   if (cfg->restore_outputs && cfg->keep_instrumented_outputs) {
     snprintf(err, err_cap, "--restore-outputs cannot be combined with --keep-instrumented-outputs");

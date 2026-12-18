@@ -949,13 +949,25 @@ static void expand_source_rule(const tmt_site *s, uint64_t build_id, tmt_mutant_
     }
   } else if (s->rule == TMT_RULE_RETURN_VALUE) {
     /* 0 in place of the value (1 when it is already 0: 0U, (0), 0.0; a null pointer stays as it
-       is). op: 1 a pointer, 2 the value is 0 */
+       is). op: 1 a pointer, 2 the value is 0, 4 a stdbool.h true/false literal */
     bool zero = (s->op & 2u) != 0;
+    if ((s->op & 4u) != 0) {
+      push_mutant(out, s, build_id, TMT_RULE_RETURN_VALUE, zero ? 4u : 3u, 0, zero ? "true" : "false",
+                  zero ? "return true instead of false" : "return false instead of true", false);
+      return;
+    }
     if (zero && (s->op & 1u)) return;
     push_mutant(out, s, build_id, TMT_RULE_RETURN_VALUE, zero ? 2u : 1u, 0, zero ? "1" : "0",
                 zero ? "return 1 instead of 0" : "return 0 instead of the value", false);
   } else if (s->rule == TMT_RULE_STMT_REMOVE) {
     push_mutant(out, s, build_id, TMT_RULE_STMT_REMOVE, 1u, 0, "(void)0", "remove the statement", false);
+  } else if (s->rule == TMT_RULE_MACRO_SWAP) {
+    if (!s->alt_text[0] || s->op_end_off <= s->op_start_off) return;
+    replace_op_in_expr(s, s->alt_text, repl, sizeof(repl));
+    snprintf(desc, sizeof(desc), "replace macro %.*s with %s",
+             (int)(s->op_end_off - s->op_start_off), s->expr_text + (s->op_start_off - s->start_off),
+             s->alt_text);
+    push_mutant(out, s, build_id, TMT_RULE_MACRO_SWAP, s->op, 0, repl, desc, false);
   }
 }
 

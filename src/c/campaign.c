@@ -3074,7 +3074,22 @@ static void *eval_worker_fn(void *arg) {
         }
         finalized = true;
       } else if (r.term_sig != 0 || r.exit_code != 0) {
-        if (slot_diverged) {
+        int cls = tmt_classify_test_exit(wp->cfg, r.exit_code, r.term_sig);
+        if (cls == TMT_TEST_EXIT_ERROR) {
+          m->verdict = TMT_V_ERROR;
+          snprintf(m->evidence, sizeof(m->evidence), "replayed");
+          if (r.term_sig != 0) {
+            snprintf(m->detail, sizeof(m->detail), "test stopped by signal=%d (not in --test-killed-exit)", r.term_sig);
+          } else if (r.exit_code == 126 || r.exit_code == 127) {
+            snprintf(m->detail, sizeof(m->detail), "test command failed to execute (exit=%d)", r.exit_code);
+          } else if (wp->cfg->has_test_killed_exit) {
+            snprintf(m->detail, sizeof(m->detail), "test exit=%d is not in --test-killed-exit", r.exit_code);
+          } else {
+            snprintf(m->detail, sizeof(m->detail), "test exit=%d matched --test-error-exit", r.exit_code);
+          }
+          if (wp->cfg->trial_stderr) tmt_append_trial_stderr(m->detail, &r);
+          finalized = true;
+        } else if (slot_diverged) {
           m->verdict = TMT_V_KILLED;
           snprintf(m->evidence, sizeof(m->evidence), r.term_sig != 0 ? "replayed-crash" : "replayed");
           snprintf(m->killed_by, sizeof(m->killed_by), "%s", run_label);
@@ -3134,9 +3149,24 @@ static void *eval_worker_fn(void *arg) {
               snprintf(m->evidence, sizeof(m->evidence), "replayed");
             }
           } else if (ctrl_r.exit_code == 0 && !ctrl_r.timed_out && (mut_r2.term_sig != 0 || mut_r2.exit_code != 0) && r2_reached) {
-            m->verdict = TMT_V_KILLED;
-            snprintf(m->evidence, sizeof(m->evidence), mut_r2.term_sig != 0 ? "replayed-crash" : "replayed");
-            snprintf(m->killed_by, sizeof(m->killed_by), "%s (confirmed)", run_label);
+            int cls2 = tmt_classify_test_exit(wp->cfg, mut_r2.exit_code, mut_r2.term_sig);
+            if (cls2 == TMT_TEST_EXIT_ERROR) {
+              m->verdict = TMT_V_ERROR;
+              snprintf(m->evidence, sizeof(m->evidence), "replayed");
+              if (mut_r2.term_sig != 0) {
+                snprintf(m->detail, sizeof(m->detail), "test stopped by signal=%d (not in --test-killed-exit)", mut_r2.term_sig);
+              } else if (mut_r2.exit_code == 126 || mut_r2.exit_code == 127) {
+                snprintf(m->detail, sizeof(m->detail), "test command failed to execute (exit=%d)", mut_r2.exit_code);
+              } else if (wp->cfg->has_test_killed_exit) {
+                snprintf(m->detail, sizeof(m->detail), "test exit=%d is not in --test-killed-exit", mut_r2.exit_code);
+              } else {
+                snprintf(m->detail, sizeof(m->detail), "test exit=%d matched --test-error-exit", mut_r2.exit_code);
+              }
+            } else {
+              m->verdict = TMT_V_KILLED;
+              snprintf(m->evidence, sizeof(m->evidence), mut_r2.term_sig != 0 ? "replayed-crash" : "replayed");
+              snprintf(m->killed_by, sizeof(m->killed_by), "%s (confirmed)", run_label);
+            }
           } else {
             m->verdict = (ctrl_r.exit_code != 0) ? TMT_V_ERROR : TMT_V_UNSTABLE;
             snprintf(m->evidence, sizeof(m->evidence), "replayed");
@@ -5053,6 +5083,18 @@ static int run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_s
             sites.count, mutants->count);
   }
 
+  /* With --source-only and --clone-exclude, if at least one mutant will be rebuilt in a build copy,
+     the build copy check runs the unmutated build and test in the exact replay environment. Skip
+     the duplicate project-dir baseline test to avoid running heavy tests (e.g. formal proofs) twice. */
+  bool skip_proj_baseline = false;
+  if (!use_test_files && is_source_only && !has_probe_sites && !cfg->report_only && cfg->clone_exclude_count > 0) {
+    for (size_t mi = 0; mi < mutants->count; mi++) {
+      if (copy_may_rewrite(cfg, abs_proj, workdir, is_source_only, &mutants->items[mi])) {
+        skip_proj_baseline = true;
+        break;
+      }
+    }
+  }
   if (use_test_files) {
     tmt_setup_progress files_phase = tmt_setup_start(cfg, "test-files", tf_count);
     double total_bsec = 0.0;
@@ -5172,7 +5214,7 @@ static int run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_s
         return 1;
       }
     }
-  } else {
+  } else if (!skip_proj_baseline) {
     char base_tdir[1280], env_tdir[1400] = "TMT_C_TRACE_DIR=";
     if (has_probe_sites) {
       snprintf(base_tdir, sizeof(base_tdir), "%s/trace-baseline", workdir);
@@ -5330,7 +5372,10 @@ static int run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_s
                cfg->timeout_sec, cfg->baseline_timeout_sec, cfg->build_timeout_sec,
                cfg->kill_grace_sec, cfg->since_rev);
     /* A test may behave differently with a TMPDIR of its own */
-    sb_appendf(&fp_in, "|SO%d|TD%d", is_source_only ? 1 : 0, cfg->shared_tmpdir ? 1 : 0);
+    sb_appendf(&fp_in, "|SO%d|TD%d|TKE%d:%016" PRIx64 ":%016" PRIx64 "|TEE%d:%016" PRIx64 ":%016" PRIx64,
+               is_source_only ? 1 : 0, cfg->shared_tmpdir ? 1 : 0,
+               cfg->has_test_killed_exit ? 1 : 0, cfg->test_killed_exit_mask[0], cfg->test_killed_exit_mask[1],
+               cfg->has_test_error_exit ? 1 : 0, cfg->test_error_exit_mask[0], cfg->test_error_exit_mask[1]);
     /* What a rebuilt source mutant's copy leaves out can decide whether it builds */
     for (int ci = 0; ci < cfg->clone_exclude_count; ci++) {
       /* Length-prefixed: an exclusion may itself contain "|CX:" */
@@ -5439,6 +5484,41 @@ static int run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_s
   bool touch_oom = (want_copy && !copy_touch) || (sanitizer_cfg && !san_touch);
   bool check_copy = ncopy > 0;
   bool check_sanitizer = nsan > 0;
+  /* Fallback: if checkpoint load judged all copy mutants (ncopy == 0) while we skipped the project
+     baseline, still run the project baseline if any unjudged mutant remains. */
+  if (skip_proj_baseline && !check_copy && !touch_oom) {
+    bool any_unjudged = false;
+    for (size_t mi = 0; mi < mutants->count; mi++) {
+      if (mutants->items[mi].verdict == 0) { any_unjudged = true; break; }
+    }
+    if (any_unjudged) {
+      const char *base_env[] = { "TMT_C_TRACE_DIR=", NULL };
+      tmt_proc_result tres;
+      tmt_setup_progress suite = tmt_setup_start(cfg, "baseline-test", 1);
+      int trc = tmt_runner_exec_setup(&suite, cfg->test_cmd, abs_proj, base_env, cfg->baseline_timeout_sec,
+                                      cfg->kill_grace_sec, cfg->network_none, &tres);
+      stats->baseline_sec = tres.elapsed_sec;
+      if (trc != 0 || tres.spawn_failed || tres.exit_code != 0 || tres.timed_out) {
+        stats->baseline_failed = true;
+        char limit[200];
+        time_limit_note(tres.timed_out, cfg->baseline_timeout_sec, "--baseline-timeout", "baseline_timeout", limit,
+                        sizeof(limit));
+        snprintf(stats->baseline_error, sizeof(stats->baseline_error),
+                 "baseline test suite failed (exit=%d, timed_out=%d%s): %s",
+                 tres.exit_code, tres.timed_out ? 1 : 0, limit, tres.stderr_tail);
+        free(copy_touch);
+        free(san_touch);
+        free(sanitizer_cfg);
+        trace_summary_free(&base_ts);
+        sb_free(&formatted_tf_cmd);
+        free(tf_cov);
+        tmt_site_list_free(&sites);
+        if (temp_workdir) rm_rf_dir(workdir);
+        return 1;
+      }
+      mutant_timeout = replay_timeout(cfg->timeout_sec, stats->baseline_sec);
+    }
+  }
   if (!check_copy && !check_sanitizer && !touch_oom) {
     free(copy_touch);
     free(san_touch);
@@ -5447,10 +5527,18 @@ static int run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_s
     if (touch_oom) {
       snprintf(stats->baseline_error, sizeof(stats->baseline_error),
                "out of memory listing the sources to check in a build copy");
+    } else if (check_copy) {
+      double copy_limit = cfg->timeout_sec > 0 ? cfg->timeout_sec
+                        : (skip_proj_baseline ? cfg->baseline_timeout_sec : mutant_timeout);
+      double copy_test_sec = 0.0;
+      copy_rc = tmt_source_replay_check_copy(cfg, abs_proj, workdir, copy_limit, copy_touch, ncopy,
+                                             false, &copy_test_sec, stats->baseline_error, sizeof(stats->baseline_error));
+      if (copy_rc == 0 && skip_proj_baseline) {
+        stats->baseline_sec = copy_test_sec;
+        mutant_timeout = replay_timeout(cfg->timeout_sec, stats->baseline_sec);
+      }
     } else {
-      copy_rc = check_copy ? tmt_source_replay_check_copy(cfg, abs_proj, workdir, mutant_timeout, copy_touch, ncopy,
-                                                          false, NULL, stats->baseline_error, sizeof(stats->baseline_error))
-                           : 0;
+      copy_rc = 0;
     }
     if (copy_rc == 0 && check_sanitizer) {
       if (!cfg->quiet) {
@@ -5496,6 +5584,13 @@ static int run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_s
       if (temp_workdir) rm_rf_dir(workdir);
       return exit_code;
     }
+  }
+
+  /* Notify when a slow baseline (>60s) determines timeout defaults */
+  if (!cfg->quiet && !cfg->report_only && stats->baseline_sec > 60.0) {
+    char slow_note[320];
+    tmt_format_slow_baseline_note(cfg, stats->baseline_sec, mutant_timeout, slow_note, sizeof(slow_note));
+    if (slow_note[0]) fprintf(stderr, "%s\n", slow_note);
   }
 
   /* 5. Evaluate mutants via parallel worker pool (-j N) */

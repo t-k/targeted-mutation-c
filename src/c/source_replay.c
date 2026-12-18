@@ -942,16 +942,32 @@ int tmt_source_replay_mutant(const tmt_config *cfg, const char *abs_proj, const 
     snprintf(out_evidence, 32, "source-replay");
     snprintf(out_detail, 256, "isolated test command failed to execute (exit=%d)", tres.exit_code);
   } else if (tres.exit_code != 0 || tres.term_sig != 0) {
-    *out_verdict = TMT_V_KILLED;
-    snprintf(out_evidence, 32, tres.term_sig != 0 ? "replayed-crash" : "source-replay");
-    if (cfg->trial_stderr && !cfg->sanitizer_replay) {
-      snprintf(out_detail, 256, "test exit=%d signal=%d", tres.exit_code, tres.term_sig);
-      tmt_append_trial_stderr(out_detail, &tres);
-    } else if (cfg->sanitizer_replay) {
-      char tail[200];
-      output_tail(&tres, tail);
-      snprintf(out_detail, 256, "test %s=%d%s%s", tres.term_sig ? "signal" : "exit",
-               tres.term_sig ? tres.term_sig : tres.exit_code, tail[0] ? ": " : "", tail);
+    int cls = tmt_classify_test_exit(cfg, tres.exit_code, tres.term_sig);
+    if (cls == TMT_TEST_EXIT_ERROR) {
+      *out_verdict = TMT_V_ERROR;
+      snprintf(out_evidence, 32, "source-replay");
+      if (tres.term_sig != 0) {
+        snprintf(out_detail, 256, "test stopped by signal=%d (not in --test-killed-exit)", tres.term_sig);
+      } else if (cfg->has_test_killed_exit) {
+        snprintf(out_detail, 256, "test exit=%d is not in --test-killed-exit", tres.exit_code);
+      } else {
+        snprintf(out_detail, 256, "test exit=%d matched --test-error-exit", tres.exit_code);
+      }
+      if (cfg->trial_stderr && !cfg->sanitizer_replay) {
+        tmt_append_trial_stderr(out_detail, &tres);
+      }
+    } else {
+      *out_verdict = TMT_V_KILLED;
+      snprintf(out_evidence, 32, tres.term_sig != 0 ? "replayed-crash" : "source-replay");
+      if (cfg->trial_stderr && !cfg->sanitizer_replay) {
+        snprintf(out_detail, 256, "test exit=%d signal=%d", tres.exit_code, tres.term_sig);
+        tmt_append_trial_stderr(out_detail, &tres);
+      } else if (cfg->sanitizer_replay) {
+        char tail[200];
+        output_tail(&tres, tail);
+        snprintf(out_detail, 256, "test %s=%d%s%s", tres.term_sig ? "signal" : "exit",
+                 tres.term_sig ? tres.term_sig : tres.exit_code, tail[0] ? ": " : "", tail);
+      }
     }
   } else {
     *out_verdict = (m && m->rule == TMT_RULE_PR_REVERT) ? TMT_V_UNTESTED_CHANGE : TMT_V_SOURCE_SURVIVOR;

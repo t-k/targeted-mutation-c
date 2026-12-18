@@ -267,6 +267,22 @@ typedef struct scan_ctx_s {
      occurrences, and the ids, of the comparison and logical mutants stay what they were */
   uint32_t fn_occ_src;
   uint32_t fn_occ_memcpy;
+  uint32_t fn_occ_macro;
+  /* Function-like macro definitions and calls in the main file (for macro-swap) */
+  struct macro_def_s {
+    char name[64];
+    unsigned def_off;
+    int arity;
+  } *mdefs;
+  size_t n_mdefs, cap_mdefs;
+  struct macro_call_s {
+    char name[64];
+    unsigned s, e;
+    unsigned name_s, name_e;
+    unsigned line, col;
+    int arity;
+  } *mcalls;
+  size_t n_mcalls, cap_mcalls;
   /* The written spans (expansion offsets) of the operators around the cursor being visited */
   unsigned enclosing_s[256], enclosing_e[256];
   int n_enclosing;
@@ -681,17 +697,157 @@ static bool span_has_macro(const scan_ctx *ctx, unsigned s, unsigned e) {
   return lo < ctx->n_mx && ctx->mx_s[lo] < e;
 }
 
+static void record_skipped_macro(scan_ctx *ctx, unsigned line) {
+  ctx->out->skipped_macro++;
+  if (!line || !ctx->rel_path || !ctx->rel_path[0]) return;
+  for (size_t i = 0; i < ctx->out->macro_line_count; i++) {
+    if (ctx->out->macro_lines[i].line == line &&
+        strcmp(ctx->out->macro_lines[i].file, ctx->rel_path) == 0) {
+      ctx->out->macro_lines[i].count++;
+      return;
+    }
+  }
+  if (ctx->out->macro_line_count >= ctx->out->macro_line_cap) {
+    size_t ncap = ctx->out->macro_line_cap ? ctx->out->macro_line_cap * 2 : 32;
+    tmt_macro_line *np = (tmt_macro_line *)realloc(ctx->out->macro_lines, ncap * sizeof(*np));
+    if (!np) return;
+    ctx->out->macro_lines = np;
+    ctx->out->macro_line_cap = ncap;
+  }
+  tmt_macro_line *dst = &ctx->out->macro_lines[ctx->out->macro_line_count++];
+  snprintf(dst->file, sizeof(dst->file), "%s", ctx->rel_path);
+  dst->line = line;
+  dst->count = 1;
+}
+
+static bool is_ident_char(char c) {
+  return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_';
+}
+
+/* Count comma-separated items inside balanced '(' ... ')' starting at open_off (the '(').
+   Sets *close_off to the byte after the matching ')'. Returns -1 on malformed or variadic '...'. */
+static int parse_paren_arity(const char *src, size_t len, unsigned open_off, bool is_def, unsigned *close_off) {
+  if (open_off >= len || src[open_off] != '(') return -1;
+  int depth = 1;
+  int commas = 0;
+  bool any_token = false;
+  for (unsigned i = open_off + 1; i < len; i++) {
+    char c = src[i];
+    if (c == '/' && i + 1 < len && src[i + 1] == '*') {
+      for (i += 2; i + 1 < len && !(src[i] == '*' && src[i + 1] == '/'); i++) {}
+      i++;
+      continue;
+    }
+    if (c == '/' && i + 1 < len && src[i + 1] == '/') {
+      while (i < len && src[i] != '\n') i++;
+      continue;
+    }
+    if (c == '"' || c == '\'') {
+      char q = c;
+      any_token = true;
+      for (i++; i < len && src[i] != q; i++) {
+        if (src[i] == '\\' && i + 1 < len) i++;
+      }
+      continue;
+    }
+    if (c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == '\\') continue;
+    if (c == '(') { depth++; any_token = true; continue; }
+    if (c == ')') {
+      depth--;
+      if (depth == 0) {
+        if (close_off) *close_off = i + 1;
+        return any_token ? commas + 1 : 0;
+      }
+      continue;
+    }
+    if (is_def && depth == 1 && c == '.' && i + 2 < len && src[i + 1] == '.' && src[i + 2] == '.') {
+      return -1; /* variadic macro */
+    }
+    if (depth == 1 && c == ',') {
+      commas++;
+      any_token = true;
+      continue;
+    }
+    any_token = true;
+  }
+  return -1;
+}
+
+static void record_macro_def(scan_ctx *ctx, unsigned s, unsigned e) {
+  if (s >= ctx->src_len || e > ctx->src_len || s >= e) return;
+  /* MacroDefinition extent starts at the macro name (after "#define ") */
+  unsigned ns = s;
+  while (ns < e && !is_ident_char(ctx->src[ns])) ns++;
+  unsigned ne = ns;
+  while (ne < e && is_ident_char(ctx->src[ne])) ne++;
+  if (ne == ns || ne - ns >= 64) return;
+  if (ctx->src[ns] == '_') return; /* skip reserved/annotation macros */
+  if (ne >= ctx->src_len || ctx->src[ne] != '(') return; /* function-like requires '(' immediately after name */
+  unsigned close_off = 0;
+  int arity = parse_paren_arity(ctx->src, ctx->src_len, ne, true, &close_off);
+  if (arity < 0) return;
+  if (ctx->n_mdefs == ctx->cap_mdefs) {
+    size_t ncap = ctx->cap_mdefs ? ctx->cap_mdefs * 2 : 32;
+    struct macro_def_s *nd = (struct macro_def_s *)realloc(ctx->mdefs, ncap * sizeof(*nd));
+    if (!nd) return;
+    ctx->mdefs = nd;
+    ctx->cap_mdefs = ncap;
+  }
+  struct macro_def_s *d = &ctx->mdefs[ctx->n_mdefs++];
+  memcpy(d->name, ctx->src + ns, ne - ns);
+  d->name[ne - ns] = '\0';
+  d->def_off = s;
+  d->arity = arity;
+}
+
+static void record_macro_call(scan_ctx *ctx, unsigned s, unsigned e, unsigned line, unsigned col) {
+  if (s >= ctx->src_len || e > ctx->src_len || s >= e) return;
+  unsigned ne = s;
+  while (ne < e && is_ident_char(ctx->src[ne])) ne++;
+  if (ne == s || ne - s >= 64) return;
+  if (ctx->src[s] == '_') return;
+  unsigned open = ne;
+  while (open < ctx->src_len && (ctx->src[open] == ' ' || ctx->src[open] == '\t' || ctx->src[open] == '\r' || ctx->src[open] == '\n')) open++;
+  if (open >= ctx->src_len || ctx->src[open] != '(') return;
+  unsigned close_off = 0;
+  int arity = parse_paren_arity(ctx->src, ctx->src_len, open, false, &close_off);
+  if (arity < 0 || close_off > ctx->src_len) return;
+  if (ctx->n_mcalls == ctx->cap_mcalls) {
+    size_t ncap = ctx->cap_mcalls ? ctx->cap_mcalls * 2 : 64;
+    struct macro_call_s *nc = (struct macro_call_s *)realloc(ctx->mcalls, ncap * sizeof(*nc));
+    if (!nc) return;
+    ctx->mcalls = nc;
+    ctx->cap_mcalls = ncap;
+  }
+  struct macro_call_s *mc = &ctx->mcalls[ctx->n_mcalls++];
+  memcpy(mc->name, ctx->src + s, ne - s);
+  mc->name[ne - s] = '\0';
+  mc->s = s;
+  mc->e = close_off;
+  mc->name_s = s;
+  mc->name_e = ne;
+  mc->line = line;
+  mc->col = col;
+  mc->arity = arity;
+}
+
 static enum CXChildVisitResult collect_macro_expansions(CXCursor c, CXCursor parent, CXClientData data) {
   (void)parent;
   scan_ctx *ctx = (scan_ctx *)data;
-  if (g_lc.getCursorKind(c) != CXCursor_MacroExpansion) return CXChildVisit_Continue;
+  enum CXCursorKind ck = g_lc.getCursorKind(c);
+  if (ck != CXCursor_MacroExpansion && ck != CXCursor_MacroDefinition) return CXChildVisit_Continue;
   CXSourceRange r = g_lc.getCursorExtent(c);
   CXFile f = NULL;
-  unsigned s = 0, e = 0;
-  g_lc.getExpansionLocation(g_lc.getRangeStart(r), &f, NULL, NULL, &s);
+  unsigned s = 0, e = 0, line = 0, col = 0;
+  g_lc.getExpansionLocation(g_lc.getRangeStart(r), &f, &line, &col, &s);
   g_lc.getExpansionLocation(g_lc.getRangeEnd(r), NULL, NULL, NULL, &e);
   if (!f || (ctx->main_file && !g_lc.File_isEqual(f, ctx->main_file))) return CXChildVisit_Continue;
+  if (ck == CXCursor_MacroDefinition) {
+    record_macro_def(ctx, s, e);
+    return CXChildVisit_Continue;
+  }
   if (e <= s) e = s + 1;
+  record_macro_call(ctx, s, e, line, col);
   if (ctx->n_mx == ctx->cap_mx) {
     size_t ncap = ctx->cap_mx ? ctx->cap_mx * 2 : 256;
     unsigned *ns = (unsigned *)realloc(ctx->mx_s, ncap * sizeof(unsigned));
@@ -919,14 +1075,15 @@ static void push_source_site_range(scan_ctx *ctx, CXCursor node, CXSourceRange r
     min_off = ae;
   }
   uint32_t op_s = 0, op_e = 0;
-  bool boolean_arg = rule == TMT_RULE_COND_CONST && (op == 3u || op == 4u);
+  bool boolean_ok = (rule == TMT_RULE_COND_CONST && (op == 3u || op == 4u)) ||
+                    (rule == TMT_RULE_RETURN_VALUE && (op & 4u) != 0);
   bool blocked = system_macro_arg ? span_reads_its_line(ctx, s_off, e_off) || !span_records_whole(ctx, s_off, e_off) :
                  span_has_macro(ctx, s_off, e_off) &&
                  !(rule == TMT_RULE_STMT_REMOVE && ends_in_boolean_assignment(ctx, node, s_off, e_off));
-  if ((!boolean_arg && (blocked || (!system_macro_arg &&
+  if ((!boolean_ok && (blocked || (!system_macro_arg &&
                                     !verify_tokens_non_macro(ctx, range, op_str, min_off, &op_s, &op_e)))) ||
       (where == SRC_OP_PREFIX && op_s != s_off) || span_has_directive(ctx->src, s_off, e_off)) {
-    if (line_in_ranges(ctx, line)) ctx->out->skipped_macro++;
+    if (line_in_ranges(ctx, line)) record_skipped_macro(ctx, line);
     return;
   }
   if (src_site_seen(ctx, s_off, e_off, rule)) return;
@@ -1212,11 +1369,18 @@ static void scan_source_rules(scan_ctx *ctx, CXCursor cursor, enum CXCursorKind 
   } else if (kind == CXCursor_ReturnStmt) {
     g_lc.visitChildren(cursor, collect_children, &cl);
     if (cl.count == 1 && type_is_scalar(cl.c[0])) {
-      /* op: 1 for a pointer, 2 when the value is 0 (0U, (0), 0.0, a null pointer) */
-      bool ptr = type_is_pointer(cl.c[0]);
-      bool zero = ptr ? is_null_constant(cl.c[0]) : const_truth(cl.c[0]) == 0;
-      push_source_site(ctx, cl.c[0], TMT_RULE_RETURN_VALUE, (ptr ? 1u : 0u) | (zero ? 2u : 0u), NULL, SRC_OP_NONE,
-                       NULL, NULL);
+      unsigned bs = 0, be = 0;
+      uint32_t bl = boolean_literal(ctx, cl.c[0], &bs, &be);
+      if (bl == 3u || bl == 4u) {
+        push_source_site(ctx, cl.c[0], TMT_RULE_RETURN_VALUE, 4u | (bl == 4u ? 2u : 0u), NULL, SRC_OP_NONE,
+                         NULL, NULL);
+      } else {
+        /* op: 1 for a pointer, 2 when the value is 0 (0U, (0), 0.0, a null pointer) */
+        bool ptr = type_is_pointer(cl.c[0]);
+        bool zero = ptr ? is_null_constant(cl.c[0]) : const_truth(cl.c[0]) == 0;
+        push_source_site(ctx, cl.c[0], TMT_RULE_RETURN_VALUE, (ptr ? 1u : 0u) | (zero ? 2u : 0u), NULL, SRC_OP_NONE,
+                         NULL, NULL);
+      }
     }
   } else if (kind == CXCursor_CompoundStmt) {
     /* an expression statement of the block that does something; not the last one of a statement
@@ -1274,6 +1438,73 @@ static enum CXChildVisitResult ast_visit(CXCursor cursor, CXCursor parent, CXCli
   return CXChildVisit_Continue;
 }
 
+static void scan_macro_swaps(scan_ctx *ctx, unsigned fn_s, unsigned fn_e) {
+  if (ctx->n_mdefs < 2 || ctx->n_mcalls == 0) return;
+  if (ctx->opts->profile == TMT_PROFILE_TARGETED || ctx->opts->profile == TMT_PROFILE_LOGIC) return;
+  for (size_t ci = 0; ci < ctx->n_mcalls; ci++) {
+    const struct macro_call_s *mc = &ctx->mcalls[ci];
+    if (mc->s < fn_s || mc->e > fn_e) continue;
+    if (span_has_directive(ctx->src, mc->s, mc->e)) continue;
+    bool self_defined = false;
+    for (size_t di = 0; di < ctx->n_mdefs; di++) {
+      if (ctx->mdefs[di].arity == mc->arity && ctx->mdefs[di].def_off < mc->s &&
+          strcmp(ctx->mdefs[di].name, mc->name) == 0) {
+        self_defined = true;
+        break;
+      }
+    }
+    if (!self_defined) continue;
+    unsigned s_off = mc->s, e_off = mc->e;
+    if (e_off - s_off >= sizeof(((tmt_site *)0)->expr_text) || !span_records_whole(ctx, s_off, e_off)) {
+      s_off = mc->name_s;
+      e_off = mc->name_e;
+    }
+    if (e_off - s_off >= sizeof(((tmt_site *)0)->expr_text) || e_off <= s_off) continue;
+    uint32_t occ = ++ctx->fn_occ_macro;
+    if (!line_in_ranges(ctx, mc->line)) {
+      ctx->out->skipped_out_of_range++;
+      continue;
+    }
+    uint32_t added = 0;
+    for (size_t di = 0; di < ctx->n_mdefs && added < 8; di++) {
+      const struct macro_def_s *md = &ctx->mdefs[di];
+      if (md->arity != mc->arity || md->def_off >= mc->s) continue;
+      if (strcmp(md->name, mc->name) == 0) continue;
+      /* Avoid duplicate target names if a macro was redefined */
+      bool dup = false;
+      for (size_t pj = 0; pj < di; pj++) {
+        if (ctx->mdefs[pj].arity == mc->arity && ctx->mdefs[pj].def_off < mc->s &&
+            strcmp(ctx->mdefs[pj].name, md->name) == 0) {
+          dup = true;
+          break;
+        }
+      }
+      if (dup) continue;
+      tmt_site site;
+      memset(&site, 0, sizeof(site));
+      site.rule = TMT_RULE_MACRO_SWAP;
+      site.op = ++added;
+      site.start_off = s_off;
+      site.end_off = e_off;
+      site.op_start_off = mc->name_s;
+      site.op_end_off = mc->name_e;
+      site.lhs_start_off = s_off;
+      site.lhs_end_off = e_off;
+      site.line = mc->line;
+      site.col = mc->col;
+      site.occurrence = occ;
+      site.probe_eligible = 0;
+      snprintf(site.file, sizeof(site.file), "%s", ctx->rel_path);
+      snprintf(site.enclosing_fn, sizeof(site.enclosing_fn), "%s", ctx->current_fn);
+      memcpy(site.expr_text, ctx->src + s_off, e_off - s_off);
+      site.expr_text[e_off - s_off] = '\0';
+      snprintf(site.alt_text, sizeof(site.alt_text), "%s", md->name);
+      apply_inline_ignore(&ctx->ignores, s_off, &site);
+      tmt_site_list_push(ctx->out, &site);
+    }
+  }
+}
+
 static enum CXChildVisitResult ast_visit_node(CXCursor cursor, CXCursor parent, CXClientData data) {
   scan_ctx *ctx = (scan_ctx *)data;
   enum CXCursorKind kind = g_lc.getCursorKind(cursor);
@@ -1301,9 +1532,14 @@ static enum CXChildVisitResult ast_visit_node(CXCursor cursor, CXCursor parent, 
     ctx->fn_occ_counter = 0;
     ctx->fn_occ_src = 0;
     ctx->fn_occ_memcpy = 0;
+    ctx->fn_occ_macro = 0;
     ctx->n_src_seen = 0;
     g_lc.disposeString(name);
     g_lc.visitChildren(cursor, ast_visit, ctx);
+    unsigned fn_s = 0, fn_e = 0;
+    if (cursor_span(ctx, cursor, &fn_s, &fn_e)) {
+      scan_macro_swaps(ctx, fn_s, fn_e);
+    }
     ctx->current_fn[0] = '\0';
     return CXChildVisit_Continue;
   }
@@ -1455,7 +1691,7 @@ static enum CXChildVisitResult ast_visit_node(CXCursor cursor, CXCursor parent, 
           lhs_end = 0;
         }
         if (!verify_tokens_non_macro(ctx, range, op_str, lhs_end, &op_s, &op_e)) {
-          if (in_scope) ctx->out->skipped_macro++;
+          if (in_scope) record_skipped_macro(ctx, line);
         } else {
           if (cp.count == 2) {
             unsigned ls = 0, le = 0, rs = 0, re = 0;
@@ -1477,7 +1713,7 @@ static enum CXChildVisitResult ast_visit_node(CXCursor cursor, CXCursor parent, 
             if (!bounds_ok || shares_text || span_has_directive(ctx->src, s_off, e_off)) {
               /* A preprocessor line inside the expression (a && b &&\n#if X ...): neither the probe
                  nor a rewrite keeps the directives of both branches in their places */
-              if (in_scope) ctx->out->skipped_macro++;
+              if (in_scope) record_skipped_macro(ctx, line);
               return CXChildVisit_Recurse;
             }
 
@@ -1503,7 +1739,7 @@ static enum CXChildVisitResult ast_visit_node(CXCursor cursor, CXCursor parent, 
 
             if ((is_arith || is_bit) && span_has_macro(ctx, s_off, e_off)) {
               /* rebuilt from the text: a macro in it (an argument, __COUNTER__) is not this expression */
-              if (in_scope) ctx->out->skipped_macro++;
+              if (in_scope) record_skipped_macro(ctx, line);
               return CXChildVisit_Recurse;
             }
             uint32_t occ = (is_arith || is_bit) ? ++ctx->fn_occ_src : ++ctx->fn_occ_counter;
@@ -1774,6 +2010,8 @@ int tmt_ast_scan_file(const char *abs_path, const char *rel_path,
   free(ctx.seen_op);
   free(ctx.mx_s);
   free(ctx.mx_e);
+  free(ctx.mdefs);
+  free(ctx.mcalls);
   free(ctx.src_seen);
 
   g_lc.disposeTranslationUnit(tu);

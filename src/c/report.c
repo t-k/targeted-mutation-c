@@ -224,6 +224,19 @@ static void emit_text(const tmt_config *cfg, const tmt_mutant_list *mutants,
     fprintf(fp, "\n");
   }
   emit_scan_text(stats, fp);
+  if (cfg && strcmp(cfg->subcommand, "list") == 0 && stats->scan.macro_line_count > 0) {
+    fprintf(fp, "macro-generated (not mutated):");
+    for (uint32_t i = 0; i < stats->scan.macro_line_count; i++) {
+      char clean[300];
+      tmt_sanitize_terminal(stats->scan.macro_lines[i].file, clean, sizeof(clean));
+      fprintf(fp, "%s %s:%u (%u)", i ? "," : "", clean, stats->scan.macro_lines[i].line,
+              stats->scan.macro_lines[i].count);
+    }
+    if (stats->scan.macro_line_overflow > 0) {
+      fprintf(fp, ", ... (+%u more lines)", stats->scan.macro_line_overflow);
+    }
+    fprintf(fp, "\n");
+  }
 }
 
 void tmt_append_mutant_json(tmt_strbuf *sb, const tmt_mutant *m) {

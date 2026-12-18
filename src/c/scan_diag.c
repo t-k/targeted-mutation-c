@@ -76,6 +76,24 @@ static void summary_add_diag(tmt_scan_summary *sum, const char *diag) {
   sum->diag_count++;
 }
 
+static void summary_add_macro_line(tmt_scan_summary *sum, const char *file, uint32_t line, uint32_t count) {
+  if (!count || !file || !file[0]) return;
+  for (uint32_t i = 0; i < sum->macro_line_count; i++) {
+    if (sum->macro_lines[i].line == line && strcmp(sum->macro_lines[i].file, file) == 0) {
+      sum->macro_lines[i].count += count;
+      return;
+    }
+  }
+  if (sum->macro_line_count < TMT_MACRO_LINE_MAX) {
+    tmt_macro_line *dst = &sum->macro_lines[sum->macro_line_count++];
+    snprintf(dst->file, sizeof(dst->file), "%s", file);
+    dst->line = line;
+    dst->count = count;
+  } else {
+    sum->macro_line_overflow++;
+  }
+}
+
 void tmt_scan_summary_add(tmt_scan_summary *sum, const char *rel_path, const tmt_site_list *sites,
                           const char *const *cc_args, int cc_argc) {
   char args[sizeof(sum->parser_args)];
@@ -85,6 +103,10 @@ void tmt_scan_summary_add(tmt_scan_summary *sum, const char *rel_path, const tmt
                      sites->skipped_unsupported_type);
   for (uint32_t i = 0; i < sites->parse_diag_count && i < TMT_SCAN_DIAG_MAX; i++) {
     summary_add_diag(sum, sites->parse_diags[i]);
+  }
+  for (size_t i = 0; i < sites->macro_line_count; i++) {
+    summary_add_macro_line(sum, sites->macro_lines[i].file, sites->macro_lines[i].line,
+                           sites->macro_lines[i].count);
   }
 }
 
@@ -304,6 +326,19 @@ void tmt_scan_summary_json(const tmt_scan_summary *sum, tmt_strbuf *out) {
   sb_append_json_escaped(out, sum->args_file);
   sb_append_str(out, ",\"parser_args\":");
   sb_append_json_escaped(out, sum->parser_args);
+  if (sum->macro_line_count > 0) {
+    sb_append_str(out, ",\"macro_generated_lines\":[");
+    for (uint32_t i = 0; i < sum->macro_line_count; i++) {
+      if (i) sb_append_str(out, ",");
+      sb_append_str(out, "{\"file\":");
+      sb_append_json_escaped(out, sum->macro_lines[i].file);
+      sb_appendf(out, ",\"line\":%u,\"count\":%u}", sum->macro_lines[i].line, sum->macro_lines[i].count);
+    }
+    sb_append_str(out, "]");
+    if (sum->macro_line_overflow > 0) {
+      sb_appendf(out, ",\"macro_generated_lines_omitted\":%u", sum->macro_line_overflow);
+    }
+  }
   if (sum->unscanned_count) {
     sb_appendf(out, ",\"unscanned_count\":%u,\"unscanned_files\":[", sum->unscanned_count);
     for (uint32_t i = 0; i < sum->unscanned_count && i < 16; i++) {

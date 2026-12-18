@@ -126,8 +126,17 @@ typedef struct tmt_site_s {
   char skip_reason[64];      /* reason if probe_eligible == 0 */
   char ignore_reason[128];   /* the reason when ignored is 1 */
   char ignore_spec[TMT_IGNORE_SPEC_LEN]; /* tmt:ignore directives on the site's lines (see util.c) */
+  char alt_text[64];         /* replacement identifier for macro-swap */
   char stable_key[64];       /* move-resilient prefix hash */
 } tmt_site;
+
+/* Per-line count of candidates skipped because of macro expansion */
+#define TMT_MACRO_LINE_MAX 64
+typedef struct tmt_macro_line_s {
+  char file[256];
+  uint32_t line;
+  uint32_t count;
+} tmt_macro_line;
 
 /* Captured libclang error diagnostics per scan (first N, formatted "file:line:col: error: ...") */
 #define TMT_SCAN_DIAG_MAX 4
@@ -148,6 +157,9 @@ typedef struct tmt_site_list_s {
   uint32_t parse_diag_count;
   bool fragment_absent; /* the translation unit parsed did not reach the file asked for */
   char parse_diags[TMT_SCAN_DIAG_MAX][TMT_SCAN_DIAG_LEN];
+  tmt_macro_line *macro_lines;
+  size_t macro_line_count;
+  size_t macro_line_cap;
 } tmt_site_list;
 
 typedef struct tmt_mutant_s {
@@ -238,6 +250,10 @@ typedef struct tmt_config_s {
   char test_file_cmd[TMT_CMD_MAX];
   char proof_cmd[TMT_CMD_MAX];
   int proof_failure_exit;
+  uint64_t test_killed_exit_mask[2]; /* bits 1..125: exit codes counted as killed */
+  bool has_test_killed_exit;
+  uint64_t test_error_exit_mask[2];  /* bits 1..125: exit codes counted as error */
+  bool has_test_error_exit;
   /* Survivors are rebuilt and tested once more with these (a sanitizer build): a failure there
      kills them. The test command defaults to test_cmd. */
   char sanitizer_build_cmd[TMT_CMD_MAX];
@@ -353,6 +369,9 @@ typedef struct tmt_scan_summary_s {
   bool args_from_error_file;
   char args_file[512];            /* file whose parser arguments are shown */
   char parser_args[1024];         /* compiler arguments handed to libclang for args_file */
+  uint32_t macro_line_count;
+  uint32_t macro_line_overflow;
+  tmt_macro_line macro_lines[TMT_MACRO_LINE_MAX];
 } tmt_scan_summary;
 
 typedef struct tmt_stats_s {
@@ -579,6 +598,13 @@ void tmt_expand_site_mutants(const tmt_site *s, uint64_t build_id, int profile,
 /* tmt_cc.c */
 bool tmt_cc_flag_rejected(const tmt_site_list *sites, const char *flag);
 int tmt_cc_main(int argc, char **argv, bool is_cxx, bool record_only);
+
+#define TMT_TEST_EXIT_PASS   0
+#define TMT_TEST_EXIT_KILLED 1
+#define TMT_TEST_EXIT_ERROR  2
+int tmt_classify_test_exit(const tmt_config *cfg, int exit_code, int term_sig);
+void tmt_format_slow_baseline_note(const tmt_config *cfg, double baseline_sec, double mutant_timeout,
+                                   char *out, size_t cap);
 
 /* config.c */
 void tmt_config_init_defaults(tmt_config *cfg);

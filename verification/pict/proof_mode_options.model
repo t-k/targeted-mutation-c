@@ -1,0 +1,8 @@
+# Combination matrix for --source-only with --mutators, --test-killed-exit / --test-error-exit,
+# and test exit outcomes.
+Profile:        none, targeted, logic, full
+SourceOnly:     off, before, after
+ExitFilter:     none, killed_19, error_2
+TestOutcome:    pass, exit_1, exit_2, exit_19, exit_127, sigterm
+
+IF [Profile] = "none" AND [SourceOnly] = "off" THEN [ExitFilter] <> "killed_19" OR [TestOutcome] <> "sigterm";

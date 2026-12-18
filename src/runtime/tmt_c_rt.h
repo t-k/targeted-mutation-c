@@ -70,6 +70,7 @@ extern "C" {
 #define TMT_RULE_INC_DEC         16u
 #define TMT_RULE_PR_REVERT       17u
 #define TMT_RULE_MEMCPY_LENGTH   18u
+#define TMT_RULE_MACRO_SWAP      19u
 
 /* Runtime probe entry points called from instrumented C code */
 void tmt_rt_register_build(tmt_rt_u64 build_id, tmt_rt_u32 site_count);
