@@ -4,6 +4,7 @@
 #include "../src/c/campaign.c"
 
 #include <assert.h>
+#include <signal.h>
 
 #define FIELDS "1\t1\t3\t1\t10\t15\t12\t13\t10\t11\t14\t15\t2\t10\t1\t1\t1\t0\t0000000000000005\tf.c\tf\ta < 5"
 
