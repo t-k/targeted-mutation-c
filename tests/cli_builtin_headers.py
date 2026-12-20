@@ -44,6 +44,10 @@ with tempfile.TemporaryDirectory() as tmp:
 
     scan([], version[1])
     scan(["-I", override], 42)
+    builtin = root / "clang" / version[1] / "include"
+    (root / "alias").symlink_to(builtin)
+    scan(["-I" + str(builtin), "-I", override], version[1])
+    scan(["-I", "alias", "-I", override], version[1])
     scan(["-idirafter", override], 42)
     scan(["-resource-dir", override.parent], 42)
     scan(["-resource-dir=" + str(override.parent)], 42)

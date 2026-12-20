@@ -26,6 +26,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+#include <sys/stat.h>
 
 /* Dynamic libclang function table so the binary works across Homebrew LLVM / CLT / Linux */
 typedef struct libclang_api_s {
@@ -2014,6 +2015,10 @@ int tmt_ast_scan_file(const char *abs_path, const char *rel_path,
     eff_args[eff_argc++] = "c";
   }
   bool has_sysroot = false, has_resource_dir = false;
+#ifdef __linux__
+  const char *working_dir = ".";
+  bool skip_builtin = false;
+#endif
   for (int i = 0; i < cc_argc; i++) {
     if (strcmp(cc_args[i], "-isysroot") == 0) has_sysroot = true;
     if (strcmp(cc_args[i], "-resource-dir") == 0 || strncmp(cc_args[i], "-resource-dir=", 14) == 0) {
@@ -2021,7 +2026,11 @@ int tmt_ast_scan_file(const char *abs_path, const char *rel_path,
     }
 #ifdef __linux__
     if (strcmp(cc_args[i], "-nostdinc") == 0 || strcmp(cc_args[i], "-nobuiltininc") == 0)
-      has_resource_dir = true;
+      skip_builtin = true;
+    if (strcmp(cc_args[i], "-working-directory") == 0 && i + 1 < cc_argc)
+      working_dir = cc_args[i + 1];
+    if (strncmp(cc_args[i], "-working-directory=", 19) == 0)
+      working_dir = cc_args[i] + 19;
 #endif
     eff_args[eff_argc++] = cc_args[i];
   }
@@ -2039,9 +2048,30 @@ int tmt_ast_scan_file(const char *abs_path, const char *rel_path,
   }
 #elif defined(__linux__)
   /* Preserve the target's entire search order, including its -idirafter entries. */
-  if (!has_resource_dir && g_builtin_include[0]) {
-    eff_args[eff_argc++] = "-idirafter";
-    eff_args[eff_argc++] = g_builtin_include;
+  struct stat builtin;
+  if (!has_resource_dir && !skip_builtin && g_builtin_include[0] && stat(g_builtin_include, &builtin) == 0) {
+    /* Clang demotes an -I directory repeated as a system path, even via a symlink. */
+    for (int i = 0; i < cc_argc; i++) {
+      if (strncmp(cc_args[i], "-I", 2) != 0) continue;
+      const char *dir = cc_args[i] + 2;
+      if (!*dir && i + 1 < cc_argc) dir = cc_args[++i];
+      char joined[PATH_MAX];
+      if (*dir != '/') {
+        int n = snprintf(joined, sizeof(joined), "%s/%s", working_dir, dir);
+        if (n < 0 || n >= (int)sizeof(joined)) continue;
+        dir = joined;
+      }
+      struct stat explicit_dir;
+      if (stat(dir, &explicit_dir) == 0 && explicit_dir.st_dev == builtin.st_dev &&
+          explicit_dir.st_ino == builtin.st_ino) {
+        skip_builtin = true;
+        break;
+      }
+    }
+    if (!skip_builtin) {
+      eff_args[eff_argc++] = "-idirafter";
+      eff_args[eff_argc++] = g_builtin_include;
+    }
   }
 #endif
 
