@@ -917,10 +917,11 @@ int tmt_source_replay_mutant(const tmt_config *cfg, const char *abs_proj, const 
     return 0;
   }
 
-  const char *tenv[] = { NULL };
   tmt_proc_result tres;
   if (!m) phase = tmt_setup_start(cfg, g_check_sanitizer ? "sanitizer-test" : "copy-test", 1);
-  if (tmt_runner_exec_setup(m ? NULL : &phase, cfg->test_cmd, iso_dir, tenv, timeout_sec, cfg->kill_grace_sec, cfg->network_none, &tres) != 0 || tres.spawn_failed) {
+  int test_rc = m ? tmt_runner_exec(m, cfg->test_cmd, iso_dir, NULL, timeout_sec, cfg->kill_grace_sec, cfg->network_none, &tres)
+                  : tmt_runner_exec_setup(&phase, cfg->test_cmd, iso_dir, NULL, timeout_sec, cfg->kill_grace_sec, cfg->network_none, &tres);
+  if (test_rc != 0 || tres.spawn_failed) {
     iso_rm_rf(iso_dir);
     *out_verdict = TMT_V_ERROR;
     snprintf(out_evidence, 32, "source-replay");

@@ -92,6 +92,7 @@ test: build $(BUILD)/test_core $(BUILD)/test_scan_diag $(BUILD)/test_manifest $(
 	python3 tests/cli_bounds.py "$(abspath $(BUILD))/tmtc"
 	python3 tests/cli_replay_options.py "$(abspath $(BUILD))/tmtc"
 	python3 tests/cli_gates.py "$(abspath $(BUILD))/tmtc"
+	python3 tests/cli_replay_env.py "$(abspath $(BUILD))/tmtc"
 	python3 tests/cli_probe_limits.py "$(abspath $(BUILD))/tmtc"
 	python3 tests/cli_setup.py "$(abspath $(BUILD))/tmtc"
 	python3 tests/cli_scan_cases.py "$(abspath $(BUILD))/tmtc"

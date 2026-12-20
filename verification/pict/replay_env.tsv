@@ -1,0 +1,6 @@
+Mode	Jobs	Parent
+probe	1	clean
+source	2	stale
+probe	2	stale
+source	1	stale
+source	2	clean

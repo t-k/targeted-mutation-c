@@ -2595,14 +2595,14 @@ typedef struct worker_pool_s {
 } worker_pool;
 
 /* Entries live on worker stacks and are visible only under mu, newest first. */
-static int run_probe(worker_pool *wp, const char *id, const char *cmd, const char *const *env,
+static int run_probe(worker_pool *wp, const tmt_mutant *m, bool control, const char *cmd, const char *const *env,
                      double limit, tmt_proc_result *result) {
   pthread_mutex_lock(&wp->mu);
-  active_probe current = {id, tmt_now_sec(), limit, wp->active};
+  active_probe current = {m->id, tmt_now_sec(), limit, wp->active};
   wp->active = &current;
   pthread_mutex_unlock(&wp->mu);
 
-  int rc = tmt_runner_exec(cmd, wp->abs_proj, env, limit, wp->cfg->kill_grace_sec,
+  int rc = tmt_runner_exec(control ? NULL : m, cmd, wp->abs_proj, env, limit, wp->cfg->kill_grace_sec,
                            wp->cfg->network_none, result);
 
   pthread_mutex_lock(&wp->mu);
@@ -2994,7 +2994,7 @@ static void *eval_worker_fn(void *arg) {
       trial_env[tenv_n] = NULL;
 
       tmt_proc_result r;
-      int exec_rc = run_probe(wp, m->id, cmd_str, trial_env, trial_limit, &r);
+      int exec_rc = run_probe(wp, m, false, cmd_str, trial_env, trial_limit, &r);
       total_dur += r.elapsed_sec;
 
       if (tmt_runner_interrupted(&sig_code)) {
@@ -3057,7 +3057,7 @@ static void *eval_worker_fn(void *arg) {
           if (!ok_kill) {
             tmt_proc_result ctrl_r;
             const char *ctrl_env[2] = { env_tf[0] ? env_tf : NULL, NULL };
-            int crc = run_probe(wp, m->id, cmd_str, ctrl_env, trial_limit, &ctrl_r);
+            int crc = run_probe(wp, m, true, cmd_str, ctrl_env, trial_limit, &ctrl_r);
             ok_kill = (crc == 0 && !ctrl_r.spawn_failed && ctrl_r.exit_code == 0 && !ctrl_r.timed_out);
           }
           if (ok_kill) {
@@ -3113,8 +3113,8 @@ static void *eval_worker_fn(void *arg) {
           recheck_env[renv_n] = NULL;
           tmt_proc_result ctrl_r, mut_r2;
           const char *ctrl_env[2] = { env_tf[0] ? env_tf : NULL, NULL };
-          int crc = run_probe(wp, m->id, cmd_str, ctrl_env, trial_limit, &ctrl_r);
-          int mrc = run_probe(wp, m->id, cmd_str, recheck_env, trial_limit, &mut_r2);
+          int crc = run_probe(wp, m, true, cmd_str, ctrl_env, trial_limit, &ctrl_r);
+          int mrc = run_probe(wp, m, false, cmd_str, recheck_env, trial_limit, &mut_r2);
           trace_summary ts2;
           trace_summary_init_target(&ts2, m->site_id);
           collect_trace_dir(recheck_dir, wp->manifest_bid, mut_r2.stderr_tail, mut_r2.saw_rt_err, &ts2);

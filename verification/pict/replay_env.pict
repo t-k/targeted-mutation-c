@@ -1,0 +1,3 @@
+Mode: source, probe
+Jobs: 1, 2
+Parent: clean, stale

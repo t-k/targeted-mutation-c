@@ -731,7 +731,7 @@ typedef struct tmt_tmp_snapshot_s {
 void tmt_tmp_snapshot_take(tmt_tmp_snapshot snaps[2]);
 size_t tmt_tmp_snapshot_report(tmt_tmp_snapshot snaps[2], FILE *fp);
 bool tmt_runner_interrupted(uint32_t *out_code);
-int tmt_runner_exec(const char *cmd, const char *cwd, const char *const *extra_env,
+int tmt_runner_exec(const tmt_mutant *mutant, const char *cmd, const char *cwd, const char *const *extra_env,
                     double timeout_sec, double kill_grace_sec, bool network_none,
                     tmt_proc_result *out);
 int tmt_runner_exec_setup(tmt_setup_progress *phase, const char *cmd, const char *cwd,

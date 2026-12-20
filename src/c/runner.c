@@ -587,6 +587,11 @@ static char **build_child_envp(const char *const *extra_env) {
   size_t out_n = 0;
 
   for (size_t i = 0; i < base_n; i++) {
+    /* Nested campaigns must start with clean baselines and controls. */
+    if (strncmp(environ[i], "TMT_MUTANT_FN=", 14) == 0 ||
+        strncmp(environ[i], "TMT_MUTANT_FILE=", 16) == 0 ||
+        strncmp(environ[i], "TMT_MUTANT_LINE=", 16) == 0 ||
+        strncmp(environ[i], "TMT_MUTANT_ID=", 14) == 0) continue;
     const char *eq = strchr(environ[i], '=');
     size_t klen = eq ? (size_t)(eq - environ[i]) : strlen(environ[i]);
     bool overridden = false;
@@ -803,9 +808,35 @@ void tmt_append_labeled_stderr(char detail[256], const tmt_proc_result *r, const
   snprintf(detail + used, 256 - used, "; %sstderr=%s", label, clean + from);
 }
 
-int tmt_runner_exec(const char *cmd, const char *cwd, const char *const *extra_env,
+int tmt_runner_exec(const tmt_mutant *mutant, const char *cmd, const char *cwd, const char *const *extra_env,
                     double timeout_sec, double kill_grace_sec, bool network_none,
                     tmt_proc_result *out) {
+  /* Stack storage belongs to this trial, including parallel rechecks. */
+  char fn[sizeof(mutant->enclosing_fn) + sizeof("TMT_MUTANT_FN=")];
+  char file[sizeof(mutant->file) + sizeof("TMT_MUTANT_FILE=")];
+  char line[32], id[sizeof(mutant->id) + sizeof("TMT_MUTANT_ID=")];
+  const char *env[64];
+  if (mutant) {
+    snprintf(fn, sizeof(fn), "TMT_MUTANT_FN=%s", mutant->enclosing_fn);
+    snprintf(file, sizeof(file), "TMT_MUTANT_FILE=%s", mutant->file);
+    snprintf(line, sizeof(line), "TMT_MUTANT_LINE=%u", mutant->line);
+    snprintf(id, sizeof(id), "TMT_MUTANT_ID=%s", mutant->id);
+    size_t n = 0;
+    env[n++] = fn;
+    env[n++] = file;
+    env[n++] = line;
+    env[n++] = id;
+    for (size_t i = 0; extra_env && extra_env[i]; i++) {
+      if (n == sizeof(env) / sizeof(env[0]) - 1) {
+        memset(out, 0, sizeof(*out));
+        out->spawn_failed = true;
+        return -1;
+      }
+      env[n++] = extra_env[i];
+    }
+    env[n] = NULL;
+    extra_env = env;
+  }
   return tmt_runner_exec_setup(NULL, cmd, cwd, extra_env, timeout_sec, kill_grace_sec, network_none, out);
 }
 
