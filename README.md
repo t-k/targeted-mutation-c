@@ -178,6 +178,8 @@ tmtc analyze --build-cmd 'make app' --test-cmd './slow' --candidates-from first.
 
 `--candidates-from <FILE>` takes a JSON or JSONL report of tmtc (or findings picked from one, as `jq '.findings[] | select(...)'` prints them), or a text file with one mutant ID (or its first characters) a line, where blank lines and lines starting with `#` are skipped. The file may be a pipe, and its path is relative to the invoking directory. There is no limit on the number of IDs.
 
+You can pass the JSON output of `tmtc list --format json` directly. Findings marked `unknown` have yet to run and are selected. Use the same mutation profile for both commands.
+
 From a report it selects every mutant but the `killed`, `ignored` and `non-viable` ones. That includes the `unreached` ones, which another suite may reach, the undecided ones (such as `timeout`, or `unevaluated` in an interrupted run) and survivors that `--baseline` hides. Unless `--quiet` is set, stderr says how many were selected. For survivors alone, pass a list: `--candidates-from <(jq -r '.findings[] | select(.verdict | test("-(gap|survivor|change|test)$")) | .id' first.json)`. When the report leaves nothing open, no mutant is judged. IDs given with `--candidate` are added to those of the file. A text file that names no mutant, a report that is cut short or damaged and one without findings are errors.
 
 Give the second run the targets, `--lines`, rules and profile of the first. A warning (not with `--quiet`) counts the IDs that match no mutant of the run. The second report covers the selected mutants only, so its score is not that of both suites together.

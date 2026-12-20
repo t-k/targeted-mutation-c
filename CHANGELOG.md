@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.22.1 (2026-12-20)
+
+### Fixed
+
+- `analyze --candidates-from` now accepts JSON from `list` directly. It selects findings marked `unknown` and still skips `killed`, `ignored` and `non-viable` findings.
+
 ## 0.22.0 (2026-12-20)
 
 ### Added

@@ -85,6 +85,7 @@ static void print_help(void) {
     "  --candidate <ID-PREFIX>       Only mutants whose ID starts so (repeatable, analyze)\n"
     "  --candidates-from <FILE>      Only the IDs this file lists, one a line, or all that a JSON or JSONL report\n"
     "                                has but the killed, ignored and non-viable ones (analyze)\n"
+    "                                Accepts list JSON, including findings marked unknown.\n"
     "  --trial-stderr                Include the end of stderr for failed mutant tests (may be sensitive)\n"
     "  --include-headers             Also scan headers for source mutants without --include / --lines\n"
     "  --conventional                Profile shorthand (--mutators conventional)\n"

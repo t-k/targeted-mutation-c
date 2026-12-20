@@ -166,6 +166,8 @@ static bool read_scalar(report_reader *r) {
 }
 
 static uint32_t verdict_of(json_text name) {
+  /* list emits "unknown" for candidates it has not run. */
+  if (text_is(name, "unknown")) return TMT_V_UNEVALUATED;
   for (uint32_t v = TMT_V_KILLED; v <= TMT_V_UNEVALUATED; v++) {
     if (text_is(name, tmt_verdict_name(v))) return v;
   }

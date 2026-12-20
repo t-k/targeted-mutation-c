@@ -132,6 +132,16 @@ class Candidates(unittest.TestCase):
         self.assertEqual(self.judged(again), left)
         self.assertNotIn("matched no mutant", again.stderr)
 
+    def test_list_report(self):
+        profile = ("--source-only", "--mutators", "targeted", "--format", "json")
+        listed = run(self.root, "list", "--dir", "proj", "--no-config", *profile, "--lines", "few.c:1", "few.c")
+        self.assertEqual(listed.returncode, 0, listed.stderr)
+        findings = json.loads(listed.stdout)["findings"]
+        self.assertEqual({m["verdict"] for m in findings}, {"unknown"})
+        self.assertEqual({m["line"] for m in findings}, {1})
+        result = self.analyze("few", *profile, "--candidates-from", self.write(listed.stdout))
+        self.assertEqual(set(self.judged(result)), {m["id"] for m in findings})
+
     def test_verdicts(self):
         # Only a kill, an ignore and a mutant that does not compile settle a mutant
         for verdict in ("input-gap", "assertion-gap", "source-survivor", "probed-survivor", "untested-change",
