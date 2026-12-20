@@ -26,6 +26,8 @@
 
 Requires a C11 compiler (`clang` or `gcc`) and `libclang` (loaded dynamically at runtime; set `TMT_LIBCLANG` if installed in a non-standard path). No F\*, KaRaMeL, or PAL installation is required to build or run from the checked-in `src/generated/Custard.{c,h}`.
 
+On Linux, tmtc looks for `clang/<major>/include` beside the loaded libclang and adds it last with `-idirafter`. This resolves builtins such as `arm_neon.h` on Alpine without overriding existing include paths. An explicit `-resource-dir`, `-nostdinc` or `-nobuiltininc` disables the fallback. For a different layout, use the matching Clang executable to check `clang -print-resource-dir` and pass `--parse-arg -resource-dir --parse-arg "$(clang -print-resource-dir)"`.
+
 ```sh
 make build
 make test
@@ -295,6 +297,7 @@ Two `analyze` runs in one tree rebuild the same outputs and run the same program
 - `--work-dir <DIR>` keeps the work directory (traces, instrumented sources, copies) there instead of a temporary one that is removed. `-j` / `--jobs <N|auto>` judges N mutants at once (`auto`: one per CPU, up to 32). The compact form `-j2` also works.
 - `--since <REV>` mutates only lines changed since that git revision. It cannot be combined with `--lines`. To run just the revert mutants, use `--since HEAD^ --undo-changes --rule pr-revert`. When `--dir` names a subdirectory of a Git repository, paths are relative to that directory. With `--undo-changes`, each changed C file also gets a mutant that reverts it, reported as `untested-change` when no test fails.
 - `--test-files <GLOB>` names the test files `--test-file-cmd` runs one at a time; a mutant runs only the files whose baseline reached it.
+- During mutant tests, `TMT_MUTANT_FN`, `TMT_MUTANT_FILE`, `TMT_MUTANT_LINE` and `TMT_MUTANT_ID` give the report's `fn`, `file`, decimal `line` and `id`. This applies to source replay and instrumented tests, including `--test-file-cmd`. Builds, baselines and unmutated controls run with all four unset, even if inherited. Run the full test when the function is empty or unknown, and only narrow tests when the selection covers every affected caller.
 - `--candidate <ID-PREFIX>` selects IDs starting with that prefix (1–16 characters). Repeat it to select the union. Overlapping prefixes select a mutant once. `--candidates-from <FILE>` adds the IDs of a file; see [Judging the Rest with Another Suite](#judging-the-rest-with-another-suite). Both apply to `analyze` only.
 - `--include-headers` also collects headers for source mutants when no `--include` or `--lines` names them.
 - `--verify-unreached` rebuilds from source every mutant of a source compiled into several programs; `--audit <N>` rebuilds up to N probe-judged mutants from source and reports a disagreement (exit 3) when the verdicts differ. `--report-only` builds and runs the baseline. With `--test-files` it runs only the matching files through `--test-file-cmd`; an empty match fails. Without a file selection it runs `--test-cmd`. A successful diagnostic reports `evaluation: "baseline-only"` and `baseline_passed: true` in JSON and JSONL. Pending mutants count as unevaluated. In a regular campaign a full baseline also runs when source replay or an audit needs the full suite.

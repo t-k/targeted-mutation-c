@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.22.0 (2026-12-20)
+
+### Added
+
+- Mutant test commands receive the function, file, line and ID in `TMT_MUTANT_FN`, `TMT_MUTANT_FILE`, `TMT_MUTANT_LINE` and `TMT_MUTANT_ID` for both source and instrumented replay.
+
+### Changed
+
+- tmtc reserves those four environment variables and clears inherited values for builds, baselines and controls. Rename any unrelated variables using those names.
+
+### Fixed
+
+- Linux scans now look for missing builtin headers such as `arm_neon.h` beside the loaded libclang, using its major version and preserving the target's include search order and explicit resource settings.
+
 ## 0.21.0 (2026-12-18)
 
 ### Added
