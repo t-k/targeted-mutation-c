@@ -50,7 +50,7 @@ static const flag_rule k_value_flags[] = {
 
 /* Exact spellings without a value that a prefix rule below would misfile */
 static const flag_rule k_exact_flags[] = {
-  { "-nostdlibinc", TMT_CCF_PARSE }, { "-nostdinc", TMT_CCF_PARSE }, { "-nostdinc++", TMT_CCF_PARSE },
+  { "-nobuiltininc", TMT_CCF_PARSE }, { "-nostdlibinc", TMT_CCF_PARSE }, { "-nostdinc", TMT_CCF_PARSE }, { "-nostdinc++", TMT_CCF_PARSE },
   { "-c", TMT_CCF_DROP }, { "-w", TMT_CCF_DROP }, { "-v", TMT_CCF_DROP }, { "-###", TMT_CCF_DROP },
   { "-s", TMT_CCF_DROP }, { "-r", TMT_CCF_DROP }, { "-rdynamic", TMT_CCF_DROP }, { "-pie", TMT_CCF_DROP },
   { "-no-pie", TMT_CCF_DROP }, { "-nodefaultlibs", TMT_CCF_DROP }, { "-nostartfiles", TMT_CCF_DROP },

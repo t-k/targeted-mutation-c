@@ -1,3 +1,6 @@
+#if defined(__linux__) && !defined(_GNU_SOURCE)
+#define _GNU_SOURCE
+#endif
 #define _POSIX_C_SOURCE 200809L
 #define _XOPEN_SOURCE 700
 #ifdef __APPLE__
@@ -89,6 +92,9 @@ typedef struct libclang_api_s {
 
 static libclang_api g_lc;
 static int g_lc_loaded = 0;
+#ifdef __linux__
+static char g_builtin_include[PATH_MAX];
+#endif
 #ifdef __APPLE__
 /* Compiler builtin headers (stdbool.h, stddef.h, ...) shipped next to the loaded libclang, and
    the macOS SDK; both empty when not found */
@@ -245,6 +251,38 @@ static int load_libclang(void) {
   LOAD_SYM(isExpression, clang_isExpression);
   LOAD_SYM(getCursorLocation, clang_getCursorLocation);
   LOAD_SYM(EvalResult_getAsDouble, clang_EvalResult_getAsDouble);
+#ifdef __linux__
+  /* Use the loaded library's version, even when the build headers or PATH
+     point to a different LLVM. Check both the loader path and its symlink target. */
+  CXString (*version)(void);
+  void *version_sym = dlsym(g_lc.handle, "clang_getClangVersion");
+  *(void **)(&version) = version_sym;
+  Dl_info info;
+  if (version && dladdr(version_sym, &info) && info.dli_fname) {
+    CXString value = version();
+    const char *text = g_lc.getCString(value);
+    const char *tag = text ? strstr(text, "clang version ") : NULL;
+    char major[4];
+    if (tag && sscanf(tag, "clang version %3[0-9]", major) == 1) {
+      char resolved[PATH_MAX];
+      const char *paths[] = { info.dli_fname, realpath(info.dli_fname, resolved) };
+      for (size_t i = 0; i < 2; i++) {
+        const char *path = paths[i];
+        if (!path || path[0] != '/') continue;
+        const char *slash = strrchr(path, '/');
+        char probe[PATH_MAX];
+        int n = snprintf(probe, sizeof(probe), "%.*s/clang/%s/include/stddef.h",
+                         (int)(slash - path), path, major);
+        if (n > 0 && n < (int)sizeof(probe) && access(probe, R_OK) == 0) {
+          *strrchr(probe, '/') = '\0';
+          snprintf(g_builtin_include, sizeof(g_builtin_include), "%s", probe);
+          break;
+        }
+      }
+    }
+    g_lc.disposeString(value);
+  }
+#endif
 #undef LOAD_SYM
   return 0;
 }
@@ -1981,6 +2019,10 @@ int tmt_ast_scan_file(const char *abs_path, const char *rel_path,
     if (strcmp(cc_args[i], "-resource-dir") == 0 || strncmp(cc_args[i], "-resource-dir=", 14) == 0) {
       has_resource_dir = true;
     }
+#ifdef __linux__
+    if (strcmp(cc_args[i], "-nostdinc") == 0 || strcmp(cc_args[i], "-nobuiltininc") == 0)
+      has_resource_dir = true;
+#endif
     eff_args[eff_argc++] = cc_args[i];
   }
   (void)has_sysroot;
@@ -1994,6 +2036,12 @@ int tmt_ast_scan_file(const char *abs_path, const char *rel_path,
   if (g_resource_dir[0] && !has_resource_dir) {
     eff_args[eff_argc++] = "-resource-dir";
     eff_args[eff_argc++] = g_resource_dir;
+  }
+#elif defined(__linux__)
+  /* Preserve the target's entire search order, including its -idirafter entries. */
+  if (!has_resource_dir && g_builtin_include[0]) {
+    eff_args[eff_argc++] = "-idirafter";
+    eff_args[eff_argc++] = g_builtin_include;
   }
 #endif
 
