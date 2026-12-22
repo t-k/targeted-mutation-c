@@ -2548,22 +2548,69 @@ static bool record_replay_compile(int argc, char **argv, const char *file) {
   tmt_strbuf lines;
   sb_init(&lines);
   if (check) {
-    /* Also reject output paths (-o, --output, -MF, -Wp,-MMD,...) pointing into the original tree. */
+    /* Also reject output paths (-o, --output, -MJ, -MF, -Wp,-MMD,..., -Wl,-o) pointing into the original tree. */
     for (int i = 0; i < deps.rest.count; i++) {
       const char *a = deps.rest.items[i];
       const char *out_target = NULL;
-      if ((strcmp(a, "-o") == 0 || strcmp(a, "--output") == 0) && i + 1 < deps.rest.count) {
+      if ((strcmp(a, "-o") == 0 || strcmp(a, "--output") == 0 || strcmp(a, "-MJ") == 0) && i + 1 < deps.rest.count) {
         out_target = deps.rest.items[++i];
       } else if (strncmp(a, "--output=", 9) == 0) {
         out_target = a + 9;
       } else if (a[0] == '-' && a[1] == 'o' && a[2] != '\0' && strcmp(a, "-object") != 0 &&
                  strncmp(a, "-objcmt-", 8) != 0 && strncmp(a, "-object-file-name", 17) != 0) {
         out_target = a + 2;
+      } else if (strncmp(a, "-Wl,", 4) == 0) {
+        const char *p = a + 4;
+        while (*p) {
+          const char *comma = strchr(p, ',');
+          size_t tl = comma ? (size_t)(comma - p) : strlen(p);
+          if ((tl == 2 && memcmp(p, "-o", 2) == 0) || (tl == 8 && memcmp(p, "--output", 8) == 0)) {
+            if (comma && comma[1]) {
+              const char *v = comma + 1;
+              const char *next_c = strchr(v, ',');
+              size_t vl = next_c ? (size_t)(next_c - v) : strlen(v);
+              if (vl > 0 && vl < PATH_MAX) {
+                char lout[PATH_MAX];
+                memcpy(lout, v, vl);
+                lout[vl] = '\0';
+                if (output_path_is_foreign(lout, orig, copy)) {
+                  char clean[PATH_MAX];
+                  tmt_sanitize_terminal(lout, clean, sizeof(clean));
+                  fprintf(stderr, "tmt-cc: refused: isolated build writes linker output %s inside the original project tree\n", clean);
+                  sb_appendf(&lines, "FOREIGN_OUT\t%s\n", clean);
+                  allowed = false;
+                }
+              }
+            }
+          } else if (tl > 9 && memcmp(p, "--output=", 9) == 0 && tl - 9 < PATH_MAX) {
+            char lout[PATH_MAX];
+            memcpy(lout, p + 9, tl - 9);
+            lout[tl - 9] = '\0';
+            if (output_path_is_foreign(lout, orig, copy)) {
+              char clean[PATH_MAX];
+              tmt_sanitize_terminal(lout, clean, sizeof(clean));
+              fprintf(stderr, "tmt-cc: refused: isolated build writes linker output %s inside the original project tree\n", clean);
+              sb_appendf(&lines, "FOREIGN_OUT\t%s\n", clean);
+              allowed = false;
+            }
+          }
+          p = comma ? comma + 1 : p + tl;
+        }
+      } else if (strcmp(a, "-Xlinker") == 0 && i + 1 < deps.rest.count) {
+        const char *lk = deps.rest.items[++i];
+        if ((strcmp(lk, "-o") == 0 || strcmp(lk, "--output") == 0) &&
+            i + 2 < deps.rest.count && strcmp(deps.rest.items[i + 1], "-Xlinker") == 0) {
+          out_target = deps.rest.items[i + 2];
+          i += 2;
+        } else if (strncmp(lk, "--output=", 9) == 0) {
+          out_target = lk + 9;
+        }
       }
       if (out_target && output_path_is_foreign(out_target, orig, copy)) {
         char clean[PATH_MAX];
         tmt_sanitize_terminal(out_target, clean, sizeof(clean));
         fprintf(stderr, "tmt-cc: refused: isolated build writes output %s inside the original project tree\n", clean);
+        sb_appendf(&lines, "FOREIGN_OUT\t%s\n", clean);
         allowed = false;
       }
     }
@@ -2571,6 +2618,7 @@ static bool record_replay_compile(int argc, char **argv, const char *file) {
       char clean[PATH_MAX];
       tmt_sanitize_terminal(deps.file, clean, sizeof(clean));
       fprintf(stderr, "tmt-cc: refused: isolated build writes dependency file %s inside the original project tree\n", clean);
+      sb_appendf(&lines, "FOREIGN_OUT\t%s\n", clean);
       allowed = false;
     }
   }

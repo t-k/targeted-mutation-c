@@ -885,15 +885,19 @@ int tmt_source_replay_mutant(const tmt_config *cfg, const char *abs_proj, const 
         if (tab) *tab = '\0';
         if (line[0]) {
           rec_entries++;
-          bool in_copy = strncmp(line, real_iso, copy_len) == 0 &&
-                         (line[copy_len] == '/' || line[copy_len] == '\0');
-          bool in_orig = strncmp(line, abs_proj, orig_len) == 0 &&
-                         (line[orig_len] == '/' || line[orig_len] == '\0');
-          if (in_orig && !in_copy) saw_orig_src = true;
-          if (in_copy) {
-            saw_copy_compile = true;
-            if (expected_target[0] && strcmp(line, expected_target) == 0) {
-              saw_target_in_copy = true;
+          if (strcmp(line, "FOREIGN_OUT") == 0) {
+            saw_orig_src = true;
+          } else {
+            bool in_copy = strncmp(line, real_iso, copy_len) == 0 &&
+                           (line[copy_len] == '/' || line[copy_len] == '\0');
+            bool in_orig = strncmp(line, abs_proj, orig_len) == 0 &&
+                           (line[orig_len] == '/' || line[orig_len] == '\0');
+            if (in_orig && !in_copy) saw_orig_src = true;
+            if (in_copy) {
+              saw_copy_compile = true;
+              if (expected_target[0] && strcmp(line, expected_target) == 0) {
+                saw_target_in_copy = true;
+              }
             }
           }
         }
@@ -920,7 +924,8 @@ int tmt_source_replay_mutant(const tmt_config *cfg, const char *abs_proj, const 
   }
   if (m && bres.exit_code == 0 && !bres.timed_out && bres.term_sig == 0 && rec_entries > 0 && !saw_target_in_copy) {
     /* If the target is a standalone C/C++ translation unit that was compiled directly in the
-       baseline, compiling only some other TU in the copy means the target's stale object was reused. */
+       baseline (including merged incremental compile records), compiling only some other TU in
+       the copy means the target's stale object was reused. */
     size_t flen = strlen(m->file);
     bool is_tu_src = (flen > 2 && strcmp(m->file + flen - 2, ".c") == 0) ||
                      (flen > 3 && strcmp(m->file + flen - 3, ".cc") == 0) ||
@@ -929,12 +934,19 @@ int tmt_source_replay_mutant(const tmt_config *cfg, const char *abs_proj, const 
       char orig_target[PATH_MAX], joined_orig[PATH_MAX];
       bool target_compiled_in_baseline = false;
       if (join_path(joined_orig, sizeof(joined_orig), abs_proj, m->file) && realpath(joined_orig, orig_target)) {
-        size_t hcnt = 0;
-        tmt_header_context *hctx = tmt_header_contexts_load(workdir, 0, &hcnt);
-        for (size_t hi = 0; hi < hcnt; hi++) {
-          if (strcmp(hctx[hi].source, orig_target) == 0) { target_compiled_in_baseline = true; break; }
+        char tus_path[1280];
+        snprintf(tus_path, sizeof(tus_path), "%s/baseline-tus.txt", workdir);
+        size_t tlen = 0;
+        char *tbuf = tmt_read_file(tus_path, &tlen);
+        if (tbuf) {
+          for (char *p = tbuf; p && *p;) {
+            char *nl = strchr(p, '\n');
+            if (nl) *nl = '\0';
+            if (strcmp(p, orig_target) == 0) { target_compiled_in_baseline = true; break; }
+            p = nl ? nl + 1 : NULL;
+          }
+          free(tbuf);
         }
-        tmt_header_contexts_free(hctx, hcnt);
       }
       if (target_compiled_in_baseline) {
         iso_rm_rf(iso_dir);
@@ -947,20 +959,13 @@ int tmt_source_replay_mutant(const tmt_config *cfg, const char *abs_proj, const 
     }
   }
   if (m && bres.exit_code == 0 && !bres.timed_out && bres.term_sig == 0 && rec_entries == 0 && cfg->source_cc[0]) {
-    /* If the baseline build recorded compiler invocations via our wrapper, an isolated rebuild
-       that compiles nothing at all (e.g. Make saw an absolute-path target as up-to-date) cannot
-       have tested the mutated copy. */
-    char hdir[1280];
-    snprintf(hdir, sizeof(hdir), "%s/header-contexts", workdir);
-    bool baseline_used_wrapper = false;
-    DIR *hd = opendir(hdir);
-    if (hd) {
-      struct dirent *hde;
-      while ((hde = readdir(hd)) != NULL) {
-        if (hde->d_name[0] != '.') { baseline_used_wrapper = true; break; }
-      }
-      closedir(hd);
-    }
+    /* If the baseline build (or merged incremental compile records) recorded compiler invocations
+       via our wrapper, an isolated rebuild that compiles nothing at all (e.g. Make saw an
+       absolute-path target as up-to-date) cannot have tested the mutated copy. */
+    char tus_path[1280];
+    snprintf(tus_path, sizeof(tus_path), "%s/baseline-tus.txt", workdir);
+    struct stat tst;
+    bool baseline_used_wrapper = (stat(tus_path, &tst) == 0 && tst.st_size > 0);
     if (baseline_used_wrapper) {
       iso_rm_rf(iso_dir);
       *out_verdict = TMT_V_ERROR;

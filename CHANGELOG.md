@@ -8,7 +8,7 @@
 - Configuration parsing (`tmt.toml` and CLI flags) now strictly rejects invalid booleans, non-numeric or negative timeouts/jobs, unknown `network`/`profile` values, and malformed `--lines` ranges with exit code 1.
 - `--min-score <PCT>` with `PCT > 0` now fails with exit code 2 when all mutants are `unreached` (`killed + survived == 0 && unreached > 0`) instead of passing silently.
 - Multiline expression mutant IDs are now normalized consistently across `list`, `analyze`, and `--candidates-from` using the same character sanitization as instrumented manifests. Regenerate any saved `--source-only` baselines or candidate lists that targeted multiline expressions.
-- Isolated source replays now verify via the compiler wrapper that the build compiles the mutated copy rather than original-tree absolute paths, and refuse builds that write `-o` or dependency outputs back into the original project tree.
+- Isolated source replays under `--source-only` now verify via the compiler wrapper that the build compiles the mutated copy rather than original-tree absolute paths, and refuse builds that write `-o`, `-MJ`, linker, or dependency outputs back into the original project tree.
 - Checkpoint fingerprints now include external included headers (across all build translation units) and build/test environment variables (such as `CFLAGS`, `CPPFLAGS`, `CXXFLAGS`, `LDFLAGS`, `CPATH`, `SDKROOT`, and sanitizer options). Start a fresh checkpoint on upgrade.
 
 ### Security

@@ -183,15 +183,51 @@ def test_4_abs_path_makefile(tmp: Path):
         f"app: {proj}/main.c {proj}/lib.c\n"
         f"\t$(CC) -std=c11 {proj}/main.c {proj}/lib.c -o app\n"
     )
-    r = run_cmd([
+    cmd = [
         TMTC, "analyze", "--dir", str(proj), "--no-config", "--source-only", "--format", "json",
         "--build-cmd", "make", "--test-cmd", "./app", "lib.c",
-    ], cwd=proj)
+    ]
+    # Both first and second consecutive runs must reject with exit 3 (no false survivors)
+    for run_no in (1, 2):
+        r = run_cmd(cmd, cwd=proj)
+        assert r.returncode == 3, (run_no, r.returncode, r.stderr, r.stdout)
+        rep = json.loads(r.stdout)
+        assert rep["summary"]["survived"] == 0 and rep["summary"]["incomplete"] > 0, (run_no, rep)
+
+    # M2: another TU recompiles in copy while target's stale object is reused -> error
+    proj2 = tmp / "t4_partial_recompile"
+    proj2.mkdir()
+    (proj2 / "lib.c").write_text("int f(int a) { return a < 3; }\n")
+    (proj2 / "main.c").write_text("int f(int a);\nint main(void) { return f(2) == 1 && f(3) == 0 ? 0 : 1; }\n")
+    (proj2 / "Makefile").write_text(
+        f"app: main.o lib.o\n\t$(CC) main.o lib.o -o app\n"
+        f"lib.o: {proj2}/lib.c\n\t$(CC) -std=c11 -c {proj2}/lib.c -o lib.o\n"
+        f".PHONY: main.o\nmain.o:\n\t$(CC) -std=c11 -c main.c -o main.o\n"
+    )
+    r = run_cmd([
+        TMTC, "analyze", "--dir", str(proj2), "--no-config", "--source-only", "--format", "json",
+        "--build-cmd", "make", "--test-cmd", "./app", "lib.c",
+    ], cwd=proj2)
     assert r.returncode == 3, (r.returncode, r.stderr, r.stdout)
     rep = json.loads(r.stdout)
-    assert rep["summary"]["survived"] == 0, rep
-    assert rep["summary"]["incomplete"] > 0, rep
-    print("[audit] #4 absolute-path Makefile false-survivor detection verified.")
+    assert rep["summary"]["survived"] == 0 and rep["summary"]["incomplete"] > 0, rep
+
+    # M3: foreign -o output path into original tree -> error (not non-viable), original untouched
+    proj3 = tmp / "t4_foreign_out"
+    proj3.mkdir()
+    (proj3 / "lib.c").write_text("int f(int a) { return a < 3; }\n")
+    (proj3 / "main.c").write_text("int f(int a);\nint main(void) { return f(2) == 1 && f(3) == 0 ? 0 : 1; }\n")
+    sentinel = proj3 / "out.o"
+    sentinel.write_text("SENTINEL")
+    r = run_cmd([
+        TMTC, "analyze", "--dir", str(proj3), "--no-config", "--source-only", "--min-score", "80", "--format", "json",
+        "--build-cmd", f"$CC -std=c11 -c lib.c -o {proj3}/out.o && $CC -std=c11 main.c {proj3}/out.o -o app",
+        "--test-cmd", "./app", "lib.c",
+    ], cwd=proj3)
+    assert r.returncode == 3, (r.returncode, r.stderr, r.stdout)
+    rep = json.loads(r.stdout)
+    assert rep["summary"]["non_viable"] == 0 and rep["summary"]["incomplete"] > 0, rep
+    print("[audit] #4 absolute-path Makefile, stale-object reuse, and foreign output guard verified.")
 
 
 def test_5_checkpoint_ext_header_and_env(tmp: Path):

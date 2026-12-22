@@ -2556,10 +2556,44 @@ static void collect_ext_include_cb(const char *path, void *data) {
   l->items[l->count++] = dup;
 }
 
+static void write_baseline_tus_file(const char *workdir, uint64_t build_id, const char *abs_proj,
+                                    bool is_source_only, const char *compile_key) {
+  size_t ctx_count = 0;
+  tmt_header_context *contexts = tmt_header_contexts_load(workdir, build_id, &ctx_count);
+  if (is_source_only && compile_key && compile_key[0]) {
+    contexts = tmt_compile_records_merge(abs_proj, compile_key, contexts, &ctx_count);
+  }
+  if (contexts && ctx_count > 0) {
+    tmt_strbuf sb;
+    sb_init(&sb);
+    for (size_t i = 0; i < ctx_count; i++) {
+      if (contexts[i].source[0]) sb_appendf(&sb, "%s\n", contexts[i].source);
+    }
+    char tus_path[1280];
+    snprintf(tus_path, sizeof(tus_path), "%s/baseline-tus.txt", workdir);
+    (void)tmt_write_file_atomic(tus_path, sb.data ? sb.data : "", sb.len);
+    sb_free(&sb);
+  }
+  tmt_header_contexts_free(contexts, ctx_count);
+}
+
+static int cmp_ctx_by_source(const void *a, const void *b) {
+  const tmt_header_context *x = *(const tmt_header_context *const *)a;
+  const tmt_header_context *y = *(const tmt_header_context *const *)b;
+  int c = strcmp(x->source, y->source);
+  if (c != 0) return c;
+  int min_argc = x->argc < y->argc ? x->argc : y->argc;
+  for (int i = 0; i < min_argc; i++) {
+    c = strcmp(x->args[i], y->args[i]);
+    if (c != 0) return c;
+  }
+  return (x->argc > y->argc) - (x->argc < y->argc);
+}
+
 static void append_external_includes_fingerprint(const char *workdir, uint64_t build_id,
-                                                 const char *abs_proj, bool is_source_only,
-                                                 const char *compile_key, bool quiet,
-                                                 tmt_strbuf *sb) {
+                                                 const char *abs_proj, const tmt_mutant_list *mutants,
+                                                 bool is_source_only, const char *compile_key,
+                                                 bool quiet, tmt_strbuf *sb) {
   size_t ctx_count = 0;
   tmt_header_context *contexts = tmt_header_contexts_load(workdir, build_id, &ctx_count);
   if (is_source_only && compile_key && compile_key[0]) {
@@ -2570,11 +2604,56 @@ static void append_external_includes_fingerprint(const char *workdir, uint64_t b
     return;
   }
 
-  ext_inc_list ext = { .abs_proj = abs_proj, .proj_len = strlen(abs_proj) };
-  for (size_t ci = 0; ci < ctx_count; ci++) {
+  /* In instrumented mode, non-target TUs may be skipped by incremental builds on resume, so
+     restrict to target-relevant TUs. In --source-only mode, compile records are merged across
+     incremental builds, so all build TUs (including test TUs) remain stable and are hashed. */
+  char **target_reals = NULL;
+  size_t nt = 0, cap_t = 0;
+  if (!is_source_only) {
+    for (size_t i = 0; i < mutants->count; i++) {
+      char joined[PATH_MAX], resolved[PATH_MAX];
+      int n = snprintf(joined, sizeof(joined), "%s/%s", abs_proj, mutants->items[i].file);
+      if (n <= 0 || (size_t)n >= sizeof(joined)) continue;
+      if (!realpath(joined, resolved)) continue;
+      bool dup = false;
+      for (size_t k = 0; k < nt; k++) {
+        if (strcmp(target_reals[k], resolved) == 0) { dup = true; break; }
+      }
+      if (!dup) {
+        if (nt >= cap_t) {
+          size_t ncap = cap_t ? cap_t * 2 : 16;
+          char **np = (char **)realloc(target_reals, ncap * sizeof(*np));
+          if (!np) break;
+          target_reals = np;
+          cap_t = ncap;
+        }
+        char *s = strdup(resolved);
+        if (s) target_reals[nt++] = s;
+      }
+    }
+  }
+
+  const tmt_header_context **selected = (const tmt_header_context **)malloc(ctx_count * sizeof(*selected));
+  size_t nsel = 0;
+  for (size_t ci = 0; selected && ci < ctx_count; ci++) {
     tmt_header_context *ctx = &contexts[ci];
-    /* Record effective compiler arguments and transitive external includes for every TU in the
-       build (including test TUs, whose external headers can also change assertions). */
+    bool relevant = is_source_only;
+    if (!relevant) {
+      for (size_t k = 0; k < nt && !relevant; k++) {
+        if (strcmp(ctx->source, target_reals[k]) == 0) relevant = true;
+      }
+      for (size_t k = 0; k < nt && !relevant; k++) {
+        if (tmt_header_context_find(ctx, 1, target_reals[k]) != NULL) relevant = true;
+      }
+    }
+    if (relevant) selected[nsel++] = ctx;
+  }
+  if (nsel > 1) qsort(selected, nsel, sizeof(*selected), cmp_ctx_by_source);
+
+  ext_inc_list ext = { .abs_proj = abs_proj, .proj_len = strlen(abs_proj) };
+  for (size_t si = 0; si < nsel; si++) {
+    const tmt_header_context *ctx = selected[si];
+    if (si > 0 && cmp_ctx_by_source(&selected[si - 1], &selected[si]) == 0) continue;
     sb_appendf(sb, "|TU:%zu:%s", strlen(ctx->source), ctx->source);
     for (int a = 0; a < ctx->argc; a++) {
       sb_appendf(sb, "|A%zu:%s", strlen(ctx->args[a]), ctx->args[a]);
@@ -2582,12 +2661,12 @@ static void append_external_includes_fingerprint(const char *workdir, uint64_t b
     ext.base_dir = ctx->directory;
     tmt_scan_opts sopts = { .visit_include = collect_ext_include_cb, .include_data = &ext };
     tmt_site_list dummy;
-    if (tmt_ast_scan_file(ctx->input_path, ctx->source, ctx->args, ctx->argc, &sopts, &dummy) != 0 ||
-        dummy.parse_errors > 0) {
+    if (tmt_ast_scan_file(ctx->input_path, ctx->source, ctx->args, ctx->argc, &sopts, &dummy) != 0) {
       ext.incomplete = true;
     }
     tmt_site_list_free(&dummy);
   }
+  free(selected);
 
   if (ext.count > 1) qsort(ext.items, ext.count, sizeof(ext.items[0]), cmp_cstr_ptr);
   for (size_t i = 0; i < ext.count; i++) {
@@ -2603,11 +2682,12 @@ static void append_external_includes_fingerprint(const char *workdir, uint64_t b
     if (!quiet) {
       fprintf(stderr, "[tmtc] note: external include graph was incomplete; checkpoint reuse disabled for this run\n");
     }
-    /* Never reuse a checkpoint when external includes could not be fully hashed */
     sb_appendf(sb, "|XH_INCOMPLETE:%ld:%" PRIu64, (long)getpid(), build_id);
   }
   for (size_t i = 0; i < ext.count; i++) free(ext.items[i]);
   free(ext.items);
+  for (size_t k = 0; k < nt; k++) free(target_reals[k]);
+  free(target_reals);
   tmt_header_contexts_free(contexts, ctx_count);
 }
 
@@ -5545,6 +5625,9 @@ static int run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_s
             "into one finding per source mutant\n", stats->merged_build_copies);
   }
 
+  /* Record merged baseline translation units so isolated source replays can verify target recompilation. */
+  write_baseline_tus_file(workdir, build_id, abs_proj, is_source_only, compile_key);
+
   /* 4. Apply checkpoint with full fingerprint (only when --checkpoint is configured) */
   char ckpt_fp[65] = {0};
   /* A signal during the baseline that its tests trapped (exit 0): the baseline is not known good,
@@ -5590,7 +5673,7 @@ static int run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_s
     /* A test may behave differently with a TMPDIR of its own */
     sb_appendf(&fp_in, "|TD%d", cfg->shared_tmpdir ? 1 : 0);
     append_build_env_fingerprint(&fp_in);
-    append_external_includes_fingerprint(workdir, build_id, abs_proj, is_source_only, compile_key, cfg->quiet, &fp_in);
+    append_external_includes_fingerprint(workdir, build_id, abs_proj, mutants, is_source_only, compile_key, cfg->quiet, &fp_in);
     if (is_source_only) sb_append_str(&fp_in, "|SO1");
     if (cfg->has_test_killed_exit) {
       sb_appendf(&fp_in, "|TKE:%016" PRIx64 ":%016" PRIx64,
