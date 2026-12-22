@@ -13,7 +13,10 @@ TMTC = sys.argv[1]
 
 
 def run_cmd(cmd, cwd, env=None, timeout=120):
-    return subprocess.run(cmd, cwd=cwd, env=env, capture_output=True, text=True, timeout=timeout)
+    eff = dict(os.environ if env is None else env)
+    for k in ("MAKEFLAGS", "MFLAGS", "GNUMAKEFLAGS", "MAKEOVERRIDES"):
+        eff.pop(k, None)
+    return subprocess.run(cmd, cwd=cwd, env=eff, capture_output=True, text=True, timeout=timeout)
 
 
 def test_1_baseline_protection(tmp: Path):
