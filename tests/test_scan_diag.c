@@ -676,8 +676,8 @@ static void test_cc_flags(void) {
   expect_flag("-MP", TMT_CCF_DROP, 0, false);
   expect_flag("-Werror", TMT_CCF_DROP, 0, false);
   expect_flag("-Wall", TMT_CCF_DROP, 0, false);
-  expect_flag("-Wno-unused", TMT_CCF_DROP, 0, false);
-  expect_flag("-w", TMT_CCF_DROP, 0, false);
+  expect_flag("-Wno-unused", TMT_CCF_PARSE, 0, false);
+  expect_flag("-w", TMT_CCF_PARSE, 0, false);
   expect_flag("-pedantic-errors", TMT_CCF_DROP, 0, false);
   expect_flag("-Wl,-rpath,/x", TMT_CCF_DROP, 0, false);
   expect_flag("-Xlinker", TMT_CCF_DROP, 1, false);

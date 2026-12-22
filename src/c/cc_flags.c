@@ -10,7 +10,8 @@
  * are held back:
  *   - output, dependency-file, linker and warning flags (dropped everywhere: the instrumented
  *     compile of a link command has its own output and dependency handling, and warnings would
- *     turn into parse errors under -Werror);
+ *     turn into parse errors under -Werror). -w and -Wno-* are kept: they only silence, and clang
+ *     needs some of them for sources to compile at all (-Wno-implicit-function-declaration);
  *   - code generation, debug info, diagnostics formatting, plugins and driver internals (passed
  *     to the instrumented compile only: libclang could load plugins into tmtc or reject a
  *     precompiled header built by another compiler version). */
@@ -51,11 +52,15 @@ static const flag_rule k_value_flags[] = {
 /* Exact spellings without a value that a prefix rule below would misfile */
 static const flag_rule k_exact_flags[] = {
   { "-nobuiltininc", TMT_CCF_PARSE }, { "-nostdlibinc", TMT_CCF_PARSE }, { "-nostdinc", TMT_CCF_PARSE }, { "-nostdinc++", TMT_CCF_PARSE },
-  { "-c", TMT_CCF_DROP }, { "-w", TMT_CCF_DROP }, { "-v", TMT_CCF_DROP }, { "-###", TMT_CCF_DROP },
+  { "-c", TMT_CCF_DROP }, { "-w", TMT_CCF_PARSE }, { "-v", TMT_CCF_DROP }, { "-###", TMT_CCF_DROP },
   { "-s", TMT_CCF_DROP }, { "-r", TMT_CCF_DROP }, { "-rdynamic", TMT_CCF_DROP }, { "-pie", TMT_CCF_DROP },
   { "-no-pie", TMT_CCF_DROP }, { "-nodefaultlibs", TMT_CCF_DROP }, { "-nostartfiles", TMT_CCF_DROP },
   { "-dynamiclib", TMT_CCF_DROP }, { "-bundle", TMT_CCF_DROP }, { "-dead_strip", TMT_CCF_DROP },
   { "-headerpad_max_install_names", TMT_CCF_DROP },
+  /* the long forms of -M, -MM, -MD, -MMD and -MG: libclang writes the dependency file too */
+  { "--dependencies", TMT_CCF_DROP }, { "--user-dependencies", TMT_CCF_DROP },
+  { "--write-dependencies", TMT_CCF_DROP }, { "--write-user-dependencies", TMT_CCF_DROP },
+  { "--print-missing-file-dependencies", TMT_CCF_DROP },
   { "-pipe", TMT_CCF_COMPILE }, { "-time", TMT_CCF_COMPILE }, { "-H", TMT_CCF_COMPILE },
   { "-fcolor-diagnostics", TMT_CCF_COMPILE }, { "-fno-color-diagnostics", TMT_CCF_COMPILE },
   { "-fansi-escape-codes", TMT_CCF_COMPILE },
@@ -64,7 +69,7 @@ static const flag_rule k_exact_flags[] = {
 /* Joined spellings, matched by prefix in order (first match wins) */
 static const flag_rule k_prefix_flags[] = {
   { "-Wp,", TMT_CCF_PARSE }, { "-Wa,", TMT_CCF_COMPILE }, { "-Wl,", TMT_CCF_DROP },
-  { "-W", TMT_CCF_DROP }, { "-pedantic", TMT_CCF_DROP }, { "--pedantic", TMT_CCF_DROP },
+  { "-Wno-", TMT_CCF_PARSE }, { "-W", TMT_CCF_DROP }, { "-pedantic", TMT_CCF_DROP }, { "--pedantic", TMT_CCF_DROP },
   { "-M", TMT_CCF_DROP }, { "-l", TMT_CCF_DROP }, { "-L", TMT_CCF_DROP },
   { "-shared", TMT_CCF_DROP }, { "-static", TMT_CCF_DROP }, { "-nostdlib", TMT_CCF_DROP },
   { "-fuse-ld=", TMT_CCF_DROP }, { "--ld-path=", TMT_CCF_DROP }, { "-rtlib=", TMT_CCF_DROP },
@@ -85,8 +90,56 @@ static const flag_rule k_prefix_flags[] = {
 
 #define COUNT_OF(a) (sizeof(a) / sizeof((a)[0]))
 
+/* What an option of the preprocessor or the driver has to do with dependency files:
+     'G' writes one beside the compile (-MD, -MMD)    'L' lists them instead of compiling (-M, -MM)
+     'F' names the file (-MF)                         'T' names a target (-MT, -MQ)
+     'P' changes what is written (-MP, -MG, -MV)       0  nothing
+   *joined: the value of F and T when it is in the same argument (-MFfoo.d), NULL when it is the
+   next one. tmt_cc.c declares this one itself */
+char tmt_cc_dep_option(const char *opt, const char **joined);
+
+char tmt_cc_dep_option(const char *opt, const char **joined) {
+  static const struct { const char *name; char kind; } k_opts[] = {
+    { "-MD", 'G' }, { "-MMD", 'G' }, { "--write-dependencies", 'G' }, { "--write-user-dependencies", 'G' },
+    { "-M", 'L' }, { "-MM", 'L' }, { "--dependencies", 'L' }, { "--user-dependencies", 'L' },
+    { "-MP", 'P' }, { "-MG", 'P' }, { "-MV", 'P' }, { "--print-missing-file-dependencies", 'P' },
+  };
+  *joined = NULL;
+  for (size_t i = 0; i < COUNT_OF(k_opts); i++) {
+    if (strcmp(opt, k_opts[i].name) == 0) return k_opts[i].kind;
+  }
+  if (strncmp(opt, "-MF", 3) != 0 && strncmp(opt, "-MT", 3) != 0 && strncmp(opt, "-MQ", 3) != 0) return 0;
+  if (opt[3]) *joined = opt + 3;
+  return opt[2] == 'F' ? 'F' : 'T';
+}
+
+/* Whether a -Wp, argument holds dependency options (and their values) and nothing else */
+static bool only_dependency_options(const char *wp) {
+  const char *p = wp + 4;
+  char before = 0; /* the option whose value may come next */
+  while (*p) {
+    char tok[48]; /* longer than any option without a joined value */
+    size_t len = strcspn(p, ",");
+    size_t n = len < sizeof(tok) - 1 ? len : sizeof(tok) - 1;
+    memcpy(tok, p, n);
+    tok[n] = '\0';
+    bool value = before == 'F' || before == 'T' || (before == 'G' && (tok[0] != '-' || !tok[1]));
+    before = 0;
+    if (!value) {
+      const char *joined;
+      char kind = tmt_cc_dep_option(tok, &joined);
+      if (!kind) return false;
+      if (!joined) before = kind;
+    }
+    p += len;
+    if (*p == ',') p++;
+  }
+  return wp[4] != '\0';
+}
+
 int tmt_cc_flag_class(const char *flag, int *value_args) {
   *value_args = 0;
+  if (strncmp(flag, "-Wp,", 4) == 0 && only_dependency_options(flag)) return TMT_CCF_DROP;
   for (size_t i = 0; i < COUNT_OF(k_value_flags); i++) {
     if (strcmp(flag, k_value_flags[i].name) == 0) {
       *value_args = 1;

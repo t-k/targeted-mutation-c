@@ -100,6 +100,7 @@ test: build $(BUILD)/test_core $(BUILD)/test_scan_diag $(BUILD)/test_manifest $(
 	python3 tests/cli_selector_cases.py "$(abspath $(BUILD))/tmtc"
 	python3 tests/cli_san_cases.py "$(abspath $(BUILD))/tmtc"
 	python3 tests/cli_proof_mode.py "$(abspath $(BUILD))/tmtc"
+	python3 tests/cli_audit_hardening.py "$(abspath $(BUILD))/tmtc"
 
 # ---- Dynamic analysis (see README "Development") ----
 # ASan + UBSan over the whole test suite. UBSan aborts on the first finding.
