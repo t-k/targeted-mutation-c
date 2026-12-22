@@ -240,20 +240,22 @@ static int write_all_fd(int fd, const void *buf, size_t len) {
   return 0;
 }
 
-static void write_status_marker(const char *msg, size_t len) {
+static int write_status_marker(const char *msg, size_t len) {
   int fd = g_rt.status_fd;
-  if (fd < 0) return;
+  if (fd < 0) return -1;
   /* Duplicate FD first so a concurrent thread closing/reusing the original FD number
      between fstat() and write() cannot redirect our marker to an unrelated file.
      Fall back to direct fstat+write only when EMFILE/ENFILE prevents duplication. */
   int dup_fd = fcntl(fd, F_DUPFD_CLOEXEC, 3);
   int target_fd = (dup_fd >= 0) ? dup_fd : fd;
   struct stat st;
+  int rc = -1;
   if (fstat(target_fd, &st) == 0 &&
       st.st_dev == g_rt.status_dev && st.st_ino == g_rt.status_ino) {
-    (void)write_all_fd(target_fd, msg, len);
+    rc = write_all_fd(target_fd, msg, len);
   }
   if (dup_fd >= 0) close(dup_fd);
+  return rc;
 }
 
 static void open_status_fd_locked(void) {
@@ -732,7 +734,22 @@ static void note_late_observation_locked(void) {
   if (atomic_load_explicit(&g_rt_mode, memory_order_relaxed) != TMT_MODE_BASELINE) return;
   if (atomic_exchange_explicit(&g_rt.post_flush_obs, 1u, memory_order_acq_rel) != 0u) return;
   const char msg[] = "LATE_OBS\n";
-  write_status_marker(msg, sizeof(msg) - 1);
+  if (write_status_marker(msg, sizeof(msg) - 1) == 0) return;
+  /* Fallback if the target closed status_fd before teardown: create a dedicated rt-late marker. */
+  if (g_rt.trace_dir[0]) {
+    char lpath[1280];
+    int pn = snprintf(lpath, sizeof(lpath), "%s/rt-late-%ld-%lx.log",
+                      g_rt.trace_dir, (long)getpid(), (unsigned long)(uintptr_t)&g_rt);
+    if (pn > 0 && (size_t)pn < sizeof(lpath)) {
+      int lfd = open(lpath, O_CREAT | O_WRONLY | O_APPEND | O_CLOEXEC, 0600);
+      if (lfd >= 0) {
+        int wr = write_all_fd(lfd, msg, sizeof(msg) - 1);
+        close(lfd);
+        if (wr == 0) return;
+      }
+    }
+  }
+  atomic_store_explicit(&g_rt.post_flush_obs, 0u, memory_order_release);
 }
 
 static inline void record_replay_target(uint32_t site_id, uint32_t dom, uint32_t op,

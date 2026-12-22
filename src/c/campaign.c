@@ -46,6 +46,7 @@ typedef struct trace_summary_s {
   char missing_done_prog[40];    /* its program name ("" when unknown) */
   bool any_alive_fork_child;
   int alive_fork_child_count;
+  bool any_late_obs;
   bool any_corrupt_done;
   bool any_error_marker;
   bool any_overflow_or_reentrant;
@@ -338,12 +339,14 @@ static void collect_trace_dir(const char *tdir, uint64_t expected_build_id,
           free(sdata);
         }
         if (only_late_obs) {
-          ts->any_missing_fork_done = true;
+          ts->any_late_obs = true;
         } else {
           ts->any_error_marker = true;
         }
       }
       close(sfd);
+    } else if (strncmp(name, "rt-late-", 8) == 0 && nl > 12 && strcmp(name + nl - 4, ".log") == 0) {
+      ts->any_late_obs = true;
     }
   }
 
@@ -2554,59 +2557,24 @@ static void collect_ext_include_cb(const char *path, void *data) {
 }
 
 static void append_external_includes_fingerprint(const char *workdir, uint64_t build_id,
-                                                 const char *abs_proj, const tmt_mutant_list *mutants,
+                                                 const char *abs_proj, bool is_source_only,
+                                                 const char *compile_key, bool quiet,
                                                  tmt_strbuf *sb) {
   size_t ctx_count = 0;
   tmt_header_context *contexts = tmt_header_contexts_load(workdir, build_id, &ctx_count);
+  if (is_source_only && compile_key && compile_key[0]) {
+    contexts = tmt_compile_records_merge(abs_proj, compile_key, contexts, &ctx_count);
+  }
   if (!contexts || ctx_count == 0) {
     tmt_header_contexts_free(contexts, ctx_count);
     return;
   }
 
-  /* Collect unique realpaths of files that actually have mutants in this run. */
-  char **target_reals = NULL;
-  size_t nt = 0, cap_t = 0;
-  for (size_t i = 0; i < mutants->count; i++) {
-    char joined[PATH_MAX], resolved[PATH_MAX];
-    int n = snprintf(joined, sizeof(joined), "%s/%s", abs_proj, mutants->items[i].file);
-    if (n <= 0 || (size_t)n >= sizeof(joined)) continue;
-    if (!realpath(joined, resolved)) continue;
-    bool dup = false;
-    for (size_t k = 0; k < nt; k++) {
-      if (strcmp(target_reals[k], resolved) == 0) { dup = true; break; }
-    }
-    if (!dup) {
-      if (nt >= cap_t) {
-        size_t ncap = cap_t ? cap_t * 2 : 16;
-        char **np = (char **)realloc(target_reals, ncap * sizeof(*np));
-        if (!np) break;
-        target_reals = np;
-        cap_t = ncap;
-      }
-      char *s = strdup(resolved);
-      if (s) target_reals[nt++] = s;
-    }
-  }
-
   ext_inc_list ext = { .abs_proj = abs_proj, .proj_len = strlen(abs_proj) };
   for (size_t ci = 0; ci < ctx_count; ci++) {
     tmt_header_context *ctx = &contexts[ci];
-    bool relevant = false;
-    for (size_t k = 0; k < nt && !relevant; k++) {
-      if (strcmp(ctx->source, target_reals[k]) == 0) relevant = true;
-    }
-    if (!relevant && nt > 0) {
-      /* Also include TUs that include any target header */
-      for (size_t k = 0; k < nt && !relevant; k++) {
-        size_t tlen = strlen(target_reals[k]);
-        if (tlen > 2 && (strcmp(target_reals[k] + tlen - 2, ".h") == 0 ||
-                         (tlen > 4 && strcmp(target_reals[k] + tlen - 4, ".hpp") == 0))) {
-          if (tmt_header_context_find(ctx, 1, target_reals[k]) != NULL) relevant = true;
-        }
-      }
-    }
-    if (!relevant) continue;
-    /* Record the effective compiler arguments for this target TU */
+    /* Record effective compiler arguments and transitive external includes for every TU in the
+       build (including test TUs, whose external headers can also change assertions). */
     sb_appendf(sb, "|TU:%zu:%s", strlen(ctx->source), ctx->source);
     for (int a = 0; a < ctx->argc; a++) {
       sb_appendf(sb, "|A%zu:%s", strlen(ctx->args[a]), ctx->args[a]);
@@ -2614,7 +2582,8 @@ static void append_external_includes_fingerprint(const char *workdir, uint64_t b
     ext.base_dir = ctx->directory;
     tmt_scan_opts sopts = { .visit_include = collect_ext_include_cb, .include_data = &ext };
     tmt_site_list dummy;
-    if (tmt_ast_scan_file(ctx->input_path, ctx->source, ctx->args, ctx->argc, &sopts, &dummy) != 0) {
+    if (tmt_ast_scan_file(ctx->input_path, ctx->source, ctx->args, ctx->argc, &sopts, &dummy) != 0 ||
+        dummy.parse_errors > 0) {
       ext.incomplete = true;
     }
     tmt_site_list_free(&dummy);
@@ -2631,13 +2600,14 @@ static void append_external_includes_fingerprint(const char *workdir, uint64_t b
     }
   }
   if (ext.incomplete) {
+    if (!quiet) {
+      fprintf(stderr, "[tmtc] note: external include graph was incomplete; checkpoint reuse disabled for this run\n");
+    }
     /* Never reuse a checkpoint when external includes could not be fully hashed */
     sb_appendf(sb, "|XH_INCOMPLETE:%ld:%" PRIu64, (long)getpid(), build_id);
   }
   for (size_t i = 0; i < ext.count; i++) free(ext.items[i]);
   free(ext.items);
-  for (size_t k = 0; k < nt; k++) free(target_reals[k]);
-  free(target_reals);
   tmt_header_contexts_free(contexts, ctx_count);
 }
 
@@ -3039,7 +3009,7 @@ static void *eval_worker_fn(void *arg) {
     }
 
     bool shortcuts_ok = tmt_baseline_shortcuts_allowed(
-        false, wp->base_ts->any_missing_fork_done || wp->base_ts->any_alive_fork_child);
+        false, wp->base_ts->any_missing_fork_done || wp->base_ts->any_alive_fork_child || wp->base_ts->any_late_obs);
     const tmt_rt_slot *bslot = (m->site_id < TMT_RT_MAX_SITES) ? &wp->base_ts->slots[m->site_id] : NULL;
     if (!bslot || (!bslot->reached && bslot->count == 0)) {
       if (!wp->cfg->verify_unreached && shortcuts_ok) {
@@ -4611,7 +4581,16 @@ static int run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_s
     return 1;
   }
 
-  /* Reject non-baseline or unreadable --write-baseline targets up front before running a long campaign */
+  /* Reject non-baseline or unreadable --baseline / --write-baseline targets up front */
+  if (cfg->baseline_path[0]) {
+    char berr[256] = "";
+    tmt_mutant_list empty_m = {0};
+    if (tmt_baseline_apply(cfg->baseline_path, &empty_m, berr, sizeof(berr)) != 0) {
+      stats->baseline_failed = true;
+      snprintf(stats->baseline_error, sizeof(stats->baseline_error), "%s", berr);
+      return 1;
+    }
+  }
   if (cfg->write_baseline_path[0]) {
     char berr[256] = "";
     if (tmt_baseline_validate_write_target(cfg->write_baseline_path, cfg->replace_baseline,
@@ -4695,8 +4674,8 @@ static int run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_s
   char *targets_text = NULL; /* ... and what it held, which the build must not change */
   size_t targets_len = 0;
   snprintf(env_cxx, sizeof(env_cxx), "CXX=%s/tmt-cxx", bin_dir);
-  snprintf(eff_cfg.source_cc, sizeof(eff_cfg.source_cc), "%s/tmt-source-cc", bin_dir);
   if (is_source_only) {
+    snprintf(eff_cfg.source_cc, sizeof(eff_cfg.source_cc), "%s/tmt-source-cc", bin_dir);
     snprintf(env_cc, sizeof(env_cc), "CC=%s", cfg->source_cc);
   } else {
     snprintf(env_cc, sizeof(env_cc), "CC=%s/tmt-cc", bin_dir);
@@ -5407,6 +5386,10 @@ static int run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_s
         base_ts.alive_fork_child_count += fts.alive_fork_child_count;
         tf_cov[ti].has_missing_fork_done = true;
       }
+      if (fts.any_late_obs) {
+        base_ts.any_late_obs = true;
+        tf_cov[ti].has_missing_fork_done = true;
+      }
       if (fts.any_corrupt_done) base_ts.any_corrupt_done = true;
       if (fts.any_error_marker) base_ts.any_error_marker = true;
       if (fts.any_overflow_or_reentrant) base_ts.any_overflow_or_reentrant = true;
@@ -5519,7 +5502,7 @@ static int run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_s
     return 3;
   }
 
-  bool any_fork_incomplete = base_ts.any_missing_fork_done || base_ts.any_alive_fork_child;
+  bool any_fork_incomplete = base_ts.any_missing_fork_done || base_ts.any_alive_fork_child || base_ts.any_late_obs;
   if (any_fork_incomplete && !cfg->quiet) {
     if (base_ts.any_missing_fork_done && base_ts.any_alive_fork_child) {
       fprintf(stderr,
@@ -5531,11 +5514,15 @@ static int run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_s
               "[tmtc] note: %d forked or started child trace(s) exited without .done (e.g. exec/_exit/a signal; "
               "%d started by a traced process); disabling baseline shortcuts and replaying probe mutants\n",
               base_ts.missing_fork_done_count, base_ts.missing_exec_done_count);
-    } else {
+    } else if (base_ts.any_alive_fork_child) {
       fprintf(stderr,
               "[tmtc] note: %d alive un-exec'd forked child group(s) still running at baseline exit; "
               "disabling baseline shortcuts and replaying probe mutants\n",
               base_ts.alive_fork_child_count);
+    } else if (base_ts.any_late_obs) {
+      fprintf(stderr,
+              "[tmtc] note: probe observation(s) occurred during process teardown (atexit/destructor) after flush; "
+              "disabling baseline shortcuts and replaying probe mutants\n");
     }
   }
 
@@ -5603,7 +5590,7 @@ static int run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_s
     /* A test may behave differently with a TMPDIR of its own */
     sb_appendf(&fp_in, "|TD%d", cfg->shared_tmpdir ? 1 : 0);
     append_build_env_fingerprint(&fp_in);
-    append_external_includes_fingerprint(workdir, build_id, abs_proj, mutants, &fp_in);
+    append_external_includes_fingerprint(workdir, build_id, abs_proj, is_source_only, compile_key, cfg->quiet, &fp_in);
     if (is_source_only) sb_append_str(&fp_in, "|SO1");
     if (cfg->has_test_killed_exit) {
       sb_appendf(&fp_in, "|TKE:%016" PRIx64 ":%016" PRIx64,

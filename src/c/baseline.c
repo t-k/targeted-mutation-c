@@ -30,16 +30,18 @@ static char *read_fd_all(int fd, size_t *out_len);
 static int read_baseline(const char *path, bool writing, bool replace, char **out, char *err, size_t cap) {
   *out = NULL;
   struct stat st;
-  if (lstat(path, &st) != 0) {
+  int st_rc = writing ? lstat(path, &st) : stat(path, &st);
+  if (st_rc != 0) {
     if (writing && errno == ENOENT) return 0;
     snprintf(err, cap, "cannot stat baseline file '%s': %s", path, strerror(errno));
     return -1;
   }
   if (!S_ISREG(st.st_mode)) {
-    snprintf(err, cap, "baseline '%s' must be a regular file (symlinks rejected)", path);
+    snprintf(err, cap, "baseline '%s' must be a regular file%s", path, writing ? " (symlinks rejected)" : "");
     return -1;
   }
-  int fd = open(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+  int oflags = O_RDONLY | O_NONBLOCK | O_CLOEXEC | (writing ? O_NOFOLLOW : 0);
+  int fd = open(path, oflags);
   struct stat opened;
   size_t len = 0;
   char *buf = NULL;
@@ -56,14 +58,22 @@ static int read_baseline(const char *path, bool writing, bool replace, char **ou
     return -1;
   }
   if (memchr(buf, '\0', len)) goto invalid;
-  bool recognized = len == 0;
+  bool recognized = (!writing && len == 0);
+  bool saw_header = false;
   for (char *line = buf; *line;) {
     char *nl = strchr(line, '\n');
     char *end = nl ? nl : line + strlen(line);
     if (end > line && end[-1] == '\r') end--;
     size_t n = (size_t)(end - line);
     if (n >= sizeof(BASELINE_PREFIX) - 1 && !memcmp(line, BASELINE_PREFIX, sizeof(BASELINE_PREFIX) - 1)) {
-      if (n == sizeof(BASELINE_HEADER) - 1 && !memcmp(line, BASELINE_HEADER, n)) recognized = true;
+      if (n == sizeof(BASELINE_HEADER) - 1 && !memcmp(line, BASELINE_HEADER, n)) {
+        recognized = true;
+        saw_header = true;
+      } else {
+        goto invalid;
+      }
+    } else if (saw_header && n > 0 && line[0] == '#') {
+      /* Allow user comment lines after a valid schema header */
     } else if (n >= 5 && !memcmp(line, "BLV2\t", 5)) {
       const char *id = line + 5;
       const char *tab = memchr(id, '\t', n - 5);

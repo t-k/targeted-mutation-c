@@ -38,10 +38,16 @@ def test_1_baseline_protection(tmp: Path):
         assert r.returncode == 1, (extra, r.returncode, r.stderr)
         assert lib_c.read_text() == orig_lib, "lib.c was modified!"
 
-    # #include-only header file rejected
+    # #include-only header file and existing empty file rejected
     r = run_cmd(base_cmd + ["--write-baseline", str(hdr_only)], cwd=proj)
     assert r.returncode == 1, (r.returncode, r.stderr)
     assert hdr_only.read_text() == orig_hdr
+
+    empty_file = proj / "empty.txt"
+    empty_file.write_text("")
+    r = run_cmd(base_cmd + ["--write-baseline", str(empty_file)], cwd=proj)
+    assert r.returncode == 1, (r.returncode, r.stderr)
+    assert empty_file.read_text() == ""
 
     # --baseline lib.c (read side) rejected
     r = run_cmd(base_cmd + ["--baseline", str(lib_c)], cwd=proj)
@@ -192,13 +198,15 @@ def test_5_checkpoint_ext_header_and_env(tmp: Path):
     ext_dir = tmp / "t5_ext"
     ext_dir.mkdir()
     ext_h = ext_dir / "ext.h"
-    ext_h.write_text("#define THRESH 3\n")
+    ext_h.write_text("#define CHECK_BOUND 1\n")
 
     proj = tmp / "t5_proj"
     proj.mkdir()
-    (proj / "lib.c").write_text('#include "ext.h"\nint f(int a) { return a < THRESH; }\n')
+    (proj / "lib.c").write_text('#include "ext.h"\nint f(int a) { return a < 3; }\n')
     (proj / "main.c").write_text(
-        "int f(int a);\nint main(void) { return (f(2) == 1 && f(3) == 0) ? 0 : 1; }\n"
+        '#include "ext.h"\n'
+        "int f(int a);\n"
+        "int main(void) { if (f(2) != 1) return 1; if (CHECK_BOUND && f(3) != 0) return 1; return 0; }\n"
     )
     ckpt = tmp / "t5.ckpt"
     env = os.environ.copy()
@@ -209,29 +217,23 @@ def test_5_checkpoint_ext_header_and_env(tmp: Path):
         "--build-cmd", "$CC -std=c11 $CFLAGS main.c lib.c -o app", "--test-cmd", "./app", "lib.c",
     ]
     r1 = run_cmd(cmd, cwd=proj, env=env)
-    assert r1.returncode in (0, 2), (r1.returncode, r1.stderr)
+    assert r1.returncode == 0, (r1.returncode, r1.stderr)
     rep1 = json.loads(r1.stdout)
     assert rep1["summary"]["killed"] > 0 and rep1["summary"]["survived"] == 0, rep1
 
-    # Change external header: checkpoint must invalidate (not reuse stale 100% score)
-    ext_h.write_text("#define THRESH 4\n")
-    (proj / "main.c").write_text(
-        "int f(int a);\nint main(void) { return (f(2) == 1 && f(4) == 0) ? 0 : 1; }\n"
-    )
+    # Change ONLY the external header (no project file changes): checkpoint must invalidate!
+    ext_h.write_text("#define CHECK_BOUND 0\n")
     r2 = run_cmd(cmd, cwd=proj, env=env)
     assert r2.returncode == 2, (r2.returncode, r2.stderr)
     rep2 = json.loads(r2.stdout)
     assert rep2["summary"]["survived"] > 0, rep2
 
-    # Revert main.c and change CFLAGS only (with external header matching THRESH=3 via -D)
-    ext_h.write_text("#ifndef THRESH\n#define THRESH 3\n#endif\n")
-    (proj / "main.c").write_text(
-        "int f(int a);\nint main(void) { return (f(2) == 1 && f(4) == 0) ? 0 : 1; }\n"
-    )
-    env["CFLAGS"] = f"-I{ext_dir} -DTHRESH=3"
+    # Change ONLY CFLAGS (-DCHECK_BOUND=1 vs -DCHECK_BOUND=0) with header allowing override
+    ext_h.write_text("#ifndef CHECK_BOUND\n#define CHECK_BOUND 1\n#endif\n")
+    env["CFLAGS"] = f"-I{ext_dir} -DCHECK_BOUND=1"
     r3 = run_cmd(cmd, cwd=proj, env=env)
-    assert r3.returncode in (0, 2), (r3.returncode, r3.stderr)
-    env["CFLAGS"] = f"-I{ext_dir} -DTHRESH=4"
+    assert r3.returncode == 0, (r3.returncode, r3.stderr)
+    env["CFLAGS"] = f"-I{ext_dir} -DCHECK_BOUND=0"
     r4 = run_cmd(cmd, cwd=proj, env=env)
     assert r4.returncode == 2, (r4.returncode, r4.stderr)
     print("[audit] #5 checkpoint external header and CFLAGS invalidation verified.")

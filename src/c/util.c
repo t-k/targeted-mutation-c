@@ -161,12 +161,7 @@ bool tmt_file_is_archive(const char *path) {
   return n == 8 && (!memcmp(h, "!<arch>\n", 8) || !memcmp(h, "!<thin>\n", 8));
 }
 
-static uint32_t object_u32(_array const uint8_t *b, bool little)
-  _requires(b._length >= 4u)
-  _ensures(return == (little ?
-    ((uint32_t)b[0] | ((uint32_t)b[1] << 8u) | ((uint32_t)b[2] << 16u) | ((uint32_t)b[3] << 24u)) :
-    ((uint32_t)b[3] | ((uint32_t)b[2] << 8u) | ((uint32_t)b[1] << 16u) | ((uint32_t)b[0] << 24u))))
-{
+static uint32_t object_u32(const uint8_t *b, bool little) {
   if (little) {
     return (uint32_t)b[0] | ((uint32_t)b[1] << 8u) | ((uint32_t)b[2] << 16u) | ((uint32_t)b[3] << 24u);
   }

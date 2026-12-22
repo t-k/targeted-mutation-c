@@ -789,6 +789,15 @@ int tmt_source_replay_mutant(const tmt_config *cfg, const char *abs_proj, const 
 
   const char *real_cc = cfg->source_cc[0] ? cfg->source_cc : getenv("TMT_REAL_CC");
   const char *real_cxx = getenv("TMT_REAL_CXX");
+  char source_cxx[1200] = "";
+  if (cfg->source_cc[0]) {
+    /* Pair tmt-source-cc with its sibling tmt-cxx so C++-only builds are also recorded and protected. */
+    const char *slash = strrchr(cfg->source_cc, '/');
+    if (slash && (size_t)(slash - cfg->source_cc) + 10 < sizeof(source_cxx)) {
+      snprintf(source_cxx, sizeof(source_cxx), "%.*s/tmt-cxx", (int)(slash - cfg->source_cc), cfg->source_cc);
+      real_cxx = source_cxx;
+    }
+  }
 #ifdef __APPLE__
   if (!real_cc || !real_cc[0]) real_cc = "/usr/bin/clang";
   if (!real_cxx || !real_cxx[0]) real_cxx = "/usr/bin/clang++";
@@ -796,18 +805,18 @@ int tmt_source_replay_mutant(const tmt_config *cfg, const char *abs_proj, const 
   if (!real_cc || !real_cc[0]) real_cc = "cc";
   if (!real_cxx || !real_cxx[0]) real_cxx = "c++";
 #endif
-  char env_cc[1200], env_cxx[512];
+  char env_cc[1200], env_cxx[1240];
   snprintf(env_cc, sizeof(env_cc), "CC=%s", real_cc);
   snprintf(env_cxx, sizeof(env_cxx), "CXX=%s", real_cxx);
   char rec_path[1320] = "", real_iso[PATH_MAX] = "";
   char env_rec[1400] = "", env_orig_root[PATH_MAX + 32] = "", env_copy_root[PATH_MAX + 32] = "";
+  if (!realpath(iso_dir, real_iso)) snprintf(real_iso, sizeof(real_iso), "%s", iso_dir);
+  snprintf(env_orig_root, sizeof(env_orig_root), "TMT_REPLAY_ORIG_ROOT=%s", abs_proj);
+  snprintf(env_copy_root, sizeof(env_copy_root), "TMT_REPLAY_COPY_ROOT=%s", real_iso);
   if (m) {
-    if (!realpath(iso_dir, real_iso)) snprintf(real_iso, sizeof(real_iso), "%s", iso_dir);
     snprintf(rec_path, sizeof(rec_path), "%s.rec", iso_dir);
     unlink(rec_path);
     snprintf(env_rec, sizeof(env_rec), "TMT_REPLAY_RECORD_FILE=%s", rec_path);
-    snprintf(env_orig_root, sizeof(env_orig_root), "TMT_REPLAY_ORIG_ROOT=%s", abs_proj);
-    snprintf(env_copy_root, sizeof(env_copy_root), "TMT_REPLAY_COPY_ROOT=%s", real_iso);
   }
   /* Messages in English, the rest of the locale as it was: whether a process of the build was
      stopped by a signal is read from what make and the compiler drivers print. LC_ALL would
@@ -822,11 +831,9 @@ int tmt_source_replay_mutant(const tmt_config *cfg, const char *abs_proj, const 
   size_t nb = 0;
   benv[nb++] = env_cc;
   benv[nb++] = env_cxx;
-  if (m) {
-    benv[nb++] = env_rec;
-    benv[nb++] = env_orig_root;
-    benv[nb++] = env_copy_root;
-  }
+  benv[nb++] = env_orig_root;
+  benv[nb++] = env_copy_root;
+  if (m) benv[nb++] = env_rec;
   benv[nb++] = "LC_MESSAGES=C";
   const char *lc_all = getenv("LC_ALL");
   if (lc_all && lc_all[0]) {
@@ -911,7 +918,35 @@ int tmt_source_replay_mutant(const tmt_config *cfg, const char *abs_proj, const 
              "isolated build succeeded without compiling any source in the mutated copy");
     return 0;
   }
-  if (m && bres.exit_code == 0 && !bres.timed_out && bres.term_sig == 0 && rec_entries == 0) {
+  if (m && bres.exit_code == 0 && !bres.timed_out && bres.term_sig == 0 && rec_entries > 0 && !saw_target_in_copy) {
+    /* If the target is a standalone C/C++ translation unit that was compiled directly in the
+       baseline, compiling only some other TU in the copy means the target's stale object was reused. */
+    size_t flen = strlen(m->file);
+    bool is_tu_src = (flen > 2 && strcmp(m->file + flen - 2, ".c") == 0) ||
+                     (flen > 3 && strcmp(m->file + flen - 3, ".cc") == 0) ||
+                     (flen > 4 && (strcmp(m->file + flen - 4, ".cpp") == 0 || strcmp(m->file + flen - 4, ".cxx") == 0));
+    if (is_tu_src) {
+      char orig_target[PATH_MAX], joined_orig[PATH_MAX];
+      bool target_compiled_in_baseline = false;
+      if (join_path(joined_orig, sizeof(joined_orig), abs_proj, m->file) && realpath(joined_orig, orig_target)) {
+        size_t hcnt = 0;
+        tmt_header_context *hctx = tmt_header_contexts_load(workdir, 0, &hcnt);
+        for (size_t hi = 0; hi < hcnt; hi++) {
+          if (strcmp(hctx[hi].source, orig_target) == 0) { target_compiled_in_baseline = true; break; }
+        }
+        tmt_header_contexts_free(hctx, hcnt);
+      }
+      if (target_compiled_in_baseline) {
+        iso_rm_rf(iso_dir);
+        *out_verdict = TMT_V_ERROR;
+        snprintf(out_evidence, 32, "source-replay");
+        snprintf(out_detail, 256,
+                 "isolated build compiled other files but did not recompile mutated target '%s'", m->file);
+        return 0;
+      }
+    }
+  }
+  if (m && bres.exit_code == 0 && !bres.timed_out && bres.term_sig == 0 && rec_entries == 0 && cfg->source_cc[0]) {
     /* If the baseline build recorded compiler invocations via our wrapper, an isolated rebuild
        that compiles nothing at all (e.g. Make saw an absolute-path target as up-to-date) cannot
        have tested the mutated copy. */
@@ -935,7 +970,6 @@ int tmt_source_replay_mutant(const tmt_config *cfg, const char *abs_proj, const 
       return 0;
     }
   }
-  (void)saw_target_in_copy;
   if (bres.exit_code != 0 || bres.timed_out) keep_check_tail(m, &bres);
   if (bres.timed_out) {
     /* Out of time is not a compiler that rejected the mutant: no verdict, and the run is incomplete

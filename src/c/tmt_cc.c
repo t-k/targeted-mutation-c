@@ -2512,10 +2512,26 @@ static bool command_compiles(const dep_args *d) {
   return true;
 }
 
+/* Check whether an output path (which may not exist yet) points inside orig and outside copy. */
+static bool output_path_is_foreign(const char *path, const char *orig, const char *copy) {
+  if (!path || !path[0] || strcmp(path, "-") == 0 || strcmp(path, "/dev/null") == 0) return false;
+  char resolved[PATH_MAX];
+  if (realpath(path, resolved)) {
+    return path_under(resolved, orig) && !path_under(resolved, copy);
+  }
+  char parent_buf[PATH_MAX];
+  snprintf(parent_buf, sizeof(parent_buf), "%s", path);
+  char *dir = dirname(parent_buf);
+  if (realpath(dir, resolved)) {
+    return path_under(resolved, orig) && !path_under(resolved, copy);
+  }
+  return false;
+}
+
 /* A command of a build replayed in a copy of the project. The sources it compiles are added to file,
    "<real path>\t<argument>" each, the proof that the mutated copy took part in the build. False when
-   the command is to be refused: it names a source of the original project (TMT_REPLAY_ORIG_ROOT)
-   outside the copy (TMT_REPLAY_COPY_ROOT), so it would test unmutated code and write into the
+   the command is to be refused: it names a source or output of the original project (TMT_REPLAY_ORIG_ROOT)
+   outside the copy (TMT_REPLAY_COPY_ROOT), so it would test unmutated code or write into the
    original's outputs, beside other replays */
 static bool record_replay_compile(int argc, char **argv, const char *file) {
   const char *orig = getenv("TMT_REPLAY_ORIG_ROOT"), *copy = getenv("TMT_REPLAY_COPY_ROOT");
@@ -2531,6 +2547,33 @@ static bool record_replay_compile(int argc, char **argv, const char *file) {
   bool compiles = command_compiles(&deps), allowed = true;
   tmt_strbuf lines;
   sb_init(&lines);
+  if (check) {
+    /* Also reject output paths (-o, --output, -MF, -Wp,-MMD,...) pointing into the original tree. */
+    for (int i = 0; i < deps.rest.count; i++) {
+      const char *a = deps.rest.items[i];
+      const char *out_target = NULL;
+      if ((strcmp(a, "-o") == 0 || strcmp(a, "--output") == 0) && i + 1 < deps.rest.count) {
+        out_target = deps.rest.items[++i];
+      } else if (strncmp(a, "--output=", 9) == 0) {
+        out_target = a + 9;
+      } else if (a[0] == '-' && a[1] == 'o' && a[2] != '\0' && strcmp(a, "-object") != 0 &&
+                 strncmp(a, "-objcmt-", 8) != 0 && strncmp(a, "-object-file-name", 17) != 0) {
+        out_target = a + 2;
+      }
+      if (out_target && output_path_is_foreign(out_target, orig, copy)) {
+        char clean[PATH_MAX];
+        tmt_sanitize_terminal(out_target, clean, sizeof(clean));
+        fprintf(stderr, "tmt-cc: refused: isolated build writes output %s inside the original project tree\n", clean);
+        allowed = false;
+      }
+    }
+    if (deps.file[0] && output_path_is_foreign(deps.file, orig, copy)) {
+      char clean[PATH_MAX];
+      tmt_sanitize_terminal(deps.file, clean, sizeof(clean));
+      fprintf(stderr, "tmt-cc: refused: isolated build writes dependency file %s inside the original project tree\n", clean);
+      allowed = false;
+    }
+  }
   for (int i = 0; i < srcs.count; i++) {
     char abs_src[PATH_MAX], clean[PATH_MAX];
     if (!realpath(srcs.items[i], abs_src)) continue; /* the compiler says so */
@@ -2550,7 +2593,7 @@ static bool record_replay_compile(int argc, char **argv, const char *file) {
     }
     sb_append(&lines, "\n", 1);
   }
-  if (lines.len) {
+  if (file && file[0] && lines.len) {
     int fd = open(file, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC | O_NOFOLLOW, 0600);
     bool ok = fd >= 0 && lock_fd(fd, true) && write(fd, lines.data, lines.len) == (ssize_t)lines.len;
     if (!ok) fprintf(stderr, "tmt-cc: cannot record the compile in %s: %s\n", file, strerror(errno));
@@ -2576,7 +2619,8 @@ int tmt_cc_main(int argc, char **argv, bool is_cxx, bool record_only) {
   /* Before anything of a session: a replayed build may run this wrapper from a configured build
      tree (CMakeCache.txt) with no session around it */
   const char *replay_record = getenv("TMT_REPLAY_RECORD_FILE");
-  if (replay_record && replay_record[0]) {
+  const char *replay_orig = getenv("TMT_REPLAY_ORIG_ROOT");
+  if ((replay_record && replay_record[0]) || (replay_orig && replay_orig[0])) {
     if (!record_replay_compile(argc, argv, replay_record)) return 1;
     argv[0] = (char *)real_cc;
     return run_argv_sync(argv);
@@ -2839,6 +2883,14 @@ int tmt_cc_main(int argc, char **argv, bool is_cxx, bool record_only) {
           }
           out_state obj_before = { .exists = false };
           obj_before.exists = stat(obj_path, &obj_before.st) == 0;
+          char dep_path[1024] = "";
+          out_state def_dep_before = { .exists = false };
+          out_state mf_dep_before = { .exists = false };
+          if (has_dep_gen && !dep_to_stdout) {
+            default_dep_path(obj_path, dep_path, sizeof(dep_path));
+            def_dep_before.exists = stat(dep_path, &def_dep_before.st) == 0;
+            if (explicit_mf) mf_dep_before.exists = stat(explicit_mf, &mf_dep_before.st) == 0;
+          }
           char first_err[512];
           int rc = run_argv_first_error(cc_cmd.items, first_err, sizeof(first_err));
           av_free(&cc_cmd);
@@ -2857,12 +2909,20 @@ int tmt_cc_main(int argc, char **argv, bool is_cxx, bool record_only) {
                 fix_depfile(stdout_dep, tmp_c, c_inputs.items[0], NULL, NULL, rt_dir);
                 print_dep_file(stdout_dep);
               } else {
-                /* The compiler decides which of the two it writes: clang takes no file name from
-                   -Wp,-MMD,-MF,f or -Wp,-MMD,f,-DX */
-                char dep_path[1024];
-                default_dep_path(obj_path, dep_path, sizeof(dep_path));
-                if (explicit_mf) fix_depfile(explicit_mf, tmp_c, c_inputs.items[0], NULL, NULL, rt_dir);
-                fix_depfile(dep_path, tmp_c, c_inputs.items[0], NULL, NULL, rt_dir);
+                /* Fix only the dependency file(s) actually created or modified by this compile. */
+                struct stat after_st;
+                bool mf_updated = explicit_mf && stat(explicit_mf, &after_st) == 0 &&
+                                  state_changed(&mf_dep_before, &after_st);
+                if (mf_updated) {
+                  fix_depfile(explicit_mf, tmp_c, c_inputs.items[0], NULL, NULL, rt_dir);
+                } else if (dep_path[0] && stat(dep_path, &after_st) == 0 &&
+                           state_changed(&def_dep_before, &after_st)) {
+                  fix_depfile(dep_path, tmp_c, c_inputs.items[0], NULL, NULL, rt_dir);
+                } else if (explicit_mf) {
+                  fix_depfile(explicit_mf, tmp_c, c_inputs.items[0], NULL, NULL, rt_dir);
+                } else if (dep_path[0]) {
+                  fix_depfile(dep_path, tmp_c, c_inputs.items[0], NULL, NULL, rt_dir);
+                }
               }
             }
             if (capture_headers) record_header_contexts(workdir, build_id, &args, &clang_parse_flags, NULL);
