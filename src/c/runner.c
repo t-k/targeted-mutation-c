@@ -1037,7 +1037,7 @@ static int runner_exec(tmt_setup_progress *phase, const char *cmd, const char *c
     if (cwd && cwd[0] && chdir(cwd) != 0) child_launch_failure(launch[1], -errno, 126);
     if (network_none) {
 #ifdef __APPLE__
-      const char *profile = "(version 1)(allow default)(deny network-outbound)(allow network-outbound (local ip))";
+      const char *profile = "(version 1)(allow default)(deny network-outbound)(allow network-outbound (remote ip \"localhost:*\"))";
       char *argv_net[] = { "sandbox-exec", "-p", (char *)profile, "/bin/sh", "-c", (char *)cmd, NULL };
       WAIT_WHEN_LATE();
       execve("/usr/bin/sandbox-exec", argv_net, child_envp);

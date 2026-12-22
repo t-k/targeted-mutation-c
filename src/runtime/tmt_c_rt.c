@@ -727,27 +727,12 @@ static void note_site_overflow(void) {
   tmt_rt_in_probe = 0;
 }
 
-static void emit_post_flush_error(void) {
+/* The .done snapshot is frozen. Disable baseline shortcuts before releasing the lock. */
+static void note_late_observation_locked(void) {
+  if (atomic_load_explicit(&g_rt_mode, memory_order_relaxed) != TMT_MODE_BASELINE) return;
   if (atomic_exchange_explicit(&g_rt.post_flush_obs, 1u, memory_order_acq_rel) != 0u) return;
-  {
-    const char smsg[] = "POST_FLUSH_OBS\n";
-    write_status_marker(smsg, sizeof(smsg) - 1);
-  }
-  fprintf(stderr, "[TMT_RT_ERR] post_flush_obs build=%016llx pid=%ld\n",
-          (unsigned long long)g_rt.build_id, (long)g_rt.owner_pid);
-  if (g_rt.trace_dir[0]) {
-    char fail_path[1280];
-    int fn = snprintf(fail_path, sizeof(fail_path), "%s/err-%ld-%lx-postflush.fail",
-                      g_rt.trace_dir, (long)g_rt.owner_pid, (unsigned long)(uintptr_t)&g_rt);
-    if (fn > 0 && (size_t)fn < sizeof(fail_path)) {
-      int ffd = open(fail_path, O_CREAT | O_WRONLY | O_TRUNC, 0600);
-      if (ffd >= 0) {
-        const char msg[] = "POST_FLUSH_OBS\n";
-        write_all_fd(ffd, msg, sizeof(msg) - 1);
-        close(ffd);
-      }
-    }
-  }
+  const char msg[] = "LATE_OBS\n";
+  write_status_marker(msg, sizeof(msg) - 1);
 }
 
 static inline void record_replay_target(uint32_t site_id, uint32_t dom, uint32_t op,
@@ -758,15 +743,12 @@ static inline void record_replay_target(uint32_t site_id, uint32_t dom, uint32_t
                        (have & need) == need, 1)) {
     return;
   }
-  bool post_flush = false;
   uint8_t published = 0u;
   int old_cancel = PTHREAD_CANCEL_ENABLE;
   (void)pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &old_cancel);
   pthread_mutex_lock(&g_rt.mu);
-  if (g_rt.flushed) {
-    post_flush = true;
-  } else {
-    ensure_fork_start_emitted_locked();
+  ensure_fork_start_emitted_locked();
+  if (!g_rt.flushed) {
     if (site_id < TMT_RT_MAX_SITES) {
       tmt_rt_slot *s = &g_rt.slots[site_id];
       s->reached = 1;
@@ -780,10 +762,11 @@ static inline void record_replay_target(uint32_t site_id, uint32_t dom, uint32_t
       g_rt.overflow_sites++;
     }
   }
-  /* Persist event files synchronously under mutex (with thread cancellation disabled)
+  /* Event files remain authoritative even for probes first reached after flush.
+     Persist event files synchronously under mutex (with thread cancellation disabled)
      BEFORE publishing fast flags, so no concurrent thread can return from probe and
      _exit/exec before disk write finishes, and cancellation cannot leak g_rt.mu. */
-  if (!post_flush && g_rt.trace_dir[0]) {
+  if (g_rt.trace_dir[0]) {
     if (!g_rt.reached_emitted) {
       if (emit_event_file_locked("reached", "R\n", 2) == 0) {
         g_rt.reached_emitted = 1;
@@ -808,11 +791,10 @@ static inline void record_replay_target(uint32_t site_id, uint32_t dom, uint32_t
     if (g_rt.reached_emitted) published |= 1u;
     if (g_rt.diverged_emitted) published |= 2u;
     if (g_rt.overflow_emitted) published |= 4u;
-  } else if (!post_flush) {
+  } else {
     published = need;
   }
   pthread_mutex_unlock(&g_rt.mu);
-  if (post_flush) emit_post_flush_error();
   (void)pthread_setcancelstate(old_cancel, NULL);
   if (published) atomic_fetch_or_explicit(&g_rt.target_flags_fast, published, memory_order_release);
 }
@@ -822,12 +804,11 @@ static inline void record_baseline_u64(uint32_t site_id, uint32_t dom, uint32_t 
   if (__builtin_expect(fast_obs_u64_subsumed(site_id, lrank, rrank), 1)) {
     return;
   }
-  bool post_flush = false;
   int old_cancel = PTHREAD_CANCEL_ENABLE;
   (void)pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &old_cancel);
   pthread_mutex_lock(&g_rt.mu);
   if (g_rt.flushed) {
-    post_flush = true;
+    note_late_observation_locked();
   } else {
     ensure_fork_start_emitted_locked();
     if (site_id < TMT_RT_MAX_SITES) {
@@ -840,7 +821,6 @@ static inline void record_baseline_u64(uint32_t site_id, uint32_t dom, uint32_t 
     }
   }
   pthread_mutex_unlock(&g_rt.mu);
-  if (post_flush) emit_post_flush_error();
   (void)pthread_setcancelstate(old_cancel, NULL);
 }
 
@@ -1068,12 +1048,11 @@ int tmt_rt_cmp_f64(uint32_t site_id, double lhs, double rhs, uint32_t op) {
   else if (lhs == rhs) mask = TMT_MASK_EQ;
   else mask = TMT_MASK_ABOVE;
 
-  bool post_flush = false;
   int old_cancel = PTHREAD_CANCEL_ENABLE;
   (void)pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &old_cancel);
   pthread_mutex_lock(&g_rt.mu);
   if (g_rt.flushed) {
-    post_flush = true;
+    note_late_observation_locked();
   } else {
     ensure_fork_start_emitted_locked();
     if (site_id < TMT_RT_MAX_SITES) {
@@ -1090,7 +1069,6 @@ int tmt_rt_cmp_f64(uint32_t site_id, double lhs, double rhs, uint32_t op) {
     }
   }
   pthread_mutex_unlock(&g_rt.mu);
-  if (post_flush) emit_post_flush_error();
   (void)pthread_setcancelstate(old_cancel, NULL);
   tmt_rt_in_probe = 0;
   return orig;
@@ -1124,12 +1102,11 @@ int tmt_rt_cmp_ptr(uint32_t site_id, const void *lhs, const void *rhs, uint32_t 
     return res;
   }
 
-  bool post_flush = false;
   int old_cancel = PTHREAD_CANCEL_ENABLE;
   (void)pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &old_cancel);
   pthread_mutex_lock(&g_rt.mu);
   if (g_rt.flushed) {
-    post_flush = true;
+    note_late_observation_locked();
   } else {
     ensure_fork_start_emitted_locked();
     if (site_id < TMT_RT_MAX_SITES) {
@@ -1146,7 +1123,6 @@ int tmt_rt_cmp_ptr(uint32_t site_id, const void *lhs, const void *rhs, uint32_t 
     }
   }
   pthread_mutex_unlock(&g_rt.mu);
-  if (post_flush) emit_post_flush_error();
   (void)pthread_setcancelstate(old_cancel, NULL);
   tmt_rt_in_probe = 0;
   return orig;
@@ -1176,12 +1152,11 @@ uint32_t tmt_rt_logic_mode(uint32_t site_id) {
     return 0u;
   }
 
-  bool post_flush = false;
   int old_cancel = PTHREAD_CANCEL_ENABLE;
   (void)pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &old_cancel);
   pthread_mutex_lock(&g_rt.mu);
   if (g_rt.flushed) {
-    post_flush = true;
+    note_late_observation_locked();
   } else {
     ensure_fork_start_emitted_locked();
     if (site_id < TMT_RT_MAX_SITES) {
@@ -1194,7 +1169,6 @@ uint32_t tmt_rt_logic_mode(uint32_t site_id) {
     }
   }
   pthread_mutex_unlock(&g_rt.mu);
-  if (post_flush) emit_post_flush_error();
   (void)pthread_setcancelstate(old_cancel, NULL);
   tmt_rt_in_probe = 0;
   return 0u;

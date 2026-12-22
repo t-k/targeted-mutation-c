@@ -191,16 +191,76 @@ static int set_sanitizer_scope(tmt_config *cfg, const char *value, const char *s
   return -1;
 }
 
-static int set_sanitizer_baseline_timeout(tmt_config *cfg, const char *value, const char *source,
-                                          char *err, size_t err_cap) {
+static bool parse_bool_strict(const char *value, bool *out) {
+  if (strcmp(value, "true") == 0) *out = true;
+  else if (strcmp(value, "false") == 0) *out = false;
+  else return false;
+  return true;
+}
+
+static bool parse_nonneg_double_strict(const char *value, double *out) {
+  if (isspace((unsigned char)*value)) return false;
   char *end;
   errno = 0;
   double seconds = strtod(value, &end);
-  if (end == value || *end || errno == ERANGE || !isfinite(seconds) || seconds < 0) {
+  if (end == value || *end || errno == ERANGE || !isfinite(seconds) || seconds < 0) return false;
+  *out = seconds;
+  return true;
+}
+
+static bool parse_int_range_strict(const char *value, int min, int max, int *out) {
+  if (isspace((unsigned char)*value)) return false;
+  char *end;
+  errno = 0;
+  long n = strtol(value, &end, 10);
+  if (end == value || *end || errno == ERANGE || n < min || n > max) return false;
+  *out = (int)n;
+  return true;
+}
+
+static bool parse_jobs(const char *value, int *out) {
+  if (strcmp(value, "auto") != 0) return parse_int_range_strict(value, 1, 64, out);
+  long ncpu = sysconf(_SC_NPROCESSORS_ONLN);
+  *out = ncpu < 1 ? 1 : ncpu > 32 ? 32 : (int)ncpu;
+  return true;
+}
+
+static bool parse_network(const char *value, bool *none) {
+  if (strcmp(value, "none") == 0) *none = true;
+  else if (strcmp(value, "inherit") == 0) *none = false;
+  else return false;
+  return true;
+}
+
+static bool parse_line_range(const char *spec, tmt_line_range *range) {
+  const char *colon = strrchr(spec, ':');
+  if (!colon || colon == spec || !isdigit((unsigned char)colon[1])) return false;
+  size_t len = (size_t)(colon - spec);
+  if (len >= sizeof(range->path)) return false;
+  char *end;
+  errno = 0;
+  unsigned long first = strtoul(colon + 1, &end, 10);
+  if (errno == ERANGE || first == 0 || first > UINT32_MAX) return false;
+  unsigned long last = first;
+  if (*end == '-') {
+    if (!isdigit((unsigned char)end[1])) return false;
+    last = strtoul(end + 1, &end, 10);
+    if (errno == ERANGE || last < first || last > UINT32_MAX) return false;
+  }
+  if (*end) return false;
+  memcpy(range->path, spec, len);
+  range->path[len] = '\0';
+  range->first = (uint32_t)first;
+  range->last = (uint32_t)last;
+  return true;
+}
+
+static int set_sanitizer_baseline_timeout(tmt_config *cfg, const char *value, const char *source,
+                                          char *err, size_t err_cap) {
+  if (!parse_nonneg_double_strict(value, &cfg->sanitizer_baseline_timeout_sec)) {
     snprintf(err, err_cap, "%s expects nonnegative seconds (0 for no limit)", source);
     return -1;
   }
-  cfg->sanitizer_baseline_timeout_sec = seconds;
   cfg->sanitizer_baseline_timeout_source = source;
   return 0;
 }
@@ -426,6 +486,7 @@ int tmt_config_load_file(tmt_config *cfg, const char *path, char *err, size_t er
     char *v = eq + 1;
     trim_ws(k);
     unquote_str(v);
+    bool valid = true;
 
     if (strcmp(k, "build_cmd") == 0) {
       if (copy_cmd_value(cfg->build_cmd, TMT_CMD_MAX, v, path, lineno, "build_cmd", err, err_cap) != 0) {
@@ -518,10 +579,10 @@ int tmt_config_load_file(tmt_config *cfg, const char *path, char *err, size_t er
         return -1;
       }
     }
-    else if (strcmp(k, "jobs") == 0) cfg->jobs = atoi(v);
-    else if (strcmp(k, "timeout") == 0) cfg->timeout_sec = atof(v);
+    else if (strcmp(k, "jobs") == 0) valid = parse_jobs(v, &cfg->jobs);
+    else if (strcmp(k, "timeout") == 0) valid = parse_nonneg_double_strict(v, &cfg->timeout_sec);
     else if (strcmp(k, "baseline_timeout") == 0) {
-      cfg->baseline_timeout_sec = atof(v);
+      valid = parse_nonneg_double_strict(v, &cfg->baseline_timeout_sec);
       cfg->baseline_timeout_source = "baseline_timeout in tmt.toml";
     } else if (strcmp(k, "sanitizer_baseline_timeout") == 0) {
       if (set_sanitizer_baseline_timeout(cfg, v, "sanitizer_baseline_timeout in tmt.toml", err, err_cap) != 0) {
@@ -529,30 +590,40 @@ int tmt_config_load_file(tmt_config *cfg, const char *path, char *err, size_t er
         return -1;
       }
     }
-    else if (strcmp(k, "build_timeout") == 0) cfg->build_timeout_sec = atof(v);
-    else if (strcmp(k, "kill_grace") == 0) cfg->kill_grace_sec = atof(v);
+    else if (strcmp(k, "build_timeout") == 0) valid = parse_nonneg_double_strict(v, &cfg->build_timeout_sec);
+    else if (strcmp(k, "kill_grace") == 0) valid = parse_nonneg_double_strict(v, &cfg->kill_grace_sec);
     else if (strcmp(k, "min_score") == 0) {
       if (set_min_score(cfg, v, "min_score", err, err_cap) != 0) {
         free(buf);
         return -1;
       }
     }
-    else if (strcmp(k, "deterministic") == 0) cfg->deterministic = (strcmp(v, "true") == 0);
-    else if (strcmp(k, "timeout_as_killed") == 0) cfg->timeout_as_killed = (strcmp(v, "true") == 0);
-    else if (strcmp(k, "network") == 0) cfg->network_none = (strcmp(v, "none") == 0);
-    else if (strcmp(k, "isolate_tmpdir") == 0) cfg->shared_tmpdir = (strcmp(v, "false") == 0);
-    else if (strcmp(k, "restore_outputs") == 0) cfg->restore_outputs = (strcmp(v, "true") == 0);
-    else if (strcmp(k, "keep_instrumented_outputs") == 0) cfg->keep_instrumented_outputs = (strcmp(v, "true") == 0);
-    else if (strcmp(k, "source_only") == 0) cfg->source_only = (strcmp(v, "true") == 0);
+    else if (strcmp(k, "deterministic") == 0) valid = parse_bool_strict(v, &cfg->deterministic);
+    else if (strcmp(k, "timeout_as_killed") == 0) valid = parse_bool_strict(v, &cfg->timeout_as_killed);
+    else if (strcmp(k, "network") == 0) valid = parse_network(v, &cfg->network_none);
+    else if (strcmp(k, "isolate_tmpdir") == 0) {
+      bool isolate;
+      valid = parse_bool_strict(v, &isolate);
+      if (valid) cfg->shared_tmpdir = !isolate;
+    }
+    else if (strcmp(k, "restore_outputs") == 0) valid = parse_bool_strict(v, &cfg->restore_outputs);
+    else if (strcmp(k, "keep_instrumented_outputs") == 0) valid = parse_bool_strict(v, &cfg->keep_instrumented_outputs);
+    else if (strcmp(k, "source_only") == 0) valid = parse_bool_strict(v, &cfg->source_only);
     else if (strcmp(k, "profile") == 0) {
       cfg->profile_explicit = true;
       if (strcmp(v, "full") == 0) cfg->profile = TMT_PROFILE_FULL;
       else if (strcmp(v, "source-only") == 0) cfg->profile = TMT_PROFILE_SOURCE_ONLY;
       else if (strcmp(v, "conventional") == 0) cfg->profile = TMT_PROFILE_CONVENTIONAL;
       else if (strcmp(v, "logic") == 0) cfg->profile = TMT_PROFILE_LOGIC;
-      else cfg->profile = TMT_PROFILE_TARGETED;
+      else if (strcmp(v, "targeted") == 0) cfg->profile = TMT_PROFILE_TARGETED;
+      else valid = false;
     } else {
       snprintf(err, err_cap, "%s:%d: unknown config key '%s'", path, lineno, k);
+      free(buf);
+      return -1;
+    }
+    if (!valid) {
+      snprintf(err, err_cap, "%s:%d: invalid value '%s' for %s", path, lineno, v, k);
       free(buf);
       return -1;
     }
@@ -805,23 +876,16 @@ static int parse_split_args(int argc, char **argv, tmt_config *cfg, char *err, s
       snprintf(cfg->exclude_globs[cfg->exclude_count++], 256, "%s", argv[++i]);
     } else if (strcmp(a, "--lines") == 0 && i + 1 < argc) {
       const char *spec = argv[++i];
-      const char *colon = strrchr(spec, ':');
-      if (!colon) { snprintf(err, err_cap, "invalid --lines '%s' (expected PATH:FIRST[-LAST])", spec); return -1; }
       if (cfg->line_range_count >= TMT_LINE_RANGE_MAX) {
         snprintf(err, err_cap, "too many --lines ranges (maximum %d); join neighbouring lines into one range",
                  TMT_LINE_RANGE_MAX);
         return -1;
       }
-      {
-        tmt_line_range *r = &cfg->line_ranges[cfg->line_range_count++];
-        size_t plen = (size_t)(colon - spec);
-        if (plen >= sizeof(r->path)) plen = sizeof(r->path) - 1;
-        memcpy(r->path, spec, plen);
-        r->path[plen] = '\0';
-        const char *dash = strchr(colon + 1, '-');
-        r->first = (uint32_t)strtoul(colon + 1, NULL, 10);
-        r->last = dash ? (uint32_t)strtoul(dash + 1, NULL, 10) : r->first;
+      if (!parse_line_range(spec, &cfg->line_ranges[cfg->line_range_count])) {
+        snprintf(err, err_cap, "invalid --lines '%s' (expected PATH:FIRST[-LAST])", spec);
+        return -1;
       }
+      cfg->line_range_count++;
     } else if (strcmp(a, "--since") == 0 && i + 1 < argc) {
       snprintf(cfg->since_rev, sizeof(cfg->since_rev), "%s", argv[++i]);
     } else if (strcmp(a, "--undo-changes") == 0) {
@@ -881,20 +945,18 @@ static int parse_split_args(int argc, char **argv, tmt_config *cfg, char *err, s
     } else if (strcmp(a, "--verify-unreached") == 0) {
       cfg->verify_unreached = true;
     } else if (strcmp(a, "--audit") == 0 && i + 1 < argc) {
-      cfg->audit_count = atoi(argv[++i]);
+      if (!parse_int_range_strict(argv[++i], 0, 100000, &cfg->audit_count)) {
+        snprintf(err, err_cap, "--audit requires an integer from 0 to 100000");
+        return -1;
+      }
     } else if (strcmp(a, "--audit-ignores") == 0) {
       note_noop_option(cfg, a);
       cfg->audit_ignores = true;
     } else if ((strcmp(a, "-j") == 0 || strcmp(a, "--jobs") == 0) && i + 1 < argc) {
-      const char *jv = argv[++i];
-      if (strcmp(jv, "auto") == 0) {
-        long ncpu = sysconf(_SC_NPROCESSORS_ONLN);
-        cfg->jobs = (ncpu > 0) ? (int)ncpu : 1;
-        if (cfg->jobs > 32) cfg->jobs = 32;
-      } else {
-        cfg->jobs = atoi(jv);
+      if (!parse_jobs(argv[++i], &cfg->jobs)) {
+        snprintf(err, err_cap, "%s requires auto or an integer from 1 to 64", a);
+        return -1;
       }
-      if (cfg->jobs < 1) cfg->jobs = 1;
     } else if (strcmp(a, "--sanitizer-scope") == 0 && i + 1 < argc) {
       if (set_sanitizer_scope(cfg, argv[++i], "--sanitizer-scope", err, err_cap) != 0) return -1;
     } else if (strcmp(a, "--test-killed-exit") == 0 && i + 1 < argc) {
@@ -915,16 +977,28 @@ static int parse_split_args(int argc, char **argv, tmt_config *cfg, char *err, s
     } else if (strcmp(a, "--fail-on-parse-error") == 0) {
       cfg->fail_on_parse_error = true;
     } else if (strcmp(a, "--timeout") == 0 && i + 1 < argc) {
-      cfg->timeout_sec = atof(argv[++i]);
+      if (!parse_nonneg_double_strict(argv[++i], &cfg->timeout_sec)) {
+        snprintf(err, err_cap, "%s expects nonnegative finite seconds", a);
+        return -1;
+      }
     } else if (strcmp(a, "--baseline-timeout") == 0 && i + 1 < argc) {
-      cfg->baseline_timeout_sec = atof(argv[++i]);
+      if (!parse_nonneg_double_strict(argv[++i], &cfg->baseline_timeout_sec)) {
+        snprintf(err, err_cap, "%s expects nonnegative finite seconds", a);
+        return -1;
+      }
       cfg->baseline_timeout_source = "--baseline-timeout";
     } else if (strcmp(a, "--sanitizer-baseline-timeout") == 0 && i + 1 < argc) {
       if (set_sanitizer_baseline_timeout(cfg, argv[++i], "--sanitizer-baseline-timeout", err, err_cap) != 0) return -1;
     } else if (strcmp(a, "--build-timeout") == 0 && i + 1 < argc) {
-      cfg->build_timeout_sec = atof(argv[++i]);
+      if (!parse_nonneg_double_strict(argv[++i], &cfg->build_timeout_sec)) {
+        snprintf(err, err_cap, "%s expects nonnegative finite seconds", a);
+        return -1;
+      }
     } else if (strcmp(a, "--kill-grace") == 0 && i + 1 < argc) {
-      cfg->kill_grace_sec = atof(argv[++i]);
+      if (!parse_nonneg_double_strict(argv[++i], &cfg->kill_grace_sec)) {
+        snprintf(err, err_cap, "%s expects nonnegative finite seconds", a);
+        return -1;
+      }
     } else if (strcmp(a, "--timeout-as-killed") == 0) {
       cfg->timeout_as_killed = true;
     } else if (strcmp(a, "--timeout-recheck") == 0 && i + 1 < argc) {
@@ -941,9 +1015,10 @@ static int parse_split_args(int argc, char **argv, tmt_config *cfg, char *err, s
       snprintf(cfg->after_failed_trial, sizeof(cfg->after_failed_trial), "%s", argv[++i]);
     } else if (strcmp(a, "--network") == 0 && i + 1 < argc) {
       const char *v = argv[++i];
-      if (strcmp(v, "none") == 0) cfg->network_none = true;
-      else if (strcmp(v, "inherit") == 0) cfg->network_none = false;
-      else { snprintf(err, err_cap, "invalid --network '%s' (expected inherit|none)", v); return -1; }
+      if (!parse_network(v, &cfg->network_none)) {
+        snprintf(err, err_cap, "invalid --network '%s' (expected inherit|none)", v);
+        return -1;
+      }
     } else if (strcmp(a, "--shared-tmpdir") == 0) {
       cfg->shared_tmpdir = true;
     } else if (strcmp(a, "--keep-instrumented-outputs") == 0) {

@@ -21,39 +21,99 @@
 /* Baseline format (line-oriented TSV, schema 2):
  * BLV2\t<id>\t<file>\t<fn>\t<rule>\t<original>\t<replacement>\t<reason>
  */
-/* Schema 1 did not record the profile. A full-profile ID could now refer to
-   a different occurrence of the same expression. Never merge ambiguous IDs. */
-static bool legacy_baseline(const char *buf, char *err, size_t cap) {
-  if (strncmp(buf, "BLV1\t", 5) && !strstr(buf, "\nBLV1\t")) return false;
-  snprintf(err, cap, "legacy baseline IDs may have shifted; regenerate with --write-baseline and --replace-baseline");
-  return true;
+#define BASELINE_PREFIX "# targeted-mutation-c baseline"
+#define BASELINE_HEADER BASELINE_PREFIX " schema 2"
+
+static char *read_fd_all(int fd, size_t *out_len);
+
+/* Validate every line before suppressing any mutants or starting a merge. */
+static int read_baseline(const char *path, bool writing, bool replace, char **out, char *err, size_t cap) {
+  *out = NULL;
+  struct stat st;
+  if (lstat(path, &st) != 0) {
+    if (writing && errno == ENOENT) return 0;
+    snprintf(err, cap, "cannot stat baseline file '%s': %s", path, strerror(errno));
+    return -1;
+  }
+  if (!S_ISREG(st.st_mode)) {
+    snprintf(err, cap, "baseline '%s' must be a regular file (symlinks rejected)", path);
+    return -1;
+  }
+  int fd = open(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+  struct stat opened;
+  size_t len = 0;
+  char *buf = NULL;
+  if (fd >= 0) {
+    if (fstat(fd, &opened) == 0 && opened.st_dev == st.st_dev && opened.st_ino == st.st_ino &&
+        S_ISREG(opened.st_mode)) {
+      buf = read_fd_all(fd, &len);
+    }
+    close(fd);
+  }
+  if (!buf || len != (size_t)st.st_size) {
+    free(buf);
+    snprintf(err, cap, "cannot read baseline file '%s'", path);
+    return -1;
+  }
+  if (memchr(buf, '\0', len)) goto invalid;
+  bool recognized = len == 0;
+  for (char *line = buf; *line;) {
+    char *nl = strchr(line, '\n');
+    char *end = nl ? nl : line + strlen(line);
+    if (end > line && end[-1] == '\r') end--;
+    size_t n = (size_t)(end - line);
+    if (n >= sizeof(BASELINE_PREFIX) - 1 && !memcmp(line, BASELINE_PREFIX, sizeof(BASELINE_PREFIX) - 1)) {
+      if (n == sizeof(BASELINE_HEADER) - 1 && !memcmp(line, BASELINE_HEADER, n)) recognized = true;
+    } else if (n >= 5 && !memcmp(line, "BLV2\t", 5)) {
+      const char *id = line + 5;
+      const char *tab = memchr(id, '\t', n - 5);
+      if (!tab || tab == id || tab - id > 31 || tab + 1 == end) goto invalid;
+      for (const char *p = id; p < tab; p++) {
+        if (!isxdigit((unsigned char)*p)) goto invalid;
+      }
+      recognized = true;
+    } else if (n >= 5 && !memcmp(line, "BLV1\t", 5)) {
+      if (!replace) {
+        free(buf);
+        snprintf(err, cap, "legacy baseline IDs may have shifted; regenerate with --write-baseline and --replace-baseline");
+        return -1;
+      }
+      if (n == 5) goto invalid;
+      recognized = true;
+    } else if (n != 0) {
+      goto invalid;
+    }
+    if (!nl) break;
+    line = nl + 1;
+  }
+  if (!recognized) goto invalid;
+  *out = buf;
+  return 0;
+
+invalid:
+  free(buf);
+  snprintf(err, cap, "invalid baseline file '%s' (expected schema 2 baseline)", path);
+  return -1;
+}
+
+int tmt_baseline_validate_write_target(const char *path, bool replace, char *err, size_t err_cap) {
+  char *buf;
+  int rc = read_baseline(path, true, replace, &buf, err, err_cap);
+  free(buf);
+  return rc;
 }
 
 int tmt_baseline_apply(const char *path, tmt_mutant_list *mutants, char *err, size_t err_cap) {
-  size_t len = 0;
-  char *buf = tmt_read_file(path, &len);
-  if (!buf) {
-    snprintf(err, err_cap, "cannot read baseline file '%s'", path);
-    return -1;
-  }
-  if (legacy_baseline(buf, err, err_cap)) { free(buf); return -1; }
-  char *line = buf;
-  while (line && *line) {
-    char *nl = strchr(line, '\n');
-    if (nl) *nl = '\0';
-    if (strncmp(line, "BLV2\t", 5) == 0) {
-      char *id = line + 5;
-      char *tab = strchr(id, '\t');
-      if (tab) {
-        *tab = '\0';
-        for (size_t i = 0; i < mutants->count; i++) {
-          if (strcmp(mutants->items[i].id, id) == 0) {
-            mutants->items[i].suppressed = 1;
-          }
-        }
-      }
+  char *buf;
+  if (read_baseline(path, false, false, &buf, err, err_cap) != 0) return -1;
+  char *save;
+  for (char *line = strtok_r(buf, "\n", &save); line; line = strtok_r(NULL, "\n", &save)) {
+    if (strncmp(line, "BLV2\t", 5) != 0) continue;
+    char *id = line + 5;
+    *strchr(id, '\t') = '\0';
+    for (size_t i = 0; i < mutants->count; i++) {
+      if (strcmp(mutants->items[i].id, id) == 0) mutants->items[i].suppressed = 1;
     }
-    line = nl ? nl + 1 : NULL;
   }
   free(buf);
   return 0;
@@ -70,43 +130,31 @@ int tmt_baseline_write(const char *path, const tmt_mutant_list *mutants,
     return -1;
   }
 
+  char *old;
+  if (read_baseline(path, true, replace, &old, err, err_cap) != 0) return -1;
   tmt_strbuf sb;
   sb_init(&sb);
-  sb_append_str(&sb, "# targeted-mutation-c baseline schema 2\n");
+  bool ok = sb_append_str(&sb, BASELINE_HEADER "\n") == 0;
 
   /* Preserve existing out-of-scope entries when merging (!replace) */
-  if (!replace) {
-    size_t old_len = 0;
-    char *old = tmt_read_file(path, &old_len);
-    if (old) {
-      if (legacy_baseline(old, err, err_cap)) { free(old); sb_free(&sb); return -1; }
-      char *line = old;
-      while (line && *line) {
-        char *nl = strchr(line, '\n');
-        if (nl) *nl = '\0';
-        if (strncmp(line, "BLV2\t", 5) == 0) {
-          char id_buf[32] = {0};
-          const char *p = line + 5;
-          const char *t = strchr(p, '\t');
-          if (t && (size_t)(t - p) < sizeof(id_buf)) {
-            memcpy(id_buf, p, (size_t)(t - p));
-            bool in_current = false;
-            for (size_t i = 0; i < mutants->count; i++) {
-              if (strcmp(mutants->items[i].id, id_buf) == 0) { in_current = true; break; }
-            }
-            if (!in_current) {
-              sb_append_str(&sb, line);
-              sb_append(&sb, "\n", 1);
-            }
-          }
-        }
-        line = nl ? nl + 1 : NULL;
+  if (old && !replace) {
+    char *save;
+    for (char *line = strtok_r(old, "\n", &save); ok && line; line = strtok_r(NULL, "\n", &save)) {
+      if (strncmp(line, "BLV2\t", 5) != 0) continue;
+      char *id = line + 5;
+      char *tab = strchr(id, '\t');
+      *tab = '\0';
+      bool in_current = false;
+      for (size_t i = 0; i < mutants->count; i++) {
+        if (strcmp(mutants->items[i].id, id) == 0) { in_current = true; break; }
       }
-      free(old);
+      *tab = '\t';
+      if (!in_current) ok = sb_append_str(&sb, line) == 0 && sb_append(&sb, "\n", 1) == 0;
     }
   }
+  free(old);
 
-  for (size_t i = 0; i < mutants->count; i++) {
+  for (size_t i = 0; ok && i < mutants->count; i++) {
     const tmt_mutant *m = &mutants->items[i];
     if (m->verdict == TMT_V_INPUT_GAP || m->verdict == TMT_V_ASSERTION_GAP ||
         m->verdict == TMT_V_SOURCE_SURVIVOR || m->verdict == TMT_V_PROBED_SURVIVOR ||
@@ -114,12 +162,12 @@ int tmt_baseline_write(const char *path, const tmt_mutant_list *mutants,
       char o_clean[256], r_clean[256];
       tmt_sanitize_terminal(m->original, o_clean, sizeof(o_clean));
       tmt_sanitize_terminal(m->replacement, r_clean, sizeof(r_clean));
-      sb_appendf(&sb, "BLV2\t%s\t%s\t%s\t%s\t%s\t%s\tbaseline\n",
-                 m->id, m->file, m->enclosing_fn, tmt_rule_name(m->rule), o_clean, r_clean);
+      ok = sb_appendf(&sb, "BLV2\t%s\t%s\t%s\t%s\t%s\t%s\tbaseline\n",
+                      m->id, m->file, m->enclosing_fn, tmt_rule_name(m->rule), o_clean, r_clean) == 0;
     }
   }
 
-  int rc = tmt_write_file_atomic(path, sb.data ? sb.data : "", sb.len);
+  int rc = ok ? tmt_write_file_atomic(path, sb.data, sb.len) : -1;
   sb_free(&sb);
   if (rc != 0) {
     snprintf(err, err_cap, "failed to write baseline '%s'", path);

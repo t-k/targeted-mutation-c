@@ -508,7 +508,28 @@ static void fputs_html_escaped(FILE *fp, const char *s) {
   }
 }
 
+static void emit_scan_html(const tmt_stats *stats, FILE *fp) {
+  if (tmt_scan_summary_notable(&stats->scan, stats->total_mutants)) {
+    tmt_strbuf sb;
+    sb_init(&sb);
+    tmt_scan_summary_text(&stats->scan, stats->total_mutants, &sb);
+    fputs("<h2>Scan diagnostics</h2><pre>", fp);
+    fputs_html_escaped(fp, sb.data);
+    fputs("</pre>", fp);
+    sb_free(&sb);
+  }
+}
+
 static void emit_html(const tmt_mutant_list *mutants, const tmt_stats *stats, FILE *fp) {
+  if (stats->baseline_failed) {
+    fputs("<!doctype html><html><head><meta charset=\"utf-8\"><title>targeted-mutation-c: Baseline Failed</title>"
+          "</head><body><h1>targeted-mutation-c: Baseline Failed</h1><pre>", fp);
+    fputs_html_escaped(fp, stats->baseline_error);
+    fputs("</pre>", fp);
+    emit_scan_html(stats, fp);
+    fputs("</body></html>\n", fp);
+    return;
+  }
   uint32_t denom = stats->killed + stats->survived;
   fprintf(fp, "<!doctype html><html><head><meta charset=\"utf-8\"><title>targeted-mutation-c</title>"
               "<style>body{font-family:system-ui,sans-serif;margin:2rem}table{border-collapse:collapse;width:100%%}"
@@ -534,15 +555,7 @@ static void emit_html(const tmt_mutant_list *mutants, const tmt_stats *stats, FI
     fputs("</td></tr>", fp);
   }
   fprintf(fp, "</table>");
-  if (tmt_scan_summary_notable(&stats->scan, stats->total_mutants)) {
-    tmt_strbuf sb;
-    sb_init(&sb);
-    tmt_scan_summary_text(&stats->scan, stats->total_mutants, &sb);
-    fputs("<h2>Scan diagnostics</h2><pre>", fp);
-    fputs_html_escaped(fp, sb.data);
-    fputs("</pre>", fp);
-    sb_free(&sb);
-  }
+  emit_scan_html(stats, fp);
   fprintf(fp, "</body></html>\n");
 }
 
