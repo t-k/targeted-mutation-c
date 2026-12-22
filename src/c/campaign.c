@@ -310,8 +310,38 @@ static void collect_trace_dir(const char *tdir, uint64_t expected_build_id,
         }
       }
       struct stat sst;
-      if (fstat(sfd, &sst) != 0 || sst.st_size > 0) {
+      if (fstat(sfd, &sst) != 0) {
         ts->any_error_marker = true;
+      } else if (sst.st_size > 0) {
+        /* A status log containing only LATE_OBS lines means a baseline probe ran during process
+           teardown (atexit/destructor) after flush: disable baseline shortcuts without marking
+           the entire run as an integrity error. Any other content remains an error marker. */
+        size_t slen = (size_t)sst.st_size;
+        char *sdata = slen < 65536 ? (char *)malloc(slen + 1) : NULL;
+        bool only_late_obs = false;
+        if (sdata) {
+          ssize_t rd = pread(sfd, sdata, slen, 0);
+          if (rd == (ssize_t)slen) {
+            sdata[slen] = '\0';
+            only_late_obs = true;
+            char *p = sdata;
+            while (*p) {
+              char *nl = strchr(p, '\n');
+              size_t ll = nl ? (size_t)(nl - p) : strlen(p);
+              if (ll > 0 && !(ll == 8 && memcmp(p, "LATE_OBS", 8) == 0)) {
+                only_late_obs = false;
+                break;
+              }
+              p = nl ? nl + 1 : p + ll;
+            }
+          }
+          free(sdata);
+        }
+        if (only_late_obs) {
+          ts->any_missing_fork_done = true;
+        } else {
+          ts->any_error_marker = true;
+        }
       }
       close(sfd);
     }
@@ -2464,6 +2494,179 @@ static void append_thin_archive_members(const char *abs_path, tmt_strbuf *sb) {
   free(ar);
 }
 
+static void append_build_env_fingerprint(tmt_strbuf *sb) {
+  static const char *const k_env_vars[] = {
+    "CFLAGS", "CPPFLAGS", "CXXFLAGS", "LDFLAGS", "LDLIBS", "LIBS",
+    "CPATH", "C_INCLUDE_PATH", "CPLUS_INCLUDE_PATH", "LIBRARY_PATH",
+    "LD_LIBRARY_PATH", "DYLD_LIBRARY_PATH", "PKG_CONFIG_PATH",
+    "CC", "CXX", "TMT_REAL_CC", "TMT_REAL_CXX",
+    "SDKROOT", "DEVELOPER_DIR", "MACOSX_DEPLOYMENT_TARGET",
+    "TMT_LIBCLANG", "ASAN_OPTIONS", "UBSAN_OPTIONS", "LSAN_OPTIONS", "TSAN_OPTIONS",
+    "LC_ALL", "LANG"
+  };
+  for (size_t i = 0; i < sizeof(k_env_vars) / sizeof(k_env_vars[0]); i++) {
+    const char *v = getenv(k_env_vars[i]);
+    if (!v) sb_appendf(sb, "|E:%s=U", k_env_vars[i]);
+    else sb_appendf(sb, "|E:%s=S%zu:%s", k_env_vars[i], strlen(v), v);
+  }
+}
+
+typedef struct {
+  char **items;
+  size_t count;
+  size_t cap;
+  const char *abs_proj;
+  size_t proj_len;
+  const char *base_dir;
+  bool incomplete;
+} ext_inc_list;
+
+static int cmp_cstr_ptr(const void *a, const void *b) {
+  return strcmp(*(const char *const *)a, *(const char *const *)b);
+}
+
+static void collect_ext_include_cb(const char *path, void *data) {
+  ext_inc_list *l = (ext_inc_list *)data;
+  if (!path || !path[0]) return;
+  char rel[PATH_MAX], resolved[PATH_MAX];
+  const char *p = path;
+  if (p[0] != '/') {
+    int n = snprintf(rel, sizeof(rel), "%s/%s", l->base_dir, p);
+    if (n < 0 || (size_t)n >= sizeof(rel)) { l->incomplete = true; return; }
+    p = rel;
+  }
+  if (!realpath(p, resolved)) { l->incomplete = true; return; }
+  /* Only headers outside the project root need separate hashing; in-project files are already in proj_digest. */
+  if (strncmp(resolved, l->abs_proj, l->proj_len) == 0 &&
+      (resolved[l->proj_len] == '/' || resolved[l->proj_len] == '\0')) {
+    return;
+  }
+  if (l->count >= l->cap) {
+    size_t ncap = l->cap ? l->cap * 2 : 32;
+    char **np = (char **)realloc(l->items, ncap * sizeof(*np));
+    if (!np) { l->incomplete = true; return; }
+    l->items = np;
+    l->cap = ncap;
+  }
+  char *dup = strdup(resolved);
+  if (!dup) { l->incomplete = true; return; }
+  l->items[l->count++] = dup;
+}
+
+static void append_external_includes_fingerprint(const char *workdir, uint64_t build_id,
+                                                 const char *abs_proj, const tmt_mutant_list *mutants,
+                                                 tmt_strbuf *sb) {
+  size_t ctx_count = 0;
+  tmt_header_context *contexts = tmt_header_contexts_load(workdir, build_id, &ctx_count);
+  if (!contexts || ctx_count == 0) {
+    tmt_header_contexts_free(contexts, ctx_count);
+    return;
+  }
+
+  /* Collect unique realpaths of files that actually have mutants in this run. */
+  char **target_reals = NULL;
+  size_t nt = 0, cap_t = 0;
+  for (size_t i = 0; i < mutants->count; i++) {
+    char joined[PATH_MAX], resolved[PATH_MAX];
+    int n = snprintf(joined, sizeof(joined), "%s/%s", abs_proj, mutants->items[i].file);
+    if (n <= 0 || (size_t)n >= sizeof(joined)) continue;
+    if (!realpath(joined, resolved)) continue;
+    bool dup = false;
+    for (size_t k = 0; k < nt; k++) {
+      if (strcmp(target_reals[k], resolved) == 0) { dup = true; break; }
+    }
+    if (!dup) {
+      if (nt >= cap_t) {
+        size_t ncap = cap_t ? cap_t * 2 : 16;
+        char **np = (char **)realloc(target_reals, ncap * sizeof(*np));
+        if (!np) break;
+        target_reals = np;
+        cap_t = ncap;
+      }
+      char *s = strdup(resolved);
+      if (s) target_reals[nt++] = s;
+    }
+  }
+
+  ext_inc_list ext = { .abs_proj = abs_proj, .proj_len = strlen(abs_proj) };
+  for (size_t ci = 0; ci < ctx_count; ci++) {
+    tmt_header_context *ctx = &contexts[ci];
+    bool relevant = false;
+    for (size_t k = 0; k < nt && !relevant; k++) {
+      if (strcmp(ctx->source, target_reals[k]) == 0) relevant = true;
+    }
+    if (!relevant && nt > 0) {
+      /* Also include TUs that include any target header */
+      for (size_t k = 0; k < nt && !relevant; k++) {
+        size_t tlen = strlen(target_reals[k]);
+        if (tlen > 2 && (strcmp(target_reals[k] + tlen - 2, ".h") == 0 ||
+                         (tlen > 4 && strcmp(target_reals[k] + tlen - 4, ".hpp") == 0))) {
+          if (tmt_header_context_find(ctx, 1, target_reals[k]) != NULL) relevant = true;
+        }
+      }
+    }
+    if (!relevant) continue;
+    /* Record the effective compiler arguments for this target TU */
+    sb_appendf(sb, "|TU:%zu:%s", strlen(ctx->source), ctx->source);
+    for (int a = 0; a < ctx->argc; a++) {
+      sb_appendf(sb, "|A%zu:%s", strlen(ctx->args[a]), ctx->args[a]);
+    }
+    ext.base_dir = ctx->directory;
+    tmt_scan_opts sopts = { .visit_include = collect_ext_include_cb, .include_data = &ext };
+    tmt_site_list dummy;
+    if (tmt_ast_scan_file(ctx->input_path, ctx->source, ctx->args, ctx->argc, &sopts, &dummy) != 0) {
+      ext.incomplete = true;
+    }
+    tmt_site_list_free(&dummy);
+  }
+
+  if (ext.count > 1) qsort(ext.items, ext.count, sizeof(ext.items[0]), cmp_cstr_ptr);
+  for (size_t i = 0; i < ext.count; i++) {
+    if (i > 0 && strcmp(ext.items[i], ext.items[i - 1]) == 0) continue;
+    char fhex[65];
+    if (tmt_sha256_file_hex(ext.items[i], fhex) == 0) {
+      sb_appendf(sb, "|XH%zu:%s=%s", strlen(ext.items[i]), ext.items[i], fhex);
+    } else {
+      ext.incomplete = true;
+    }
+  }
+  if (ext.incomplete) {
+    /* Never reuse a checkpoint when external includes could not be fully hashed */
+    sb_appendf(sb, "|XH_INCOMPLETE:%ld:%" PRIu64, (long)getpid(), build_id);
+  }
+  for (size_t i = 0; i < ext.count; i++) free(ext.items[i]);
+  free(ext.items);
+  for (size_t k = 0; k < nt; k++) free(target_reals[k]);
+  free(target_reals);
+  tmt_header_contexts_free(contexts, ctx_count);
+}
+
+static bool workdir_has_build_sidecar_sites(const char *workdir, uint64_t build_id) {
+  char objs_dir[PATH_MAX];
+  snprintf(objs_dir, sizeof(objs_dir), "%s/objs", workdir);
+  DIR *dir = opendir(objs_dir);
+  if (!dir) return false;
+  char expected_build[32];
+  snprintf(expected_build, sizeof(expected_build), "BUILD\t%016" PRIx64 "\n", build_id);
+  bool found = false;
+  struct dirent *de;
+  while ((de = readdir(dir)) != NULL && !found) {
+    size_t nl = strlen(de->d_name);
+    if (nl < 4 || strcmp(de->d_name + nl - 4, ".tsv") != 0) continue;
+    char p[PATH_MAX];
+    int pn = snprintf(p, sizeof(p), "%s/%s", objs_dir, de->d_name);
+    if (pn <= 0 || (size_t)pn >= sizeof(p)) continue;
+    size_t sl = 0;
+    char *data = tmt_read_file(p, &sl);
+    if (data && strstr(data, expected_build) != NULL && strstr(data, "\nSITE\t") != NULL) {
+      found = true;
+    }
+    free(data);
+  }
+  closedir(dir);
+  return found;
+}
+
 static void compute_project_content_digest(const tmt_config *cfg, const char *abs_proj,
                                            const char *workdir, uint64_t build_id, char out_hex[65]) {
   target_file_list files = {0};
@@ -4408,6 +4611,17 @@ static int run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_s
     return 1;
   }
 
+  /* Reject non-baseline or unreadable --write-baseline targets up front before running a long campaign */
+  if (cfg->write_baseline_path[0]) {
+    char berr[256] = "";
+    if (tmt_baseline_validate_write_target(cfg->write_baseline_path, cfg->replace_baseline,
+                                           berr, sizeof(berr)) != 0) {
+      stats->baseline_failed = true;
+      snprintf(stats->baseline_error, sizeof(stats->baseline_error), "%s", berr);
+      return 1;
+    }
+  }
+
   /* Apply --since <REV> diff scope and --undo-changes revert candidates */
   tmt_mutant_list undo_mutants = {0};
   if (eff_cfg.since_rev[0]) {
@@ -4451,6 +4665,7 @@ static int run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_s
     if (wn <= 0 || (size_t)wn >= sizeof(workdir) || !mkdtemp(workdir)) {
       stats->baseline_failed = true;
       snprintf(stats->baseline_error, sizeof(stats->baseline_error), "failed to create temporary work dir");
+      tmt_mutant_list_free(&undo_mutants);
       return 1;
     }
     temp_workdir = true;
@@ -4480,8 +4695,8 @@ static int run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_s
   char *targets_text = NULL; /* ... and what it held, which the build must not change */
   size_t targets_len = 0;
   snprintf(env_cxx, sizeof(env_cxx), "CXX=%s/tmt-cxx", bin_dir);
+  snprintf(eff_cfg.source_cc, sizeof(eff_cfg.source_cc), "%s/tmt-source-cc", bin_dir);
   if (is_source_only) {
-    snprintf(eff_cfg.source_cc, sizeof(eff_cfg.source_cc), "%s/tmt-source-cc", bin_dir);
     snprintf(env_cc, sizeof(env_cc), "CC=%s", cfg->source_cc);
   } else {
     snprintf(env_cc, sizeof(env_cc), "CC=%s/tmt-cc", bin_dir);
@@ -4562,7 +4777,9 @@ static int run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_s
     const char *real_cc = getenv("TMT_REAL_CC");
     tmt_strbuf kb;
     sb_init(&kb);
-    if (sb_appendf(&kb, "%s\n%s\n", TMT_VERSION, real_cc ? real_cc : "") == 0 && sb_append_str(&kb, cfg->build_cmd) == 0) {
+    if (sb_appendf(&kb, "%s\n%s\n", TMT_VERSION, real_cc ? real_cc : "") == 0 &&
+        sb_append_str(&kb, cfg->build_cmd) == 0) {
+      append_build_env_fingerprint(&kb);
       tmt_sha256_hex((const uint8_t *)kb.data, kb.len, compile_key);
       snprintf(env_compiles, sizeof(env_compiles), "TMT_COMPILE_RECORDS=%s:%s", compile_key, abs_proj);
     }
@@ -4910,6 +5127,17 @@ static int run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_s
 
   /* 2b. Diagnose missing C instrumentation (even when mixed with headers) and unmatched target patterns */
   if (!empty_since) {
+    if (!is_source_only && manifest_count == 0 && workdir_has_build_sidecar_sites(workdir, build_id)) {
+      snprintf(stats->incomplete_reason, sizeof(stats->incomplete_reason),
+               "instrumented objects with mutation sites were compiled, but no linked manifest was produced");
+      if (!cfg->quiet) {
+        fprintf(stderr, "[tmtc] error: %s; reporting incomplete\n", stats->incomplete_reason);
+      }
+      stats->incomplete = 1;
+      if (temp_workdir) rm_rf_dir(workdir);
+      tmt_site_list_free(&sites);
+      return 3;
+    }
     if (!is_source_only && manifest_count == 0) {
       target_file_list cfiles;
       bool c_outside = false;
@@ -5374,6 +5602,8 @@ static int run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_s
                cfg->kill_grace_sec, cfg->since_rev);
     /* A test may behave differently with a TMPDIR of its own */
     sb_appendf(&fp_in, "|TD%d", cfg->shared_tmpdir ? 1 : 0);
+    append_build_env_fingerprint(&fp_in);
+    append_external_includes_fingerprint(workdir, build_id, abs_proj, mutants, &fp_in);
     if (is_source_only) sb_append_str(&fp_in, "|SO1");
     if (cfg->has_test_killed_exit) {
       sb_appendf(&fp_in, "|TKE:%016" PRIx64 ":%016" PRIx64,
@@ -5888,7 +6118,7 @@ static int run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_s
   uint32_t late_sig = 0;
   if (cfg->write_baseline_path[0] && tmt_runner_interrupted(&late_sig)) {
     fprintf(stderr, "targeted-mutation-c: the baseline is not written: the run was interrupted\n");
-  } else if (!stats->baseline_failed && cfg->write_baseline_path[0] && !(cfg->fail_on_parse_error && stats->scan.parse_errors)) {
+  } else if (!stats->baseline_failed && !io_error && cfg->write_baseline_path[0] && !(cfg->fail_on_parse_error && stats->scan.parse_errors)) {
     char berr[256];
     if (tmt_baseline_write(cfg->write_baseline_path, mutants, cfg->replace_baseline, stats, berr, sizeof(berr)) != 0) {
       fprintf(stderr, "targeted-mutation-c: %s\n", berr);
@@ -5905,7 +6135,9 @@ static int run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_s
   bool empty_or_gate = (cfg->fail_on_empty && stats->total_mutants == 0) ||
                        (cfg->require_reached && stats->reached_evidence == 0);
   double denom = (double)(stats->killed + stats->survived);
-  bool below_min = (cfg->min_score >= 0.0 && denom > 0.0 && (100.0 * (double)stats->killed / denom) < cfg->min_score);
+  bool below_min = (!cfg->report_only && cfg->min_score >= 0.0 &&
+                    ((denom > 0.0 && (100.0 * (double)stats->killed / denom) < cfg->min_score) ||
+                     (denom == 0.0 && stats->unreached > 0 && cfg->min_score > 0.0)));
 
   return (int)TmtCTypes_compute_exit_code(
     stats->interrupted ? stats->interrupted_code : 0u,

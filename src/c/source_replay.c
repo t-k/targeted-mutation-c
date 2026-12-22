@@ -799,6 +799,16 @@ int tmt_source_replay_mutant(const tmt_config *cfg, const char *abs_proj, const 
   char env_cc[1200], env_cxx[512];
   snprintf(env_cc, sizeof(env_cc), "CC=%s", real_cc);
   snprintf(env_cxx, sizeof(env_cxx), "CXX=%s", real_cxx);
+  char rec_path[1320] = "", real_iso[PATH_MAX] = "";
+  char env_rec[1400] = "", env_orig_root[PATH_MAX + 32] = "", env_copy_root[PATH_MAX + 32] = "";
+  if (m) {
+    if (!realpath(iso_dir, real_iso)) snprintf(real_iso, sizeof(real_iso), "%s", iso_dir);
+    snprintf(rec_path, sizeof(rec_path), "%s.rec", iso_dir);
+    unlink(rec_path);
+    snprintf(env_rec, sizeof(env_rec), "TMT_REPLAY_RECORD_FILE=%s", rec_path);
+    snprintf(env_orig_root, sizeof(env_orig_root), "TMT_REPLAY_ORIG_ROOT=%s", abs_proj);
+    snprintf(env_copy_root, sizeof(env_copy_root), "TMT_REPLAY_COPY_ROOT=%s", real_iso);
+  }
   /* Messages in English, the rest of the locale as it was: whether a process of the build was
      stopped by a signal is read from what make and the compiler drivers print. LC_ALL would
      override LC_MESSAGES: it is emptied (an empty value counts as unset) and its value given to
@@ -808,10 +818,15 @@ int tmt_source_replay_mutant(const tmt_config *cfg, const char *abs_proj, const 
                                               "LC_TELEPHONE", "LC_MEASUREMENT", "LC_IDENTIFICATION" };
   enum { NCAT = sizeof(k_categories) / sizeof(k_categories[0]) };
   char cat_env[NCAT][300];
-  const char *benv[NCAT + 6];
+  const char *benv[NCAT + 10];
   size_t nb = 0;
   benv[nb++] = env_cc;
   benv[nb++] = env_cxx;
+  if (m) {
+    benv[nb++] = env_rec;
+    benv[nb++] = env_orig_root;
+    benv[nb++] = env_copy_root;
+  }
   benv[nb++] = "LC_MESSAGES=C";
   const char *lc_all = getenv("LC_ALL");
   if (lc_all && lc_all[0]) {
@@ -827,6 +842,7 @@ int tmt_source_replay_mutant(const tmt_config *cfg, const char *abs_proj, const 
   tmt_setup_progress phase;
   if (!m) phase = tmt_setup_start(cfg, g_check_sanitizer ? "sanitizer-build" : "copy-build", 1);
   if (tmt_runner_exec_build(m ? NULL : &phase, list, m ? m->file : NULL, cfg->build_cmd, iso_dir, benv, cfg->build_timeout_sec, cfg->kill_grace_sec, false, &bres) != 0 || bres.spawn_failed) {
+    if (rec_path[0]) unlink(rec_path);
     iso_rm_rf(iso_dir);
     *out_verdict = TMT_V_ERROR;
     snprintf(out_evidence, 32, "source-replay");
@@ -834,6 +850,92 @@ int tmt_source_replay_mutant(const tmt_config *cfg, const char *abs_proj, const 
     return -1;
   }
   if (build_sec) *build_sec = bres.elapsed_sec;
+
+  /* Inspect replay compile records before classifying build exit codes or deleting iso_dir. */
+  bool saw_orig_src = false;
+  bool saw_copy_compile = false;
+  bool saw_target_in_copy = false;
+  size_t rec_entries = 0;
+  if (m && rec_path[0]) {
+    size_t rlen = 0;
+    char *rbuf = tmt_read_file(rec_path, &rlen);
+    unlink(rec_path);
+    if (rbuf) {
+      char expected_target[PATH_MAX] = "";
+      char joined_target[PATH_MAX];
+      if (join_path(joined_target, sizeof(joined_target), real_iso, m->file)) {
+        if (!realpath(joined_target, expected_target)) {
+          snprintf(expected_target, sizeof(expected_target), "%s", joined_target);
+        }
+      }
+      size_t orig_len = strlen(abs_proj);
+      size_t copy_len = strlen(real_iso);
+      char *line = rbuf;
+      while (line && *line) {
+        char *nl = strchr(line, '\n');
+        if (nl) *nl = '\0';
+        char *tab = strchr(line, '\t');
+        if (tab) *tab = '\0';
+        if (line[0]) {
+          rec_entries++;
+          bool in_copy = strncmp(line, real_iso, copy_len) == 0 &&
+                         (line[copy_len] == '/' || line[copy_len] == '\0');
+          bool in_orig = strncmp(line, abs_proj, orig_len) == 0 &&
+                         (line[orig_len] == '/' || line[orig_len] == '\0');
+          if (in_orig && !in_copy) saw_orig_src = true;
+          if (in_copy) {
+            saw_copy_compile = true;
+            if (expected_target[0] && strcmp(line, expected_target) == 0) {
+              saw_target_in_copy = true;
+            }
+          }
+        }
+        line = nl ? nl + 1 : NULL;
+      }
+      free(rbuf);
+    }
+  }
+  if (saw_orig_src) {
+    iso_rm_rf(iso_dir);
+    *out_verdict = TMT_V_ERROR;
+    snprintf(out_evidence, 32, "source-replay");
+    snprintf(out_detail, 256,
+             "isolated build compiled original project source instead of mutated copy (absolute path in build files)");
+    return 0;
+  }
+  if (m && bres.exit_code == 0 && !bres.timed_out && bres.term_sig == 0 && rec_entries > 0 && !saw_copy_compile) {
+    iso_rm_rf(iso_dir);
+    *out_verdict = TMT_V_ERROR;
+    snprintf(out_evidence, 32, "source-replay");
+    snprintf(out_detail, 256,
+             "isolated build succeeded without compiling any source in the mutated copy");
+    return 0;
+  }
+  if (m && bres.exit_code == 0 && !bres.timed_out && bres.term_sig == 0 && rec_entries == 0) {
+    /* If the baseline build recorded compiler invocations via our wrapper, an isolated rebuild
+       that compiles nothing at all (e.g. Make saw an absolute-path target as up-to-date) cannot
+       have tested the mutated copy. */
+    char hdir[1280];
+    snprintf(hdir, sizeof(hdir), "%s/header-contexts", workdir);
+    bool baseline_used_wrapper = false;
+    DIR *hd = opendir(hdir);
+    if (hd) {
+      struct dirent *hde;
+      while ((hde = readdir(hd)) != NULL) {
+        if (hde->d_name[0] != '.') { baseline_used_wrapper = true; break; }
+      }
+      closedir(hd);
+    }
+    if (baseline_used_wrapper) {
+      iso_rm_rf(iso_dir);
+      *out_verdict = TMT_V_ERROR;
+      snprintf(out_evidence, 32, "source-replay");
+      snprintf(out_detail, 256,
+               "isolated build succeeded without recompiling the mutated copy (check for absolute paths in build files)");
+      return 0;
+    }
+  }
+  (void)saw_target_in_copy;
   if (bres.exit_code != 0 || bres.timed_out) keep_check_tail(m, &bres);
   if (bres.timed_out) {
     /* Out of time is not a compiler that rejected the mutant: no verdict, and the run is incomplete
