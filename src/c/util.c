@@ -5,6 +5,7 @@
 #endif
 
 #include "tmt_internal.h"
+#include "pal.h"
 
 #include <ctype.h>
 #include <errno.h>
@@ -137,6 +138,90 @@ char *tmt_read_file(const char *path, size_t *out_len) {
   buf[sz] = '\0';
   if (out_len) *out_len = (size_t)sz;
   return buf;
+}
+
+static int open_regular_input(const char *path) {
+  struct stat st;
+  if (!path || stat(path, &st) != 0 || !S_ISREG(st.st_mode)) return -1;
+  /* Recheck the opened file in case the path changed after stat. */
+  int fd = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+  if (fd >= 0 && (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode))) {
+    close(fd);
+    return -1;
+  }
+  return fd;
+}
+
+bool tmt_file_is_archive(const char *path) {
+  int fd = open_regular_input(path);
+  if (fd < 0) return false;
+  unsigned char h[8];
+  ssize_t n = read(fd, h, sizeof(h));
+  close(fd);
+  return n == 8 && (!memcmp(h, "!<arch>\n", 8) || !memcmp(h, "!<thin>\n", 8));
+}
+
+static uint32_t object_u32(_array const uint8_t *b, bool little)
+  _requires(b._length >= 4u)
+  _ensures(return == (little ?
+    ((uint32_t)b[0] | ((uint32_t)b[1] << 8u) | ((uint32_t)b[2] << 16u) | ((uint32_t)b[3] << 24u)) :
+    ((uint32_t)b[3] | ((uint32_t)b[2] << 8u) | ((uint32_t)b[1] << 16u) | ((uint32_t)b[0] << 24u))))
+{
+  if (little) {
+    return (uint32_t)b[0] | ((uint32_t)b[1] << 8u) | ((uint32_t)b[2] << 16u) | ((uint32_t)b[3] << 24u);
+  }
+  return (uint32_t)b[3] | ((uint32_t)b[2] << 8u) | ((uint32_t)b[1] << 16u) | ((uint32_t)b[0] << 24u);
+}
+
+bool tmt_file_is_object(const char *path) {
+  int fd = open_regular_input(path);
+  if (fd < 0) return false;
+  uint8_t h[64];
+  ssize_t n = read(fd, h, sizeof(h));
+  uint32_t magic = n >= 4 ? object_u32(h, false) : 0;
+  bool fat64 = magic == 0xcafebabfu || magic == 0xbfbafecau;
+  bool fat = fat64 || magic == 0xcafebabeu || magic == 0xbebafecau;
+  if (fat) {
+    /* The first fat_arch (or fat_arch_64) starts at 8, its offset field at 16.
+       Java class files share the magic. Require a real Mach-O slice. */
+    bool le = magic == 0xbebafecau || magic == 0xbfbafecau;
+    uint32_t count = n >= 8 ? object_u32(h + 4, le) : 0;
+    if (!count || count > 64 || n < (fat64 ? 24 : 20)) {
+      close(fd);
+      return false;
+    }
+    uint64_t offset = object_u32(h + 16, le);
+    if (fat64) {
+      uint64_t next = object_u32(h + 20, le);
+      offset = le ? (next << 32) | offset : (offset << 32) | next;
+    }
+    struct stat st;
+    if (offset < 8 + count * (fat64 ? 32u : 20u) || fstat(fd, &st) != 0 ||
+        st.st_size < 16 || offset > (uint64_t)(st.st_size - 16)) {
+      close(fd);
+      return false;
+    }
+    n = pread(fd, h, 16, (off_t)offset);
+    magic = n == 16 ? object_u32(h, false) : 0;
+  }
+  close(fd);
+  bool mach_le = magic == 0xcefaedfeu || magic == 0xcffaedfeu;
+  if (mach_le || magic == 0xfeedfaceu || magic == 0xfeedfacfu) {
+    return n >= 16 && object_u32(h + 12, mach_le) == 1; /* MH_OBJECT */
+  }
+  if (fat || n <= 0) return false;
+  if (magic == 0x7f454c46u) { /* ELF ET_REL */
+    return n >= 18 && ((h[5] == 1 && h[16] == 1 && h[17] == 0) ||
+                       (h[5] == 2 && h[16] == 0 && h[17] == 1));
+  }
+  if (magic == 0x4243c0deu || magic == 0xdec0170bu) return true; /* LLVM bitcode */
+  /* COFF has no single magic. Keep text files out of the suffix fallback. */
+  const char *ext = strrchr(path, '.');
+  if (!ext || strcasecmp(ext, ".obj") != 0) return false;
+  for (ssize_t i = 0; i < n; i++) {
+    if (h[i] == 0x7f || (h[i] < 0x20 && !isspace(h[i]))) return true;
+  }
+  return false;
 }
 
 int tmt_mkdir_p(const char *path) {
@@ -1065,10 +1150,11 @@ static bool glob_rec(glob_ctx *g, const char *p, const char *t) {
   while (*p) {
     if (p[0] == '*' && p[1] == '*') {
       while (*p == '*') p++;
-      if (*p == '/') p++;
+      bool has_slash = *p == '/';
+      if (has_slash) p++;
       if (!*p) return true;
       for (const char *s = t; ; s++) {
-        if (glob_rec(g, p, s)) return true;
+        if ((!has_slash || s == t || s[-1] == '/') && glob_rec(g, p, s)) return true;
         if (!*s) break;
       }
       break;
@@ -1302,11 +1388,16 @@ double tmt_now_sec(void) {
 void tmt_compute_mutant_id(const char *file, const char *fn, const char *expr,
                            uint32_t occ, const char *rule, const char *repl,
                            char out_id[32]) {
+  /* Match the sidecar representation without touching source text or offsets. */
+  char original[sizeof(((tmt_mutant *)0)->original)];
+  char replacement[sizeof(((tmt_mutant *)0)->replacement)];
+  tmt_sanitize_terminal(expr, original, sizeof(original));
+  tmt_sanitize_terminal(repl, replacement, sizeof(replacement));
   tmt_strbuf sb;
   sb_init(&sb);
   sb_appendf(&sb, "%s|%s|%s|%u|%s|%s",
-             file ? file : "", fn ? fn : "", expr ? expr : "",
-             occ, rule ? rule : "", repl ? repl : "");
+             file ? file : "", fn ? fn : "", original,
+             occ, rule ? rule : "", replacement);
   char hex[65];
   tmt_sha256_hex((const uint8_t *)sb.data, sb.len, hex);
   sb_free(&sb);

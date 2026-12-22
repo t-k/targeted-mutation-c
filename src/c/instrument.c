@@ -943,8 +943,8 @@ static void expand_source_rule(const tmt_site *s, uint64_t build_id, tmt_mutant_
     if (s->op != 2u) {
       push_mutant(out, s, build_id, TMT_RULE_COND_CONST, 2u, 0, "0", "replace the condition with 0 (always false)", false);
     }
-    snprintf(repl, sizeof(repl), "!(%s)", s->expr_text);
-    if (strlen(repl) == strlen(s->expr_text) + 3) {
+    if (strlen(s->expr_text) <= sizeof(repl) - 4) {
+      snprintf(repl, sizeof(repl), "!(%.*s)", (int)sizeof(repl) - 4, s->expr_text);
       push_mutant(out, s, build_id, TMT_RULE_COND_NEGATE, 1u, 0, repl, "negate the condition", false);
     }
   } else if (s->rule == TMT_RULE_RETURN_VALUE) {
@@ -1074,14 +1074,14 @@ void tmt_expand_site_mutants(const tmt_site *s, uint64_t build_id, int profile,
         char wrapped[sizeof(repl) + 4];
         snprintf(wrapped, sizeof(wrapped), "%.*s(%.*s)%.*s(%.*s)%s", (int)lo, repl, (int)ll, repl + lo,
                  (int)(ro - lo - ll), repl + lo + ll, (int)rl_, repl + ro, repl + ro + rl_);
-        snprintf(repl, sizeof(repl), "%s", wrapped);
+        snprintf(repl, sizeof(repl), "%.*s", (int)sizeof(repl) - 1, wrapped);
       }
     }
     /* Group the entire flip inside a longer chain. An inner || needs it for precedence,
        an inner && for -Wlogical-op-parentheses. A full record is refused at rewrite time. */
     char grouped[sizeof(repl) + 2];
     snprintf(grouped, sizeof(grouped), "(%s)", repl);
-    snprintf(repl, sizeof(repl), "%s", grouped);
+    snprintf(repl, sizeof(repl), "%.*s", (int)sizeof(repl) - 1, grouped);
     snprintf(desc, sizeof(desc), "replace %s with %s", s->op == 1u ? "&&" : "||", flip);
     push_mutant(out, s, build_id, TMT_RULE_LOGICAL_OP, 1u, 0, repl, desc, probe);
 
