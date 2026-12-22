@@ -30,8 +30,8 @@ jobs:
             echo "ERROR: tag $TAG ($ver) != TMT_VERSION ($hdr_ver) in src/c/tmt_internal.h" >&2
             exit 1
           fi
-          if ! grep -Fq "## [$ver]" CHANGELOG.md; then
-            echo "ERROR: CHANGELOG.md has no section for ## [$ver]" >&2
+          if ! grep -Eq "^## (\[)?${ver}(\])?( |$)" CHANGELOG.md; then
+            echo "ERROR: CHANGELOG.md has no section for $ver" >&2
             exit 1
           fi
           sh scripts/check-toolchain-lock.sh

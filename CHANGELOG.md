@@ -1,5 +1,32 @@
 # Changelog
 
+## 0.23.0 (2026-12-22)
+
+### Changed
+
+- `--baseline`, `--write-baseline`, and `--replace-baseline` now validate existing files up front and refuse non-baseline files (such as C sources, `#include`-only headers, empty files on write, or unreadable files) without modifying them. Legacy BLV1 baselines remain replaceable via `--write-baseline <file> --replace-baseline`.
+- Configuration parsing (`tmt.toml` and CLI flags) now strictly rejects invalid booleans, non-numeric or negative timeouts/jobs, unknown `network`/`profile` values, and malformed `--lines` ranges with exit code 1.
+- `--min-score <PCT>` with `PCT > 0` now fails with exit code 2 when all mutants are `unreached` (`killed + survived == 0 && unreached > 0`) instead of passing silently.
+- Multiline expression mutant IDs are now normalized consistently across `list`, `analyze`, and `--candidates-from` using the same character sanitization as instrumented manifests. Regenerate any saved `--source-only` baselines or candidate lists that targeted multiline expressions.
+- Isolated source replays now verify via the compiler wrapper that the build compiles the mutated copy rather than original-tree absolute paths, and refuse builds that write `-o` or dependency outputs back into the original project tree.
+- Checkpoint fingerprints now include external included headers (across all build translation units) and build/test environment variables (such as `CFLAGS`, `CPPFLAGS`, `CXXFLAGS`, `LDFLAGS`, `CPATH`, `SDKROOT`, and sanitizer options). Start a fresh checkpoint on upgrade.
+
+### Security
+
+- Fixed macOS `--network none` sandbox profile (`(remote ip "localhost:*")` instead of `(local ip)`), blocking outbound TCP and UDP traffic with `EPERM` while keeping loopback working.
+
+### Fixed
+
+- Preserved and rewrote `-Wp,-MMD`, `-Wp,-MD`, `-Wp,-MF`, `-Xpreprocessor`, and `--write-dependencies` dependency files in both instrumented and `--source-only` builds, stripping dependency flags from libclang scans so subsequent `make` runs succeed.
+- Detected compiled objects and archives by file header content (ELF `ET_REL`, Mach-O `MH_OBJECT`, fat Mach-O, LLVM bitcode, archives) rather than extension alone, supporting `.os` and extensionless objects, with a safety net if compiled sidecars produce an empty manifest.
+- Preserved enclosing function state across local function prototype declarations and nested definitions in AST scans, kept constant-expression contexts (static initializers, constant array lengths, bit-field widths) out of runtime probes via source replay, and fixed stacked `case` labels.
+- Used the command's logical source directory for `-iquote` and libclang input paths when compiling through symlinks so quoted includes match normal compilation.
+- Fixed `src/**/foo.c` glob matching so `**/` only matches on directory boundaries (no longer matching `src/barfoo.c`).
+- Handled large `@response` files (writing temporary response files to avoid `E2BIG` and reporting errors), `--` argument separators, and `-Wno-*`/`-w` warning suppression flags.
+- Rendered baseline failures properly in HTML reports instead of an empty normal report.
+- Handled probes executed during process teardown (`atexit`/destructors) without turning all mutants into `error`: replay mode keeps recording events, and baseline mode disables shortcuts safely via `LATE_OBS` markers.
+- Synchronized `verification/toolchain.lock` with `scripts/verify-fstar.sh` and `scripts/verify-pal.sh`, added negative TLA+ invariant checks to `scripts/verify-tla.sh`, and added release tag/version validation in CI.
+
 ## 0.22.1 (2026-12-20)
 
 ### Fixed
