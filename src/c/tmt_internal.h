@@ -448,6 +448,8 @@ int tmt_copy_file(int srcfd, const char *src, int dirfd, const char *dst);
 /* The same from a file that is open; and into one, its content, mode and times, from the beginning */
 int tmt_copy_open_file(int in, int dirfd, const char *dst);
 int tmt_copy_into(int in, int out);
+bool tmt_file_is_object(const char *path);
+bool tmt_file_is_archive(const char *path);
 void tmt_sha256(const uint8_t *data, size_t len, uint8_t out[32]);
 void tmt_sha256_hex(const uint8_t *data, size_t len, char out[65]);
 int tmt_sha256_file_hex(const char *path, char out[65]);
@@ -742,6 +744,7 @@ int tmt_runner_exec_build(tmt_setup_progress *phase, tmt_compile_list *list, con
                           double kill_grace_sec, bool network_none, tmt_proc_result *out);
 
 /* baseline.c */
+int tmt_baseline_validate_write_target(const char *path, bool replace, char *err, size_t err_cap);
 int tmt_baseline_apply(const char *path, tmt_mutant_list *mutants, char *err, size_t err_cap);
 int tmt_baseline_write(const char *path, const tmt_mutant_list *mutants,
                        bool replace, const tmt_stats *stats, char *err, size_t err_cap);

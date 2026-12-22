@@ -1,0 +1,5 @@
+# Combinatorial test model for audit-hardening (baseline, depfile, object detection, source replay)
+Area: baseline, depfile, object, replay
+Mode: normal, edge, reject
+BuildShape: single_c, split_link, source_only
+EnvVariant: default, symlink_or_abs, restricted
