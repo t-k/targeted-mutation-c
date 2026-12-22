@@ -52,15 +52,18 @@ verify_kernel() {
   echo "[pal] $label ... OK"
 }
 
-verify_kernel "tmt_c_rt_core.c" "src/runtime/tmt_c_rt_core.c" \
-  tmt_rt_rank_i64 \
-  tmt_rt_unrank_i64 \
-  tmt_rt_parse_hex_u64 \
-  tmt_rt_slot_record_u64 \
-  tmt_rt_slot_merge \
-  tmt_rt_eval_cmp_i32_op \
-  tmt_rt_eval_cmp_u32_op \
-  tmt_rt_eval_cmp_i64_op \
-  tmt_rt_eval_cmp_u64_op
+. ./verification/toolchain.lock
 
-echo "All 9 C-with-PAL runtime kernels verified successfully."
+if [ -z "${PAL_KERNELS:-}" ]; then
+  echo "ERROR: PAL_KERNELS is empty in verification/toolchain.lock" >&2
+  exit 1
+fi
+
+# shellcheck disable=SC2086
+verify_kernel "tmt_c_rt_core.c" "src/runtime/tmt_c_rt_core.c" $PAL_KERNELS
+
+count=0
+for _fn in $PAL_KERNELS; do
+  count=$((count + 1))
+done
+echo "All $count C-with-PAL runtime kernels verified successfully."

@@ -12,7 +12,32 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  verify-tag:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4.4.0
+        with:
+          persist-credentials: false
+
+      - name: Check tag matches TMT_VERSION and CHANGELOG
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          ver="${TAG#v}"
+          hdr_ver="$(sed -n 's/^#define TMT_VERSION "\([^"]*\)"$/\1/p' src/c/tmt_internal.h | head -n 1)"
+          if [ "$ver" != "$hdr_ver" ]; then
+            echo "ERROR: tag $TAG ($ver) != TMT_VERSION ($hdr_ver) in src/c/tmt_internal.h" >&2
+            exit 1
+          fi
+          if ! grep -Fq "## [$ver]" CHANGELOG.md; then
+            echo "ERROR: CHANGELOG.md has no section for ## [$ver]" >&2
+            exit 1
+          fi
+          sh scripts/check-toolchain-lock.sh
+
   package:
+    needs: [verify-tag]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 20
     strategy:
@@ -73,6 +98,12 @@ jobs:
           tar -xzf "dist/targeted-mutation-c-$TARGET.tar.gz" -C "$smoke/unpacked"
           printf 'int f(int a) {\n  return a < 3;\n}\n' > "$smoke/fixture/x.c"
           "$smoke/unpacked/targeted-mutation-c-$TARGET/bin/tmtc" --version
+          ver_out="$("$smoke/unpacked/targeted-mutation-c-$TARGET/bin/tmtc" --version)"
+          expected_ver="${GITHUB_REF_NAME#v}"
+          case "$ver_out" in
+            *"$expected_ver"*) ;;
+            *) echo "ERROR: tmtc --version ($ver_out) does not contain $expected_ver" >&2; exit 1 ;;
+          esac
           "$smoke/unpacked/targeted-mutation-c-$TARGET/bin/tmtc" list --dir "$smoke/fixture" --no-config --format json x.c > "$smoke/list.json"
           python3 -c 'import json, sys; s = json.load(open(sys.argv[1]))["summary"]; assert s["mutants_total"] > 0, s; print("mutants:", s["mutants_total"])' "$smoke/list.json"
           # An instrumented analyze through the packaged tmt-cc and runtime: a mutant judged by its probe

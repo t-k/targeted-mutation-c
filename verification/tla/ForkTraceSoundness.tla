@@ -31,6 +31,8 @@
  *)
 EXTENDS Naturals
 
+CONSTANT IgnoreForkLock
+
 VARIABLES
   phase,               (* "init", "fork_step", "baseline_done", "replay_pub", "done" *)
   base_root_done,      (* baseline root process wrote valid .done *)
@@ -147,7 +149,7 @@ RunBaseline ==
        /\ shortcuts_allowed' = FALSE
        /\ phase' = "done"
      ELSE
-       /\ shortcuts_allowed' = (~ForkLockHeld /\ (~ForkStartEmitted \/ fork_done))
+       /\ shortcuts_allowed' = ((IgnoreForkLock \/ ~ForkLockHeld) /\ (~ForkStartEmitted \/ fork_done))
        /\ phase' = "baseline_done"
        /\ verdict' = "pending"
   /\ UNCHANGED <<base_root_done, replay_root_done, fork_spawned, child_kind, fork_lifecycle, fork_done,

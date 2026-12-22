@@ -15,7 +15,7 @@
  *)
 EXTENDS Naturals, FiniteSets
 
-CONSTANTS Threads, Values
+CONSTANTS Threads, Values, DropPostFlush
 
 VARIABLES
   (* Published slot state: values and flags *)
@@ -110,7 +110,7 @@ WriteVal(t) ==
   /\ lock_holder = t
   /\ LET v == pending_val[t] IN
      IF flushed THEN
-       /\ post_flush_obs' = TRUE
+       /\ post_flush_obs' = IF DropPostFlush THEN post_flush_obs ELSE TRUE
        /\ saw_post_flush' = TRUE
        /\ UNCHANGED <<has_below, max_below, has_eq, has_above, min_above, observed_pre_flush>>
      ELSE

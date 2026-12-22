@@ -32,22 +32,21 @@ for module in TmtCTypes TmtCInterval TmtCPatch TmtCCore; do
     "src/fstar/$module.fst"
 done
 
+. ./verification/toolchain.lock
+
+if [ -z "${FSTAR_ENTRIES:-}" ]; then
+  echo "ERROR: FSTAR_ENTRIES is empty in verification/toolchain.lock" >&2
+  exit 1
+fi
+
 echo "[fstar] extracting KaRaMeL C11 ..."
+entry_args=""
+for entry in $FSTAR_ENTRIES; do
+  entry_args="$entry_args --custard_entry $entry"
+done
+# shellcheck disable=SC2086
 "$fstar" --include src/fstar --cache_dir "$cache" --codegen KrmlC \
-  --custard_entry TmtCTypes.flip_cmp_op \
-  --custard_entry TmtCTypes.negate_cmp_op \
-  --custard_entry TmtCTypes.compute_exit_code \
-  --custard_entry TmtCInterval.obs_wf_check_u64 \
-  --custard_entry TmtCInterval.merge_obs_u64 \
-  --custard_entry TmtCInterval.synthesize_u64 \
-  --custard_entry TmtCInterval.synthesize_i64 \
-  --custard_entry TmtCInterval.synthesize_u32 \
-  --custard_entry TmtCInterval.synthesize_i32 \
-  --custard_entry TmtCInterval.eval_order_mask_agrees \
-  --custard_entry TmtCInterval.is_equiv_threshold_to_boundary_u64 \
-  --custard_entry TmtCPatch.validate_and_measure_spans \
-  --custard_entry TmtCPatch.apply_spans \
-  --custard_entry TmtCCore.core_abi_version \
+  $entry_args \
   -o "$scratch/core.krml" src/fstar/TmtCCore.fst
 
 "$krml" -minimal -drop Prims -ftail-calls \

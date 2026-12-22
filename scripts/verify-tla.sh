@@ -45,3 +45,30 @@ echo "TLA+ EmptyGate, SanConfirm, LinkWarning, CampaignState, RuntimePublish, Ru
 for model in ContextReuse OutputRestore ProcessStop CopyBaseline ReplayEnv; do
   "$tla" -deadlock -workers auto -cleanup -config "verification/tla/$model.cfg" "verification/tla/$model.tla"
 done
+
+run_negative_tla() {
+  cfg=$1
+  tla_file=$2
+  expected_inv=$3
+  out=$(mktemp)
+  rc=0
+  "$tla" -deadlock -workers auto -cleanup -config "$cfg" "$tla_file" >"$out" 2>&1 || rc=$?
+  if [ "$rc" -ne 12 ]; then
+    echo "ERROR: negative TLA+ check $cfg expected exit 12 (invariant violation), got $rc" >&2
+    cat "$out" >&2
+    rm -f "$out"
+    exit 1
+  fi
+  if ! grep -Fq "Invariant $expected_inv is violated." "$out"; then
+    echo "ERROR: negative TLA+ check $cfg did not report violation of $expected_inv" >&2
+    cat "$out" >&2
+    rm -f "$out"
+    exit 1
+  fi
+  rm -f "$out"
+  echo "Negative TLA+ check $cfg detected violation of $expected_inv (exit 12) as expected."
+}
+
+run_negative_tla verification/tla/RuntimePublish_bug_drop_late.cfg verification/tla/RuntimePublish.tla PostFlushDetected
+run_negative_tla verification/tla/EmptyGate_bug.cfg verification/tla/EmptyGate.tla Safe
+run_negative_tla verification/tla/ForkTraceSoundness_bug.cfg verification/tla/ForkTraceSoundness.tla NoShortcutWhenActiveOrAliveFork

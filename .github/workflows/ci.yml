@@ -101,3 +101,6 @@ jobs:
 
       - name: Run TLA+ model checks
         run: TLA2TOOLS_EXE="$RUNNER_TEMP/tla/tla2tools" make verify-tla
+
+      - name: Verify toolchain.lock consistency
+        run: sh scripts/check-toolchain-lock.sh
