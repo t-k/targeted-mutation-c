@@ -26,6 +26,13 @@
 #ifdef __APPLE__
 #include <sys/event.h>
 #endif
+#ifdef __linux__
+#include <net/if.h>
+#include <netinet/in.h>
+#include <sys/ioctl.h>
+#include <sys/socket.h>
+#include <sys/syscall.h>
+#endif
 
 static volatile sig_atomic_t g_interrupted_sig = 0;
 
@@ -533,7 +540,8 @@ static void remove_private_tmpdir(const char *dir, const struct stat *id) {
   }
 }
 
-/* Remove a directory tree without crossing mount boundaries or following symlinks. */
+/* Remove a directory tree without crossing mount boundaries or following symlinks. Whether it is all
+   gone: a mount in it (or dir being one) is left with the directories that lead to it. */
 bool tmt_runner_rm_rf_safe(const char *dir) {
   if (!dir || !dir[0]) return true;
   char clean[PATH_MAX];
@@ -572,11 +580,14 @@ bool tmt_runner_rm_rf_safe(const char *dir) {
 #ifdef __linux__
   mnt = mount_id(pfd);
 #endif
-  struct stat st;
-  bool ok = true;
-  if (fstatat(pfd, leaf, &st, AT_SYMLINK_NOFOLLOW) == 0) {
+  /* The file system is the parent's, not the entry's own: dir may be a mount point itself */
+  struct stat st, pst;
+  bool ok = fstat(pfd, &pst) == 0;
+  if (!ok) {
+    /* nothing is known about where it lies: left alone */
+  } else if (fstatat(pfd, leaf, &st, AT_SYMLINK_NOFOLLOW) == 0) {
     if (S_ISDIR(st.st_mode)) {
-      ok = remove_entry(pfd, leaf, st.st_dev, mnt, 0, NULL);
+      ok = remove_entry(pfd, leaf, pst.st_dev, mnt, 0, NULL);
     } else {
       ok = unlinkat(pfd, leaf, 0) == 0 || errno == ENOENT;
     }
@@ -603,28 +614,33 @@ static void sig_handler(int sig) {
   g_interrupted_sig = sig;
 }
 
+/* The signals that stop a run: tmtc stops what it started and cleans up. SIGHUP comes when the
+   terminal closes */
+static const int k_stop_signals[] = { SIGINT, SIGTERM, SIGHUP, SIGQUIT };
+#define STOP_SIGNAL_COUNT (sizeof(k_stop_signals) / sizeof(k_stop_signals[0]))
+
 void tmt_runner_install_signal_handlers(void) {
   struct sigaction sa;
   memset(&sa, 0, sizeof(sa));
   sa.sa_handler = sig_handler;
   sigemptyset(&sa.sa_mask);
   sa.sa_flags = 0; /* no SA_RESTART so wait/poll wakes cleanly */
-  sigaction(SIGINT, &sa, NULL);
-  sigaction(SIGTERM, &sa, NULL);
+  for (size_t i = 0; i < STOP_SIGNAL_COUNT; i++) {
+    int sig = k_stop_signals[i];
+    struct sigaction was;
+    /* One started with SIGHUP or SIGQUIT ignored (nohup, a shell's background job) goes on */
+    if ((sig == SIGHUP || sig == SIGQUIT) && sigaction(sig, NULL, &was) == 0 && was.sa_handler == SIG_IGN) continue;
+    sigaction(sig, &sa, NULL);
+  }
   signal(SIGCHLD, SIG_DFL);
   signal(SIGPIPE, SIG_IGN);
 }
 
 bool tmt_runner_interrupted(uint32_t *out_code) {
-  if (g_interrupted_sig == SIGINT) {
-    if (out_code) *out_code = 130u;
-    return true;
-  }
-  if (g_interrupted_sig == SIGTERM) {
-    if (out_code) *out_code = 143u;
-    return true;
-  }
-  return false;
+  int sig = (int)g_interrupted_sig;
+  if (sig == 0) return false;
+  if (out_code) *out_code = 128u + (uint32_t)sig;
+  return true;
 }
 
 extern char **environ;
@@ -636,6 +652,10 @@ static char **build_child_envp(const char *const *extra_env) {
   size_t extra_n = 0;
   if (extra_env) while (extra_env[extra_n]) extra_n++;
 
+  /* A build is told which compiler to use; everything else tmtc runs is a test or a check */
+  bool is_build = false;
+  for (size_t j = 0; j < extra_n; j++) is_build |= strncmp(extra_env[j], "CC=", 3) == 0;
+
   char **envp = (char **)calloc(base_n + extra_n + 1, sizeof(char *));
   if (!envp) return NULL;
   size_t out_n = 0;
@@ -646,6 +666,12 @@ static char **build_child_envp(const char *const *extra_env) {
         strncmp(environ[i], "TMT_MUTANT_FILE=", 16) == 0 ||
         strncmp(environ[i], "TMT_MUTANT_LINE=", 16) == 0 ||
         strncmp(environ[i], "TMT_MUTANT_ID=", 14) == 0) continue;
+    /* What a campaign whose test runs this tmtc told its own probes: a program of this campaign that
+       got it would run as a replay of a mutant it does not have, and leave no observation. A build
+       keeps it: the compiler wrapper it starts may be the program the outer campaign tests, and a
+       program of this campaign has another build ID, so it computes the original there. */
+    if (!is_build && (strncmp(environ[i], "TMT_C_MUTANT=", 13) == 0 ||
+                      strncmp(environ[i], "TMT_C_TRACE_DIR=", 16) == 0)) continue;
     const char *eq = strchr(environ[i], '=');
     size_t klen = eq ? (size_t)(eq - environ[i]) : strlen(environ[i]);
     bool overridden = false;
@@ -833,6 +859,77 @@ int tmt_runner_exec_build(tmt_setup_progress *phase, tmt_compile_list *list, con
   t_capture_stdout = false;
   return rc;
 }
+
+/* What the child writes to say which step failed: errno, negative for chdir, with this added for
+   --network none */
+#define LAUNCH_NETWORK 0x10000
+
+#ifdef __APPLE__
+/* Outbound traffic to the loopback addresses only. A program may also connect to UNIX sockets where
+   its own are: in the directory it runs in and those for temporary files. Not to all of them: over
+   /var/run/mDNSResponder names would still be looked up outside, and other daemons (Docker, the SSH
+   agent launchd keeps in /tmp) act on the network for whoever connects. */
+static const char k_loopback_profile[] =
+  "(version 1)(allow default)(deny network-outbound)"
+  "(allow network-outbound (remote ip \"localhost:*\")"
+  " (remote unix-socket (subpath (param \"RUN_DIR\")))"
+  " (remote unix-socket (subpath (param \"RUN_TMPDIR\")))"
+  " (remote unix-socket (subpath \"/private/tmp\"))"
+  " (remote unix-socket (subpath \"/private/var/tmp\"))"
+  " (remote unix-socket (subpath \"/private/var/folders\")))"
+  "(deny network-outbound (remote unix-socket (regex #\"^/private/tmp/com[.]apple[.]launchd[.]\")))";
+
+/* "<name>=<path resolved>" for sandbox-exec -D, which compares resolved paths; a directory no socket
+   is in when the path does not resolve */
+static void sandbox_param(char *out, size_t cap, const char *name, const char *path) {
+  char real[PATH_MAX];
+  if (!path || !path[0] || !realpath(path, real) || snprintf(out, cap, "%s=%s", name, real) >= (int)cap) {
+    snprintf(out, cap, "%s=/private/tmp", name);
+  }
+}
+#endif
+
+#ifdef __linux__
+/* Of the kernel's interface; <sched.h> has them only with _GNU_SOURCE */
+#ifndef CLONE_NEWUSER
+#define CLONE_NEWUSER 0x10000000
+#endif
+#ifndef CLONE_NEWNET
+#define CLONE_NEWNET 0x40000000
+#endif
+
+static bool write_proc(const char *path, const char *text) {
+  int fd = open(path, O_WRONLY | O_CLOEXEC);
+  if (fd < 0) return false;
+  ssize_t n = write(fd, text, strlen(text));
+  int why = errno;
+  close(fd);
+  errno = why;
+  return n == (ssize_t)strlen(text);
+}
+
+/* Moves the calling process (a child before its exec, so with one thread) into a network of its own
+   that has a loopback interface and nothing else. It keeps its user and group: one that became root
+   would pass tests of permissions it fails outside. uid_map, gid_map: "<id> <id> 1". Only
+   async-signal-safe calls. False with errno set when the system does not allow it. */
+static bool enter_loopback_network(const char *uid_map, const char *gid_map) {
+  if (syscall(SYS_unshare, CLONE_NEWUSER | CLONE_NEWNET) != 0) return false;
+  int s = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+  if (s < 0) return false;
+  struct ifreq lo;
+  memset(&lo, 0, sizeof(lo));
+  memcpy(lo.ifr_name, "lo", 3);
+  lo.ifr_flags = IFF_UP | IFF_LOOPBACK | IFF_RUNNING;
+  bool up = ioctl(s, SIOCSIFFLAGS, &lo) == 0;
+  int why = errno;
+  close(s);
+  errno = why;
+  if (!up) return false;
+  /* A kernel before 3.19 has no setgroups file and does not ask for it */
+  if (!write_proc("/proc/self/setgroups", "deny") && errno != ENOENT) return false;
+  return write_proc("/proc/self/uid_map", uid_map) && write_proc("/proc/self/gid_map", gid_map);
+}
+#endif
 
 static void child_launch_failure(int fd, int error, int code) {
   while (write(fd, &error, sizeof(error)) < 0 && errno == EINTR) {}
@@ -1041,6 +1138,20 @@ static int runner_exec(tmt_setup_progress *phase, const char *cmd, const char *c
      there), read after the build. A file, not a pipe: a program the build leaves running writes
      to it later without EPIPE */
   int out_fd = t_capture_stdout ? open_scratch_file() : -1;
+  /* Made here: a child of a process with several threads may only call async-signal-safe functions */
+#ifdef __APPLE__
+  char run_dir[PATH_MAX + 32] = "", run_tmpdir[PATH_MAX + 32] = "";
+  if (network_none) {
+    const char *tmp = NULL;
+    for (size_t i = 0; child_envp[i]; i++) if (strncmp(child_envp[i], "TMPDIR=", 7) == 0) tmp = child_envp[i] + 7;
+    sandbox_param(run_dir, sizeof(run_dir), "RUN_DIR", cwd && cwd[0] ? cwd : ".");
+    sandbox_param(run_tmpdir, sizeof(run_tmpdir), "RUN_TMPDIR", tmp);
+  }
+#elif defined(__linux__)
+  char uid_map[48], gid_map[48];
+  snprintf(uid_map, sizeof(uid_map), "%u %u 1", (unsigned)geteuid(), (unsigned)geteuid());
+  snprintf(gid_map, sizeof(gid_map), "%u %u 1", (unsigned)getegid(), (unsigned)getegid());
+#endif
   /* A signal before the exec must end the child, not go to the handler it has from tmtc */
   sigset_t all, before;
   sigfillset(&all);
@@ -1068,11 +1179,11 @@ static int runner_exec(tmt_setup_progress *phase, const char *cmd, const char *c
   if (pid == 0) {
     /* Dedicated process group so timeout/interrupt reaps all grandchildren */
     setpgid(0, 0);
-    static const int handled[] = { SIGINT, SIGTERM };
-    for (size_t i = 0; i < sizeof(handled) / sizeof(handled[0]); i++) {
+    for (size_t i = 0; i < STOP_SIGNAL_COUNT; i++) {
       struct sigaction sa;
-      if (sigaction(handled[i], NULL, &sa) == 0 && sa.sa_handler != SIG_IGN) signal(handled[i], SIG_DFL);
+      if (sigaction(k_stop_signals[i], NULL, &sa) == 0 && sa.sa_handler != SIG_IGN) signal(k_stop_signals[i], SIG_DFL);
     }
+    signal(SIGPIPE, SIG_DFL); /* ignored by tmtc alone; an exec would hand that on */
     sigprocmask(SIG_SETMASK, &before, NULL);
     close(err_pipe[0]);
     int devnull = open("/dev/null", O_RDONLY);
@@ -1091,23 +1202,31 @@ static int runner_exec(tmt_setup_progress *phase, const char *cmd, const char *c
     if (cwd && cwd[0] && chdir(cwd) != 0) child_launch_failure(launch[1], -errno, 126);
     if (network_none) {
 #ifdef __APPLE__
-      const char *profile = "(version 1)(allow default)(deny network-outbound)(allow network-outbound (remote ip \"localhost:*\"))";
-      char *argv_net[] = { "sandbox-exec", "-p", (char *)profile, "/bin/sh", "-c", (char *)cmd, NULL };
+      char *argv_net[] = { "sandbox-exec", "-D", run_dir, "-D", run_tmpdir, "-p", (char *)k_loopback_profile,
+                           "/bin/sh", "-c", (char *)cmd, NULL };
       WAIT_WHEN_LATE();
       execve("/usr/bin/sandbox-exec", argv_net, child_envp);
       child_launch_failure(launch[1], errno, 126); /* fail closed if sandbox-exec unavailable */
+#elif defined(__linux__)
+      if (!enter_loopback_network(uid_map, gid_map)) {
+        /* Fail closed: the command never runs with the network it was to be kept from */
+        int why = errno;
+        static const char msg[] =
+          "tmtc: --network none needs an unprivileged user and network namespace, which this system refused "
+          "(see kernel.unprivileged_userns_clone, kernel.apparmor_restrict_unprivileged_userns, or the "
+          "container's seccomp profile)\n";
+        ssize_t said = write(STDERR_FILENO, msg, sizeof(msg) - 1);
+        (void)said;
+        child_launch_failure(launch[1], why + LAUNCH_NETWORK, 126);
+      }
 #else
-      char *argv_net[] = { "unshare", "--user", "--map-root-user", "--net", "/bin/sh", "-c", (char *)cmd, NULL };
-      WAIT_WHEN_LATE();
-      execve("/usr/bin/unshare", argv_net, child_envp);
-      child_launch_failure(launch[1], errno, 126);
+      child_launch_failure(launch[1], ENOTSUP + LAUNCH_NETWORK, 126);
 #endif
-    } else {
-      char *argv_sh[] = { "sh", "-c", (char *)cmd, NULL };
-      WAIT_WHEN_LATE();
-      execve("/bin/sh", argv_sh, child_envp);
-      child_launch_failure(launch[1], errno, 127);
     }
+    char *argv_sh[] = { "sh", "-c", (char *)cmd, NULL };
+    WAIT_WHEN_LATE();
+    execve("/bin/sh", argv_sh, child_envp);
+    child_launch_failure(launch[1], errno, 127);
   }
 
   close(err_pipe[1]);
@@ -1293,8 +1412,9 @@ static int runner_exec(tmt_setup_progress *phase, const char *cmd, const char *c
   if (launch[0] >= 0) launch_bytes = read_launch(launch[0], &launch_error);
   out->elapsed_sec = tmt_now_sec() - t0;
   if (launch_bytes == (ssize_t)sizeof(launch_error)) {
-    out->failure_step = launch_error < 0 ? "chdir" : "execve";
-    out->failure_errno = abs(launch_error);
+    bool network = launch_error >= LAUNCH_NETWORK;
+    out->failure_step = launch_error < 0 ? "chdir" : network ? "network isolation" : "execve";
+    out->failure_errno = network ? launch_error - LAUNCH_NETWORK : abs(launch_error);
     out->spawn_failed = true;
     out->exit_code = -1;
     return -1;

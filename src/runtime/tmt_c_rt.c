@@ -1,7 +1,7 @@
 #define _POSIX_C_SOURCE 200809L
 #ifdef __APPLE__
 #define _DARWIN_C_SOURCE
-#else
+#elif !defined(_DEFAULT_SOURCE)
 #define _DEFAULT_SOURCE
 #endif
 
@@ -19,46 +19,96 @@
 #include <string.h>
 #include <sys/file.h>
 #include <sys/stat.h>
+#include <time.h>
 #include <unistd.h>
+#if defined(__APPLE__)
+#include <mach/mach_init.h>
+#include <mach/thread_switch.h>
+#elif defined(__linux__)
+#include <sys/syscall.h>
+#endif
 
 #define TMT_MODE_CONTROL  0u
 #define TMT_MODE_BASELINE 1u
 #define TMT_MODE_REPLAY   2u
 #define TMT_MODE_INVALID  3u
 
+/* What the selected site did in this process (target_seen, target_published) */
+#define TMT_EV_REACHED  1u
+#define TMT_EV_DIVERGED 2u
+#define TMT_EV_OVERFLOW 4u
+
+#define TMT_NO_INSTANCE UINT32_MAX
+
+/*
+ * A probe runs in the middle of the user's program: in any thread, in a signal handler that
+ * interrupted another probe, and next to test doubles of close(), write() or malloc(). So a probe
+ *  - enters the kernel through the rt_* calls below, never through a libc name the program may
+ *    define or wrap (-Wl,--wrap=close), and allocates nothing;
+ *  - in replay mode takes no lock: the selected site is a few atomics and event files whose bytes
+ *    are the same whoever writes them;
+ *  - in baseline mode never waits for a lock its own thread holds: such an observation (made by a
+ *    signal handler) is put in g_deferred and recorded by the probe the handler interrupted.
+ */
 typedef struct tmt_rt_state_s {
-  pthread_mutex_t mu;
-  /* Written once under mu by tmt_rt_register_build; read lock-free by replay probes of other
+  /* The thread that is changing slots[] (0: none). A lock of our own, because its holder has to be
+     known: a signal handler must not wait for the thread it interrupted */
+  _Atomic uintptr_t lock_owner;
+  /* Written once under the lock by tmt_rt_register_build; read lock-free by replay probes of other
      threads (a module can register while they run), so it must be atomic */
   _Atomic uint64_t build_id;
-  uint32_t expected_sites;
-  uint32_t load_seq;
+  _Atomic uint32_t expected_sites;
+  _Atomic uint32_t instance_seq; /* of mod-<pid>-<addr>-<seq> (TMT_NO_INSTANCE: no .start yet) */
   uint32_t max_touched_site; /* 1 + max site_id written in slots[] */
   pid_t owner_pid;
-  uint64_t overflow_sites;
-  _Atomic uint64_t reentrant_skipped;
-  _Atomic uint8_t target_flags_fast; /* bit 0=reached, bit 1=diverged, bit 2=overflow */
+  pid_t parent_pid;
+  _Atomic uint64_t overflow_sites;
+  /* Replay mode: what the selected site did (TMT_EV_*), and which of it has its event file */
+  _Atomic uint8_t target_seen;
+  _Atomic uint8_t target_published;
+  _Atomic uint32_t target_dom;
+  _Atomic uint32_t target_op;
   _Atomic uint8_t post_flush_obs;
-  uint8_t start_failed;
+  _Atomic uint8_t start_failed;
   uint8_t flushed;
-  uint8_t reached_emitted;
-  uint8_t diverged_emitted;
-  uint8_t overflow_emitted;
   uint8_t is_fork_child;
-  uint8_t start_emitted;
+  uint32_t nested_forks; /* fork() calls in progress made while this thread held the lock already */
   int status_fd;
   dev_t status_dev;
   ino_t status_ino;
   char trace_dir[1024];
-  char instance_id[128];
+  char program[40];
   tmt_rt_mutant_spec mutant;
   tmt_rt_slot slots[TMT_RT_MAX_SITES];
 } tmt_rt_state;
 
 static tmt_rt_state g_rt = {
-  .mu = PTHREAD_MUTEX_INITIALIZER,
+  .instance_seq = TMT_NO_INSTANCE,
   .status_fd = -1
 };
+
+/* One comparison seen in baseline mode. dom I32..U64: lhs and rhs are ranks; else only mask counts
+   (dom 0: a logic site, which has no operands). */
+typedef struct tmt_rt_obs_s {
+  uint32_t site_id;
+  uint32_t dom;
+  uint32_t op;
+  uint32_t mask;
+  uint64_t lhs;
+  uint64_t rhs;
+} tmt_rt_obs;
+
+/* Observations of signal handlers that interrupted a probe holding the lock */
+#define TMT_DEFERRED_MAX 64u
+#define TMT_DEFERRED_FREE    0u
+#define TMT_DEFERRED_WRITING 1u
+#define TMT_DEFERRED_READY   2u
+typedef struct tmt_rt_deferred_s {
+  _Atomic uint32_t state;
+  tmt_rt_obs obs;
+} tmt_rt_deferred;
+static tmt_rt_deferred g_deferred[TMT_DEFERRED_MAX];
+static _Atomic uint8_t g_deferred_any = 0;
 
 static pthread_once_t g_rt_once = PTHREAD_ONCE_INIT;
 static _Atomic int g_rt_inited = 0;
@@ -66,7 +116,6 @@ static _Atomic uint8_t g_rt_mode = TMT_MODE_CONTROL;
 static _Atomic uint32_t g_rt_active_site = TMT_RT_MAX_SITES;
 static _Atomic uint8_t g_rt_flushed_atomic = 0;
 static _Atomic uint8_t g_rt_fork_start_pending = 0;
-static _Thread_local volatile sig_atomic_t tmt_rt_in_probe = 0;
 
 /* Exported to instrumented TUs for Phase 2 inline fast gate (immutable after ctor) */
 uint32_t tmt_rt_fast_active_site = TMT_RT_FAST_SLOWPATH;
@@ -225,11 +274,111 @@ int tmt_rt_parse_mutant_spec(const char *env, tmt_rt_mutant_spec *out) {
   return 1;
 }
 
+/* ---- System calls that no test double can replace ---- */
+
+/* Each returns what the libc function of that name does, with errno set */
+#if defined(__APPLE__)
+/* The system library's own entry points for its internal use: other names than the ones a program
+   defines or interposes */
+extern int rt_sys_open(const char *, int, ...) __asm("_open$NOCANCEL");
+extern ssize_t rt_sys_write(int, const void *, size_t) __asm("_write$NOCANCEL");
+extern int rt_sys_close(int) __asm("_close$NOCANCEL");
+extern int rt_sys_fcntl(int, int, ...) __asm("_fcntl$NOCANCEL");
+
+static int rt_open_once(const char *path, int flags) { return rt_sys_open(path, flags, 0600); }
+static ssize_t rt_write(int fd, const void *buf, size_t n) { return rt_sys_write(fd, buf, n); }
+static int rt_close(int fd) { return rt_sys_close(fd); }
+static int rt_dup_high(int fd) { return rt_sys_fcntl(fd, F_DUPFD_CLOEXEC, 3); }
+static int rt_fstat(int fd, struct stat *st) { return fstat(fd, st); }
+static int rt_flock(int fd, int how) { return flock(fd, how); }
+static int rt_rename(const char *from, const char *to) { return renamex_np(from, to, 0); }
+/* Lets the holder of the lock run, also when this thread has the higher priority */
+static void rt_wait_a_little(void) { (void)thread_switch(MACH_PORT_NULL, SWITCH_OPTION_DEPRESS, 1); }
+
+#elif defined(__linux__)
+static long rt_syscall4(long nr, long a, long b, long c, long d) {
+#if defined(__x86_64__) && !defined(__ILP32__)
+  long r;
+  register long r10 __asm__("r10") = d;
+  __asm__ volatile("syscall" : "=a"(r) : "a"(nr), "D"(a), "S"(b), "d"(c), "r"(r10) : "rcx", "r11", "memory");
+#elif defined(__aarch64__) && !defined(__ILP32__)
+  register long x8 __asm__("x8") = nr;
+  register long r __asm__("x0") = a;
+  register long x1 __asm__("x1") = b;
+  register long x2 __asm__("x2") = c;
+  register long x3 __asm__("x3") = d;
+  __asm__ volatile("svc 0" : "+r"(r) : "r"(x8), "r"(x1), "r"(x2), "r"(x3) : "memory", "cc");
+#else
+  return syscall(nr, a, b, c, d);
+#endif
+#if (defined(__x86_64__) || defined(__aarch64__)) && !defined(__ILP32__)
+  if (r < 0 && r >= -4095) {
+    errno = (int)-r;
+    return -1;
+  }
+  return r;
+#endif
+}
+
+static int rt_open_once(const char *path, int flags) {
+  return (int)rt_syscall4(SYS_openat, AT_FDCWD, (long)path, flags, 0600);
+}
+static ssize_t rt_read(int fd, void *buf, size_t n) { return rt_syscall4(SYS_read, fd, (long)buf, (long)n, 0); }
+static ssize_t rt_write(int fd, const void *buf, size_t n) {
+  return rt_syscall4(SYS_write, fd, (long)buf, (long)n, 0);
+}
+static int rt_close(int fd) { return (int)rt_syscall4(SYS_close, fd, 0, 0, 0); }
+static int rt_dup_high(int fd) { return (int)rt_syscall4(SYS_fcntl, fd, F_DUPFD_CLOEXEC, 3, 0); }
+static int rt_fstat(int fd, struct stat *st) {
+#if (defined(__x86_64__) || defined(__aarch64__)) && !defined(__ILP32__)
+  return (int)rt_syscall4(SYS_fstat, fd, (long)st, 0, 0); /* the kernel's layout is libc's here */
+#else
+  return fstat(fd, st);
+#endif
+}
+static int rt_flock(int fd, int how) { return (int)rt_syscall4(SYS_flock, fd, how, 0, 0); }
+static int rt_rename(const char *from, const char *to) {
+#ifdef SYS_renameat
+  return (int)rt_syscall4(SYS_renameat, AT_FDCWD, (long)from, AT_FDCWD, (long)to);
+#else
+  return rename(from, to);
+#endif
+}
+static void rt_wait_a_little(void) {
+#ifdef SYS_nanosleep
+  long pause[2] = { 0, 50000 }; /* the kernel's timespec of this call: two longs */
+  (void)rt_syscall4(SYS_nanosleep, (long)pause, 0, 0, 0);
+#else
+  struct timespec pause = { 0, 50000 };
+  (void)nanosleep(&pause, NULL);
+#endif
+}
+
+#else
+static int rt_open_once(const char *path, int flags) { return open(path, flags, 0600); }
+static ssize_t rt_write(int fd, const void *buf, size_t n) { return write(fd, buf, n); }
+static int rt_close(int fd) { return close(fd); }
+static int rt_dup_high(int fd) { return fcntl(fd, F_DUPFD_CLOEXEC, 3); }
+static int rt_fstat(int fd, struct stat *st) { return fstat(fd, st); }
+static int rt_flock(int fd, int how) { return flock(fd, how); }
+static int rt_rename(const char *from, const char *to) { return rename(from, to); }
+static void rt_wait_a_little(void) {
+  struct timespec pause = { 0, 50000 };
+  (void)nanosleep(&pause, NULL);
+}
+#endif
+
+static int rt_open(const char *path, int flags) {
+  int fd;
+  do { fd = rt_open_once(path, flags | O_CLOEXEC); } while (fd < 0 && errno == EINTR);
+  return fd;
+}
+
 static int write_all_fd(int fd, const void *buf, size_t len) {
   const uint8_t *p = (const uint8_t *)buf;
   size_t off = 0;
   while (off < len) {
-    ssize_t n = write(fd, p + off, len - off);
+    ssize_t n = rt_write(fd, p + off, len - off);
     if (n < 0) {
       if (errno == EINTR) continue;
       return -1;
@@ -240,57 +389,177 @@ static int write_all_fd(int fd, const void *buf, size_t len) {
   return 0;
 }
 
+/* Opens path with flags, writes buf and closes it */
+static int write_file(const char *path, int flags, const char *buf, size_t len) {
+  int fd = rt_open(path, O_WRONLY | flags);
+  if (fd < 0) return -1;
+  int wrc = write_all_fd(fd, buf, len);
+  int crc = rt_close(fd);
+  return (wrc == 0 && crc == 0) ? 0 : -1;
+}
+
+/* ---- Text without stdio (snprintf is not async-signal-safe) ---- */
+
+typedef struct tmt_rt_text_s {
+  size_t len;
+  bool cut; /* something did not fit */
+  char s[1280]; /* always ends in NUL */
+} tmt_rt_text;
+
+static void text_reset(tmt_rt_text *t) {
+  t->len = 0;
+  t->cut = false;
+  t->s[0] = '\0';
+}
+
+static void text_str(tmt_rt_text *t, const char *str) {
+  size_t n = strlen(str);
+  if (n >= sizeof(t->s) - t->len) {
+    t->cut = true;
+    return;
+  }
+  memcpy(t->s + t->len, str, n + 1);
+  t->len += n;
+}
+
+static void text_num(tmt_rt_text *t, uint64_t v, unsigned base, unsigned min_digits) {
+  char digits[24];
+  size_t at = sizeof(digits) - 1;
+  digits[at] = '\0';
+  unsigned n = 0;
+  do {
+    digits[--at] = "0123456789abcdef"[v % base];
+    v /= base;
+    n++;
+  } while (v != 0 || n < min_digits);
+  text_str(t, digits + at);
+}
+
+static void text_dec(tmt_rt_text *t, uint64_t v) { text_num(t, v, 10u, 1u); }
+static void text_hex16(tmt_rt_text *t, uint64_t v) { text_num(t, v, 16u, 16u); }
+
+/* "\t<v>" */
+static void text_field(tmt_rt_text *t, uint64_t v) {
+  text_str(t, "\t");
+  text_dec(t, v);
+}
+
+static void text_field_hex(tmt_rt_text *t, uint64_t v) {
+  text_str(t, "\t");
+  text_hex16(t, v);
+}
+
+/* <trace dir>/<prefix><pid>-<addr>[-<seq>]<suffix>; false when it does not fit */
+static bool trace_path(tmt_rt_text *t, const char *prefix, uint32_t seq, const char *suffix) {
+  text_reset(t);
+  text_str(t, g_rt.trace_dir);
+  text_str(t, "/");
+  text_str(t, prefix);
+  text_dec(t, (uint64_t)g_rt.owner_pid);
+  text_str(t, "-");
+  text_num(t, (uint64_t)(uintptr_t)&g_rt, 16u, 1u);
+  if (seq != TMT_NO_INSTANCE) {
+    text_str(t, "-");
+    text_dec(t, seq);
+  }
+  text_str(t, suffix);
+  return !t->cut;
+}
+
+/* ---- The lock of slots[] ---- */
+
+static uintptr_t rt_self(void) {
+  uintptr_t self = (uintptr_t)pthread_self();
+  return self ? self : 1u;
+}
+
+/* This thread holds the lock already: a signal handler interrupted it there (or jumped out) */
+static bool rt_lock_is_mine(void) {
+  return atomic_load_explicit(&g_rt.lock_owner, memory_order_relaxed) == rt_self();
+}
+
+/* Not when rt_lock_is_mine() */
+static void rt_lock(void) {
+  uintptr_t self = rt_self();
+  for (unsigned tries = 0;; tries++) {
+    uintptr_t none = 0;
+    if (atomic_load_explicit(&g_rt.lock_owner, memory_order_relaxed) == 0 &&
+        atomic_compare_exchange_weak_explicit(&g_rt.lock_owner, &none, self, memory_order_acquire,
+                                              memory_order_relaxed)) {
+      return;
+    }
+    if (tries >= 200u) rt_wait_a_little();
+  }
+}
+
+static void rt_unlock(void) {
+  atomic_store_explicit(&g_rt.lock_owner, 0, memory_order_release);
+  atomic_signal_fence(memory_order_seq_cst);
+}
+
+/* ---- Status, start and event files ---- */
+
 static int write_status_marker(const char *msg, size_t len) {
   int fd = g_rt.status_fd;
   if (fd < 0) return -1;
   /* Duplicate FD first so a concurrent thread closing/reusing the original FD number
      between fstat() and write() cannot redirect our marker to an unrelated file.
      Fall back to direct fstat+write only when EMFILE/ENFILE prevents duplication. */
-  int dup_fd = fcntl(fd, F_DUPFD_CLOEXEC, 3);
+  int dup_fd = rt_dup_high(fd);
   int target_fd = (dup_fd >= 0) ? dup_fd : fd;
   struct stat st;
+  memset(&st, 0, sizeof(st));
   int rc = -1;
-  if (fstat(target_fd, &st) == 0 &&
+  if (rt_fstat(target_fd, &st) == 0 &&
       st.st_dev == g_rt.status_dev && st.st_ino == g_rt.status_ino) {
     rc = write_all_fd(target_fd, msg, len);
   }
-  if (dup_fd >= 0) close(dup_fd);
+  if (dup_fd >= 0) rt_close(dup_fd);
   return rc;
 }
 
-static void open_status_fd_locked(void) {
-  if (!g_rt.trace_dir[0] || g_rt.status_fd >= 0) return;
-  char spath[1280];
-  int pn = snprintf(spath, sizeof(spath), "%s/rt-status-%ld-%lx.log",
-                    g_rt.trace_dir, (long)getpid(), (unsigned long)(uintptr_t)&g_rt);
-  if (pn <= 0 || (size_t)pn >= sizeof(spath)) {
-    g_rt.start_failed = 1;
-    return;
+/* The trace of this process cannot be trusted: say so everywhere tmtc looks (the status log, whose
+   descriptor is open already, stderr and a .fail file) */
+static void report_failure(const char *marker, const char *what, const char *fail_suffix) {
+  int why = errno;
+  atomic_store_explicit(&g_rt.start_failed, 1u, memory_order_relaxed);
+  (void)write_status_marker(marker, strlen(marker));
+  tmt_rt_text t;
+  text_reset(&t);
+  text_str(&t, "[TMT_RT_ERR] ");
+  text_str(&t, what);
+  text_str(&t, " build=");
+  text_hex16(&t, atomic_load_explicit(&g_rt.build_id, memory_order_relaxed));
+  text_str(&t, " pid=");
+  text_dec(&t, (uint64_t)g_rt.owner_pid);
+  text_str(&t, " errno=");
+  text_dec(&t, (uint64_t)why);
+  text_str(&t, "\n");
+  (void)write_all_fd(STDERR_FILENO, t.s, t.len);
+  if (trace_path(&t, "err-", TMT_NO_INSTANCE, fail_suffix)) {
+    (void)write_file(t.s, O_CREAT | O_TRUNC, marker, strlen(marker));
   }
-  int fd = open(spath, O_CREAT | O_WRONLY | O_APPEND | O_CLOEXEC, 0600);
+}
+
+static void open_status_fd(void) {
+  if (g_rt.status_fd >= 0) return;
+  tmt_rt_text path;
+  int fd = trace_path(&path, "rt-status-", TMT_NO_INSTANCE, ".log") ? rt_open(path.s, O_CREAT | O_WRONLY | O_APPEND) : -1;
   if (fd >= 0 && fd <= 2) {
-    int nfd = fcntl(fd, F_DUPFD_CLOEXEC, 3);
+    int nfd = rt_dup_high(fd);
     if (nfd >= 0) {
-      close(fd);
+      rt_close(fd);
       fd = nfd;
     }
   }
-  if (fd < 0) {
-    g_rt.start_failed = 1;
-    return;
-  }
   struct stat st;
-  if (fstat(fd, &st) != 0) {
-    close(fd);
-    g_rt.start_failed = 1;
-    return;
-  }
+  memset(&st, 0, sizeof(st));
   /* Hold a shared flock across the root process and any un-exec'd fork children.
      O_CLOEXEC releases the child's reference on exec(), and process exit releases it on exit/_exit/SIGKILL.
      If an un-exec'd child is still alive when the parent exits, collect_trace_dir sees EWOULDBLOCK. */
-  if (flock(fd, LOCK_SH | LOCK_NB) != 0) {
-    close(fd);
-    g_rt.start_failed = 1;
+  if (fd < 0 || rt_fstat(fd, &st) != 0 || rt_flock(fd, LOCK_SH | LOCK_NB) != 0) {
+    if (fd >= 0) rt_close(fd);
+    atomic_store_explicit(&g_rt.start_failed, 1u, memory_order_relaxed);
     return;
   }
   g_rt.status_fd = fd;
@@ -300,17 +569,16 @@ static void open_status_fd_locked(void) {
 
 /* The program's short name, for the messages of tmtc ("femu_cli"): letters, digits and ._+- only */
 static void program_name(char *out, size_t cap) {
-  out[0] = '\0';
   char raw[64] = "";
 #if defined(__APPLE__) || defined(__FreeBSD__) || defined(__NetBSD__) || defined(__OpenBSD__)
   const char *n = getprogname();
-  if (n) snprintf(raw, sizeof(raw), "%s", n);
+  for (size_t i = 0; n && n[i] && i + 1 < sizeof(raw); i++) raw[i] = n[i];
 #elif defined(__linux__)
-  int fd = open("/proc/self/comm", O_RDONLY | O_CLOEXEC);
+  int fd = rt_open("/proc/self/comm", O_RDONLY);
   if (fd >= 0) {
-    ssize_t r = read(fd, raw, sizeof(raw) - 1);
+    ssize_t r = rt_read(fd, raw, sizeof(raw) - 1);
     raw[r > 0 ? r : 0] = '\0';
-    close(fd);
+    rt_close(fd);
   }
 #endif
   size_t k = 0;
@@ -320,282 +588,294 @@ static void program_name(char *out, size_t cap) {
               c == '_' || c == '+' || c == '-';
     out[k++] = ok ? c : '?';
   }
+  if (k == 0) out[k++] = '?';
   out[k] = '\0';
 }
 
 /* PPID lets tmtc tell a process started by another traced one (whose missing .done is no worse
    than a fork child's) from one the test command started itself */
-static int format_start_body(char *body, size_t cap) {
-  char prog[40];
-  program_name(prog, sizeof(prog));
-  return snprintf(body, cap, "ABI %u\nBUILD %016llx\nSITES %u\nPID %ld\nFORKED %u\nPPID %ld\nPROG %s\n",
-                  TMT_RT_ABI_VERSION,
-                  (unsigned long long)g_rt.build_id,
-                  g_rt.expected_sites,
-                  (long)g_rt.owner_pid,
-                  (unsigned)g_rt.is_fork_child,
-                  (long)getppid(),
-                  prog[0] ? prog : "?");
+static void format_start_body(tmt_rt_text *t) {
+  text_reset(t);
+  text_str(t, "ABI ");
+  text_dec(t, TMT_RT_ABI_VERSION);
+  text_str(t, "\nBUILD ");
+  text_hex16(t, atomic_load_explicit(&g_rt.build_id, memory_order_relaxed));
+  text_str(t, "\nSITES ");
+  text_dec(t, atomic_load_explicit(&g_rt.expected_sites, memory_order_relaxed));
+  text_str(t, "\nPID ");
+  text_dec(t, (uint64_t)g_rt.owner_pid);
+  text_str(t, "\nFORKED ");
+  text_dec(t, g_rt.is_fork_child);
+  text_str(t, "\nPPID ");
+  text_dec(t, (uint64_t)g_rt.parent_pid);
+  text_str(t, "\nPROG ");
+  text_str(t, g_rt.program);
+  text_str(t, "\n");
 }
 
-static void emit_start_file_locked(void) {
-  if (!g_rt.trace_dir[0]) return;
-  g_rt.owner_pid = getpid();
-  uintptr_t addr = (uintptr_t)&g_rt;
-
-  int fd = -1;
-  char path[1280];
-  for (uint32_t seq = 0; seq < 1024; seq++) {
-    int n = snprintf(g_rt.instance_id, sizeof(g_rt.instance_id), "%ld-%lx-%u",
-                     (long)g_rt.owner_pid, (unsigned long)addr, seq);
-    if (n <= 0 || (size_t)n >= sizeof(g_rt.instance_id)) break;
-    int pn = snprintf(path, sizeof(path), "%s/mod-%s.start", g_rt.trace_dir, g_rt.instance_id);
-    if (pn <= 0 || (size_t)pn >= sizeof(path)) break;
-    fd = open(path, O_CREAT | O_EXCL | O_WRONLY, 0600);
-    if (fd >= 0) {
-      g_rt.load_seq = seq;
+/* Creates a new mod-*.start and returns its number, or TMT_NO_INSTANCE */
+static uint32_t create_start_file(void) {
+  tmt_rt_text t;
+  for (uint32_t seq = 0; seq < 1024u; seq++) {
+    if (!trace_path(&t, "mod-", seq, ".start")) break;
+    int fd = rt_open(t.s, O_CREAT | O_EXCL | O_WRONLY);
+    if (fd < 0) {
+      if (errno == EEXIST) continue;
       break;
     }
-    if (errno != EEXIST) break;
+    format_start_body(&t);
+    int wrc = write_all_fd(fd, t.s, t.len);
+    int crc = rt_close(fd);
+    if (wrc != 0 || crc != 0) report_failure("START_WRITE_FAILED\n", "start_write_failed", ".fail");
+    return seq;
   }
+  report_failure("START_FAILED\n", "start_failed", ".fail");
+  return TMT_NO_INSTANCE;
+}
 
-  if (fd < 0) {
-    g_rt.start_failed = 1;
-    {
-      const char smsg[] = "START_FAILED\n";
-      write_status_marker(smsg, sizeof(smsg) - 1);
-    }
-    fprintf(stderr, "[TMT_RT_ERR] start_failed build=%016llx pid=%ld errno=%d\n",
-            (unsigned long long)g_rt.build_id, (long)g_rt.owner_pid, errno);
-    char fail_path[1280];
-    int fn = snprintf(fail_path, sizeof(fail_path), "%s/err-%ld-%lx.fail",
-                      g_rt.trace_dir, (long)g_rt.owner_pid, (unsigned long)addr);
-    if (fn > 0 && (size_t)fn < sizeof(fail_path)) {
-      int ffd = open(fail_path, O_CREAT | O_WRONLY | O_TRUNC, 0600);
-      if (ffd >= 0) {
-        const char msg[] = "START_FAILED\n";
-        write_all_fd(ffd, msg, sizeof(msg) - 1);
-        close(ffd);
-      }
-    }
+/* The number of this process's .start. A fork child gets its own at its first probe. Takes no lock:
+   of two probes that come first at the same time (two threads, or a signal handler in the middle of
+   the other's call) each creates one, and the one that is not kept is just a fork child's trace
+   without .done, whose events tmtc reads all the same. */
+static uint32_t ensure_instance(void) {
+  uint32_t seq = atomic_load_explicit(&g_rt.instance_seq, memory_order_acquire);
+  if (seq != TMT_NO_INSTANCE || !g_rt.is_fork_child || !g_rt.trace_dir[0] ||
+      atomic_load_explicit(&g_rt.start_failed, memory_order_relaxed)) {
+    return seq;
+  }
+  seq = create_start_file();
+  if (seq == TMT_NO_INSTANCE) return seq;
+  uint32_t none = TMT_NO_INSTANCE;
+  (void)atomic_compare_exchange_strong_explicit(&g_rt.instance_seq, &none, seq, memory_order_acq_rel,
+                                                memory_order_acquire);
+  atomic_store_explicit(&g_rt_fork_start_pending, 0u, memory_order_release);
+  return seq;
+}
+
+/* The bytes are the same whoever writes them, and the file is never truncated: two probes may do it
+   at once */
+static int emit_event_file(uint32_t seq, const char *suffix, const char *payload) {
+  tmt_rt_text path;
+  if (seq == TMT_NO_INSTANCE || !trace_path(&path, "ev-", seq, suffix)) return -1;
+  return write_file(path.s, O_CREAT, payload, strlen(payload));
+}
+
+/* ---- Observations of baseline mode ---- */
+
+/* The .done snapshot is frozen, or an observation is lost: disable baseline shortcuts. */
+static void note_late_observation(void) {
+  if (atomic_load_explicit(&g_rt_mode, memory_order_relaxed) != TMT_MODE_BASELINE || !g_rt.trace_dir[0]) return;
+  if (atomic_exchange_explicit(&g_rt.post_flush_obs, 1u, memory_order_acq_rel) != 0u) return;
+  static const char msg[] = "LATE_OBS\n";
+  tmt_rt_text path;
+  if (trace_path(&path, "rt-late-", TMT_NO_INSTANCE, ".log") &&
+      write_file(path.s, O_CREAT | O_APPEND, msg, sizeof(msg) - 1) == 0) {
     return;
   }
+  /* No descriptor left for a file of its own: the status log is open already */
+  if (write_status_marker(msg, sizeof(msg) - 1) == 0) return;
+  atomic_store_explicit(&g_rt.post_flush_obs, 0u, memory_order_release);
+}
 
-  char body[256];
-  int blen = format_start_body(body, sizeof(body));
-  int wrc = (blen > 0 && (size_t)blen < sizeof(body)) ? write_all_fd(fd, body, (size_t)blen) : -1;
-  int crc = close(fd);
-  if (wrc != 0 || crc != 0) {
-    g_rt.start_failed = 1;
-    {
-      const char smsg[] = "START_WRITE_FAILED\n";
-      write_status_marker(smsg, sizeof(smsg) - 1);
+/* The caller holds the lock */
+static void apply_observation(const tmt_rt_obs *o) {
+  if (g_rt.flushed) {
+    note_late_observation();
+    return;
+  }
+  (void)ensure_instance();
+  if (o->site_id >= TMT_RT_MAX_SITES) {
+    atomic_fetch_add_explicit(&g_rt.overflow_sites, 1ULL, memory_order_relaxed);
+    return;
+  }
+  tmt_rt_slot *s = &g_rt.slots[o->site_id];
+  if (o->dom >= TMT_DOM_I32 && o->dom <= TMT_DOM_U64) {
+    tmt_rt_slot_record_u64(s, o->dom, o->op, o->lhs, o->rhs);
+    fast_obs_u64_publish_locked(o->site_id, s);
+  } else {
+    s->reached = 1;
+    if (s->count < UINT64_MAX) s->count++;
+    s->dom = o->dom;
+    s->op = o->op;
+    s->order_mask |= o->mask;
+    if (o->mask == TMT_MASK_EQ) s->has_eq = 1;
+  }
+  if (o->site_id + 1u > g_rt.max_touched_site) g_rt.max_touched_site = o->site_id + 1u;
+}
+
+/* The caller is a signal handler on a thread that holds the lock */
+static void defer_observation(const tmt_rt_obs *o) {
+  for (uint32_t i = 0; i < TMT_DEFERRED_MAX; i++) {
+    uint32_t expected = TMT_DEFERRED_FREE;
+    if (atomic_compare_exchange_strong_explicit(&g_deferred[i].state, &expected, TMT_DEFERRED_WRITING,
+                                                memory_order_acquire, memory_order_relaxed)) {
+      g_deferred[i].obs = *o;
+      atomic_store_explicit(&g_deferred[i].state, TMT_DEFERRED_READY, memory_order_release);
+      atomic_store_explicit(&g_deferred_any, 1u, memory_order_release);
+      return;
     }
-    char msg_buf[256];
-    int mlen = snprintf(msg_buf, sizeof(msg_buf),
-                        "[TMT_RT_ERR] start_write_failed build=%016llx pid=%ld errno=%d\n",
-                        (unsigned long long)g_rt.build_id, (long)g_rt.owner_pid, errno);
-    if (mlen > 0) {
-      size_t n = (size_t)mlen < sizeof(msg_buf) ? (size_t)mlen : sizeof(msg_buf) - 1;
-      (void)write_all_fd(STDERR_FILENO, msg_buf, n);
-    }
-    char fail_path[1280];
-    int fn = snprintf(fail_path, sizeof(fail_path), "%s/err-%ld-%lx.fail",
-                      g_rt.trace_dir, (long)g_rt.owner_pid, (unsigned long)addr);
-    if (fn > 0 && (size_t)fn < sizeof(fail_path)) {
-      int ffd = open(fail_path, O_CREAT | O_WRONLY | O_TRUNC, 0600);
-      if (ffd >= 0) {
-        const char msg[] = "START_WRITE_FAILED\n";
-        (void)write_all_fd(ffd, msg, sizeof(msg) - 1);
-        close(ffd);
-      }
-    }
+  }
+  note_late_observation(); /* no room: tmtc then replays every mutant instead of trusting the baseline */
+}
+
+/* The caller holds the lock */
+static void apply_deferred(void) {
+  if (!atomic_load_explicit(&g_deferred_any, memory_order_relaxed)) return;
+  (void)atomic_exchange_explicit(&g_deferred_any, 0u, memory_order_acquire);
+  for (uint32_t i = 0; i < TMT_DEFERRED_MAX; i++) {
+    /* One still being written belongs to a handler on another thread, which sets the flag again */
+    if (atomic_load_explicit(&g_deferred[i].state, memory_order_acquire) != TMT_DEFERRED_READY) continue;
+    tmt_rt_obs o = g_deferred[i].obs;
+    atomic_store_explicit(&g_deferred[i].state, TMT_DEFERRED_FREE, memory_order_release);
+    apply_observation(&o);
   }
 }
 
-/* Caller MUST hold g_rt.mu with thread cancellation disabled until after mutex unlock. */
-static void ensure_fork_start_emitted_locked(void) {
-  if (!g_rt.is_fork_child || g_rt.start_emitted || !g_rt.trace_dir[0]) return;
-  emit_start_file_locked();
-  g_rt.start_emitted = 1;
-  atomic_store_explicit(&g_rt_fork_start_pending, 0u, memory_order_release);
+/* Releases the lock. A handler that ran until then deferred its observations: record them */
+static void unlock_and_settle(void) {
+  rt_unlock();
+  while (atomic_load_explicit(&g_deferred_any, memory_order_relaxed)) {
+    rt_lock();
+    apply_deferred();
+    rt_unlock();
+  }
 }
 
-static int emit_event_file_locked(const char *suffix, const char *payload, size_t plen) {
-  if (!g_rt.trace_dir[0] || !g_rt.instance_id[0]) return -1;
-  char path[1280];
-  int pn = snprintf(path, sizeof(path), "%s/ev-%s.%s", g_rt.trace_dir, g_rt.instance_id, suffix);
-  if (pn <= 0 || (size_t)pn >= sizeof(path)) return -1;
-  int fd = open(path, O_CREAT | O_WRONLY | O_TRUNC, 0600);
-  if (fd < 0) return -1;
-  int wrc = write_all_fd(fd, payload, plen);
-  int crc = close(fd);
-  if (wrc != 0 || crc != 0) return -1;
-  return 0;
+/* ---- The .done file ---- */
+
+typedef struct tmt_rt_out_s {
+  int fd;
+  bool failed;
+  size_t used;
+  uint64_t hash;
+  char buf[2048];
+} tmt_rt_out;
+
+static void out_drain(tmt_rt_out *out) {
+  if (out->used > 0 && write_all_fd(out->fd, out->buf, out->used) != 0) out->failed = true;
+  out->used = 0;
 }
 
-static void emit_event_error_locked(const char *suffix) {
-  g_rt.start_failed = 1;
-  {
-    const char smsg[] = "EVENT_FAILED\n";
-    write_status_marker(smsg, sizeof(smsg) - 1);
-  }
-  char msg_buf[256];
-  int mlen = snprintf(msg_buf, sizeof(msg_buf),
-                      "[TMT_RT_ERR] event_failed suffix=%s build=%016llx pid=%ld errno=%d\n",
-                      suffix, (unsigned long long)g_rt.build_id, (long)g_rt.owner_pid, errno);
-  if (mlen > 0) {
-    size_t n = (size_t)mlen < sizeof(msg_buf) ? (size_t)mlen : sizeof(msg_buf) - 1;
-    (void)write_all_fd(STDERR_FILENO, msg_buf, n);
-  }
-  if (g_rt.trace_dir[0]) {
-    char fail_path[1280];
-    int fn = snprintf(fail_path, sizeof(fail_path), "%s/err-%ld-%lx-ev.fail",
-                      g_rt.trace_dir, (long)g_rt.owner_pid, (unsigned long)(uintptr_t)&g_rt);
-    if (fn > 0 && (size_t)fn < sizeof(fail_path)) {
-      int ffd = open(fail_path, O_CREAT | O_WRONLY | O_TRUNC, 0600);
-      if (ffd >= 0) {
-        const char msg[] = "EVENT_FAILED\n";
-        (void)write_all_fd(ffd, msg, sizeof(msg) - 1);
-        close(ffd);
-      }
-    }
-  }
+static void out_line(tmt_rt_out *out, const tmt_rt_text *line) {
+  out->hash = fnv1a_update(out->hash, line->s, line->len);
+  if (line->cut) out->failed = true;
+  if (line->len > sizeof(out->buf) - out->used) out_drain(out);
+  memcpy(out->buf + out->used, line->s, line->len);
+  out->used += line->len;
+}
+
+static void out_slot(tmt_rt_out *out, uint32_t site_id, const tmt_rt_slot *s) {
+  tmt_rt_text t;
+  text_reset(&t);
+  text_str(&t, "S");
+  text_field(&t, site_id);
+  text_field(&t, s->dom);
+  text_field(&t, s->op);
+  text_field(&t, s->count);
+  text_field(&t, s->order_mask);
+  text_field(&t, s->has_below);
+  text_field_hex(&t, s->max_below);
+  text_field(&t, s->has_eq);
+  text_field(&t, s->has_above);
+  text_field_hex(&t, s->min_above);
+  text_field(&t, s->rhs_const);
+  text_field_hex(&t, s->last_rhs);
+  text_field(&t, s->overflow_hit);
+  text_field(&t, s->reached);
+  text_field(&t, s->diverged);
+  text_str(&t, "\n");
+  out_line(out, &t);
 }
 
 static void tmt_rt_flush(void) {
   if (!g_rt.trace_dir[0]) return;
-  tmt_rt_in_probe = 1;
-  pthread_mutex_lock(&g_rt.mu);
+  /* exit() in a signal handler that interrupted a probe: that probe never goes on, and waiting for
+     it would hang. What it was recording may be incomplete */
+  bool interrupted_probe = rt_lock_is_mine();
+  if (!interrupted_probe) rt_lock();
   if (g_rt.flushed) {
-    pthread_mutex_unlock(&g_rt.mu);
-    tmt_rt_in_probe = 0;
+    if (!interrupted_probe) rt_unlock();
     return;
   }
+  apply_deferred();
   g_rt.flushed = 1;
   atomic_store_explicit(&g_rt_flushed_atomic, 1u, memory_order_release);
+  /* No one changes slots[] from here on (apply_observation) */
+  unlock_and_settle();
+  if (interrupted_probe) note_late_observation();
 
-  uint64_t build_id = g_rt.build_id;
-  uint64_t overflow_sites = g_rt.overflow_sites;
-  uint64_t reentrant_skipped = atomic_load_explicit(&g_rt.reentrant_skipped, memory_order_relaxed);
-  uint8_t start_failed = g_rt.start_failed;
-  uint8_t invalid_spec = g_rt.mutant.invalid;
-  uint8_t mode = atomic_load_explicit(&g_rt_mode, memory_order_relaxed);
-  uint32_t active_site = atomic_load_explicit(&g_rt_active_site, memory_order_relaxed);
-  uint32_t limit = g_rt.max_touched_site;
-  if (limit > TMT_RT_MAX_SITES) limit = TMT_RT_MAX_SITES;
-  char inst[128];
-  memcpy(inst, g_rt.instance_id, sizeof(inst));
+  uint32_t seq = atomic_load_explicit(&g_rt.instance_seq, memory_order_acquire);
+  if (seq == TMT_NO_INSTANCE) return;
+  tmt_rt_text tmp_path, done_path;
+  if (!trace_path(&tmp_path, "mod-", seq, ".done.tmp") || !trace_path(&done_path, "mod-", seq, ".done")) return;
 
-  tmt_rt_slot single_snap;
-  memset(&single_snap, 0, sizeof(single_snap));
-  tmt_rt_slot *snap = NULL;
-  bool use_single = (mode == TMT_MODE_REPLAY);
-
-  if (use_single) {
-    if (active_site < TMT_RT_MAX_SITES) {
-      single_snap = g_rt.slots[active_site];
-    }
-  } else if (limit > 0) {
-    snap = (tmt_rt_slot *)malloc(sizeof(tmt_rt_slot) * (size_t)limit);
-    if (snap) {
-      memcpy(snap, g_rt.slots, sizeof(tmt_rt_slot) * (size_t)limit);
-    }
-  }
-  pthread_mutex_unlock(&g_rt.mu);
-  tmt_rt_in_probe = 0;
-
-  if (!inst[0] || (!use_single && limit > 0 && !snap)) {
-    free(snap);
-    return;
-  }
-
-  char tmp_path[1280];
-  char done_path[1280];
-  int tn = snprintf(tmp_path, sizeof(tmp_path), "%s/mod-%s.done.tmp", g_rt.trace_dir, inst);
-  int dn = snprintf(done_path, sizeof(done_path), "%s/mod-%s.done", g_rt.trace_dir, inst);
-  if (tn <= 0 || (size_t)tn >= sizeof(tmp_path) || dn <= 0 || (size_t)dn >= sizeof(done_path)) {
-    free(snap);
-    return;
-  }
-
-  FILE *fp = fopen(tmp_path, "w");
-  if (!fp) {
-    free(snap);
-    return;
-  }
-
-  uint64_t hash = 14695981039346656037ULL;
+  tmt_rt_out out;
+  out.fd = rt_open(tmp_path.s, O_CREAT | O_WRONLY | O_TRUNC);
+  if (out.fd < 0) return;
+  out.failed = false;
+  out.used = 0;
+  out.hash = 14695981039346656037ULL;
   uint64_t emitted = 0;
-  char line[256];
-  int hlen = snprintf(line, sizeof(line), "HDR\t%u\t%016llx\t%u\n",
-                      TMT_RT_ABI_VERSION, (unsigned long long)build_id,
-                      (unsigned)invalid_spec);
-  if (hlen > 0) {
-    fwrite(line, 1, (size_t)hlen, fp);
-    hash = fnv1a_update(hash, line, (size_t)hlen);
-  }
+  tmt_rt_text t;
+  text_reset(&t);
+  text_str(&t, "HDR");
+  text_field(&t, TMT_RT_ABI_VERSION);
+  text_field_hex(&t, atomic_load_explicit(&g_rt.build_id, memory_order_relaxed));
+  text_field(&t, g_rt.mutant.invalid);
+  text_str(&t, "\n");
+  out_line(&out, &t);
 
-  if (use_single) {
-    if (active_site < TMT_RT_MAX_SITES && (single_snap.reached || single_snap.count > 0)) {
-      const tmt_rt_slot *s = &single_snap;
-      int len = snprintf(line, sizeof(line),
-        "S\t%u\t%u\t%u\t%llu\t%u\t%u\t%016llx\t%u\t%u\t%016llx\t%u\t%016llx\t%u\t%u\t%u\n",
-        active_site,
-        s->dom, s->op, (unsigned long long)s->count, s->order_mask,
-        (unsigned)s->has_below, (unsigned long long)s->max_below,
-        (unsigned)s->has_eq, (unsigned)s->has_above, (unsigned long long)s->min_above,
-        (unsigned)s->rhs_const, (unsigned long long)s->last_rhs,
-        (unsigned)s->overflow_hit, (unsigned)s->reached, (unsigned)s->diverged);
-      if (len > 0) {
-        fwrite(line, 1, (size_t)len, fp);
-        hash = fnv1a_update(hash, line, (size_t)len);
-        emitted++;
-      }
+  if (atomic_load_explicit(&g_rt_mode, memory_order_relaxed) == TMT_MODE_REPLAY) {
+    uint8_t seen = atomic_load_explicit(&g_rt.target_seen, memory_order_acquire);
+    if (seen & TMT_EV_REACHED) {
+      tmt_rt_slot target;
+      memset(&target, 0, sizeof(target));
+      target.reached = 1;
+      target.count = 1;
+      target.dom = atomic_load_explicit(&g_rt.target_dom, memory_order_relaxed);
+      target.op = atomic_load_explicit(&g_rt.target_op, memory_order_relaxed);
+      target.diverged = (seen & TMT_EV_DIVERGED) ? 1 : 0;
+      target.overflow_hit = (seen & TMT_EV_OVERFLOW) ? 1 : 0;
+      out_slot(&out, atomic_load_explicit(&g_rt_active_site, memory_order_relaxed), &target);
+      emitted++;
     }
   } else {
-    for (uint32_t i = 0; i < limit; i++) {
-      const tmt_rt_slot *s = &snap[i];
+    for (uint32_t i = 0; i < g_rt.max_touched_site && i < TMT_RT_MAX_SITES; i++) {
+      const tmt_rt_slot *s = &g_rt.slots[i];
       if (!s->reached && s->count == 0) continue;
-      int len = snprintf(line, sizeof(line),
-        "S\t%u\t%u\t%u\t%llu\t%u\t%u\t%016llx\t%u\t%u\t%016llx\t%u\t%016llx\t%u\t%u\t%u\n",
-        i,
-        s->dom, s->op, (unsigned long long)s->count, s->order_mask,
-        (unsigned)s->has_below, (unsigned long long)s->max_below,
-        (unsigned)s->has_eq, (unsigned)s->has_above, (unsigned long long)s->min_above,
-        (unsigned)s->rhs_const, (unsigned long long)s->last_rhs,
-        (unsigned)s->overflow_hit, (unsigned)s->reached, (unsigned)s->diverged);
-      if (len > 0) {
-        fwrite(line, 1, (size_t)len, fp);
-        hash = fnv1a_update(hash, line, (size_t)len);
-        emitted++;
-      }
+      out_slot(&out, i, s);
+      emitted++;
     }
   }
 
-  fprintf(fp, "END\t%llu\t%016llx\t%llu\t%llu\t%u\n",
-          (unsigned long long)emitted,
-          (unsigned long long)hash,
-          (unsigned long long)overflow_sites,
-          (unsigned long long)reentrant_skipped,
-          (unsigned)start_failed);
-  fclose(fp);
-  rename(tmp_path, done_path);
-  free(snap);
+  uint64_t body_hash = out.hash;
+  text_reset(&t);
+  text_str(&t, "END");
+  text_field(&t, emitted);
+  text_field_hex(&t, body_hash);
+  text_field(&t, atomic_load_explicit(&g_rt.overflow_sites, memory_order_relaxed));
+  text_field(&t, 0); /* observations skipped in a nested probe: none is any more */
+  text_field(&t, atomic_load_explicit(&g_rt.start_failed, memory_order_relaxed));
+  text_str(&t, "\n");
+  out_line(&out, &t);
+  out_drain(&out);
+  if (rt_close(out.fd) != 0) out.failed = true;
+  if (!out.failed) (void)rt_rename(tmp_path.s, done_path.s);
 }
 
+/* ---- Fork, initialization ---- */
+
 static void tmt_rt_atfork_prepare(void) {
-  pthread_mutex_lock(&g_rt.mu);
+  if (rt_lock_is_mine()) g_rt.nested_forks++; /* fork() in a signal handler that interrupted a probe */
+  else rt_lock();
 }
 
 static void tmt_rt_atfork_parent(void) {
-  pthread_mutex_unlock(&g_rt.mu);
+  if (g_rt.nested_forks > 0) g_rt.nested_forks--;
+  else unlock_and_settle();
 }
 
 static void tmt_rt_atfork_child(void) {
-  pthread_mutex_unlock(&g_rt.mu);
-  pthread_mutex_destroy(&g_rt.mu);
-  pthread_mutex_init(&g_rt.mu, NULL);
   uint32_t clear_n = g_rt.max_touched_site;
   if (clear_n > TMT_RT_MAX_SITES) clear_n = TMT_RT_MAX_SITES;
   if (clear_n > 0) {
@@ -603,28 +883,34 @@ static void tmt_rt_atfork_child(void) {
     tmt_fast_obs *arr = atomic_load_explicit(&g_fast_obs, memory_order_relaxed);
     if (arr) memset(arr, 0, sizeof(tmt_fast_obs) * (size_t)clear_n);
   }
+  for (uint32_t i = 0; i < TMT_DEFERRED_MAX; i++) {
+    atomic_store_explicit(&g_deferred[i].state, TMT_DEFERRED_FREE, memory_order_relaxed);
+  }
+  atomic_store_explicit(&g_deferred_any, 0u, memory_order_relaxed);
   g_rt.max_touched_site = 0;
-  g_rt.overflow_sites = 0;
-  atomic_store_explicit(&g_rt.reentrant_skipped, 0ULL, memory_order_relaxed);
-  atomic_store_explicit(&g_rt.target_flags_fast, 0u, memory_order_relaxed);
+  atomic_store_explicit(&g_rt.overflow_sites, 0ULL, memory_order_relaxed);
+  atomic_store_explicit(&g_rt.target_seen, 0u, memory_order_relaxed);
+  atomic_store_explicit(&g_rt.target_published, 0u, memory_order_relaxed);
   atomic_store_explicit(&g_rt.post_flush_obs, 0u, memory_order_relaxed);
   atomic_store_explicit(&g_rt_flushed_atomic, 0u, memory_order_relaxed);
-  g_rt.start_failed = 0;
+  atomic_store_explicit(&g_rt.start_failed, 0u, memory_order_relaxed);
   g_rt.flushed = 0;
-  g_rt.reached_emitted = 0;
-  g_rt.diverged_emitted = 0;
-  g_rt.overflow_emitted = 0;
   g_rt.is_fork_child = 1;
-  g_rt.start_emitted = 0;
+  g_rt.parent_pid = g_rt.owner_pid;
   g_rt.owner_pid = getpid();
-  g_rt.instance_id[0] = '\0';
+  atomic_store_explicit(&g_rt.instance_seq, TMT_NO_INSTANCE, memory_order_relaxed);
   /* Lazy .start emission: defer creating mod-*.start (FORKED 1) until this child
      actually reaches an instrumented probe, so fork()+exec()/_exit() helpers that
      never touch instrumented code do not disable baseline shortcuts. */
   atomic_store_explicit(&g_rt_fork_start_pending, g_rt.trace_dir[0] ? 1u : 0u, memory_order_relaxed);
+  /* The probe a handler interrupted goes on in the child too, and releases the lock itself */
+  if (g_rt.nested_forks > 0) g_rt.nested_forks--;
+  else rt_unlock();
 }
 
 static void tmt_rt_init_once(void) {
+  g_rt.owner_pid = getpid();
+  g_rt.parent_pid = getppid();
   const char *tdir = getenv("TMT_C_TRACE_DIR");
   if (tdir && tdir[0]) {
     size_t n = strlen(tdir);
@@ -662,12 +948,9 @@ static void tmt_rt_init_once(void) {
   pthread_atfork(tmt_rt_atfork_prepare, tmt_rt_atfork_parent, tmt_rt_atfork_child);
   atexit(tmt_rt_flush);
   if (g_rt.trace_dir[0]) {
-    pthread_mutex_lock(&g_rt.mu);
-    open_status_fd_locked();
-    emit_start_file_locked();
-    g_rt.start_emitted = 1;
-    atomic_store_explicit(&g_rt_fork_start_pending, 0u, memory_order_relaxed);
-    pthread_mutex_unlock(&g_rt.mu);
+    program_name(g_rt.program, sizeof(g_rt.program));
+    open_status_fd();
+    atomic_store_explicit(&g_rt.instance_seq, create_start_file(), memory_order_release);
   }
   atomic_store_explicit(&g_rt_inited, 1, memory_order_release);
 }
@@ -684,26 +967,20 @@ static void tmt_rt_dtor(void) {
 
 void tmt_rt_register_build(uint64_t build_id, uint32_t site_count) {
   pthread_once(&g_rt_once, tmt_rt_init_once);
-  pthread_mutex_lock(&g_rt.mu);
-  if (g_rt.build_id == 0) {
-    g_rt.build_id = build_id;
-    g_rt.expected_sites = site_count;
-    if (g_rt.trace_dir[0] && g_rt.instance_id[0]) {
+  if (rt_lock_is_mine()) return; /* dlopen() in a signal handler: not a place to register from */
+  rt_lock();
+  if (atomic_load_explicit(&g_rt.build_id, memory_order_relaxed) == 0) {
+    atomic_store_explicit(&g_rt.expected_sites, site_count, memory_order_relaxed);
+    atomic_store_explicit(&g_rt.build_id, build_id, memory_order_relaxed);
+    uint32_t seq = atomic_load_explicit(&g_rt.instance_seq, memory_order_acquire);
+    tmt_rt_text path, body;
+    if (g_rt.trace_dir[0] && seq != TMT_NO_INSTANCE && trace_path(&path, "mod-", seq, ".start")) {
       /* Rewrite start file with registered build_id so parent sees exact build_id. */
-      char path[1280];
-      int pn = snprintf(path, sizeof(path), "%s/mod-%s.start", g_rt.trace_dir, g_rt.instance_id);
-      if (pn > 0 && (size_t)pn < sizeof(path)) {
-        int fd = open(path, O_WRONLY | O_TRUNC, 0600);
-        if (fd >= 0) {
-          char body[256];
-          int blen = format_start_body(body, sizeof(body));
-          if (blen > 0) write_all_fd(fd, body, (size_t)blen);
-          close(fd);
-        }
-      }
+      format_start_body(&body);
+      (void)write_file(path.s, O_TRUNC, body.s, body.len);
     }
   }
-  pthread_mutex_unlock(&g_rt.mu);
+  unlock_and_settle();
 }
 
 static int mutant_matches(uint32_t site_id) {
@@ -713,107 +990,67 @@ static int mutant_matches(uint32_t site_id) {
          (g_rt.mutant.build_id == 0 || registered == 0 || g_rt.mutant.build_id == registered);
 }
 
+/* A site number beyond the table, in replay mode */
 static void note_site_overflow(void) {
-  if (tmt_rt_in_probe) {
-    atomic_fetch_add_explicit(&g_rt.reentrant_skipped, 1ULL, memory_order_relaxed);
-    return;
-  }
-  tmt_rt_in_probe = 1;
-  int old_cancel = PTHREAD_CANCEL_ENABLE;
-  (void)pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &old_cancel);
-  pthread_mutex_lock(&g_rt.mu);
-  if (!g_rt.flushed) ensure_fork_start_emitted_locked();
-  g_rt.overflow_sites++;
-  pthread_mutex_unlock(&g_rt.mu);
-  (void)pthread_setcancelstate(old_cancel, NULL);
-  tmt_rt_in_probe = 0;
+  (void)ensure_instance();
+  atomic_fetch_add_explicit(&g_rt.overflow_sites, 1ULL, memory_order_relaxed);
 }
 
-/* The .done snapshot is frozen. Disable baseline shortcuts before releasing the lock. */
-static void note_late_observation_locked(void) {
-  if (atomic_load_explicit(&g_rt_mode, memory_order_relaxed) != TMT_MODE_BASELINE) return;
-  if (atomic_exchange_explicit(&g_rt.post_flush_obs, 1u, memory_order_acq_rel) != 0u) return;
-  const char msg[] = "LATE_OBS\n";
-  if (write_status_marker(msg, sizeof(msg) - 1) == 0) return;
-  /* Fallback if the target closed status_fd before teardown: create a dedicated rt-late marker. */
-  if (g_rt.trace_dir[0]) {
-    char lpath[1280];
-    int pn = snprintf(lpath, sizeof(lpath), "%s/rt-late-%ld-%lx.log",
-                      g_rt.trace_dir, (long)getpid(), (unsigned long)(uintptr_t)&g_rt);
-    if (pn > 0 && (size_t)pn < sizeof(lpath)) {
-      int lfd = open(lpath, O_CREAT | O_WRONLY | O_APPEND | O_CLOEXEC, 0600);
-      if (lfd >= 0) {
-        int wr = write_all_fd(lfd, msg, sizeof(msg) - 1);
-        close(lfd);
-        if (wr == 0) return;
-      }
-    }
-  }
-  atomic_store_explicit(&g_rt.post_flush_obs, 0u, memory_order_release);
-}
-
-static inline void record_replay_target(uint32_t site_id, uint32_t dom, uint32_t op,
-                                        int did_diverge, uint8_t overflow_hit) {
-  uint8_t need = 1u | (did_diverge ? 2u : 0u) | (overflow_hit ? 4u : 0u);
-  uint8_t have = atomic_load_explicit(&g_rt.target_flags_fast, memory_order_acquire);
-  if (__builtin_expect(!atomic_load_explicit(&g_rt_flushed_atomic, memory_order_acquire) &&
-                       (have & need) == need, 1)) {
+/* Lock-free, so that it is the same in a signal handler, whatever the handler interrupted */
+static void record_replay_target(uint32_t site_id, uint32_t dom, uint32_t op,
+                                 int did_diverge, uint8_t overflow_hit) {
+  static const struct { uint8_t bit; const char *suffix, *payload, *failure; } k_events[] = {
+    { TMT_EV_REACHED, ".reached", "R\n", "event_failed suffix=reached" },
+    { TMT_EV_DIVERGED, ".diverged", "D\n", "event_failed suffix=diverged" },
+    { TMT_EV_OVERFLOW, ".overflow", "O\n", "event_failed suffix=overflow" },
+  };
+  uint8_t need = (uint8_t)(TMT_EV_REACHED | (did_diverge ? TMT_EV_DIVERGED : 0u) | (overflow_hit ? TMT_EV_OVERFLOW : 0u));
+  uint8_t have = atomic_load_explicit(&g_rt.target_published, memory_order_acquire);
+  if (__builtin_expect((have & need) == need, 1)) return;
+  if (site_id >= TMT_RT_MAX_SITES) {
+    note_site_overflow();
     return;
   }
-  uint8_t published = 0u;
+  int saved_errno = errno;
   int old_cancel = PTHREAD_CANCEL_ENABLE;
   (void)pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &old_cancel);
-  pthread_mutex_lock(&g_rt.mu);
-  ensure_fork_start_emitted_locked();
-  if (!g_rt.flushed) {
-    if (site_id < TMT_RT_MAX_SITES) {
-      tmt_rt_slot *s = &g_rt.slots[site_id];
-      s->reached = 1;
-      if (s->count == 0) s->count = 1;
-      s->dom = dom;
-      s->op = op;
-      if (overflow_hit) s->overflow_hit = 1;
-      if (did_diverge) s->diverged = 1;
-      if (site_id + 1u > g_rt.max_touched_site) g_rt.max_touched_site = site_id + 1u;
-    } else {
-      g_rt.overflow_sites++;
-    }
-  }
-  /* Event files remain authoritative even for probes first reached after flush.
-     Persist event files synchronously under mutex (with thread cancellation disabled)
-     BEFORE publishing fast flags, so no concurrent thread can return from probe and
-     _exit/exec before disk write finishes, and cancellation cannot leak g_rt.mu. */
+  atomic_store_explicit(&g_rt.target_dom, dom, memory_order_relaxed);
+  atomic_store_explicit(&g_rt.target_op, op, memory_order_relaxed);
+  (void)atomic_fetch_or_explicit(&g_rt.target_seen, need, memory_order_release);
+  /* Event files remain authoritative even for probes first reached after flush. They are written
+     BEFORE the flags are published, so no concurrent thread can return from its probe and
+     _exit/exec before they are there. */
+  uint8_t published = need;
   if (g_rt.trace_dir[0]) {
-    if (!g_rt.reached_emitted) {
-      if (emit_event_file_locked("reached", "R\n", 2) == 0) {
-        g_rt.reached_emitted = 1;
-      } else {
-        emit_event_error_locked("reached");
+    uint32_t seq = ensure_instance();
+    for (size_t i = 0; i < sizeof(k_events) / sizeof(k_events[0]); i++) {
+      if (!(need & k_events[i].bit) || (have & k_events[i].bit)) continue;
+      if (emit_event_file(seq, k_events[i].suffix, k_events[i].payload) != 0) {
+        report_failure("EVENT_FAILED\n", k_events[i].failure, "-ev.fail");
+        published = (uint8_t)(published & ~k_events[i].bit);
       }
     }
-    if (did_diverge && !g_rt.diverged_emitted) {
-      if (emit_event_file_locked("diverged", "D\n", 2) == 0) {
-        g_rt.diverged_emitted = 1;
-      } else {
-        emit_event_error_locked("diverged");
-      }
-    }
-    if (overflow_hit && !g_rt.overflow_emitted) {
-      if (emit_event_file_locked("overflow", "O\n", 2) == 0) {
-        g_rt.overflow_emitted = 1;
-      } else {
-        emit_event_error_locked("overflow");
-      }
-    }
-    if (g_rt.reached_emitted) published |= 1u;
-    if (g_rt.diverged_emitted) published |= 2u;
-    if (g_rt.overflow_emitted) published |= 4u;
-  } else {
-    published = need;
   }
-  pthread_mutex_unlock(&g_rt.mu);
+  (void)atomic_fetch_or_explicit(&g_rt.target_published, published, memory_order_release);
   (void)pthread_setcancelstate(old_cancel, NULL);
-  if (published) atomic_fetch_or_explicit(&g_rt.target_flags_fast, published, memory_order_release);
+  errno = saved_errno;
+}
+
+static void record_observation(const tmt_rt_obs *o) {
+  int saved_errno = errno;
+  if (rt_lock_is_mine()) {
+    defer_observation(o);
+    errno = saved_errno;
+    return;
+  }
+  int old_cancel = PTHREAD_CANCEL_ENABLE;
+  (void)pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &old_cancel);
+  rt_lock();
+  apply_observation(o);
+  apply_deferred();
+  unlock_and_settle();
+  (void)pthread_setcancelstate(old_cancel, NULL);
+  errno = saved_errno;
 }
 
 static inline void record_baseline_u64(uint32_t site_id, uint32_t dom, uint32_t op,
@@ -821,24 +1058,7 @@ static inline void record_baseline_u64(uint32_t site_id, uint32_t dom, uint32_t 
   if (__builtin_expect(fast_obs_u64_subsumed(site_id, lrank, rrank), 1)) {
     return;
   }
-  int old_cancel = PTHREAD_CANCEL_ENABLE;
-  (void)pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &old_cancel);
-  pthread_mutex_lock(&g_rt.mu);
-  if (g_rt.flushed) {
-    note_late_observation_locked();
-  } else {
-    ensure_fork_start_emitted_locked();
-    if (site_id < TMT_RT_MAX_SITES) {
-      tmt_rt_slot *s = &g_rt.slots[site_id];
-      tmt_rt_slot_record_u64(s, dom, op, lrank, rrank);
-      fast_obs_u64_publish_locked(site_id, s);
-      if (site_id + 1u > g_rt.max_touched_site) g_rt.max_touched_site = site_id + 1u;
-    } else {
-      g_rt.overflow_sites++;
-    }
-  }
-  pthread_mutex_unlock(&g_rt.mu);
-  (void)pthread_setcancelstate(old_cancel, NULL);
+  record_observation(&(tmt_rt_obs){ .site_id = site_id, .dom = dom, .op = op, .lhs = lrank, .rhs = rrank });
 }
 
 int tmt_rt_cmp_i32(uint32_t site_id, int32_t lhs, int32_t rhs, uint32_t op) {
@@ -850,11 +1070,6 @@ int tmt_rt_cmp_i32(uint32_t site_id, int32_t lhs, int32_t rhs, uint32_t op) {
     if (__builtin_expect(site_id >= TMT_RT_MAX_SITES, 0)) note_site_overflow();
     return orig;
   }
-  if (tmt_rt_in_probe) {
-    atomic_fetch_add_explicit(&g_rt.reentrant_skipped, 1ULL, memory_order_relaxed);
-    return orig;
-  }
-  tmt_rt_in_probe = 1;
 
   if (mode == TMT_MODE_REPLAY) {
     int res = orig;
@@ -877,12 +1092,10 @@ int tmt_rt_cmp_i32(uint32_t site_id, int32_t lhs, int32_t rhs, uint32_t op) {
       }
       record_replay_target(site_id, TMT_DOM_I32, op, res != orig, overflow_hit);
     }
-    tmt_rt_in_probe = 0;
     return res;
   }
 
   record_baseline_u64(site_id, TMT_DOM_I32, op, tmt_rt_rank_i64((int64_t)lhs), tmt_rt_rank_i64((int64_t)rhs));
-  tmt_rt_in_probe = 0;
   return orig;
 }
 
@@ -895,11 +1108,6 @@ int tmt_rt_cmp_u32(uint32_t site_id, uint32_t lhs, uint32_t rhs, uint32_t op) {
     if (__builtin_expect(site_id >= TMT_RT_MAX_SITES, 0)) note_site_overflow();
     return orig;
   }
-  if (tmt_rt_in_probe) {
-    atomic_fetch_add_explicit(&g_rt.reentrant_skipped, 1ULL, memory_order_relaxed);
-    return orig;
-  }
-  tmt_rt_in_probe = 1;
 
   if (mode == TMT_MODE_REPLAY) {
     int res = orig;
@@ -922,12 +1130,10 @@ int tmt_rt_cmp_u32(uint32_t site_id, uint32_t lhs, uint32_t rhs, uint32_t op) {
       }
       record_replay_target(site_id, TMT_DOM_U32, op, res != orig, overflow_hit);
     }
-    tmt_rt_in_probe = 0;
     return res;
   }
 
   record_baseline_u64(site_id, TMT_DOM_U32, op, (uint64_t)lhs, (uint64_t)rhs);
-  tmt_rt_in_probe = 0;
   return orig;
 }
 
@@ -940,11 +1146,6 @@ int tmt_rt_cmp_i64(uint32_t site_id, int64_t lhs, int64_t rhs, uint32_t op) {
     if (__builtin_expect(site_id >= TMT_RT_MAX_SITES, 0)) note_site_overflow();
     return orig;
   }
-  if (tmt_rt_in_probe) {
-    atomic_fetch_add_explicit(&g_rt.reentrant_skipped, 1ULL, memory_order_relaxed);
-    return orig;
-  }
-  tmt_rt_in_probe = 1;
 
   if (mode == TMT_MODE_REPLAY) {
     int res = orig;
@@ -967,12 +1168,10 @@ int tmt_rt_cmp_i64(uint32_t site_id, int64_t lhs, int64_t rhs, uint32_t op) {
       }
       record_replay_target(site_id, TMT_DOM_I64, op, res != orig, overflow_hit);
     }
-    tmt_rt_in_probe = 0;
     return res;
   }
 
   record_baseline_u64(site_id, TMT_DOM_I64, op, tmt_rt_rank_i64(lhs), tmt_rt_rank_i64(rhs));
-  tmt_rt_in_probe = 0;
   return orig;
 }
 
@@ -985,11 +1184,6 @@ int tmt_rt_cmp_u64(uint32_t site_id, uint64_t lhs, uint64_t rhs, uint32_t op) {
     if (__builtin_expect(site_id >= TMT_RT_MAX_SITES, 0)) note_site_overflow();
     return orig;
   }
-  if (tmt_rt_in_probe) {
-    atomic_fetch_add_explicit(&g_rt.reentrant_skipped, 1ULL, memory_order_relaxed);
-    return orig;
-  }
-  tmt_rt_in_probe = 1;
 
   if (mode == TMT_MODE_REPLAY) {
     int res = orig;
@@ -1011,12 +1205,10 @@ int tmt_rt_cmp_u64(uint32_t site_id, uint64_t lhs, uint64_t rhs, uint32_t op) {
       }
       record_replay_target(site_id, TMT_DOM_U64, op, res != orig, overflow_hit);
     }
-    tmt_rt_in_probe = 0;
     return res;
   }
 
   record_baseline_u64(site_id, TMT_DOM_U64, op, lhs, rhs);
-  tmt_rt_in_probe = 0;
   return orig;
 }
 
@@ -1041,11 +1233,6 @@ int tmt_rt_cmp_f64(uint32_t site_id, double lhs, double rhs, uint32_t op) {
     if (__builtin_expect(site_id >= TMT_RT_MAX_SITES, 0)) note_site_overflow();
     return orig;
   }
-  if (tmt_rt_in_probe) {
-    atomic_fetch_add_explicit(&g_rt.reentrant_skipped, 1ULL, memory_order_relaxed);
-    return orig;
-  }
-  tmt_rt_in_probe = 1;
 
   if (mode == TMT_MODE_REPLAY) {
     int res = orig;
@@ -1055,7 +1242,6 @@ int tmt_rt_cmp_f64(uint32_t site_id, double lhs, double rhs, uint32_t op) {
       }
       record_replay_target(site_id, TMT_DOM_F64, op, res != orig, 0);
     }
-    tmt_rt_in_probe = 0;
     return res;
   }
 
@@ -1065,29 +1251,7 @@ int tmt_rt_cmp_f64(uint32_t site_id, double lhs, double rhs, uint32_t op) {
   else if (lhs == rhs) mask = TMT_MASK_EQ;
   else mask = TMT_MASK_ABOVE;
 
-  int old_cancel = PTHREAD_CANCEL_ENABLE;
-  (void)pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &old_cancel);
-  pthread_mutex_lock(&g_rt.mu);
-  if (g_rt.flushed) {
-    note_late_observation_locked();
-  } else {
-    ensure_fork_start_emitted_locked();
-    if (site_id < TMT_RT_MAX_SITES) {
-      tmt_rt_slot *s = &g_rt.slots[site_id];
-      s->reached = 1;
-      if (s->count < UINT64_MAX) s->count++;
-      s->dom = TMT_DOM_F64;
-      s->op = op;
-      s->order_mask |= mask;
-      if (mask == TMT_MASK_EQ) s->has_eq = 1;
-      if (site_id + 1u > g_rt.max_touched_site) g_rt.max_touched_site = site_id + 1u;
-    } else {
-      g_rt.overflow_sites++;
-    }
-  }
-  pthread_mutex_unlock(&g_rt.mu);
-  (void)pthread_setcancelstate(old_cancel, NULL);
-  tmt_rt_in_probe = 0;
+  record_observation(&(tmt_rt_obs){ .site_id = site_id, .dom = TMT_DOM_F64, .op = op, .mask = mask });
   return orig;
 }
 
@@ -1100,11 +1264,6 @@ int tmt_rt_cmp_ptr(uint32_t site_id, const void *lhs, const void *rhs, uint32_t 
     if (__builtin_expect(site_id >= TMT_RT_MAX_SITES, 0)) note_site_overflow();
     return orig;
   }
-  if (tmt_rt_in_probe) {
-    atomic_fetch_add_explicit(&g_rt.reentrant_skipped, 1ULL, memory_order_relaxed);
-    return orig;
-  }
-  tmt_rt_in_probe = 1;
 
   if (mode == TMT_MODE_REPLAY) {
     int res = orig;
@@ -1115,33 +1274,11 @@ int tmt_rt_cmp_ptr(uint32_t site_id, const void *lhs, const void *rhs, uint32_t 
       }
       record_replay_target(site_id, TMT_DOM_PTR, op, res != orig, 0);
     }
-    tmt_rt_in_probe = 0;
     return res;
   }
 
-  int old_cancel = PTHREAD_CANCEL_ENABLE;
-  (void)pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &old_cancel);
-  pthread_mutex_lock(&g_rt.mu);
-  if (g_rt.flushed) {
-    note_late_observation_locked();
-  } else {
-    ensure_fork_start_emitted_locked();
-    if (site_id < TMT_RT_MAX_SITES) {
-      tmt_rt_slot *s = &g_rt.slots[site_id];
-      s->reached = 1;
-      if (s->count < UINT64_MAX) s->count++;
-      s->dom = TMT_DOM_PTR;
-      s->op = op;
-      s->order_mask |= (lhs == rhs) ? TMT_MASK_EQ : TMT_MASK_ABOVE;
-      if (lhs == rhs) s->has_eq = 1;
-      if (site_id + 1u > g_rt.max_touched_site) g_rt.max_touched_site = site_id + 1u;
-    } else {
-      g_rt.overflow_sites++;
-    }
-  }
-  pthread_mutex_unlock(&g_rt.mu);
-  (void)pthread_setcancelstate(old_cancel, NULL);
-  tmt_rt_in_probe = 0;
+  record_observation(&(tmt_rt_obs){ .site_id = site_id, .dom = TMT_DOM_PTR, .op = op,
+                                    .mask = (lhs == rhs) ? TMT_MASK_EQ : TMT_MASK_ABOVE });
   return orig;
 }
 
@@ -1153,41 +1290,16 @@ uint32_t tmt_rt_logic_mode(uint32_t site_id) {
     if (__builtin_expect(site_id >= TMT_RT_MAX_SITES, 0)) note_site_overflow();
     return 0u;
   }
-  if (tmt_rt_in_probe) {
-    atomic_fetch_add_explicit(&g_rt.reentrant_skipped, 1ULL, memory_order_relaxed);
-    return 0u;
-  }
-  tmt_rt_in_probe = 1;
 
   if (mode == TMT_MODE_REPLAY) {
     if (mutant_matches(site_id)) {
       record_replay_target(site_id, 0u, 0u, 0, 0);
-      tmt_rt_in_probe = 0;
       return g_rt.mutant.op_or_mode;
     }
-    tmt_rt_in_probe = 0;
     return 0u;
   }
 
-  int old_cancel = PTHREAD_CANCEL_ENABLE;
-  (void)pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &old_cancel);
-  pthread_mutex_lock(&g_rt.mu);
-  if (g_rt.flushed) {
-    note_late_observation_locked();
-  } else {
-    ensure_fork_start_emitted_locked();
-    if (site_id < TMT_RT_MAX_SITES) {
-      tmt_rt_slot *s = &g_rt.slots[site_id];
-      s->reached = 1;
-      if (s->count < UINT64_MAX) s->count++;
-      if (site_id + 1u > g_rt.max_touched_site) g_rt.max_touched_site = site_id + 1u;
-    } else {
-      g_rt.overflow_sites++;
-    }
-  }
-  pthread_mutex_unlock(&g_rt.mu);
-  (void)pthread_setcancelstate(old_cancel, NULL);
-  tmt_rt_in_probe = 0;
+  record_observation(&(tmt_rt_obs){ .site_id = site_id });
   return 0u;
 }
 

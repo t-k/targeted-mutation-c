@@ -52,7 +52,9 @@ static void print_help(void) {
     "  --verify-survivors            Force probe replay of all survivors\n"
     "  --timeout <SEC>               Probe/test timeout (default: 5s+5*baseline, per file for selected probes)\n"
     "  --timeout-as-killed           Count diverged/reached timeouts as killed\n"
-    "  --network <inherit|none>      Loopback-only network isolation (macOS/Linux)\n"
+    "  --network <inherit|none>      none: commands reach the loopback addresses only, as the same user. macOS:\n"
+    "                                UNIX sockets in the directory they run in, TMPDIR, /tmp and /var/tmp too.\n"
+    "                                Linux: needs unprivileged user namespaces; without them the run stops\n"
     "  --shared-tmpdir               Run builds and tests with the inherited TMPDIR instead of one\n"
     "                                of their own per run, removed when it ends\n"
     "  --restore-outputs             Put back, at the end, the programs the instrumented build linked over\n"
@@ -230,6 +232,8 @@ int main(int argc, char **argv) {
     memset(tmp_before, 0, sizeof(tmp_before));
     if (!cfg.quiet) tmt_tmp_snapshot_take(tmp_before);
     rc = tmt_run_analyze(&cfg, &mutants, &stats);
+    /* 128 + the signal, for SIGHUP and SIGQUIT too: the verified exit code kernel knows 130 and 143 */
+    if (stats.interrupted && stats.interrupted_code > 128u) rc = (int)stats.interrupted_code;
     tmt_runner_unplace_private_tmpdirs();
     if (tmt_report_write_all(&cfg, &mutants, &stats) != 0 && rc == 0) rc = 1;
     tmt_tmp_snapshot_report(tmp_before, cfg.quiet ? NULL : stderr);
