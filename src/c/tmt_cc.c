@@ -3226,6 +3226,7 @@ int tmt_cc_main(int argc, char **argv, bool is_cxx, bool record_only) {
     if (compile_only) record_plain_compile(workdir, &args, out_path, pass.items, &rc); /* assembly, C++ */
     else rc = run_argv_sync(pass.items);
     if (capture_headers && rc == 0) record_header_contexts(workdir, build_id, &args, &clang_parse_flags, &outputs);
+    free(outputs.before);
     av_free(&pass); av_free(&args); av_free(&c_inputs); av_free(&o_inputs);
     av_free(&abi_flags); av_free(&clang_parse_flags); av_free(&narrow_parse_flags); av_free(&compile_flags);
     return rc;
@@ -3239,6 +3240,7 @@ int tmt_cc_main(int argc, char **argv, bool is_cxx, bool record_only) {
     av_push(&pass, real_cc);
     for (int i = 0; i < args.count; i++) av_push(&pass, args.items[i]);
     int prc = run_argv_sync(pass.items);
+    free(outputs.before);
     av_free(&pass); av_free(&args); av_free(&c_inputs); av_free(&o_inputs);
     av_free(&abi_flags); av_free(&clang_parse_flags); av_free(&narrow_parse_flags); av_free(&compile_flags);
     return prc != 0 ? prc : 1;
@@ -3369,6 +3371,7 @@ int tmt_cc_main(int argc, char **argv, bool is_cxx, bool record_only) {
               }
             }
             if (capture_headers) record_header_contexts(workdir, build_id, &args, &clang_parse_flags, &outputs);
+            free(outputs.before);
             free(inst_src); free(src); tmt_site_list_free(&sites);
             targets_free(&targets); av_free(&final_cmd); av_free(&linked_objs); av_free(&args);
             av_free(&c_inputs); av_free(&o_inputs); av_free(&abi_flags); av_free(&clang_parse_flags); av_free(&narrow_parse_flags); av_free(&compile_flags);
@@ -3393,6 +3396,7 @@ int tmt_cc_main(int argc, char **argv, bool is_cxx, bool record_only) {
     record_plain_compile(workdir, &args, out_path, final_cmd.items, &rc);
     record_failures(workdir, rc == 0);
     if (capture_headers && rc == 0) record_header_contexts(workdir, build_id, &args, &clang_parse_flags, &outputs);
+    free(outputs.before);
     targets_free(&targets); av_free(&final_cmd); av_free(&linked_objs); av_free(&args);
     av_free(&c_inputs); av_free(&o_inputs); av_free(&abi_flags); av_free(&clang_parse_flags); av_free(&narrow_parse_flags); av_free(&compile_flags);
     return rc;
@@ -3667,6 +3671,7 @@ int tmt_cc_main(int argc, char **argv, bool is_cxx, bool record_only) {
   av_free(&archives);
 
   if (capture_headers && rc == 0) record_header_contexts(workdir, build_id, &args, &clang_parse_flags, &outputs);
+  free(outputs.before);
   targets_free(&targets); av_free(&final_cmd); av_free(&linked_objs); av_free(&args);
   av_free(&c_inputs); av_free(&o_inputs); av_free(&abi_flags); av_free(&clang_parse_flags); av_free(&narrow_parse_flags); av_free(&compile_flags);
   return rc;

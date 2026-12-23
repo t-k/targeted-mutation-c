@@ -24,6 +24,7 @@ REMAINING_JOBS = 6  # cli_remaining takes minutes on its own: its sections are d
 # them: other suites on the same processors make the build that has to fit in the limit miss it.
 TIMED_TAGS = ("D17", "D20")
 TIMED_SUITE = "cli_remaining-timed"
+TIMED_SUITES = {TIMED_SUITE, "test_cli-progress"}
 
 # tests/<name>.py and its arguments after the tmtc binary: {tmp} is a fresh directory, {pict} is
 # verification/pict. The slowest come first, so that none of them is left to run alone at the end.
@@ -112,7 +113,13 @@ def suites(build: str):
                 python.append((f"{name}-{k + 1}", cmd, {"S26_ONLY": ",".join(tags[k::REMAINING_JOBS])}))
         else:
             python.append((name, cmd, {}))
-    shell = [(f"test_cli-{s}", ["sh", "tests/test_cli.sh", s], {}) for s in sections]
+    shell = []
+    for s in sections:
+        item = (f"test_cli-{s}", ["sh", "tests/test_cli.sh", s], {})
+        if item[0] in TIMED_SUITES:
+            timed.append(item)
+        else:
+            shell.append(item)
     shell.append(("test_semantics", ["sh", "tests/test_semantics.sh"], {}))
     # The first Python suites are the slowest, the shell sections come next
     return python[:12] + shell + python[12:] + timed
@@ -192,7 +199,15 @@ def main():
     print(f"[tests] {total} suites, {limit} at a time, logs in {os.path.relpath(logs)}", flush=True)
     try:
         while (todo or running) and not failed:
-            while todo and len(running) < (1 if todo[0][0] == TIMED_SUITE else limit):
+            while todo:
+                next_timed = todo[0][0] in TIMED_SUITES
+                running_timed = any(j["name"] in TIMED_SUITES for j in running)
+                if running_timed:
+                    break
+                if next_timed and running:
+                    break
+                if len(running) >= limit:
+                    break
                 running.append(start(*todo.pop(0), build, scratch, logs))
             time.sleep(0.05)
             for job in [j for j in running if j["proc"].poll() is not None]:

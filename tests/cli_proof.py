@@ -19,11 +19,12 @@ def analyze(root, *options):
 with open("verification/pict/proof.tsv") as table:
     for config, scope, outcome in list(csv.reader(table, delimiter="\t"))[1:]:
         with tempfile.TemporaryDirectory() as temp:
-            root = Path(temp)
+            root = Path(temp) / "proj"
+            root.mkdir()
             name = "n" if scope == "bound" else "x"
             source = f"int f(int a, int {name}){{return a < {name};}}\n"
             (root / "lib.c").write_text(source)
-            log = root / "runs"
+            log = Path(temp) / "runs"
             code = 10 if config == "cli" else 42
             (root / "check.sh").write_text(f"""
 test ! -e seen || exit 3

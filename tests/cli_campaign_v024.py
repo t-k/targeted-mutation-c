@@ -523,8 +523,8 @@ def s1_sanitizer_build_with_its_own_compiler(root):
     p = Project(root, a_c=at + "int at(const int *v, int n, int i) { return i < n ? v[i] : -1; }\n",
                 t_c="#include <stdlib.h>\n" + at + "int main(void) { int *v = malloc(12); v[0] = v[1] = v[2] = 2; "
                 "int ok = at(v, 3, 1) == 2; volatile int x = at(v, 3, 3); (void)x; free(v); return !ok; }\n")
-    run = p.analyze("--source-only", "--rule", "comparison-boundary", "--sanitizer-build-cmd",
-                    f"{REAL_CC} -g -fsanitize=address a.c t.c -o t")
+    run = p.analyze("--source-only", "--rule", "comparison-boundary", "--timeout", "30",
+                    "--sanitizer-build-cmd", f"{REAL_CC} -g -fsanitize=address a.c t.c -o t")
     run.expect(0, sanitizer_kills=1, incomplete=0)
 
 
