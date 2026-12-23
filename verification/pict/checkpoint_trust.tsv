@@ -1,0 +1,15 @@
+Mode	Jobs	Stage	Fault	ResumeJobs
+probe	1	workers	none	1
+source	4	workers	interference	4
+probe	4	workers	interference	4
+probe	1	workers	leftover	1
+source	1	workers	leftover	1
+source	4	recheck	interference	4
+source	4	control	interference	4
+probe	1	control	leftover	1
+probe	1	none	none	1
+source	4	none	interference	4
+probe	4	recheck	leftover	1
+source	1	control	none	4
+source	4	none	leftover	4
+source	4	recheck	none	4

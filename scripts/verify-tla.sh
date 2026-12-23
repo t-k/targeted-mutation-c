@@ -85,11 +85,14 @@ OutputRestore final-state-ok
 ProcessStop final-state-ok
 CopyBaseline final-state-ok
 ReplayEnv final-state-ok
+CheckpointKillTrust final-state-ok
 RuntimePublish_bug_drop_late violates:PostFlushDetected
 RuntimePublish_bug_fork_keeps_state violates:ForkChildClean
 EmptyGate_bug violates:Safe
 ForkTraceSoundness_bug violates:NoShortcutWhenActiveOrAliveFork
 ForkTraceSoundness_bug_kill_on_pass violates:NoFalseKilled
+CheckpointKillTrust_bug violates:NoFalseKillSaved
+CheckpointKillTrust_bug_trust_pool violates:NoFalseKillSaved
 EOF
 
 # A configuration nobody runs proves nothing

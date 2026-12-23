@@ -224,6 +224,8 @@ const char *tmt_cc_parse_arg_refusal(const char *prev, const char *arg) {
     { "fplugin", k_loads }, { "fpass-plugin", k_loads }, { "wrapper", k_loads }, { "specs", k_loads },
     { "config", k_hides }, { "driver-mode", k_hides }, { "cc1", k_hides }, { "mllvm", k_hides },
   };
+  /* A response file: clang reads more arguments from it, wherever it stands */
+  if (arg[0] == '@') return k_hides;
   /* -fopenmp: the way Apple clang is told of OpenMP */
   if (prev && strcmp(prev, "-Xpreprocessor") == 0) {
     return plain_preprocessor_option(arg) || strcmp(arg, "-fopenmp") == 0 ? NULL : k_hides;

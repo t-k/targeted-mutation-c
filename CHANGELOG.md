@@ -12,17 +12,20 @@
 
 - All-`non-viable` runs (mutants exist, none killed/survived/unreached, all `non-viable`) now exit with status `3` (inconclusive) instead of `0`, and print the first build error by default.
 - Isolated source replays (both default mode and `--source-only`) now route builds through `tmt-source-cc`, place copies one directory deeper (`iso-XXXXXX/<proj>`), and refuse builds writing outputs outside the copy and dedicated `TMPDIR` (exit `3`) to prevent polluting the user's build directory.
-- Unmutated build and test verification in a copy now runs whenever any mutant uses source replay (not only when `--clone-exclude` is set), and a final unmutated control test runs after replays to detect leftover-file pollution (marking affected kills `unstable`, exit `3`); parallel (`-j N`) kills are re-checked serially.
+- Unmutated build and test verification in a copy now runs whenever any mutant uses source replay (not only when `--clone-exclude` is set), and a final unmutated control test runs after replays to detect leftover-file pollution (marking affected kills `unstable`, exit `3`).
+- Kills of a parallel run (`-j N`), by probes and by source rebuilds alike, are now judged again one at a time: all of them when there are at most 8 or when the tests write to the project (probe kills), otherwise a sample of at least 8, expanded to all remaining kills as soon as one does not repeat. stderr says how many kills only the parallel run judged; `--jobs 1` judges every mutant alone.
+- `--checkpoint` now saves a `killed` verdict only after the serial re-check and the final unmutated control confirmed it. A run interrupted before that judges those mutants again when it resumes, instead of keeping kills that interference or a leftover file may have caused.
+- `--candidates-from` runs in which a selected ID matches no mutant (so it was not judged) are now incomplete (exit `3`) and say so also with `--quiet`, instead of only warning.
 - `--test-killed-exit` and `--test-error-exit` on the CLI now override `tmt.toml` values instead of merging with them.
 - `tmt.toml` parsing now rejects TOML array syntax (except `test_killed_exit`/`test_error_exit`), unclosed quotes, trailing tokens, and empty values with exit `1`; `--shard` rejects trailing characters; `--candidates-from` verifies JSONL summary `mutants_total` to reject truncated files.
 - C++ methods and namespace-qualified functions now include enclosing scope in mutant IDs (`Class::method`), and long expressions (>= 255 bytes) incorporate mutation parameters in their IDs. Regenerate saved `--candidates-from` or baseline files targeting those mutants.
-- Checkpoint fingerprints now hash environment variables broadly and exclude transient temporary `.c` paths; start a fresh checkpoint on upgrade.
-- `--network none` now also applies to build commands; on Linux it calls `unshare(CLONE_NEWUSER | CLONE_NEWNET)` directly while preserving real uid/gid and bringing up `lo` (`127.0.0.1`), and on macOS it allows local UNIX domain sockets under the project and `TMPDIR`.
+- Checkpoint fingerprints now hash environment variables broadly, except those of the shell session, terminal, editor and CI job (such as `SHLVL`, `TERM_*`, `WEZTERM_*`, `VSCODE_*`, `SSH_*`, `XDG_*`, `CI`, `GITHUB_*`), and exclude transient temporary `.c` paths; start a fresh checkpoint on upgrade.
+- `--network none` now also applies to build commands; on Linux it calls `unshare(CLONE_NEWUSER | CLONE_NEWNET)` directly while preserving real uid/gid and bringing up `lo` (`127.0.0.1`), and on macOS it allows local UNIX domain sockets under the project, `TMPDIR`, `/tmp` (`/private/tmp`, without launchd's own sockets), `/private/var/tmp` and `/private/var/folders`.
 - `SIGHUP` (exit `129`) and `SIGQUIT` (exit `131`) now stop child processes and clean up instrumented outputs like `SIGINT`/`SIGTERM`.
 
 ### Security
 
-- Rejected dangerous file-writing and code-loading flags (`-MD`, `-MMD`, `-MF`, `-MT`, `-MQ`, `-MJ`, `-o`, `--config`, `-Xclang=`, `-Xarch_*`, `-gen-cdb-fragment-path`, `-fmodules-cache-path`, etc.) in `parse_arg` / `--parse-arg` so `tmtc list` on untrusted repositories cannot overwrite files outside the tree.
+- Rejected dangerous file-writing and code-loading flags (`-MD`, `-MMD`, `-MF`, `-MT`, `-MQ`, `-MJ`, `-o`, `--config`, `-Xclang=`, `-Xarch_*`, `-gen-cdb-fragment-path`, `-fmodules-cache-path`, etc.) and response files (`@file`, whose contents would not be checked) in `parse_arg` / `--parse-arg` so `tmtc list` on untrusted repositories cannot overwrite files outside the tree.
 - Escaped Markdown and todo code fences dynamically (longer than any backtick run in content) and table cells to prevent output injection from test stderr/stdout or filenames.
 - Unified copy and workdir removal onto fd-based `tmt_runner_rm_rf_safe`, preventing recursive cleanup from crossing mount boundaries.
 
@@ -34,6 +37,7 @@
 - Fixed `--restore-outputs` losing original binaries after post-link `strip` or `codesign`.
 - Restored `SIGPIPE` to `SIG_DFL` in child processes and stopped `TMT_C_MUTANT`/`TMT_C_TRACE_DIR` from leaking into nested `tmtc` runs.
 - Fixed v0.23.0 `--source-only` regressions: in-project `TMPDIR`, compiled temporary `$TMPDIR/*.c`, headers compiled only by tests, unrelated absolute symlinks, hardcoded compiler in `--sanitizer-build-cmd`, and temporary `.c` checkpoint mismatches.
+- Fixed a build in a copy being allowed to write into the original project by absolute path when the project itself lies under a `--shared-tmpdir` `TMPDIR`.
 - Fixed `.d` dependency files with original-tree absolute paths and detected absolute `-I` paths pointing into the original tree during source replay.
 - Fixed `--report-only --require-reached`, `--write-baseline` preserving `unreached` entries, and whitespace before `[rule]` in `tmt:ignore` comments.
 - Fixed AST/instrumentation issues: long-LHS comparison truncation (>= 255 bytes), macro-terminated expression ranges, C++ `list`/`analyze` ID alignment, `--since`/`--lines` matching any line of multiline expressions, multiline rewrite token splitting, UTF-8 BOM, `__FILE__`, `_Complex`/wide bitfield/constant-expression contexts, `case` immediate statements, C++ constructors/destructors/templates, `-Werror`/`-std=c89`/`-ansi` runtime header compatibility, `-sectcreate`/`-force_load`/`-save-temps`, nested `-iquote`, and `./configure`-style failing probe compiles.

@@ -65,11 +65,12 @@ class ParseArg(Case):
         ["-Xclang"], ["-Xclang=-load"], ["-Xpreprocessor", "-dependency-file"], ["-Xpreprocessor", "x.d"],
         ["-Xarch_arm64", "-MD"], ["-I", "-MD"], ["--config=x.cfg"], ["--config"], ["--config-user-dir=x"],
         ["--driver-mode=cl"], ["-fplugin=x.so"], ["-fpass-plugin=x.so"], ["-mllvm"], ["-cc1"],
+        ["@args.rsp"], ["@../args.rsp"], ["@"], ["-I", "@args.rsp"], ["-Xpreprocessor", "@args.rsp"], ["-Wp,@args.rsp"],
     ]
     TAKEN = [
         ["-DX=1"], ["-UX"], ["-Iinclude"], ["-I", "include"], ["-std=c11"], ["-include", "stdio.h"], ["-Wall"],
         ["-Wno-unused"], ["-w"], ["-O2"], ["-Wp,-D_FORTIFY_SOURCE=2,-DX"], ["-Xpreprocessor", "-DX"], ["-g"],
-        ["-funsigned-char"], ["-xc"],
+        ["-funsigned-char"], ["-xc"], ["-Iat@sign"],
     ]
 
     def test_refused(self):
@@ -95,6 +96,7 @@ class ParseArg(Case):
             "database": ["-MJ", "../victim_rc"],
             "clang": ["-Xclang=-dependency-file", "-Xclang=../victim_rc", "-Xclang=-MT", "-Xclang=x"],
             "config": ["--config=../args.cfg"],
+            "response file": ["@../args.cfg"],
         }
         (self.root / "args.cfg").write_text("-MD -MF ../victim_rc -MT x\n")
         for name, args in attacks.items():

@@ -2531,15 +2531,16 @@ static void append_build_env_fingerprint(tmt_strbuf *sb) {
   }
 }
 
-/* Variables of the session, the terminal or the CI step: they change from run to run and say nothing of
-   what a test does. A name ending in '*' stands for every one that starts so */
+/* Variables of the session, the terminal, the editor or the CI job: they change from run to run, and are
+   taken to say nothing of what a test does (README names them). A name ending in '*' stands for every one that starts so */
 static bool volatile_env(const char *entry) {
   static const char *const k_names[] = {
     "PWD", "OLDPWD", "SHLVL", "_", "TMPDIR", "MAKEFLAGS", "MFLAGS", "MAKELEVEL", "MAKE_TERMOUT", "MAKE_TERMERR",
-    "TERM", "COLORTERM", "TERM_*", "COLUMNS", "LINES", "WINDOWID", "ITERM_*", "LC_TERMINAL*", "TMUX", "TMUX_PANE", "STY",
-    "SSH_*", "XPC_*", "SECURITYSESSIONID", "Apple_PubSub_Socket_Render", "DBUS_SESSION_BUS_ADDRESS", "XDG_SESSION_*",
-    "INVOCATION_ID", "JOURNAL_STREAM", "GITHUB_RUN_*", "GITHUB_ACTION*", "GITHUB_ENV", "GITHUB_OUTPUT", "GITHUB_PATH",
-    "GITHUB_STATE", "GITHUB_STEP_SUMMARY", "RUNNER_*", "TMT_PROGRESS_INTERVAL_SEC"
+    "TERM", "COLORTERM", "TERM_*", "COLUMNS", "LINES", "WINDOWID", "LC_TERMINAL*", "TMUX*", "STY",
+    "ALACRITTY_*", "GHOSTTY_*", "ITERM_*", "KITTY_*", "KONSOLE_*", "VSCODE_*", "VTE_VERSION", "WEZTERM_*", "ZELLIJ*",
+    "SSH_*", "XPC_*", "SECURITYSESSIONID", "Apple_PubSub_Socket_Render", "__CF*", "MallocNanoZone",
+    "DBUS_SESSION_BUS_ADDRESS", "DISPLAY", "WAYLAND_DISPLAY", "XDG_*", "INVOCATION_ID", "JOURNAL_STREAM",
+    "CI", "GITHUB_*", "RUNNER_*", "TMT_PROGRESS_INTERVAL_SEC"
   };
   size_t len = strcspn(entry, "=");
   for (size_t i = 0; i < sizeof(k_names) / sizeof(k_names[0]); i++) {
@@ -2903,12 +2904,27 @@ typedef struct worker_pool_s {
   size_t progress_last_emitted_completed;
   uint64_t progress_emitted;
   bool progress_is_tty;
-  /* What killed each mutant since the last unmutated run of it that passed: 0 nothing, 1 --test-cmd, 2 + i
-     test file i, KILLED_IN_COPY added for a kill in a build copy (NULL: out of memory, no kill is checked) */
+  /* What killed each mutant whose kill nothing confirmed yet: 0 nothing (or confirmed), 1 --test-cmd, 2 + i
+     test file i, with the flags below (NULL: out of memory, no kill is checked) */
   uint32_t *killers;
 } worker_pool;
 
-#define KILLED_IN_COPY 0x80000000u
+#define KILLED_IN_COPY 0x80000000u /* in a build copy */
+#define KILLED_IN_POOL 0x40000000u /* beside other trials, which may have caused it */
+#define KILL_FLAGS (KILLED_IN_COPY | KILLED_IN_POOL)
+
+/* Record a verdict in the checkpoint. A kill that is still to be confirmed stays out of it: a run
+   interrupted before that would hand it to the resumed run, which takes every saved verdict as final */
+static void save_verdict(const worker_pool *wp, size_t i) {
+  const tmt_mutant *m = &wp->mutants->items[i];
+  if (m->verdict == TMT_V_KILLED && (!wp->killers || wp->killers[i])) return;
+  record_checkpoint(wp->cfg->checkpoint_path, wp->ckpt_fp, m);
+}
+
+static void confirm_kill(worker_pool *wp, size_t i) {
+  wp->killers[i] = 0;
+  save_verdict(wp, i);
+}
 
 /* Entries live on worker stacks and are visible only under mu, newest first. */
 static int run_probe(worker_pool *wp, const tmt_mutant *m, bool control, const char *cmd, const char *const *env,
@@ -3081,11 +3097,22 @@ static void *progress_monitor_fn(void *arg) {
 }
 
 /* An unmutated run of a test command passed, alone in the tree: what it killed before that was not killed
-   by something an earlier trial left behind */
+   by something an earlier trial left behind. That says nothing of the kills of a pool of workers
+   (KILLED_IN_POOL): the trials that may have caused those are over */
 static void trust_kills(worker_pool *wp, uint32_t killer) {
   for (size_t i = 0; wp->killers && wp->jobs == 1 && i < wp->mutants->count; i++) {
-    if (wp->killers[i] == killer) wp->killers[i] = 0;
+    if (wp->killers[i] == killer) confirm_kill(wp, i);
   }
+}
+
+static uint32_t pool_flag(const worker_pool *wp) {
+  return wp->jobs > 1 ? KILLED_IN_POOL : 0;
+}
+
+/* Isolated source replay (--source-only, pr-revert, or a mutant no probe can stand for) */
+static bool judged_in_copy(const worker_pool *wp, const tmt_mutant *m) {
+  return !m->probe_eligible || wp->cfg->source_only || wp->cfg->profile == TMT_PROFILE_SOURCE_ONLY ||
+         m->rule == TMT_RULE_PR_REVERT;
 }
 
 static void *eval_worker_fn(void *arg) {
@@ -3112,8 +3139,7 @@ static void *eval_worker_fn(void *arg) {
     if (m->verdict != 0) continue;
     if (wp->equiv_rep && wp->equiv_rep[i] >= 0) continue;
 
-    /* Isolated source replay path (--source-only, pr-revert, or non-probe-eligible candidates) */
-    if (!m->probe_eligible || wp->cfg->source_only || wp->cfg->profile == TMT_PROFILE_SOURCE_ONLY || m->rule == TMT_RULE_PR_REVERT) {
+    if (judged_in_copy(wp, m)) {
       double t0 = tmt_now_sec();
       uint32_t sv = TMT_V_ERROR;
       char sev[32] = {0}, sdet[256] = {0};
@@ -3151,10 +3177,10 @@ static void *eval_worker_fn(void *arg) {
       if (sdet[0]) snprintf(m->detail, sizeof(m->detail), "%s", sdet);
       pthread_mutex_lock(&wp->mu);
       if (rebuilt) wp->stats->source_replays++;
-      if (wp->killers && m->verdict == TMT_V_KILLED) wp->killers[i] = 1u | KILLED_IN_COPY;
+      if (wp->killers && m->verdict == TMT_V_KILLED) wp->killers[i] = 1u | KILLED_IN_COPY | pool_flag(wp);
       note_repeated_compiles(wp, &compiles);
       wp_record_replay_locked(wp, m->duration_sec, build_sec, test_sec);
-      record_checkpoint(wp->cfg->checkpoint_path, wp->ckpt_fp, m);
+      save_verdict(wp, i);
       wp_record_progress_locked(wp, m->verdict);
       pthread_mutex_unlock(&wp->mu);
       continue;
@@ -3168,7 +3194,7 @@ static void *eval_worker_fn(void *arg) {
         m->verdict = TMT_V_UNREACHED;
         snprintf(m->evidence, sizeof(m->evidence), "observed");
         pthread_mutex_lock(&wp->mu);
-        record_checkpoint(wp->cfg->checkpoint_path, wp->ckpt_fp, m);
+        save_verdict(wp, i);
         wp_record_progress_locked(wp, m->verdict);
         pthread_mutex_unlock(&wp->mu);
         continue;
@@ -3229,7 +3255,7 @@ static void *eval_worker_fn(void *arg) {
       snprintf(m->evidence, sizeof(m->evidence), "observed");
       pthread_mutex_lock(&wp->mu);
       wp->stats->avoided_replays++;
-      record_checkpoint(wp->cfg->checkpoint_path, wp->ckpt_fp, m);
+      save_verdict(wp, i);
       wp_record_progress_locked(wp, m->verdict);
       pthread_mutex_unlock(&wp->mu);
       continue;
@@ -3267,7 +3293,7 @@ static void *eval_worker_fn(void *arg) {
           m->verdict = TMT_V_UNREACHED;
           snprintf(m->evidence, sizeof(m->evidence), "observed");
           pthread_mutex_lock(&wp->mu);
-          record_checkpoint(wp->cfg->checkpoint_path, wp->ckpt_fp, m);
+          save_verdict(wp, i);
           wp_record_progress_locked(wp, m->verdict);
           pthread_mutex_unlock(&wp->mu);
           continue;
@@ -3569,10 +3595,10 @@ static void *eval_worker_fn(void *arg) {
 
     pthread_mutex_lock(&wp->mu);
     wp->stats->probe_replays++;
-    if (wp->killers && m->verdict == TMT_V_KILLED) wp->killers[i] = killer;
+    if (wp->killers && m->verdict == TMT_V_KILLED) wp->killers[i] = killer | pool_flag(wp);
     if (inc_grace) wp->stats->grace_exited++;
     if (inc_force) wp->stats->forced_kills++;
-    record_checkpoint(wp->cfg->checkpoint_path, wp->ckpt_fp, m);
+    save_verdict(wp, i);
     wp_record_progress_locked(wp, m->verdict);
     pthread_mutex_unlock(&wp->mu);
   }
@@ -3582,9 +3608,12 @@ worker_done:
 
 /* Judges, one at a time, the mutants that have no verdict yet */
 static void run_serial_pass(worker_pool *wp, const char *label) {
-  size_t total = 0;
+  size_t total = 0, rebuilt = 0;
   for (size_t j = 0; j < wp->mutants->count; j++) {
-    if (wp->mutants->items[j].verdict == 0 && !(wp->equiv_rep && wp->equiv_rep[j] >= 0)) total++;
+    const tmt_mutant *m = &wp->mutants->items[j];
+    if (m->verdict != 0 || (wp->equiv_rep && wp->equiv_rep[j] >= 0)) continue;
+    total++;
+    rebuilt += judged_in_copy(wp, m);
   }
   double start = tmt_now_sec();
   wp->next_idx = 0;
@@ -3593,7 +3622,8 @@ static void run_serial_pass(worker_pool *wp, const char *label) {
   wp->progress_start_sec = start;
   wp->progress_last_sec = start;
   wp->progress_total = total;
-  wp->source_total = wp->source_done = 0;
+  wp->source_total = rebuilt;
+  wp->source_done = 0;
   wp->jobs = 1;
   wp->progress_completed = 0;
   wp->progress_killed = 0;
@@ -3619,70 +3649,103 @@ static void run_serial_pass(worker_pool *wp, const char *label) {
   pthread_mutex_destroy(&wp->mu);
 }
 
-/* Probe kills of a pool of workers, judged again one at a time: every step-th of them (those a control and
-   a second run confirmed only when confirmed_too). Returns how many
-   were judged again; *changed counts those that are no kills on their own */
-static size_t rejudge_kills(worker_pool *wp, size_t step, bool confirmed_too, bool *done, size_t *changed) {
-  size_t seen = 0, picked = 0;
+/* Whether a pool of workers killed mutant j by the given path (in a build copy or by its probe) and nothing
+   confirmed that since. Those a control and a second run repeated at once count when confirmed_too */
+static bool killed_in_pool(const worker_pool *wp, size_t j, bool in_copy, bool confirmed_too) {
+  uint32_t k = wp->killers[j];
+  return (k & KILLED_IN_POOL) && ((k & KILLED_IN_COPY) != 0) == in_copy &&
+         (confirmed_too || !strstr(wp->mutants->items[j].killed_by, " (confirmed)"));
+}
+
+/* Clears every step-th of those verdicts for the next serial pass. Returns how many, marked in picked */
+static size_t pick_kills(worker_pool *wp, bool in_copy, bool confirmed_too, size_t step, bool *picked) {
+  size_t seen = 0, n = 0;
   for (size_t j = 0; j < wp->mutants->count; j++) {
+    if (!killed_in_pool(wp, j, in_copy, confirmed_too) || seen++ % step != 0) continue;
     tmt_mutant *m = &wp->mutants->items[j];
-    if (!wp->killers[j] || (wp->killers[j] & KILLED_IN_COPY) || done[j] ||
-        (!confirmed_too && strstr(m->killed_by, " (confirmed)")) || seen++ % step != 0) continue;
-    done[j] = true;
-    picked++;
+    picked[j] = true;
+    n++;
     wp->killers[j] = 0;
     m->verdict = 0;
     m->evidence[0] = m->detail[0] = m->killed_by[0] = m->timeout_evidence[0] = '\0';
   }
-  if (picked == 0) return 0;
-  run_serial_pass(wp, "recheck-progress");
-  for (size_t j = 0; j < wp->mutants->count; j++) {
-    if (done[j] && wp->mutants->items[j].verdict != TMT_V_KILLED) (*changed)++;
-  }
-  return picked;
+  return n;
 }
 
-/* Tests that run side by side share the project directory, ports and the like: a kill may be another
-   trial's doing. When the tests write to the tree every kill is judged again alone; else a sample
-   (about a fifth of the pool's time), and all of them once one of the sample proves false. */
-static void recheck_parallel_kills(worker_pool *wp, int njobs, bool tests_write) {
-  size_t kills = 0, changed = 0;
-  for (size_t j = 0; wp->killers && j < wp->mutants->count; j++) {
-    kills += wp->killers[j] && !(wp->killers[j] & KILLED_IN_COPY) &&
-             (tests_write || !strstr(wp->mutants->items[j].killed_by, " (confirmed)"));
-  }
-  bool *done = kills ? (bool *)calloc(wp->mutants->count, sizeof(bool)) : NULL;
-  if (!done) return;
+/* Judges what was picked, one at a time. Returns how many of all picked so far are no kills on their own */
+static size_t rejudge_picked(worker_pool *wp, const bool *picked) {
+  size_t changed = 0;
+  run_serial_pass(wp, "recheck-progress");
+  for (size_t j = 0; j < wp->mutants->count; j++) changed += picked[j] && wp->mutants->items[j].verdict != TMT_V_KILLED;
+  return changed;
+}
+
+enum { RECHECK_AT_LEAST = 8 };
+
+/* Every how many of the kills one is judged again: all of a few, else a sample that takes about a fifth
+   of the pool's time */
+static size_t recheck_step(size_t kills, int njobs) {
   size_t sample = 3 + kills / (size_t)(5 * njobs);
-  size_t step = tests_write || sample >= kills ? 1 : kills / sample;
+  if (sample < RECHECK_AT_LEAST) sample = RECHECK_AT_LEAST;
+  return sample >= kills ? 1 : kills / sample;
+}
+
+/* Tests that run side by side share the project directory, ports, /tmp and the like, also those in build
+   copies: a kill may be another trial's doing. A sample of the kills is judged again alone, and all of
+   them once one of the sample proves false. When the tests write to the project, which the trials of
+   probes share, all kills of probes are judged again at once. */
+static void recheck_parallel_kills(worker_pool *wp, int njobs, bool tests_write) {
+  size_t probes = 0, copies = 0;
+  for (size_t j = 0; wp->killers && j < wp->mutants->count; j++) {
+    probes += killed_in_pool(wp, j, false, tests_write);
+    copies += killed_in_pool(wp, j, true, true);
+  }
+  size_t kills = probes + copies;
+  bool *picked = kills ? (bool *)calloc(wp->mutants->count, sizeof(bool)) : NULL;
+  if (!picked) return;
+  size_t again = pick_kills(wp, false, tests_write, tests_write ? 1 : recheck_step(probes, njobs), picked) +
+                 pick_kills(wp, true, true, recheck_step(copies, njobs), picked);
   if (!wp->cfg->quiet) {
-    fprintf(stderr, "[tmtc] judging %s kills of the %d workers again, one at a time (%s)\n", step == 1 ? "all" : "some",
-            njobs, tests_write ? "the tests write files in the project, which trials side by side share"
-                               : "a check that trials side by side do not disturb each other");
+    fprintf(stderr, "[tmtc] judging %zu of %zu kill(s) of the %d workers again, one at a time (%s)\n", again, kills, njobs,
+            tests_write && probes ? "the tests write files in the project, which trials side by side share"
+                                  : "a check that trials side by side do not disturb each other");
   }
-  size_t again = rejudge_kills(wp, step, tests_write, done, &changed);
+  size_t changed = rejudge_picked(wp, picked);
   if (changed > 0 && !wp->stats->interrupted) {
-    if (!wp->cfg->quiet) {
-      fprintf(stderr, "[tmtc] %zu of %zu kill(s) did not repeat alone; judging the others again as well\n", changed, again);
+    size_t rest = pick_kills(wp, false, true, 1, picked) + pick_kills(wp, true, true, 1, picked);
+    if (!wp->cfg->quiet && rest > 0) {
+      fprintf(stderr, "[tmtc] %zu of %zu kill(s) did not repeat alone; judging the other %zu again as well\n", changed, again, rest);
     }
-    changed = 0;
-    (void)rejudge_kills(wp, 1, true, done, &changed);
+    if (rest > 0) changed = rejudge_picked(wp, picked);
   }
-  if (changed > 0 && !wp->stats->interrupted && !wp->cfg->quiet) {
-    fprintf(stderr, "[tmtc] note: %zu kill(s) of the parallel run were not repeated alone; the verdicts of the serial run "
-                    "count. The tests disturb each other: use --jobs 1\n", changed);
+  if (!wp->stats->interrupted && !wp->cfg->quiet) {
+    if (changed > 0) {
+      fprintf(stderr, "[tmtc] note: %zu kill(s) of the parallel run were not repeated alone; the verdicts of the serial run "
+                      "count. The tests disturb each other: use --jobs 1\n", changed);
+    } else if (again < kills) {
+      fprintf(stderr, "[tmtc] note: all %zu repeated; the other %zu kill(s) were judged by the parallel run only "
+                      "(--jobs 1 judges every mutant alone)\n", again, kills - again);
+    }
   }
-  free(done);
+  free(picked);
+}
+
+/* Nothing is left to check of what killer (without its flags) killed */
+static void confirm_kills_of(worker_pool *wp, uint32_t killer) {
+  for (size_t j = 0; j < wp->mutants->count; j++) {
+    if ((wp->killers[j] & ~KILL_FLAGS) == killer) confirm_kill(wp, j);
+  }
 }
 
 /* A trial can leave behind what fails every test after it (a data file its failure kept it from
    removing, a server on a port): each of those would pass for a kill. The unmutated tests run once
-   more at the end; when they fail, the kills since they last passed are not known to be kills. */
+   more at the end; when they fail, the kills since they last passed are not known to be kills. Only
+   when they pass do those kills reach the checkpoint. */
 static void check_after_kills(worker_pool *wp, tmt_stats *stats) {
   const tmt_config *cfg = wp->cfg;
   for (uint32_t killer = 1; wp->killers && killer < 2 + wp->test_file_count; killer++) {
     size_t held = 0;
-    for (size_t j = 0; j < wp->mutants->count; j++) held += (wp->killers[j] & ~KILLED_IN_COPY) == killer;
+    for (size_t j = 0; j < wp->mutants->count; j++) held += (wp->killers[j] & ~KILL_FLAGS) == killer;
     if (held == 0) continue;
     char env_tf[768] = "";
     const char *cmd = cfg->test_cmd, *label = cfg->test_cmd;
@@ -3695,7 +3758,10 @@ static void check_after_kills(worker_pool *wp, tmt_stats *stats) {
     tmt_proc_result r;
     int rc = tmt_runner_exec(NULL, cmd, wp->abs_proj, env, cfg->baseline_timeout_sec, cfg->kill_grace_sec, cfg->network_none, &r);
     if (tmt_runner_interrupted(NULL)) return; /* the caller reports the run interrupted */
-    if (rc == 0 && !r.spawn_failed && !r.timed_out && r.exit_code == 0 && r.term_sig == 0) continue;
+    if (rc == 0 && !r.spawn_failed && !r.timed_out && r.exit_code == 0 && r.term_sig == 0) {
+      confirm_kills_of(wp, killer);
+      continue;
+    }
     char clean[200];
     tmt_sanitize_terminal(label, clean, sizeof(clean));
     snprintf(stats->incomplete_reason, sizeof(stats->incomplete_reason),
@@ -3705,12 +3771,12 @@ static void check_after_kills(worker_pool *wp, tmt_stats *stats) {
     fprintf(stderr, "targeted-mutation-c: error: %s\n", stats->incomplete_reason);
     for (size_t j = 0; j < wp->mutants->count; j++) {
       tmt_mutant *m = &wp->mutants->items[j];
-      if ((wp->killers[j] & ~KILLED_IN_COPY) != killer || m->verdict != TMT_V_KILLED) continue;
+      if ((wp->killers[j] & ~KILL_FLAGS) != killer || m->verdict != TMT_V_KILLED) continue;
       m->verdict = TMT_V_UNSTABLE;
       m->killed_by[0] = m->timeout_evidence[0] = '\0';
       snprintf(m->detail, sizeof(m->detail), "the unmutated tests failed after the mutants: an earlier trial may have "
                                              "caused this kill");
-      record_checkpoint(cfg->checkpoint_path, wp->ckpt_fp, m);
+      save_verdict(wp, j);
     }
   }
 }
@@ -6396,7 +6462,7 @@ static int run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_s
           if (rep->witness[0] && !m->witness[0]) memcpy(m->witness, rep->witness, sizeof(m->witness));
           if (wp.killers) wp.killers[j] = wp.killers[(size_t)equiv_rep[j]];
           stats->avoided_replays++;
-          record_checkpoint(cfg->checkpoint_path, ckpt_fp, m);
+          save_verdict(&wp, j);
         } else {
           need_fallback_pass = true;
         }
@@ -6410,6 +6476,7 @@ static int run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_s
     /* Not when the unmutated tests ran in a build copy alone (--source-only with --clone-exclude): the
        project may not even pass them */
     if (!stats->interrupted && !skip_proj_baseline) check_after_kills(&wp, stats);
+    else if (!stats->interrupted && wp.killers) confirm_kills_of(&wp, 1); /* build copies run --test-cmd only */
     free(wp.killers);
 
     if (stats->interrupted) {

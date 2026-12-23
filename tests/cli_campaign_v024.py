@@ -7,9 +7,11 @@ import json
 import os
 from pathlib import Path
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
+import time
 import traceback
 
 TMTC = str(Path(sys.argv[1]).resolve())
@@ -20,6 +22,7 @@ SMALL = "int small(int a);\nint small(int a) { return a < 3; }\n"
 NOTE = "int note(int a);\nint note(int a) { return a > 5; }\n"
 TEST = "int small(int a);\nint main(void) { return small(2) == 1 && small(3) == 0 && small(1) == 1 ? 0 : 1; }\n"
 BUILD = "$CC a.c t.c -o t"
+PICT = Path(__file__).resolve().parents[1] / "verification/pict"
 CASES = []
 
 
@@ -44,12 +47,24 @@ class Project:
         path.write_text(text)
         return path
 
-    def analyze(self, *options, build=BUILD, test="./t", target="a.c", env=None):
+    def analyze(self, *options, build=BUILD, test="./t", target="a.c", env=None, stop_when=None):
+        """stop_when: send SIGINT to the run as soon as this returns true"""
         args = [TMTC, "analyze", "--no-config", "--dir", str(self.root), "--format", "json", "--build-cmd", build,
                 "--test-cmd", test, *options, *([target] if target else [])]
-        p = subprocess.run(args, cwd=self.root, env=dict(ENV, **(env or {})), capture_output=True, text=True, timeout=300)
-        report = json.loads(p.stdout) if p.stdout.strip() else {"summary": {}, "findings": []}
-        return Run(p.returncode, report, p.stderr)
+        p = subprocess.Popen(args, cwd=self.root, env=dict(ENV, **(env or {})), stdout=subprocess.PIPE,
+                             stderr=subprocess.PIPE, text=True)
+        try:
+            while stop_when and p.poll() is None:
+                if stop_when():
+                    p.send_signal(signal.SIGINT)
+                    break
+                time.sleep(.01)
+            out, err = p.communicate(timeout=300)
+        finally:
+            if p.poll() is None:
+                p.kill()
+                p.communicate()
+        return Run(p.returncode, json.loads(out) if out.strip() else {"summary": {}, "findings": []}, err)
 
 
 class Run:
@@ -59,6 +74,15 @@ class Run:
 
     def n(self, *names):
         return tuple(self.report["summary"].get(name) for name in names)
+
+    def verdicts(self):
+        return {f["id"]: f["verdict"] for f in self.findings}
+
+    def count(self, verdict):
+        return sum(f["verdict"] == verdict for f in self.findings)
+
+    def killed(self):
+        return {f["id"] for f in self.findings if f["verdict"] == "killed"}
 
     def __str__(self):
         shown = [(f["file"], f["line"], f["replacement"], f["verdict"], f.get("detail")) for f in self.findings]
@@ -133,6 +157,25 @@ def m2_absolute_output_outside_the_project(root):
         assert "outside its copy" in run.err, run
         assert subprocess.run([str(out / "t")]).returncode == 0, "a mutated program was left"
         shutil.rmtree(out)
+
+
+@case
+def m2_absolute_output_in_a_project_below_the_shared_tmpdir(root):
+    p = make_project(root)
+    subprocess.run(["make", "-s", f"CC={REAL_CC}", f"O={p.root}/build"], cwd=p.root, env=ENV, check=True)
+    before = {f.name: (f.read_bytes(), f.stat().st_mtime_ns) for f in (p.root / "build").iterdir()}
+    for tmpdir in (p.root.parent, p.root):
+        run = p.analyze("--source-only", "--shared-tmpdir", build=f"make -s O={p.root}/build", test="build/t",
+                        target="src/h.h", env={"TMPDIR": str(tmpdir)}).expect(3, killed=0, survived=0, non_viable=0)
+        assert "outside its copy" in run.err, run
+        after = {f.name: (f.read_bytes(), f.stat().st_mtime_ns) for f in (p.root / "build").iterdir()}
+        assert after == before, f"written before it was refused: {[n for n in after if after[n] != before.get(n)]}"
+    # TMPDIR itself still takes outputs, beside the project and in it
+    q = Project(p.root.parent / "q", a_c=SMALL, t_c=TEST)
+    (q.root / "tmp").mkdir()
+    for tmpdir in (q.root.parent, q.root / "tmp"):
+        q.analyze("--source-only", "--shared-tmpdir", env={"TMPDIR": str(tmpdir)},
+                  build='$CC -c a.c -o "$TMPDIR/a.o" && $CC t.c "$TMPDIR/a.o" -o t').expect(0, incomplete=0)
 
 
 @case
@@ -231,10 +274,11 @@ def m3_leftover_of_a_trial(root):
 def m3_leftover_is_not_kept_in_the_checkpoint(root):
     p = Project(root, a_c=SMALL + NOTE, t_c=LEFTOVER)
     ck = str(p.root.parent / "ck")
-    p.analyze("--checkpoint", ck).expect(3, killed=0)
+    run = p.analyze("--checkpoint", ck).expect(3, killed=0)
+    assert run.count("unstable") == 8 == len(run.findings), run
     (p.root / "db").unlink()
-    run = p.analyze("--checkpoint", ck)
-    assert run.rc != 0 and run.report["summary"]["killed"] == 0, run
+    run = p.analyze("--checkpoint", ck).expect(3, killed=0)
+    assert run.count("unstable") == 8 == len(run.findings), run
 
 
 @case
@@ -245,10 +289,109 @@ def m3_parallel_trials_that_share_a_file(root):
     test = "mkdir lock || exit 9; sleep .1; ./t; rc=$?; rmdir lock; exit $rc"
     alone = p.analyze(test=test).expect(2, incomplete=0)
     run = p.analyze("-j", "4", test=test)
-    kills = {f["id"] for f in run.findings if f["verdict"] == "killed"}
-    want = {f["id"] for f in alone.findings if f["verdict"] == "killed"}
-    assert kills <= want, f"false kills: {run}"
+    assert run.killed() <= alone.killed(), f"false kills: {run}"
     assert "one at a time" in run.err, run
+
+
+NOTED = "int small(int a); int note(int a);\nint main(void) { note(5); note(6); " \
+        "return small(2) == 1 && small(3) == 0 && small(1) == 1 ? 0 : 1; }\n"
+
+
+@case
+def m3_parallel_rebuilds_that_share_a_lock(root):
+    # As above for mutants rebuilt in copies: a copy has a directory of its own, but shares all outside it
+    p = Project(root, a_c=NOTE + SMALL, t_c=NOTED)
+    lock = p.root.parent / "lock"
+    test = f"mkdir '{lock}' || exit 9; sleep .1; ./t; rc=$?; rmdir '{lock}'; exit $rc"
+    for profile in ("targeted", "full"):  # every kill is judged again, or a sample first
+        options = ("--source-only", "--mutators", profile)
+        alone = p.analyze(*options, test=test).expect(2, incomplete=0)
+        run = p.analyze(*options, "-j", "4", test=test).expect(2, incomplete=0)
+        assert run.verdicts() == alone.verdicts(), f"{profile}: false kills: {run}\n---- alone: {alone}"
+        assert "one at a time" in run.err, run
+
+
+# A test that disturbs itself in a way that can be repeated: the first trial of each mutant fails whatever
+# the mutant does (another trial had the port), later ones do not. Every trial and control is logged
+def disturbed(out, body="./t"):
+    return (f"if [ -n \"$TMT_MUTANT_ID\" ]; then echo M >> '{out}/log'; sleep .15; mkdir '{out}/'$TMT_MUTANT_ID 2>/dev/null && "
+            f"{{ ./t; exit 1; }}; else echo C >> '{out}/log'; sleep .15; fi; {body}")
+
+
+@case
+def m3_control_during_the_recheck_does_not_trust_the_pool(root):
+    # The kills of both() are timeouts that a control confirms. That control, passing while a sample of the
+    # pool's kills is judged again, says nothing of the rest of them
+    notes = "".join(f"int note{k}(int a);\nint note{k}(int a) {{ return a > 5; }}\n" for k in range(5))
+    calls = "".join(f"note{k}(5); note{k}(6); " for k in range(5))
+    p = Project(root, a_c="int both(int a, int b);\nint both(int a, int b) { return a && b; }\n" + notes + SMALL,
+                t_c="int both(int a, int b); int small(int a); " + "".join(f"int note{k}(int a); " for k in range(5)) +
+                    f"\nint main(void) {{ {calls}return both(1, 1) && small(2) == 1 && small(3) == 0 && small(1) == 1 ? 0 : 1; }}\n")
+    out = p.root.parent / "out"
+    out.mkdir()
+    test = f'if [ "$TMT_MUTANT_FN" = both ]; then ./t; exec sleep 60; fi; ' + disturbed(out)
+    rules = [w for r in ("comparison-boundary", "comparison-negation", "integer-threshold", "logical-op") for w in ("--rule", r)]
+    run = p.analyze("-j", "4", "--full", *rules, "--timeout", "5", "--timeout-as-killed", test=test).expect(2, incomplete=0)
+    wrong = [f for f in run.findings if (f["verdict"] == "killed") == f["fn"].startswith("note")]
+    assert not wrong, f"{wrong}\n{run}"
+    assert any(f["fn"] == "both" and f["evidence"] == "timeout-killed" for f in run.findings), run
+
+
+@case
+def m3_interrupted_and_resumed(root):
+    # A kill counts for a resumed run only once the checks after the trials confirmed it: a run stopped
+    # at any stage and resumed ends as one that nothing stopped
+    header, *rows = [line.split("\t") for line in (PICT / "checkpoint_trust.tsv").read_text().splitlines()]
+    def attempt(row):
+        try:
+            resume(root / "-".join(row), dict(zip(header, row)))
+        except Exception as e:
+            raise AssertionError(f"{dict(zip(header, row))}: {e}") from e
+    with ThreadPoolExecutor(6) as pool:
+        list(pool.map(attempt, rows))
+
+
+def resume(root, row):
+    leftover = row["Fault"] == "leftover"
+    p = Project(root, a_c=SMALL + NOTE if leftover else NOTE + SMALL, t_c=NOTED)
+    out = p.root.parent / "out"
+    out.mkdir()
+    (out / "log").touch()
+    log = f"if [ -n \"$TMT_MUTANT_ID\" ]; then echo M >> '{out}/log'; else echo C >> '{out}/log'; fi; sleep .15; "
+    test = {"none": log + "./t",
+            "interference": disturbed(out),
+            # as LEFTOVER, in a place the build copies share too
+            "leftover": log + f"./t; rc=$?; test ! -e '{out}/db' || exit 2; test $rc = 0 || touch '{out}/db'; exit $rc"}[row["Fault"]]
+    mode = ("--source-only", "--mutators", "targeted") if row["Mode"] == "source" else ()
+    ck = ("--checkpoint", str(p.root.parent / "ck"))
+    clean = p.analyze(*mode).expect(2, killed=4, survived=4, incomplete=0)
+
+    def reached():
+        seen = (out / "log").read_text().split()
+        trials = seen.count("M")
+        return {"workers": trials >= int(row["Jobs"]) + 2,
+                "recheck": trials >= 8 + 2,  # every mutant had its trial of the pool
+                "control": trials >= 8 and seen[-1] == "C"}[row["Stage"]]
+
+    if row["Stage"] != "none":
+        first = p.analyze(*mode, *ck, "-j", row["Jobs"], test=test, stop_when=reached)
+        assert first.rc == 130, f"not interrupted: {first}"
+    if leftover and (out / "db").exists():
+        (out / "db").unlink()  # what the failing baseline of the resumed run would ask the user for
+    run = p.analyze(*mode, *ck, "-j", row["ResumeJobs"], test=test)
+    if leftover:
+        run.expect(3, killed=0)
+        assert "a trial left something behind" in run.err, run
+        survived, unstable = run.n("survived")[0], run.count("unstable")
+        assert survived + unstable == 8 and unstable >= 4, run
+        if row["Jobs"] == row["ResumeJobs"] == "1":
+            assert unstable == 8, run
+    else:
+        run.expect(2, incomplete=0)
+        assert run.verdicts() == clean.verdicts(), f"{run}\n---- clean: {clean}"
+        # what the finished run saved is all it takes to report again
+        again = p.analyze(*mode, *ck, test=test).expect(2, probe_replays=0, source_replays=0)
+        assert again.verdicts() == clean.verdicts(), again
 
 
 # ---- M5: no mutant compiles ----
@@ -419,6 +562,11 @@ def s2_environment(root):
     p.analyze("--checkpoint", ck, env={"TEST_FULL": "1"}).expect(0)
     # the session's own variables do not count
     p.analyze("--checkpoint", ck, env={"TEST_FULL": "1", "SHLVL": "77", "TERM_SESSION_ID": "x", "OLDPWD": "/"}).expect(0, probe_replays=0)
+    for name in ("WEZTERM_PANE", "KITTY_WINDOW_ID", "VSCODE_PID", "TERM_PROGRAM", "ITERM_PROFILE", "TMUX_PANE", "GITHUB_SHA",
+                 "GITHUB_TOKEN", "RUNNER_TEMP", "CI", "SSH_TTY", "DISPLAY", "WAYLAND_DISPLAY", "XDG_RUNTIME_DIR",
+                 "__CFBundleIdentifier", "MallocNanoZone"):
+        run = p.analyze("--checkpoint", ck, env={"TEST_FULL": "1", name: "changed-by-the-test"})
+        assert run.rc == 0 and run.n("probe_replays") == (0,), f"{name}: {run}"
     p.analyze("--checkpoint", ck).expect(1)
 
 

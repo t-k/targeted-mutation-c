@@ -1,0 +1,17 @@
+# Interrupted runs resumed with --checkpoint (tests/cli_campaign_v024.py, m3_interrupted_and_resumed)
+# Mode: how the mutants are judged. Jobs / ResumeJobs: --jobs of the run that is stopped and of the next.
+# Stage: where SIGINT stops the first run (none: there is no first run).
+# Fault: interference = the first trial of a mutant fails whatever it does; leftover = a killed trial
+# leaves a file that fails every test after it
+Mode:       probe, source
+Jobs:       1, 4
+Stage:      none, workers, recheck, control
+Fault:      none, interference, leftover
+ResumeJobs: 1, 4
+
+# Only a pool of workers has its kills judged again
+IF [Stage] = "recheck" THEN [Jobs] = 4;
+# Trials disturb each other only side by side
+IF [Fault] = "interference" THEN [Jobs] = 4 AND [ResumeJobs] = 4;
+# Without a first run its jobs mean nothing
+IF [Stage] = "none" THEN [Jobs] = [ResumeJobs];

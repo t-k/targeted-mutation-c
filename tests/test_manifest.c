@@ -454,6 +454,8 @@ static void test_sidecar_sites(const char *dir) {
 static void test_environment_fingerprint(void) {
   assert(volatile_env("PWD=/x") && volatile_env("SHLVL=2") && volatile_env("_=/bin/sh") && volatile_env("TERM_SESSION_ID=1"));
   assert(!volatile_env("PWDX=1") && !volatile_env("CFLAGS=-O2") && !volatile_env("TEST_FULL=1") && !volatile_env("X=PWD="));
+  assert(volatile_env("CI=true") && volatile_env("VSCODE_PID=1") && volatile_env("__CFBundleIdentifier=x"));
+  assert(!volatile_env("CI_FULL=1") && !volatile_env("CIX=1") && !volatile_env("GITHUB=1") && !volatile_env("VSCODE=1"));
   tmt_strbuf one, two;
   sb_init(&one);
   sb_init(&two);
@@ -470,6 +472,65 @@ static void test_environment_fingerprint(void) {
 }
 
 /* A run that judged nothing, or less than it was asked for, is not clean */
+/* The sample of a pool's kills: never fewer than asked for, whatever their number */
+static void test_recheck_sample(void) {
+  for (int jobs = 2; jobs <= 32; jobs++) {
+    for (size_t kills = 1; kills <= 5000; kills++) {
+      size_t step = recheck_step(kills, jobs);
+      assert(step >= 1);
+      size_t judged = (kills - 1) / step + 1; /* the first and every step-th after it */
+      assert(judged >= (kills < RECHECK_AT_LEAST ? kills : RECHECK_AT_LEAST));
+      assert(kills > RECHECK_AT_LEAST || judged == kills);
+      assert(judged >= kills / (size_t)(5 * jobs));
+    }
+  }
+}
+
+/* Which kills a passing control confirms, and that the checkpoint gets a kill only then */
+static void test_kills_to_confirm(const char *dir) {
+  static tmt_config cfg;
+  tmt_config_init_defaults(&cfg);
+  snprintf(cfg.checkpoint_path, sizeof(cfg.checkpoint_path), "%s/kills.ck", dir);
+  tmt_mutant items[4];
+  memset(items, 0, sizeof(items));
+  for (int i = 0; i < 4; i++) {
+    snprintf(items[i].id, sizeof(items[i].id), "%016x", i + 1);
+    items[i].verdict = TMT_V_KILLED;
+  }
+  tmt_mutant_list list = {.items = items, .count = 4};
+  uint32_t killers[4] = {1, 1 | KILLED_IN_POOL, 1 | KILLED_IN_COPY, 2};
+  worker_pool wp;
+  memset(&wp, 0, sizeof(wp));
+  wp.cfg = &cfg;
+  wp.ckpt_fp = "fp";
+  wp.mutants = &list;
+  wp.killers = killers;
+  for (size_t i = 0; i < 4; i++) save_verdict(&wp, i);
+  assert(access(cfg.checkpoint_path, F_OK) != 0);
+  wp.jobs = 4;
+  trust_kills(&wp, 1); /* other trials ran beside this control */
+  assert(killers[0] == 1 && access(cfg.checkpoint_path, F_OK) != 0);
+  wp.jobs = 1;
+  trust_kills(&wp, 1);
+  assert(!killers[0] && killers[1] == (1 | KILLED_IN_POOL) && killers[2] == (1 | KILLED_IN_COPY) && killers[3] == 2);
+  tmt_mutant back[4];
+  for (int round = 0; round < 2; round++) {
+    memcpy(back, items, sizeof(back));
+    for (int i = 0; i < 4; i++) back[i].verdict = 0;
+    tmt_mutant_list loaded = {.items = back, .count = 4};
+    assert(tmt_checkpoint_load(cfg.checkpoint_path, "fp", &loaded, false) == 0);
+    assert(back[0].verdict == TMT_V_KILLED && back[3].verdict == 0);
+    for (int i = 1; i < 3; i++) assert(back[i].verdict == (round ? (uint32_t)TMT_V_KILLED : 0u));
+    confirm_kills_of(&wp, 1); /* the last control passed */
+  }
+  /* Out of memory for the record of what killed what: no kill is checked, so none is saved */
+  wp.killers = NULL;
+  save_verdict(&wp, 3);
+  memset(&back[3].verdict, 0, sizeof(back[3].verdict));
+  tmt_mutant_list loaded = {.items = back, .count = 4};
+  assert(tmt_checkpoint_load(cfg.checkpoint_path, "fp", &loaded, false) == 0 && back[3].verdict == 0);
+}
+
 static void test_inconclusive_runs(void) {
   static tmt_config cfg;
   tmt_config_init_defaults(&cfg);
@@ -518,6 +579,8 @@ int main(int argc, char **argv) {
   test_sidecar_sites(dir);
   test_environment_fingerprint();
   test_inconclusive_runs();
+  test_recheck_sample();
+  test_kills_to_confirm(dir);
   /* SITE2: the site's tmt:ignore directives as a spec ("<entries>\x1e<reason>", joined by \x1f) */
   expect_site(dir, "SITE2\t" FIELDS "\t-", 0, "", "");
   expect_site(dir, "SITE2\t" FIELDS "\t*\x1e" "equivalent", 1, "*\x1e" "equivalent", "equivalent");

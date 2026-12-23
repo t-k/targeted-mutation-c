@@ -2781,7 +2781,8 @@ static void replay_root(const char *name, char out[PATH_MAX]) {
 }
 
 /* An output (which may not exist yet) outside the copy and the build's TMPDIR: the user's own build
-   directory, or one that every other replay writes as well */
+   directory, or one that every other replay writes as well. With --shared-tmpdir the project itself can
+   lie below TMPDIR: it stays refused. A TMPDIR inside the project takes outputs */
 static bool output_path_is_foreign(const char *path, const replay_roots *r) {
   if (!path || !path[0] || strcmp(path, "-") == 0 || strncmp(path, "/dev/", 5) == 0 || !r->out[0]) return false;
   char resolved[PATH_MAX];
@@ -2790,7 +2791,10 @@ static bool output_path_is_foreign(const char *path, const replay_roots *r) {
     snprintf(parent, sizeof(parent), "%s", path);
     if (!realpath(dirname(parent), resolved)) return false; /* no such directory: the compiler says so */
   }
-  return !path_under(resolved, r->out) && !(r->tmp[0] && path_under(resolved, r->tmp));
+  if (path_under(resolved, r->out)) return false;
+  if (!r->tmp[0] || !path_under(resolved, r->tmp)) return true;
+  /* path_under holds for equal paths too: a TMPDIR that is the project itself is refused as well */
+  return r->orig[0] && path_under(r->orig, r->tmp) && path_under(resolved, r->orig);
 }
 
 /* The copy stands alone in a directory of its own, so an output directory beside the project (../out)
