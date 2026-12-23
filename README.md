@@ -14,7 +14,7 @@
 - **1-build runtime-switched probes (`tmt-cc` / `tmt-cxx`)**: Wraps your existing C/C++ build command (`make`, `cmake`, `meson`, `node scripts/build-compiler.mjs`, etc.) without editing build scripts. Compiles in-scope translation units once with runtime-switched probes and links an ABI-matched `-fvisibility=hidden` runtime archive.
 - **Formally verified core**:
   - **F\* + Pulse → KaRaMeL C11** (`src/fstar/` → `src/generated/Custard.{c,h}`): Proved bounded interval arithmetic over `int32_t`, `uint32_t`, `int64_t` (including `INT64_MIN`), and `uint64_t` (up to `UINT64_MAX`), 4-bit order-class mask (including IEEE-754 NaN `unordered`), exit-code precedence, and Pulse-verified memory-safe span patching.
-  - **C with PAL** (`src/runtime/tmt_c_rt_core.c`): 9 sequential runtime kernels (hex decoding, order-preserving signed/unsigned ranking, slot observation recording & merging, width-exact comparison evaluation) verified in F\*/Pulse via PAL.
+  - **C with PAL** (`src/runtime/tmt_c_rt_core.c`): 15 sequential runtime kernels (hex decoding, order-preserving signed/unsigned ranking, slot observation recording & directional merge helpers, width-exact comparison evaluation) verified in F\*/Pulse via PAL.
   - **TLA+ & PICT** (`verification/tla/`, `verification/pict/`): Model-checked campaign worker/checkpoint/interrupt state machine and 60-case PICT combinatorial matrix.
 - **Exact C11 semantics**: Respects C11 §6.3.1.8 usual arithmetic conversions, preserves short-circuit evaluation and evaluation counts on `&&`/`||`, skips macro-expanded operators and `volatile`/`_Atomic` side-effect expressions safely, and emits exact width-typed threshold literals (`INT64_C(...)`, `UINT32_C(...)`, etc.).
 - **Build- and test-runner agnostic**: Works with native binaries, CUnit/Unity/Catch2, Node.js N-API addons (`node --test`), or Python C extensions via `--build-cmd` and `--test-cmd`.
@@ -36,25 +36,17 @@ make install PREFIX=~/.local
 
 Prebuilt tarballs for `linux-x64`, `linux-arm64` and `darwin-arm64` are attached to each [GitHub Release](https://github.com/t-k/targeted-mutation-c/releases), with `SHA256SUMS.txt`. They load the system `libclang` at runtime in the same way.
 
-### Using the Linux arm64 package in a vault
+### Using the Linux arm64 package in a container
 
-From the target checkout on an arm64 Mac, stage the verified Linux package before starting the isolated guest. This example uses the LLVM 22 image. Keep the package outside the project being scanned in the guest.
+From a checkout on an arm64 host, download and verify the Linux package outside the project tree before running it inside an isolated Linux container with LLVM/libclang installed:
 
 ```sh
 mkdir -p .tmt-tools
-gh release download v0.20.0 -R t-k/targeted-mutation-c -D .tmt-tools -p SHA256SUMS.txt -p targeted-mutation-c-linux-arm64.tar.gz
-(cd .tmt-tools && grep 'targeted-mutation-c-linux-arm64.tar.gz$' SHA256SUMS.txt | shasum -a 256 -c -) &&
-sbx vault --image targeted-fuzzing-dev:latest --cpus 4 --memory 6G -- sh -ec '
-  tar -xzf .tmt-tools/targeted-mutation-c-linux-arm64.tar.gz -C /tmp
-  export PATH=/tmp/targeted-mutation-c-linux-arm64/bin:/usr/lib/llvm-22/bin:$PATH
-  export TMT_LIBCLANG=/usr/lib/llvm-22/lib/libclang.so TMT_REAL_CC=clang
-  command -v clang && command -v tmt-cc
-  tmtc --version
-  tmtc list --no-config src/example.c
-'
+gh release download v0.24.0 -R t-k/targeted-mutation-c -D .tmt-tools -p SHA256SUMS.txt -p targeted-mutation-c-linux-arm64.tar.gz
+(cd .tmt-tools && grep 'targeted-mutation-c-linux-arm64.tar.gz$' SHA256SUMS.txt | shasum -a 256 -c -)
 ```
 
-Replace `src/example.c` with a file in the checkout. For a development build, `make BUILD=build/linux build` stages the runtime under the build directory. `TMT_RUNTIME_DIR` overrides discovery.
+Inside the container, unpack the tarball into `/tmp`, add its `bin/` directory to `PATH`, point `TMT_LIBCLANG` at the installed `libclang.so` (and `TMT_REAL_CC` at your compiler), and run `tmtc`. For a development build, `make BUILD=build/linux build` stages the runtime under the build directory. `TMT_RUNTIME_DIR` overrides discovery.
 
 ### Run on a C Project
 
@@ -247,7 +239,7 @@ A mutant of code that calls `kill` can signal the wrong processes: one that nega
 
 ### When tmtc Itself Is Killed
 
-On `SIGINT` and `SIGTERM` tmtc stops the commands it runs. After `SIGKILL` (an out-of-memory kill, or a CI job cut off) it cannot, and a build or test goes on until it ends. Where that matters, run tmtc in something that ends as a whole, such as a container, or a systemd service on Linux:
+On `SIGHUP`, `SIGINT`, `SIGQUIT`, and `SIGTERM` tmtc stops the commands it runs and cleans up instrumented outputs. After `SIGKILL` (an out-of-memory kill, or a CI job cut off) it cannot, and a build or test goes on until it ends. Where that matters, run tmtc in something that ends as a whole, such as a container, or a systemd service on Linux:
 
 ```sh
 systemd-run --user --wait --pipe --collect --same-dir -E PATH="$PATH" tmtc analyze ...
@@ -362,16 +354,17 @@ A compare or logical operator that a macro writes in part is not a site when the
 | `0` | Complete run with zero unsuppressed gaps (or `list` / `explain` / `--version` / `--help`) |
 | `1` | CLI/config error, baseline build/test failure, no mutation site because a target failed to parse, or `--fail-on-empty` / `--require-reached` / `--fail-on-parse-error` failure |
 | `2` | Complete run (`incomplete == 0`) with unsuppressed gaps or score below `--min-score` |
-| `3` | Incomplete run (`incomplete > 0`: trace integrity error, failed instrumented compile, timeout, unstable, audit disagreement) |
-| `130` / `143` | Interrupted by `SIGINT` / `SIGTERM` (running commands and what they started stopped, partial report flushed). Also when the signal comes during the baseline build or test, and when the command running then traps it and exits 0. Every report format marks the run as interrupted, and `--write-baseline` writes nothing |
+| `3` | Incomplete run (`incomplete > 0`: trace integrity error, failed instrumented compile, all mutants `non-viable`, copy check failure, timeout, unstable, audit disagreement) |
+| `129` / `130` / `131` / `143` | Interrupted by `SIGHUP` / `SIGINT` / `SIGQUIT` / `SIGTERM` (running commands and what they started stopped, partial report flushed). Also when the signal comes during the baseline build or test, and when the command running then traps it and exits 0. Every report format marks the run as interrupted, and `--write-baseline` writes nothing |
 
 ## Formal Verification (Maintainers)
 
 ```sh
 make verify-fstar   # F* + Pulse proofs (--report_assumes error) & KaRaMeL diff reproducibility
 make verify-tmc     # Optional signed 64-bit rank round trip and ordering check
-make verify-pal     # C-with-PAL proofs for all 9 runtime kernels
-make verify-tla     # TLA+ TLC model checking (campaign state, runtime publish, runner lifecycle, fork traces, run outcome, project lock, build contexts, shared TMPDIR, replay estimates, checkpoint permissions, empty selections, sanitizer confirmation, linker warnings, replay accounting)
+make verify-pal     # C-with-PAL proofs for all 15 runtime kernels (with negative self-checks)
+make verify-tla     # TLA+ TLC model checking (24 positive + 5 negative configs)
+make verify-pict    # PICT combinatorial table checks (pict-check)
 ```
 
 The optional [Targeted Model Checking](https://github.com/t-k/targeted-model-checking) target uses the independent engine without CBMC fallback. Install `tmc` on PATH or run `make verify-tmc TMC=../targeted-model-checking/tmc`. It checks the runtime implementation for arbitrary pairs of signed 64-bit inputs. To compare with CBMC, run `cbmc verification/tmc/rank.c --function check_rank`. The existing `verify-all` prerequisites are unchanged.
@@ -385,6 +378,10 @@ make fuzz-smoke     # libFuzzer harnesses for every file tmtc reads back; FUZZ_T
 ```
 
 `make fuzz-smoke` covers `tmt.toml`, checkpoint, baseline, tmt-cc scan records, trace `.done` files, link manifests, and the text helpers (terminal sanitizing, glob matching). It needs a clang with the libFuzzer runtime: Homebrew LLVM on macOS (Apple clang ships none), `clang` on Linux. New inputs and crash artifacts stay under `build-fuzz/`; add a reproducer to `fuzz/corpus/<target>/` when fixing a finding. CI runs all three on every push and pull request.
+
+## Security
+
+See [SECURITY.md](SECURITY.md) for the threat model (including running against untrusted repositories) and vulnerability reporting.
 
 ## License
 

@@ -18,9 +18,10 @@ jobs:
     steps:
       - uses: actions/checkout@v4.4.0
         with:
+          fetch-depth: 0
           persist-credentials: false
 
-      - name: Check tag matches TMT_VERSION and CHANGELOG
+      - name: Check tag matches TMT_VERSION, main ancestry, and CHANGELOG
         env:
           TAG: ${{ github.ref_name }}
         run: |
@@ -28,6 +29,10 @@ jobs:
           hdr_ver="$(sed -n 's/^#define TMT_VERSION "\([^"]*\)"$/\1/p' src/c/tmt_internal.h | head -n 1)"
           if [ "$ver" != "$hdr_ver" ]; then
             echo "ERROR: tag $TAG ($ver) != TMT_VERSION ($hdr_ver) in src/c/tmt_internal.h" >&2
+            exit 1
+          fi
+          if ! git merge-base --is-ancestor HEAD origin/main; then
+            echo "ERROR: tag $TAG does not point to a commit on origin/main" >&2
             exit 1
           fi
           if ! grep -Eq "^## (\[)?${ver}(\])?( |$)" CHANGELOG.md; then
@@ -146,6 +151,10 @@ jobs:
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@v4.4.0
+        with:
+          persist-credentials: false
+
       - uses: actions/download-artifact@v4.3.0
         with:
           path: artifacts
@@ -157,6 +166,16 @@ jobs:
           TAG: ${{ github.ref_name }}
           REPO: ${{ github.repository }}
         run: |
+          ver="${TAG#v}"
+          awk -v ver="$ver" '
+            $0 ~ "^## (\\[)?" ver "(\\])?( |$)" { found=1; next }
+            found && /^## / { exit }
+            found { print }
+          ' CHANGELOG.md > release-notes.md
+          if [ ! -s release-notes.md ]; then
+            echo "ERROR: failed to extract release notes for $ver from CHANGELOG.md" >&2
+            exit 1
+          fi
           cd artifacts
           sha256sum ./*.tar.gz > SHA256SUMS.txt
-          gh release create "$TAG" --repo "$REPO" ./*.tar.gz SHA256SUMS.txt --generate-notes
+          gh release create "$TAG" --repo "$REPO" ./*.tar.gz SHA256SUMS.txt --title "$TAG" --notes-file ../release-notes.md

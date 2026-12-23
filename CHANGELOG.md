@@ -1,5 +1,44 @@
 # Changelog
 
+## 0.24.0 (2026-12-23)
+
+### Added
+
+- Parallel test runner (`tests/run_tests_parallel.py`, `TEST_JOBS=<N>`) and `make verify-pict` (`scripts/verify-pict.sh`) wired into `make verify-all`.
+- Scan diagnostics and stderr warnings when libclang encounters unexposed OpenMP regions (`openmp_regions_not_scanned`).
+- `SECURITY.md` documenting threat model and vulnerability reporting for untrusted repositories.
+
+### Changed
+
+- All-`non-viable` runs (mutants exist, none killed/survived/unreached, all `non-viable`) now exit with status `3` (inconclusive) instead of `0`, and print the first build error by default.
+- Isolated source replays (both default mode and `--source-only`) now route builds through `tmt-source-cc`, place copies one directory deeper (`iso-XXXXXX/<proj>`), and refuse builds writing outputs outside the copy and dedicated `TMPDIR` (exit `3`) to prevent polluting the user's build directory.
+- Unmutated build and test verification in a copy now runs whenever any mutant uses source replay (not only when `--clone-exclude` is set), and a final unmutated control test runs after replays to detect leftover-file pollution (marking affected kills `unstable`, exit `3`); parallel (`-j N`) kills are re-checked serially.
+- `--test-killed-exit` and `--test-error-exit` on the CLI now override `tmt.toml` values instead of merging with them.
+- `tmt.toml` parsing now rejects TOML array syntax (except `test_killed_exit`/`test_error_exit`), unclosed quotes, trailing tokens, and empty values with exit `1`; `--shard` rejects trailing characters; `--candidates-from` verifies JSONL summary `mutants_total` to reject truncated files.
+- C++ methods and namespace-qualified functions now include enclosing scope in mutant IDs (`Class::method`), and long expressions (>= 255 bytes) incorporate mutation parameters in their IDs. Regenerate saved `--candidates-from` or baseline files targeting those mutants.
+- Checkpoint fingerprints now hash environment variables broadly and exclude transient temporary `.c` paths; start a fresh checkpoint on upgrade.
+- `--network none` now also applies to build commands; on Linux it calls `unshare(CLONE_NEWUSER | CLONE_NEWNET)` directly while preserving real uid/gid and bringing up `lo` (`127.0.0.1`), and on macOS it allows local UNIX domain sockets under the project and `TMPDIR`.
+- `SIGHUP` (exit `129`) and `SIGQUIT` (exit `131`) now stop child processes and clean up instrumented outputs like `SIGINT`/`SIGTERM`.
+
+### Security
+
+- Rejected dangerous file-writing and code-loading flags (`-MD`, `-MMD`, `-MF`, `-MT`, `-MQ`, `-MJ`, `-o`, `--config`, `-Xclang=`, `-Xarch_*`, `-gen-cdb-fragment-path`, `-fmodules-cache-path`, etc.) in `parse_arg` / `--parse-arg` so `tmtc list` on untrusted repositories cannot overwrite files outside the tree.
+- Escaped Markdown and todo code fences dynamically (longer than any backtick run in content) and table cells to prevent output injection from test stderr/stdout or filenames.
+- Unified copy and workdir removal onto fd-based `tmt_runner_rm_rf_safe`, preventing recursive cleanup from crossing mount boundaries.
+
+### Fixed
+
+- Dropped baseline instrumented outputs (`.o`, etc.) from source-replay copies so incremental builds no longer fail with undefined `_tmt_rt_*` symbols (and classified any remaining `tmt_rt_` undefined errors as `error`).
+- Matched object files by content hash at link time so renamed/copied `.o` files no longer silently drop mutants, and fixed the empty-manifest safety net (`SITE2` check) and marker verification.
+- Switched runtime probe event recording in `tmt_c_rt.c` to direct syscalls without public `open`/`write`/`close` or mutexes, preventing false `killed` under mocked/`--wrap=close` tests and preventing `error` verdicts from probes inside signal handlers.
+- Fixed `--restore-outputs` losing original binaries after post-link `strip` or `codesign`.
+- Restored `SIGPIPE` to `SIG_DFL` in child processes and stopped `TMT_C_MUTANT`/`TMT_C_TRACE_DIR` from leaking into nested `tmtc` runs.
+- Fixed v0.23.0 `--source-only` regressions: in-project `TMPDIR`, compiled temporary `$TMPDIR/*.c`, headers compiled only by tests, unrelated absolute symlinks, hardcoded compiler in `--sanitizer-build-cmd`, and temporary `.c` checkpoint mismatches.
+- Fixed `.d` dependency files with original-tree absolute paths and detected absolute `-I` paths pointing into the original tree during source replay.
+- Fixed `--report-only --require-reached`, `--write-baseline` preserving `unreached` entries, and whitespace before `[rule]` in `tmt:ignore` comments.
+- Fixed AST/instrumentation issues: long-LHS comparison truncation (>= 255 bytes), macro-terminated expression ranges, C++ `list`/`analyze` ID alignment, `--since`/`--lines` matching any line of multiline expressions, multiline rewrite token splitting, UTF-8 BOM, `__FILE__`, `_Complex`/wide bitfield/constant-expression contexts, `case` immediate statements, C++ constructors/destructors/templates, `-Werror`/`-std=c89`/`-ansi` runtime header compatibility, `-sectcreate`/`-force_load`/`-save-temps`, nested `-iquote`, and `./configure`-style failing probe compiles.
+- Strengthened C-with-PAL contracts for all 15 runtime kernels (4 comparisons + 6 `slot_merge` helpers + 5 existing) and hardened `verify-pal.sh`, `verify-fstar.sh`, `check-toolchain-lock.sh`, TLA+ (`NoFalseKilled`, `ForkChildClean`, `PublishedObserved` + negative configs), PICT F64 verification, `Makefile` `-MMD -MP` header dependencies, `test_cli.sh` checks, and `fuzz/fuzz_text.c` `**/` boundary matching.
+
 ## 0.23.0 (2026-12-22)
 
 ### Changed
