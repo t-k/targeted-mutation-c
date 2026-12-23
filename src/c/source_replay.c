@@ -14,6 +14,8 @@
 #include <signal.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
+#include <sys/mman.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <time.h>
@@ -21,25 +23,6 @@
 #ifdef __APPLE__
 #include <sys/clonefile.h>
 #endif
-
-static void iso_rm_rf(const char *dir) {
-  struct stat dst;
-  if (lstat(dir, &dst) != 0 || !S_ISDIR(dst.st_mode)) return;
-  DIR *d = opendir(dir);
-  if (!d) return;
-  struct dirent *de;
-  while ((de = readdir(d)) != NULL) {
-    if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0) continue;
-    char p[1280];
-    int pn = snprintf(p, sizeof(p), "%s/%s", dir, de->d_name);
-    if (pn <= 0 || (size_t)pn >= sizeof(p)) continue;
-    struct stat st;
-    if (lstat(p, &st) == 0 && S_ISDIR(st.st_mode)) iso_rm_rf(p);
-    else unlink(p);
-  }
-  closedir(d);
-  rmdir(dir);
-}
 
 /* Execute command via argv array without shell interpolation; capture stdout */
 static char *exec_capture_argv(char *const *argv, size_t *out_len, int *out_exit) {
@@ -554,6 +537,32 @@ static void wait_past_outputs_built_second(void) {
 static const char *const *g_touch_files;
 static size_t g_touch_count;
 static bool g_check_sanitizer;
+/* A source of the copy to break with #error, to learn whether the build or the tests read it */
+static const char *g_break_file;
+
+/* Where the build of a copy takes a target source from, as the check of the copy found */
+typedef enum {
+  SOURCE_USE_UNKNOWN = 0, /* not checked: the record of each replayed build decides */
+  SOURCE_USE_COPY,        /* from the copy: a mutant there is built */
+  SOURCE_USE_ORIGINAL,    /* from the project itself (an absolute path): a mutant in the copy is not */
+  SOURCE_USE_HIDDEN,      /* not from the copy, and the build names the project by its full path */
+  SOURCE_USE_NONE         /* neither the build nor the tests of the copy read it: dead code */
+} source_use;
+
+typedef struct {
+  char file[512];
+  source_use use;
+} checked_source;
+
+static checked_source *g_checked; /* written before the workers start, read by them */
+static size_t g_checked_count;
+
+static source_use source_use_of(const char *file) {
+  for (size_t i = 0; i < g_checked_count; i++) {
+    if (strcmp(g_checked[i].file, file) == 0) return g_checked[i].use;
+  }
+  return SOURCE_USE_UNKNOWN;
+}
 
 static void touch_sources_in_copy(const char *iso_dir) {
   if (g_touch_count == 0) return;
@@ -659,21 +668,464 @@ static void keep_check_tail(const tmt_mutant *m, const tmt_proc_result *r) {
   if (!m) output_tail(r, g_check_tail);
 }
 
+/* ---- The state copies are made of ---- */
+
+/* Defined here, declared by campaign.c itself */
+bool tmt_file_holds_instrumented_code(const char *path);
+int tmt_source_replay_take_snapshot(const tmt_config *cfg, const char *abs_proj, const char *workdir);
+void tmt_source_replay_drop_snapshot(void);
+
+/* An object, archive or linked program (ELF, Mach-O, ar, LLVM bitcode) */
+static bool binary_magic(const unsigned char *b, size_t n) {
+  static const unsigned char k_magic[][4] = {
+    { 0x7f, 'E', 'L', 'F' }, { 0xcf, 0xfa, 0xed, 0xfe }, { 0xce, 0xfa, 0xed, 0xfe }, { 0xca, 0xfe, 0xba, 0xbe },
+    { 0xca, 0xfe, 0xba, 0xbf }, { '!', '<', 'a', 'r' }, { 'B', 'C', 0xc0, 0xde }, { 0xde, 0xc0, 0x17, 0x0b },
+  };
+  for (size_t i = 0; n >= 4 && i < sizeof(k_magic) / sizeof(k_magic[0]); i++) {
+    if (memcmp(b, k_magic[i], 4) == 0) return true;
+  }
+  return false;
+}
+
+/* Whether a binary holds the marker of an instrumented translation unit (see instrument.c). The marker
+   is put together here: tmtc's own binary must not hold it */
+bool tmt_file_holds_instrumented_code(const char *path) {
+  static const char part1[] = "tmt-c-", part2[] = "instrumented-tu:";
+  char mark[40];
+  volatile size_t l1 = sizeof(part1) - 1, l2 = sizeof(part2) - 1;
+  memcpy(mark, part1, l1);
+  memcpy(mark + l1, part2, l2);
+  size_t ml = l1 + l2;
+  int fd = open(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+  struct stat st;
+  if (fd < 0) return false;
+  bool found = false;
+  if (fstat(fd, &st) == 0 && S_ISREG(st.st_mode) && st.st_size >= (off_t)ml) {
+    size_t len = (size_t)st.st_size;
+    unsigned char head[4];
+    void *map = pread(fd, head, sizeof(head), 0) == (ssize_t)sizeof(head) && binary_magic(head, sizeof(head))
+                    ? mmap(NULL, len, PROT_READ, MAP_PRIVATE, fd, 0) : MAP_FAILED;
+    if (map != MAP_FAILED) {
+      const char *p = map, *end = p + len - ml + 1;
+      while (!found && p < end && (p = memchr(p, 't', (size_t)(end - p))) != NULL) found = memcmp(p++, mark, ml) == 0;
+      (void)munmap(map, len);
+    }
+  }
+  close(fd);
+  return found;
+}
+
+/* The path in one line of the log of outputs when it is of this kind ('O' an instrumented output, 'K' an
+   archive that also holds objects of others) and in the project: relative to it, else NULL */
+static const char *logged_output(char *line, char kind, const char *abs_proj) {
+  size_t len = strlen(line), plen = strlen(abs_proj);
+  char got = 0;
+  int at = 0;
+  if (len < 2 || strcmp(line + len - 2, "\t.") != 0 ||
+      sscanf(line, "%*u\t%*u\t%*d\t%*d\t%*d\t%c\t%*u\t%*u\t%n", &got, &at) != 1 || got != kind || at <= 0) return NULL;
+  if (strncmp(line + at, abs_proj, plen) != 0 || line[at + plen] != '/') return NULL;
+  line[len - 2] = '\0';
+  return line + at + plen + 1;
+}
+
+/* Calls act for each path the log holds with this kind */
+static void each_logged_output(const tmt_config *cfg, const char *abs_proj, char kind,
+                               void (*act)(const char *rel, void *data), void *data) {
+  size_t len = 0;
+  char *log = cfg->outputs_log[0] ? tmt_read_file(cfg->outputs_log, &len) : NULL;
+  for (char *line = log, *nl; line && (nl = strchr(line, '\n')) != NULL; line = nl + 1) {
+    *nl = '\0';
+    const char *rel = logged_output(line, kind, abs_proj);
+    if (rel) act(rel, data);
+  }
+  free(log);
+}
+
+static void unlink_in_copy(const char *rel, void *data) {
+  char path[PATH_MAX];
+  if (join_path(path, sizeof(path), (const char *)data, rel)) (void)unlink(path);
+}
+
+typedef struct {
+  const char *rel;
+  bool found;
+} path_query;
+
+static void match_path(const char *rel, void *data) {
+  path_query *q = (path_query *)data;
+  q->found |= strcmp(q->rel, rel) == 0;
+}
+
+/* Removes every binary with instrumented code below dir: also those the build renamed or copied after
+   compiling, which the log does not name. An archive logged as holding others' objects stays */
+static void drop_marked_binaries(const tmt_config *cfg, const char *abs_proj, const char *dir, const char *rel_dir) {
+  DIR *d = opendir(dir);
+  if (!d) return;
+  struct dirent *de;
+  while ((de = readdir(d)) != NULL && !tmt_runner_interrupted(NULL)) {
+    if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0) continue;
+    char path[PATH_MAX], rel[PATH_MAX];
+    struct stat st;
+    if (!join_path(path, sizeof(path), dir, de->d_name) || !join_path(rel, sizeof(rel), rel_dir, de->d_name) ||
+        lstat(path, &st) != 0) continue;
+    if (S_ISDIR(st.st_mode)) {
+      drop_marked_binaries(cfg, abs_proj, path, rel);
+    } else if (S_ISREG(st.st_mode) && tmt_file_holds_instrumented_code(path)) {
+      path_query q = { .rel = rel };
+      each_logged_output(cfg, abs_proj, 'K', match_path, &q);
+      if (!q.found) (void)unlink(path);
+    }
+  }
+  closedir(d);
+}
+
+/* The project as the baseline left it, without what the instrumented build wrote (empty: none taken).
+   Every copy is made of it: what the tests of a mutant leave in the project reaches no other mutant,
+   and an incremental build links no instrumented object into the plain program. */
+static char g_snapshot_root[1280];
+static char g_snapshot[1280];
+
+static bool make_copy_dir(const char *workdir, const char *kind, const char *abs_proj, char root[1280], char dir[1280]) {
+  const char *slash = strrchr(abs_proj, '/');
+  const char *name = slash && slash[1] ? slash + 1 : "project";
+  int n = snprintf(root, 1280, "%s/%s-XXXXXX", workdir, kind);
+  if (n <= 0 || n >= 1280 || !mkdtemp(root)) return false;
+  n = snprintf(dir, 1280, "%s/%s", root, name);
+  if (n > 0 && n < 1280 && mkdir(dir, 0700) == 0) return true;
+  (void)tmt_runner_rm_rf_safe(root);
+  return false;
+}
+
+static int clone_project(const char *src, const char *dst, const clone_exclude_set *excludes) {
+  int fd = open(src, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+  return fd < 0 ? -1 : clone_dir_filtered(fd, src, dst, "", excludes);
+}
+
+int tmt_source_replay_take_snapshot(const tmt_config *cfg, const char *abs_proj, const char *workdir) {
+  clone_exclude_set excludes;
+  if (build_clone_excludes(cfg, abs_proj, workdir, &excludes) != 0 ||
+      !make_copy_dir(workdir, "pristine", abs_proj, g_snapshot_root, g_snapshot)) {
+    g_snapshot_root[0] = g_snapshot[0] = '\0';
+    return -1;
+  }
+  if (clone_project(abs_proj, g_snapshot, &excludes) != 0) {
+    tmt_source_replay_drop_snapshot();
+    return -1;
+  }
+  if (!cfg->source_only && cfg->profile != TMT_PROFILE_SOURCE_ONLY) {
+    each_logged_output(cfg, abs_proj, 'O', unlink_in_copy, g_snapshot);
+    drop_marked_binaries(cfg, abs_proj, g_snapshot, "");
+  }
+  return 0;
+}
+
+void tmt_source_replay_drop_snapshot(void) {
+  if (g_snapshot_root[0]) (void)tmt_runner_rm_rf_safe(g_snapshot_root);
+  g_snapshot_root[0] = g_snapshot[0] = '\0';
+  free(g_checked);
+  g_checked = NULL;
+  g_checked_count = 0;
+}
+
+/* ---- One copy ---- */
+
+typedef struct {
+  char root[1280];   /* <workdir>/iso-XXXXXX: this replay's alone, so ../out lies in it as well */
+  char dir[1280];    /* the copy in it, named as the project is */
+  char record[1320]; /* what the compiler wrapper saw */
+} replay_copy;
+
+static void remove_copy(replay_copy *c) {
+  (void)unlink(c->record);
+  if (!tmt_runner_rm_rf_safe(c->root)) {
+    fprintf(stderr, "targeted-mutation-c: note: could not remove all of the build copy %s (something mounted or "
+                    "protected in it?)\n", c->root);
+  }
+}
+
+/* Puts #error in front of a source of the copy */
+static bool break_source(const char *iso_dir, const char *file) {
+  static const char line[] = "#error tmtc looks whether this file is read\n";
+  char path[PATH_MAX];
+  size_t len = 0;
+  char *text = join_path(path, sizeof(path), iso_dir, file) ? tmt_read_file(path, &len) : NULL;
+  tmt_strbuf out;
+  sb_init(&out);
+  wait_past_outputs_built_second();
+  bool ok = text && sb_append(&out, line, sizeof(line) - 1) == 0 && sb_append(&out, text, len) == 0 &&
+            tmt_write_file_atomic(path, out.data, out.len) == 0;
+  sb_free(&out);
+  free(text);
+  return ok;
+}
+
+static int prepare_copy(const tmt_config *cfg, const char *abs_proj, const char *workdir,
+                        const tmt_mutant *m, replay_copy *c, uint32_t *out_verdict,
+                        char out_evidence[32], char out_detail[256]) {
+  const char *why = NULL;
+  clone_exclude_set excludes;
+  *out_verdict = TMT_V_ERROR;
+  snprintf(out_evidence, 32, "source-replay");
+  if (!make_copy_dir(workdir, "iso", abs_proj, c->root, c->dir)) {
+    snprintf(out_detail, 256, "failed to create isolated temp dir");
+    return -1;
+  }
+  snprintf(c->record, sizeof(c->record), "%s.rec", c->root);
+  if (build_clone_excludes(cfg, abs_proj, workdir, &excludes) != 0) {
+    why = "the work directory lies in the project but cannot be left out of the build copy (use a shorter path outside it)";
+  } else if (m && exclude_relation(&excludes, m->file) == TMT_CLONE_SKIP) {
+    why = "mutated source lies in a path left out of the build copy (clone_exclude)";
+  } else if (clone_project(g_snapshot[0] ? g_snapshot : abs_proj, c->dir, &excludes) != 0) {
+    why = "failed to clone isolated workspace";
+  } else if (!m && g_break_file && !break_source(c->dir, g_break_file)) {
+    why = "cannot change a source of the build copy";
+  }
+  if (why) {
+    snprintf(out_detail, 256, "%s", why);
+    remove_copy(c);
+    return -1;
+  }
+  if (!m) touch_sources_in_copy(c->dir);
+  if (m && apply_mutant_in_copy(cfg, abs_proj, c->dir, m, out_verdict, out_evidence, out_detail) != 0) {
+    remove_copy(c);
+    return -1;
+  }
+  return 0;
+}
+
+/* ---- What the compiler wrapper saw of a build ---- */
+
+typedef struct {
+  size_t entries;
+  bool original_target; /* it compiled the mutated source of the project itself */
+  bool copy_compiled;   /* it compiled some source of the copy */
+  bool target_compiled; /* the mutated one among them */
+  char foreign_out[200]; /* the first output refused, outside the copy ("" for none) */
+} build_record;
+
+static bool path_in(const char *path, const char *dir) {
+  size_t n = strlen(dir);
+  return strncmp(path, dir, n) == 0 && (path[n] == '/' || path[n] == '\0');
+}
+
+/* The file as a resolved path below dir (the name itself when it does not resolve) */
+static void resolved_below(const char *dir, const char *file, char out[PATH_MAX]) {
+  char joined[PATH_MAX];
+  if (!join_path(joined, sizeof(joined), dir, file)) out[0] = '\0';
+  else if (!realpath(joined, out)) snprintf(out, PATH_MAX, "%s", joined);
+}
+
+/* In the check of the copy: a source read from the project itself counts so, whoever else reads the
+   copy's */
+static void note_source_uses(const char *path, const char *abs_proj, const char *real_copy) {
+  for (size_t i = 0; i < g_checked_count; i++) {
+    char at[PATH_MAX];
+    resolved_below(real_copy, g_checked[i].file, at);
+    if (strcmp(path, at) == 0 && g_checked[i].use == SOURCE_USE_UNKNOWN) g_checked[i].use = SOURCE_USE_COPY;
+    resolved_below(abs_proj, g_checked[i].file, at);
+    if (strcmp(path, at) == 0) g_checked[i].use = SOURCE_USE_ORIGINAL;
+  }
+}
+
+static build_record read_build_record(const replay_copy *c, const char *abs_proj, const char *real_copy, const tmt_mutant *m) {
+  build_record r;
+  memset(&r, 0, sizeof(r));
+  char copy_target[PATH_MAX] = "", orig_target[PATH_MAX] = "";
+  if (m) {
+    resolved_below(real_copy, m->file, copy_target);
+    resolved_below(abs_proj, m->file, orig_target);
+  }
+  size_t len = 0;
+  char *text = tmt_read_file(c->record, &len);
+  for (char *line = text, *nl; line && *line; line = nl ? nl + 1 : NULL) {
+    nl = strchr(line, '\n');
+    if (nl) *nl = '\0';
+    char *tab = strchr(line, '\t');
+    if (tab) *tab = '\0';
+    if (strcmp(line, "FOREIGN_OUT") == 0) {
+      r.entries++;
+      if (tab && !r.foreign_out[0]) snprintf(r.foreign_out, sizeof(r.foreign_out), "%s", tab + 1);
+    } else if (strcmp(line, "DEP") == 0) {
+      if (tab && !m) note_source_uses(tab + 1, abs_proj, real_copy);
+    } else if (line[0]) {
+      r.entries++;
+      r.copy_compiled |= path_in(line, real_copy);
+      r.target_compiled |= m && strcmp(line, copy_target) == 0;
+      r.original_target |= m && strcmp(line, orig_target) == 0;
+      if (!m) note_source_uses(line, abs_proj, real_copy);
+    }
+  }
+  free(text);
+  return r;
+}
+
+/* ---- The check of the copy ---- */
+
+/* The directory of a configured CMake build in the project, relative to it: its cache names the
+   project's full path, and a copy of it builds the original (false when there is none) */
+static bool cmake_build_dir(const char *dir, const char *rel_dir, int depth, char *out, size_t cap) {
+  char path[PATH_MAX];
+  if (rel_dir[0] && join_path(path, sizeof(path), dir, "CMakeCache.txt") && access(path, F_OK) == 0) {
+    snprintf(out, cap, "%s", rel_dir);
+    return true;
+  }
+  DIR *d = depth < 2 ? opendir(dir) : NULL;
+  bool found = false;
+  struct dirent *de;
+  while (d && !found && (de = readdir(d)) != NULL) {
+    char rel[PATH_MAX];
+    struct stat st;
+    if (de->d_name[0] == '.' || !join_path(path, sizeof(path), dir, de->d_name) ||
+        !join_path(rel, sizeof(rel), rel_dir, de->d_name) || lstat(path, &st) != 0 || !S_ISDIR(st.st_mode)) continue;
+    found = cmake_build_dir(path, rel, depth + 1, out, cap);
+  }
+  if (d) closedir(d);
+  return found;
+}
+
+/* What to try when the copy does not behave as the project */
+static void copy_advice(const tmt_config *cfg, const char *abs_proj, char *out, size_t cap) {
+  char build[TMT_CLONE_EXCLUDE_LEN], clean[TMT_CLONE_EXCLUDE_LEN];
+  if (cmake_build_dir(g_snapshot[0] ? g_snapshot : abs_proj, "", 0, build, sizeof(build))) {
+    tmt_sanitize_terminal(build, clean, sizeof(clean));
+    snprintf(out, cap, "%s holds a configured CMake build (CMakeCache.txt), which names the project's full path: "
+                       "leave it out with --clone-exclude %s", clean, clean);
+  } else if (cfg->clone_exclude_count > 0) {
+    snprintf(out, cap, "a path left out with clone_exclude is likely needed by the build or the tests");
+  } else {
+    snprintf(out, cap, "the copy holds the project directory alone, without .git: a file beside it (../), .git or an "
+                       "absolute path is likely needed");
+  }
+}
+
+/* A file that says how to build: a makefile, a ninja or CMake file, a script. A report or a log that names
+   the project says nothing of what the build reads */
+static bool describes_build(const char *name, const struct stat *st) {
+  static const char *const k_names[] = { "makefile", "gnumakefile", "justfile", "cmakecache.txt", "cmakelists.txt" };
+  static const char *const k_ends[] = { ".mk", ".mak", ".make", ".ninja", ".cmake", ".sh", ".inc", ".rsp" };
+  if (st->st_mode & (S_IXUSR | S_IXGRP | S_IXOTH)) return true;
+  for (size_t i = 0; i < sizeof(k_names) / sizeof(k_names[0]); i++) {
+    if (strcasecmp(name, k_names[i]) == 0) return true;
+  }
+  size_t n = strlen(name);
+  for (size_t i = 0; i < sizeof(k_ends) / sizeof(k_ends[0]); i++) {
+    size_t e = strlen(k_ends[i]);
+    if (n > e && strcasecmp(name + n - e, k_ends[i]) == 0) return true;
+  }
+  return false;
+}
+
+/* Whether one of them holds the project's full path */
+static bool files_name_project(const char *dir, const char *abs_proj, int depth) {
+  DIR *d = opendir(dir);
+  bool found = false;
+  struct dirent *de;
+  while (d && !found && (de = readdir(d)) != NULL) {
+    char path[PATH_MAX];
+    struct stat st;
+    size_t len = 0;
+    if (de->d_name[0] == '.' ||
+        !join_path(path, sizeof(path), dir, de->d_name) || lstat(path, &st) != 0) continue;
+    if (S_ISDIR(st.st_mode)) {
+      found = depth < 3 && files_name_project(path, abs_proj, depth + 1);
+    } else if (S_ISREG(st.st_mode) && st.st_size <= 1024 * 1024 && describes_build(de->d_name, &st)) {
+      char *text = tmt_read_file(path, &len);
+      found = text && !memchr(text, '\0', len) && strstr(text, abs_proj);
+      free(text);
+    }
+  }
+  if (d) closedir(d);
+  return found;
+}
+
+static bool baseline_compiled(const char *abs_proj, const char *workdir, const char *file, bool *wrapped);
+
+/* A source the copy's build does not read: does it read the project's instead? */
+static source_use unread_source_use(const tmt_config *cfg, const char *abs_proj, const char *workdir, const char *file) {
+  bool wrapped = false;
+  if (baseline_compiled(abs_proj, workdir, file, &wrapped) || strstr(cfg->build_cmd, abs_proj) ||
+      strstr(cfg->test_cmd, abs_proj) || files_name_project(g_snapshot[0] ? g_snapshot : abs_proj, abs_proj, 0)) {
+    return SOURCE_USE_HIDDEN;
+  }
+  if (!cfg->quiet) {
+    char clean[600];
+    tmt_sanitize_terminal(file, clean, sizeof(clean));
+    fprintf(stderr, "[tmtc] warning: neither the build nor the tests in a build copy read %s: its mutants survive "
+                    "whatever they change\n", clean);
+  }
+  return SOURCE_USE_NONE;
+}
+
+/* The sources no compile was seen to read: whether the build or the tests of a copy fail when the source
+   cannot be compiled tells whether they read it (a compiler that is not run as $CC, a header only a test
+   includes) */
+static void probe_unseen_sources(const tmt_config *cfg, const char *abs_proj, const char *workdir, double timeout_sec) {
+  for (size_t i = 0; i < g_checked_count && !tmt_runner_interrupted(NULL); i++) {
+    if (g_checked[i].use != SOURCE_USE_UNKNOWN) continue;
+    uint32_t verdict = 0;
+    char evidence[32] = "", detail[256] = "";
+    g_break_file = g_checked[i].file;
+    int rc = tmt_source_replay_mutant(cfg, abs_proj, workdir, 0, timeout_sec, NULL, &verdict, evidence, detail, NULL, NULL, NULL);
+    g_break_file = NULL;
+    if (rc != 0) continue;
+    if (verdict == TMT_V_SOURCE_SURVIVOR) g_checked[i].use = unread_source_use(cfg, abs_proj, workdir, g_checked[i].file);
+    else if (verdict == TMT_V_NON_VIABLE || verdict == TMT_V_KILLED) g_checked[i].use = SOURCE_USE_COPY;
+  }
+}
+
+/* Said once: the mutants of these sources get no verdict */
+static void report_original_sources(const tmt_config *cfg, const char *abs_proj) {
+  size_t n = 0;
+  const char *first = NULL;
+  for (size_t i = 0; i < g_checked_count; i++) {
+    if (g_checked[i].use != SOURCE_USE_ORIGINAL && g_checked[i].use != SOURCE_USE_HIDDEN) continue;
+    if (n++ == 0) first = g_checked[i].file;
+  }
+  if (n == 0) return;
+  char clean[600], build[TMT_CLONE_EXCLUDE_LEN], advice[400];
+  if (cmake_build_dir(g_snapshot[0] ? g_snapshot : abs_proj, "", 0, build, sizeof(build))) {
+    copy_advice(cfg, abs_proj, advice, sizeof(advice));
+  } else {
+    snprintf(advice, sizeof(advice), "name files relative to the project in the build and the tests");
+  }
+  tmt_sanitize_terminal(first, clean, sizeof(clean));
+  fprintf(stderr, "targeted-mutation-c: error: in a build copy, the build or the tests still read %zu mutated source%s of "
+                  "the project itself (first: %s): %s\n", n, n == 1 ? "" : "s", clean, advice);
+}
+
+static bool list_checked_sources(const char *const *files, size_t count) {
+  free(g_checked);
+  g_checked_count = 0;
+  g_checked = (checked_source *)calloc(count + 1, sizeof(*g_checked));
+  if (!g_checked) return false;
+  for (size_t i = 0; i < count; i++) snprintf(g_checked[g_checked_count++].file, sizeof(g_checked[0].file), "%s", files[i]);
+  return true;
+}
+
 int tmt_source_replay_check_copy(const tmt_config *cfg, const char *abs_proj, const char *workdir,
                                  double timeout_sec, const char *timeout_flag,
                                  const char *const *touch_files, size_t touch_count,
                                  bool sanitizer, double *test_sec, char *err, size_t err_cap) {
   uint32_t verdict = 0;
   char evidence[32] = "", detail[256] = "";
+  if (!sanitizer && !list_checked_sources(touch_files, touch_count)) {
+    snprintf(err, err_cap, "out of memory listing the sources to check in a build copy");
+    return -1;
+  }
   g_touch_files = touch_files;
   g_touch_count = touch_count;
   g_check_sanitizer = sanitizer;
   g_check_tail[0] = '\0';
   int rc = tmt_source_replay_mutant(cfg, abs_proj, workdir, 0, timeout_sec, NULL, &verdict, evidence, detail, test_sec, NULL, NULL);
+  bool passed = rc == 0 && verdict == TMT_V_SOURCE_SURVIVOR;
+  if (passed && !sanitizer) {
+    probe_unseen_sources(cfg, abs_proj, workdir, timeout_sec);
+    report_original_sources(cfg, abs_proj);
+  }
   g_touch_files = NULL;
   g_touch_count = 0;
   g_check_sanitizer = false;
-  if (rc == 0 && verdict == TMT_V_SOURCE_SURVIVOR) return 0;
+  if (passed) return 0;
   if (verdict == TMT_V_TIMEOUT) {
     const char *flag = timeout_flag ? timeout_flag
                      : (sanitizer ? "--sanitizer-baseline-timeout" : "--timeout");
@@ -691,73 +1143,30 @@ int tmt_source_replay_check_copy(const tmt_config *cfg, const char *abs_proj, co
              "the unmutated project does not build and pass its tests with sanitizer_build_cmd (%s); fix "
              "what the sanitizer reports, or the sanitizer build, before survivors can be re-run in it", what);
   } else {
+    char advice[400];
+    copy_advice(cfg, abs_proj, advice, sizeof(advice));
     snprintf(err, err_cap,
-             "the unmutated project does not build and pass its tests in the build copy (%s); a path "
-             "left out with clone_exclude is likely needed by the build or the tests", what);
+             "the unmutated project does not build and pass its tests in the build copy (%s); %s", what, advice);
   }
   size_t used = strlen(err);
   if (g_check_tail[0] && used + 1 < err_cap) snprintf(err + used, err_cap - used, ". Last output: %s", g_check_tail);
   return -1;
 }
 
-static int prepare_copy(const tmt_config *cfg, const char *abs_proj, const char *workdir,
-                        const tmt_mutant *m, char iso_dir[1280], uint32_t *out_verdict,
-                        char out_evidence[32], char out_detail[256]) {
-  int in = snprintf(iso_dir, 1280, "%s/iso-XXXXXX", workdir);
-  if (in <= 0 || (size_t)in >= 1280 || !mkdtemp(iso_dir)) {
-    *out_verdict = TMT_V_ERROR;
-    snprintf(out_evidence, 32, "source-replay");
-    snprintf(out_detail, 256, "failed to create isolated temp dir");
-    return -1;
-  }
-
-  clone_exclude_set excludes;
-  if (build_clone_excludes(cfg, abs_proj, workdir, &excludes) != 0) {
-    iso_rm_rf(iso_dir);
-    *out_verdict = TMT_V_ERROR;
-    snprintf(out_evidence, 32, "source-replay");
-    snprintf(out_detail, 256, "the work directory lies in the project but cannot be left out of the build copy (use a shorter path outside it)");
-    return -1;
-  }
-  if (m && exclude_relation(&excludes, m->file) == TMT_CLONE_SKIP) {
-    iso_rm_rf(iso_dir);
-    *out_verdict = TMT_V_ERROR;
-    snprintf(out_evidence, 32, "source-replay");
-    snprintf(out_detail, 256, "mutated source lies in a path left out of the build copy (clone_exclude)");
-    return -1;
-  }
-
-  int proj_fd = open(abs_proj, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
-  if (proj_fd < 0 || clone_dir_filtered(proj_fd, abs_proj, iso_dir, "", &excludes) != 0) {
-    iso_rm_rf(iso_dir);
-    *out_verdict = TMT_V_ERROR;
-    snprintf(out_evidence, 32, "source-replay");
-    snprintf(out_detail, 256, "failed to clone isolated workspace");
-    return -1;
-  }
-
-  if (!m) touch_sources_in_copy(iso_dir);
-  if (m && apply_mutant_in_copy(cfg, abs_proj, iso_dir, m, out_verdict, out_evidence, out_detail) != 0) {
-    iso_rm_rf(iso_dir);
-    return -1;
-  }
-
-  return 0;
-}
-
 tmt_proof_result tmt_proof_trial(const tmt_config *cfg, const char *abs_proj, const char *workdir,
                                  const tmt_mutant *m, bool control, char detail[256]) {
-  char iso_dir[1280], evidence[32];
+  replay_copy copy;
+  char evidence[32];
   uint32_t verdict = 0;
-  if (prepare_copy(cfg, abs_proj, workdir, control ? NULL : m, iso_dir, &verdict, evidence, detail) != 0)
+  if (prepare_copy(cfg, abs_proj, workdir, control ? NULL : m, &copy, &verdict, evidence, detail) != 0)
     return TMT_PROOF_UNKNOWN;
   if (control) {
     /* Make incremental proofs rebuild the same input as the mutant trial. */
     char path[PATH_MAX];
     wait_past_outputs_built_second();
-    if (!join_path(path, sizeof(path), iso_dir, m->file) ||
+    if (!join_path(path, sizeof(path), copy.dir, m->file) ||
         utimensat(AT_FDCWD, path, NULL, AT_SYMLINK_NOFOLLOW) != 0) {
-      iso_rm_rf(iso_dir);
+      remove_copy(&copy);
       snprintf(detail, 256, "cannot touch proof input");
       return TMT_PROOF_UNKNOWN;
     }
@@ -765,9 +1174,9 @@ tmt_proof_result tmt_proof_trial(const tmt_config *cfg, const char *abs_proj, co
   tmt_proc_result r = {0};
   const char *env[] = {NULL};
   tmt_setup_progress phase = tmt_setup_start(cfg, control ? "proof-baseline" : "proof", 1);
-  int rc = tmt_runner_exec_setup(&phase, cfg->proof_cmd, iso_dir, env, cfg->build_timeout_sec,
+  int rc = tmt_runner_exec_setup(&phase, cfg->proof_cmd, copy.dir, env, cfg->build_timeout_sec,
                                  cfg->kill_grace_sec, cfg->network_none, &r);
-  iso_rm_rf(iso_dir);
+  remove_copy(&copy);
   if (rc || r.spawn_failed) {
     tmt_process_failure(detail, "proof", &r);
     return TMT_PROOF_UNKNOWN;
@@ -778,15 +1187,52 @@ tmt_proof_result tmt_proof_trial(const tmt_config *cfg, const char *abs_proj, co
   return r.exit_code == cfg->proof_failure_exit ? TMT_PROOF_FAIL : TMT_PROOF_UNKNOWN;
 }
 
-int tmt_source_replay_mutant(const tmt_config *cfg, const char *abs_proj, const char *workdir,
-                             size_t trial_idx, double timeout_sec, const tmt_mutant *m,
-                             uint32_t *out_verdict, char out_evidence[32], char out_detail[256], double *test_sec, double *build_sec,
-                             tmt_compile_list *list) {
-  (void)trial_idx;
-  char iso_dir[1280];
-  if (prepare_copy(cfg, abs_proj, workdir, m, iso_dir, out_verdict, out_evidence, out_detail) != 0)
-    return *out_verdict == TMT_V_NON_VIABLE ? 0 : -1;
+static const char k_original_source_read[] =
+    "isolated build compiled original project source instead of mutated copy (absolute path in build files)";
 
+/* Whether the baseline compiled the file itself through $CC; *wrapped: whether it compiled any */
+static bool baseline_compiled(const char *abs_proj, const char *workdir, const char *file, bool *wrapped) {
+  char path[1280], target[PATH_MAX];
+  snprintf(path, sizeof(path), "%s/baseline-tus.txt", workdir);
+  size_t len = 0;
+  char *units = tmt_read_file(path, &len);
+  bool found = false;
+  *wrapped = units && len > 0;
+  resolved_below(abs_proj, file, target);
+  for (char *line = units, *nl; line && *line && !found; line = nl ? nl + 1 : NULL) {
+    nl = strchr(line, '\n');
+    if (nl) *nl = '\0';
+    found = strcmp(line, target) == 0;
+  }
+  free(units);
+  return found;
+}
+
+/* A build that passed without the mutated source: true with the reason. Asked only when the check of the
+   copy did not tell whether the build reads it */
+static bool target_left_unbuilt(const tmt_config *cfg, const char *abs_proj, const char *workdir, const tmt_mutant *m,
+                                const build_record *rec, char why[256]) {
+  if (rec->target_compiled) return false;
+  bool wrapped = false, was_compiled = baseline_compiled(abs_proj, workdir, m->file, &wrapped);
+  why[0] = '\0';
+  if (rec->entries == 0) {
+    /* The baseline compiled through the wrapper, this rebuild nothing at all (make saw an absolute path
+       as up to date) */
+    if (wrapped && cfg->source_cc[0]) {
+      snprintf(why, 256, "isolated build succeeded without recompiling the mutated copy (check for absolute paths in build files)");
+    }
+  } else if (was_compiled) {
+    /* Another unit was compiled, and the target's stale object used again */
+    snprintf(why, 256, "isolated build compiled other files but did not recompile mutated target '%.150s'", m->file);
+  }
+  return why[0] != '\0';
+}
+
+/* Builds and tests a prepared copy */
+static int replay_in_copy(const tmt_config *cfg, const char *abs_proj, const char *workdir, const replay_copy *copy,
+                          double timeout_sec, const tmt_mutant *m, uint32_t *out_verdict, char out_evidence[32],
+                          char out_detail[256], double *test_sec, double *build_sec, tmt_compile_list *list) {
+  const char *iso_dir = copy->dir;
   const char *real_cc = cfg->source_cc[0] ? cfg->source_cc : getenv("TMT_REAL_CC");
   const char *real_cxx = getenv("TMT_REAL_CXX");
   char source_cxx[1200] = "";
@@ -808,16 +1254,15 @@ int tmt_source_replay_mutant(const tmt_config *cfg, const char *abs_proj, const 
   char env_cc[1200], env_cxx[1240];
   snprintf(env_cc, sizeof(env_cc), "CC=%s", real_cc);
   snprintf(env_cxx, sizeof(env_cxx), "CXX=%s", real_cxx);
-  char rec_path[1320] = "", real_iso[PATH_MAX] = "";
-  char env_rec[1400] = "", env_orig_root[PATH_MAX + 32] = "", env_copy_root[PATH_MAX + 32] = "";
+  char real_iso[PATH_MAX] = "", orig_target[PATH_MAX] = "";
+  char env_rec[1400], env_orig_root[PATH_MAX + 32], env_copy_root[PATH_MAX + 32], env_out_root[1320], env_target[PATH_MAX + 32];
   if (!realpath(iso_dir, real_iso)) snprintf(real_iso, sizeof(real_iso), "%s", iso_dir);
   snprintf(env_orig_root, sizeof(env_orig_root), "TMT_REPLAY_ORIG_ROOT=%s", abs_proj);
   snprintf(env_copy_root, sizeof(env_copy_root), "TMT_REPLAY_COPY_ROOT=%s", real_iso);
-  if (m) {
-    snprintf(rec_path, sizeof(rec_path), "%s.rec", iso_dir);
-    unlink(rec_path);
-    snprintf(env_rec, sizeof(env_rec), "TMT_REPLAY_RECORD_FILE=%s", rec_path);
-  }
+  snprintf(env_out_root, sizeof(env_out_root), "TMT_REPLAY_OUT_ROOT=%s", copy->root);
+  if (m) resolved_below(abs_proj, m->file, orig_target);
+  snprintf(env_target, sizeof(env_target), "TMT_REPLAY_TARGET=%s", orig_target);
+  snprintf(env_rec, sizeof(env_rec), "TMT_REPLAY_RECORD_FILE=%s", copy->record);
   /* Messages in English, the rest of the locale as it was: whether a process of the build was
      stopped by a signal is read from what make and the compiler drivers print. LC_ALL would
      override LC_MESSAGES: it is emptied (an empty value counts as unset) and its value given to
@@ -827,13 +1272,16 @@ int tmt_source_replay_mutant(const tmt_config *cfg, const char *abs_proj, const 
                                               "LC_TELEPHONE", "LC_MEASUREMENT", "LC_IDENTIFICATION" };
   enum { NCAT = sizeof(k_categories) / sizeof(k_categories[0]) };
   char cat_env[NCAT][300];
-  const char *benv[NCAT + 10];
+  const char *benv[NCAT + 12];
   size_t nb = 0;
   benv[nb++] = env_cc;
   benv[nb++] = env_cxx;
   benv[nb++] = env_orig_root;
   benv[nb++] = env_copy_root;
-  if (m) benv[nb++] = env_rec;
+  benv[nb++] = env_out_root;
+  benv[nb++] = env_target;
+  benv[nb++] = env_rec;
+  if (!m && !g_check_sanitizer && !g_break_file) benv[nb++] = "TMT_REPLAY_LIST_DEPS=1";
   benv[nb++] = "LC_MESSAGES=C";
   const char *lc_all = getenv("LC_ALL");
   if (lc_all && lc_all[0]) {
@@ -848,9 +1296,7 @@ int tmt_source_replay_mutant(const tmt_config *cfg, const char *abs_proj, const 
   tmt_proc_result bres;
   tmt_setup_progress phase;
   if (!m) phase = tmt_setup_start(cfg, g_check_sanitizer ? "sanitizer-build" : "copy-build", 1);
-  if (tmt_runner_exec_build(m ? NULL : &phase, list, m ? m->file : NULL, cfg->build_cmd, iso_dir, benv, cfg->build_timeout_sec, cfg->kill_grace_sec, false, &bres) != 0 || bres.spawn_failed) {
-    if (rec_path[0]) unlink(rec_path);
-    iso_rm_rf(iso_dir);
+  if (tmt_runner_exec_build(m ? NULL : &phase, list, m ? m->file : NULL, cfg->build_cmd, iso_dir, benv, cfg->build_timeout_sec, cfg->kill_grace_sec, cfg->network_none, &bres) != 0 || bres.spawn_failed) {
     *out_verdict = TMT_V_ERROR;
     snprintf(out_evidence, 32, "source-replay");
     tmt_process_failure(out_detail, "isolated build", &bres);
@@ -858,128 +1304,29 @@ int tmt_source_replay_mutant(const tmt_config *cfg, const char *abs_proj, const 
   }
   if (build_sec) *build_sec = bres.elapsed_sec;
 
-  /* Inspect replay compile records before classifying build exit codes or deleting iso_dir. */
-  bool saw_orig_src = false;
-  bool saw_copy_compile = false;
-  bool saw_target_in_copy = false;
-  size_t rec_entries = 0;
-  if (m && rec_path[0]) {
-    size_t rlen = 0;
-    char *rbuf = tmt_read_file(rec_path, &rlen);
-    unlink(rec_path);
-    if (rbuf) {
-      char expected_target[PATH_MAX] = "";
-      char joined_target[PATH_MAX];
-      if (join_path(joined_target, sizeof(joined_target), real_iso, m->file)) {
-        if (!realpath(joined_target, expected_target)) {
-          snprintf(expected_target, sizeof(expected_target), "%s", joined_target);
-        }
-      }
-      size_t orig_len = strlen(abs_proj);
-      size_t copy_len = strlen(real_iso);
-      char *line = rbuf;
-      while (line && *line) {
-        char *nl = strchr(line, '\n');
-        if (nl) *nl = '\0';
-        char *tab = strchr(line, '\t');
-        if (tab) *tab = '\0';
-        if (line[0]) {
-          rec_entries++;
-          if (strcmp(line, "FOREIGN_OUT") == 0) {
-            saw_orig_src = true;
-          } else {
-            bool in_copy = strncmp(line, real_iso, copy_len) == 0 &&
-                           (line[copy_len] == '/' || line[copy_len] == '\0');
-            bool in_orig = strncmp(line, abs_proj, orig_len) == 0 &&
-                           (line[orig_len] == '/' || line[orig_len] == '\0');
-            if (in_orig && !in_copy) saw_orig_src = true;
-            if (in_copy) {
-              saw_copy_compile = true;
-              if (expected_target[0] && strcmp(line, expected_target) == 0) {
-                saw_target_in_copy = true;
-              }
-            }
-          }
-        }
-        line = nl ? nl + 1 : NULL;
-      }
-      free(rbuf);
-    }
+  /* What the wrapper saw counts before the exit code: a refused command fails the build */
+  build_record rec = read_build_record(copy, abs_proj, real_iso, m);
+  bool built = bres.exit_code == 0 && !bres.timed_out && bres.term_sig == 0;
+  char unbuilt[256];
+  if (rec.foreign_out[0]) {
+    snprintf(unbuilt, sizeof(unbuilt), "the isolated build writes outside its copy (%.150s): name outputs relative to "
+             "the project", rec.foreign_out);
+  } else if (rec.original_target) {
+    snprintf(unbuilt, sizeof(unbuilt), "%s", k_original_source_read);
+  } else if (!m || !built || cfg->sanitizer_replay || source_use_of(m->file) != SOURCE_USE_UNKNOWN ||
+             !target_left_unbuilt(cfg, abs_proj, workdir, m, &rec, unbuilt)) {
+    unbuilt[0] = '\0';
   }
-  if (saw_orig_src) {
-    iso_rm_rf(iso_dir);
+  if (unbuilt[0]) {
     *out_verdict = TMT_V_ERROR;
     snprintf(out_evidence, 32, "source-replay");
-    snprintf(out_detail, 256,
-             "isolated build compiled original project source instead of mutated copy (absolute path in build files)");
+    snprintf(out_detail, 256, "%s", unbuilt);
     return 0;
-  }
-  if (m && bres.exit_code == 0 && !bres.timed_out && bres.term_sig == 0 && rec_entries > 0 && !saw_copy_compile) {
-    iso_rm_rf(iso_dir);
-    *out_verdict = TMT_V_ERROR;
-    snprintf(out_evidence, 32, "source-replay");
-    snprintf(out_detail, 256,
-             "isolated build succeeded without compiling any source in the mutated copy");
-    return 0;
-  }
-  if (m && bres.exit_code == 0 && !bres.timed_out && bres.term_sig == 0 && rec_entries > 0 && !saw_target_in_copy) {
-    /* If the target is a standalone C/C++ translation unit that was compiled directly in the
-       baseline (including merged incremental compile records), compiling only some other TU in
-       the copy means the target's stale object was reused. */
-    size_t flen = strlen(m->file);
-    bool is_tu_src = (flen > 2 && strcmp(m->file + flen - 2, ".c") == 0) ||
-                     (flen > 3 && strcmp(m->file + flen - 3, ".cc") == 0) ||
-                     (flen > 4 && (strcmp(m->file + flen - 4, ".cpp") == 0 || strcmp(m->file + flen - 4, ".cxx") == 0));
-    if (is_tu_src) {
-      char orig_target[PATH_MAX], joined_orig[PATH_MAX];
-      bool target_compiled_in_baseline = false;
-      if (join_path(joined_orig, sizeof(joined_orig), abs_proj, m->file) && realpath(joined_orig, orig_target)) {
-        char tus_path[1280];
-        snprintf(tus_path, sizeof(tus_path), "%s/baseline-tus.txt", workdir);
-        size_t tlen = 0;
-        char *tbuf = tmt_read_file(tus_path, &tlen);
-        if (tbuf) {
-          for (char *p = tbuf; p && *p;) {
-            char *nl = strchr(p, '\n');
-            if (nl) *nl = '\0';
-            if (strcmp(p, orig_target) == 0) { target_compiled_in_baseline = true; break; }
-            p = nl ? nl + 1 : NULL;
-          }
-          free(tbuf);
-        }
-      }
-      if (target_compiled_in_baseline) {
-        iso_rm_rf(iso_dir);
-        *out_verdict = TMT_V_ERROR;
-        snprintf(out_evidence, 32, "source-replay");
-        snprintf(out_detail, 256,
-                 "isolated build compiled other files but did not recompile mutated target '%s'", m->file);
-        return 0;
-      }
-    }
-  }
-  if (m && bres.exit_code == 0 && !bres.timed_out && bres.term_sig == 0 && rec_entries == 0 && cfg->source_cc[0]) {
-    /* If the baseline build (or merged incremental compile records) recorded compiler invocations
-       via our wrapper, an isolated rebuild that compiles nothing at all (e.g. Make saw an
-       absolute-path target as up-to-date) cannot have tested the mutated copy. */
-    char tus_path[1280];
-    snprintf(tus_path, sizeof(tus_path), "%s/baseline-tus.txt", workdir);
-    struct stat tst;
-    bool baseline_used_wrapper = (stat(tus_path, &tst) == 0 && tst.st_size > 0);
-    if (baseline_used_wrapper) {
-      iso_rm_rf(iso_dir);
-      *out_verdict = TMT_V_ERROR;
-      snprintf(out_evidence, 32, "source-replay");
-      snprintf(out_detail, 256,
-               "isolated build succeeded without recompiling the mutated copy (check for absolute paths in build files)");
-      return 0;
-    }
   }
   if (bres.exit_code != 0 || bres.timed_out) keep_check_tail(m, &bres);
   if (bres.timed_out) {
     /* Out of time is not a compiler that rejected the mutant: no verdict, and the run is incomplete
        (a cold rebuild or a loaded machine runs past the limit) */
-    iso_rm_rf(iso_dir);
     *out_verdict = TMT_V_ERROR;
     snprintf(out_evidence, 32, "source-replay");
     snprintf(out_detail, 256, "the build ran past its time limit of %g s (raise it with --build-timeout <SEC> or "
@@ -989,14 +1336,12 @@ int tmt_source_replay_mutant(const tmt_config *cfg, const char *abs_proj, const 
   if (bres.term_sig != 0) {
     /* A build killed by a signal (out of memory, a stop from outside) is not a compiler that
        rejected the mutant */
-    iso_rm_rf(iso_dir);
     *out_verdict = TMT_V_ERROR;
     snprintf(out_evidence, 32, "source-replay");
     snprintf(out_detail, 256, "the isolated build was killed by signal %d", bres.term_sig);
     return 0;
   }
   if (bres.term_sig == 0 && (bres.exit_code == 126 || bres.exit_code == 127)) {
-    iso_rm_rf(iso_dir);
     *out_verdict = TMT_V_ERROR;
     snprintf(out_evidence, 32, "source-replay");
     snprintf(out_detail, 256, "isolated build command failed to execute (exit=%d)", bres.exit_code);
@@ -1010,14 +1355,20 @@ int tmt_source_replay_mutant(const tmt_config *cfg, const char *abs_proj, const 
   if (bres.exit_code != 0 && (bres.saw_signal_msg || stop_status)) {
     /* A compiler killed under make (out of memory, a stop from outside): make exits 2 and only its
        message tells; that is no compiler that rejected the mutant */
-    iso_rm_rf(iso_dir);
     *out_verdict = TMT_V_ERROR;
     snprintf(out_evidence, 32, "source-replay");
     snprintf(out_detail, 256, "a process of the isolated build was stopped by a signal (exit=%d)", bres.exit_code);
     return 0;
   }
   if (bres.exit_code != 0) {
-    iso_rm_rf(iso_dir);
+    if (strstr(bres.stderr_tail, "tmt_rt_")) {
+      /* An instrumented object linked into the plain program: nothing the mutation did */
+      *out_verdict = TMT_V_ERROR;
+      snprintf(out_evidence, 32, "source-replay");
+      snprintf(out_detail, 256, "the isolated build linked an object of the instrumented build (tmt_rt_* undefined, "
+                                "exit=%d); clean the project's build outputs and run again", bres.exit_code);
+      return 0;
+    }
     /* Resource failures do not show that the compiler rejected this mutation. */
     if (bres.resource_error) {
       *out_verdict = TMT_V_ERROR;
@@ -1063,13 +1414,11 @@ int tmt_source_replay_mutant(const tmt_config *cfg, const char *abs_proj, const 
   int test_rc = m ? tmt_runner_exec(m, cfg->test_cmd, iso_dir, NULL, timeout_sec, cfg->kill_grace_sec, cfg->network_none, &tres)
                   : tmt_runner_exec_setup(&phase, cfg->test_cmd, iso_dir, NULL, timeout_sec, cfg->kill_grace_sec, cfg->network_none, &tres);
   if (test_rc != 0 || tres.spawn_failed) {
-    iso_rm_rf(iso_dir);
     *out_verdict = TMT_V_ERROR;
     snprintf(out_evidence, 32, "source-replay");
     tmt_process_failure(out_detail, "isolated test", &tres);
     return -1;
   }
-  iso_rm_rf(iso_dir);
   if (test_sec) *test_sec = tres.elapsed_sec;
   if (tres.exit_code != 0 || tres.term_sig != 0 || tres.timed_out) keep_check_tail(m, &tres);
 
@@ -1119,4 +1468,28 @@ int tmt_source_replay_mutant(const tmt_config *cfg, const char *abs_proj, const 
     snprintf(out_evidence, 32, "source-replay");
   }
   return 0;
+}
+
+int tmt_source_replay_mutant(const tmt_config *cfg, const char *abs_proj, const char *workdir,
+                             size_t trial_idx, double timeout_sec, const tmt_mutant *m,
+                             uint32_t *out_verdict, char out_evidence[32], char out_detail[256], double *test_sec, double *build_sec,
+                             tmt_compile_list *list) {
+  (void)trial_idx;
+  source_use use = m && !cfg->sanitizer_replay ? source_use_of(m->file) : SOURCE_USE_UNKNOWN;
+  if (use == SOURCE_USE_ORIGINAL || use == SOURCE_USE_HIDDEN) {
+    /* Known without another build: what it would test is the unmutated source */
+    *out_verdict = TMT_V_ERROR;
+    snprintf(out_evidence, 32, "source-replay");
+    snprintf(out_detail, 256, "%s", use == SOURCE_USE_ORIGINAL ? k_original_source_read
+             : "neither the build nor the tests in a build copy read this file, and the build names the project by its "
+               "full path: they test the unmutated original (name files relative to the project)");
+    return 0;
+  }
+  replay_copy copy;
+  if (prepare_copy(cfg, abs_proj, workdir, m, &copy, out_verdict, out_evidence, out_detail) != 0)
+    return *out_verdict == TMT_V_NON_VIABLE ? 0 : -1;
+  int rc = replay_in_copy(cfg, abs_proj, workdir, &copy, timeout_sec, m, out_verdict, out_evidence, out_detail, test_sec,
+                          build_sec, list);
+  remove_copy(&copy);
+  return rc;
 }

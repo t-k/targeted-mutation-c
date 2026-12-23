@@ -162,8 +162,11 @@ void tmt_compile_record_save(const char *source, const char *directory, const ch
   if (!env || strlen(env) < 67 || env[64] != ':' || env[65] != '/') return;
   const char *proj = env + 65;
   size_t plen = strlen(proj);
-  /* A replay of a nested run inherits this environment: its outputs lie in another tree */
-  if (!realpath(output, abs_out) || strncmp(abs_out, proj, plen) != 0 || abs_out[plen] != '/') return;
+  if (!realpath(output, abs_out)) return;
+  /* A replay of a nested run inherits this environment: its sources and outputs lie in another tree. An
+     output beside the project (make O=../out) of a source in it is one of its own */
+  bool own_output = strncmp(abs_out, proj, plen) == 0 && abs_out[plen] == '/';
+  if (!own_output && (strncmp(source, proj, plen) != 0 || source[plen] != '/')) return;
   if (!output_identity(abs_out, identity) || !compile_records_dir(proj, true, dir)) return;
   snprintf(key, sizeof(key), "%.64s", env);
   tmt_strbuf record;

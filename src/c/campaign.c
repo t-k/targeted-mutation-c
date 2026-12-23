@@ -73,24 +73,13 @@ static void trace_summary_free(trace_summary *ts) {
   memset(ts, 0, sizeof(*ts));
 }
 
+/* Remove a directory this run made. Never crosses a mount: what a test left mounted there is not ours */
 static void rm_rf_dir(const char *dir) {
-  struct stat dst;
-  /* Refuse to traverse or delete symlinks or non-directories */
-  if (lstat(dir, &dst) != 0 || !S_ISDIR(dst.st_mode)) return;
-  DIR *d = opendir(dir);
-  if (!d) return;
-  struct dirent *de;
-  while ((de = readdir(d)) != NULL) {
-    if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0) continue;
-    char p[1280];
-    int pn = snprintf(p, sizeof(p), "%s/%s", dir, de->d_name);
-    if (pn <= 0 || (size_t)pn >= sizeof(p)) continue;
-    struct stat st;
-    if (lstat(p, &st) == 0 && S_ISDIR(st.st_mode)) rm_rf_dir(p);
-    else unlink(p);
+  if (!tmt_runner_rm_rf_safe(dir)) {
+    char clean[PATH_MAX];
+    tmt_sanitize_terminal(dir, clean, sizeof(clean));
+    fprintf(stderr, "targeted-mutation-c: note: could not remove all of %s (something mounted or protected in it?)\n", clean);
   }
-  closedir(d);
-  rmdir(dir);
 }
 
 typedef struct staged_slot_s {
@@ -1153,6 +1142,11 @@ static bool audit_may_rebuild(const tmt_config *cfg, const char *abs_proj, const
          m->verdict == TMT_V_ASSERTION_GAP || m->verdict == TMT_V_PROBED_SURVIVOR;
 }
 
+/* source_replay.c: the state copies are made of, and the marker of instrumented code in a binary */
+bool tmt_file_holds_instrumented_code(const char *path);
+int tmt_source_replay_take_snapshot(const tmt_config *cfg, const char *abs_proj, const char *workdir);
+void tmt_source_replay_drop_snapshot(void);
+
 /* A mutant whose source a build copy may rewrite: one replayed from source, or one --audit may
    rebuild */
 static bool copy_may_rewrite(const tmt_config *cfg, const char *abs_proj, const char *workdir, bool source_only,
@@ -1194,6 +1188,17 @@ static bool keep_copy(const void *ctx, const tmt_mutant *m) {
 static bool keep_sanitizer(const void *ctx, const tmt_mutant *m) {
   const copy_ctx *c = (const copy_ctx *)ctx;
   return sanitizer_may_rerun(c->cfg, c->abs_proj, c->workdir, m);
+}
+
+/* No build copy can judge a mutant: those that need one get no verdict */
+static void refuse_copies(tmt_mutant_list *mutants, const copy_ctx *ctx, bool timed_out, const char *why) {
+  for (size_t i = 0; i < mutants->count; i++) {
+    tmt_mutant *m = &mutants->items[i];
+    if (m->verdict != 0 || (m->probe_eligible && !ctx->source_only && m->rule != TMT_RULE_PR_REVERT)) continue;
+    m->verdict = timed_out ? TMT_V_TIMEOUT : TMT_V_ERROR;
+    snprintf(m->evidence, sizeof(m->evidence), "source-replay");
+    snprintf(m->detail, sizeof(m->detail), "not judged: %.230s", why);
+  }
 }
 
 /* A surviving bound on an index or a length: worth a sanitizer run when there was none */
@@ -1892,6 +1897,9 @@ static bool source_margins_requested(const tmt_config *cfg) {
   return false;
 }
 
+static size_t *normalize_copy_ids(tmt_mutant_list *mutants);
+static void sort_mutants_by_source_position(tmt_mutant_list *mutants);
+
 int tmt_run_list(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_stats *stats) {
   memset(stats, 0, sizeof(*stats));
   /* Large (the target lists): kept off the stack; one run at a time */
@@ -1963,6 +1971,15 @@ int tmt_run_list(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_stats *
     tmt_site_list_free(&sites);
   }
   tfl_free(&files);
+  /* The IDs analyze gives (--candidates-from takes this list), before any filter, as there */
+  sort_mutants_by_source_position(mutants);
+  size_t *ordinals = normalize_copy_ids(mutants);
+  if (!ordinals && mutants->count > 0) {
+    stats->baseline_failed = true;
+    snprintf(stats->baseline_error, sizeof(stats->baseline_error), "out of memory normalising mutant IDs");
+    return 1;
+  }
+  free(ordinals);
   /* --rule / --exclude-rule as analyze takes them; whether the source parsed is judged before */
   size_t scanned_mutants = mutants->count;
   size_t kept = 0;
@@ -2514,6 +2531,44 @@ static void append_build_env_fingerprint(tmt_strbuf *sb) {
   }
 }
 
+/* Variables of the session, the terminal or the CI step: they change from run to run and say nothing of
+   what a test does. A name ending in '*' stands for every one that starts so */
+static bool volatile_env(const char *entry) {
+  static const char *const k_names[] = {
+    "PWD", "OLDPWD", "SHLVL", "_", "TMPDIR", "MAKEFLAGS", "MFLAGS", "MAKELEVEL", "MAKE_TERMOUT", "MAKE_TERMERR",
+    "TERM", "COLORTERM", "TERM_*", "COLUMNS", "LINES", "WINDOWID", "ITERM_*", "LC_TERMINAL*", "TMUX", "TMUX_PANE", "STY",
+    "SSH_*", "XPC_*", "SECURITYSESSIONID", "Apple_PubSub_Socket_Render", "DBUS_SESSION_BUS_ADDRESS", "XDG_SESSION_*",
+    "INVOCATION_ID", "JOURNAL_STREAM", "GITHUB_RUN_*", "GITHUB_ACTION*", "GITHUB_ENV", "GITHUB_OUTPUT", "GITHUB_PATH",
+    "GITHUB_STATE", "GITHUB_STEP_SUMMARY", "RUNNER_*", "TMT_PROGRESS_INTERVAL_SEC"
+  };
+  size_t len = strcspn(entry, "=");
+  for (size_t i = 0; i < sizeof(k_names) / sizeof(k_names[0]); i++) {
+    size_t n = strlen(k_names[i]);
+    if (k_names[i][n - 1] == '*' ? len >= n - 1 && memcmp(entry, k_names[i], n - 1) == 0
+                                 : len == n && memcmp(entry, k_names[i], n) == 0) return true;
+  }
+  return false;
+}
+
+static int cmp_cstr_ptr(const void *a, const void *b);
+extern char **environ;
+
+/* Every variable a test may read decides its verdicts */
+static bool append_test_env_fingerprint(tmt_strbuf *sb) {
+  size_t n = 0, kept = 0;
+  while (environ && environ[n]) n++;
+  const char **vars = (const char **)malloc((n + 1) * sizeof(*vars));
+  if (!vars) return false;
+  for (size_t i = 0; i < n; i++) {
+    if (!volatile_env(environ[i])) vars[kept++] = environ[i];
+  }
+  qsort(vars, kept, sizeof(*vars), cmp_cstr_ptr);
+  bool ok = true;
+  for (size_t i = 0; i < kept && ok; i++) ok = sb_appendf(sb, "|V%zu:", strlen(vars[i])) == 0 && sb_append_str(sb, vars[i]) == 0;
+  free(vars);
+  return ok;
+}
+
 typedef struct {
   char **items;
   size_t count;
@@ -2557,10 +2612,10 @@ static void collect_ext_include_cb(const char *path, void *data) {
 }
 
 static void write_baseline_tus_file(const char *workdir, uint64_t build_id, const char *abs_proj,
-                                    bool is_source_only, const char *compile_key) {
+                                    const char *compile_key) {
   size_t ctx_count = 0;
   tmt_header_context *contexts = tmt_header_contexts_load(workdir, build_id, &ctx_count);
-  if (is_source_only && compile_key && compile_key[0]) {
+  if (compile_key && compile_key[0]) {
     contexts = tmt_compile_records_merge(abs_proj, compile_key, contexts, &ctx_count);
   }
   if (contexts && ctx_count > 0) {
@@ -2596,7 +2651,7 @@ static void append_external_includes_fingerprint(const char *workdir, uint64_t b
                                                  bool quiet, tmt_strbuf *sb) {
   size_t ctx_count = 0;
   tmt_header_context *contexts = tmt_header_contexts_load(workdir, build_id, &ctx_count);
-  if (is_source_only && compile_key && compile_key[0]) {
+  if (compile_key && compile_key[0]) {
     contexts = tmt_compile_records_merge(abs_proj, compile_key, contexts, &ctx_count);
   }
   if (!contexts || ctx_count == 0) {
@@ -2604,12 +2659,13 @@ static void append_external_includes_fingerprint(const char *workdir, uint64_t b
     return;
   }
 
-  /* In instrumented mode, non-target TUs may be skipped by incremental builds on resume, so
-     restrict to target-relevant TUs. In --source-only mode, compile records are merged across
-     incremental builds, so all build TUs (including test TUs) remain stable and are hashed. */
+  /* With compile records merged across incremental builds, all build TUs (a test's too, whose header
+     outside the project decides what it checks) remain stable and are hashed. Without them,
+     non-target TUs may be skipped by an incremental build on resume: only target-relevant ones */
+  bool every_unit = is_source_only || (compile_key && compile_key[0]);
   char **target_reals = NULL;
   size_t nt = 0, cap_t = 0;
-  if (!is_source_only) {
+  if (!every_unit) {
     for (size_t i = 0; i < mutants->count; i++) {
       char joined[PATH_MAX], resolved[PATH_MAX];
       int n = snprintf(joined, sizeof(joined), "%s/%s", abs_proj, mutants->items[i].file);
@@ -2637,7 +2693,9 @@ static void append_external_includes_fingerprint(const char *workdir, uint64_t b
   size_t nsel = 0;
   for (size_t ci = 0; selected && ci < ctx_count; ci++) {
     tmt_header_context *ctx = &contexts[ci];
-    bool relevant = is_source_only;
+    /* A source the build made, compiled and removed (a configure probe) is no input of its own */
+    if (access(ctx->source, F_OK) != 0) continue;
+    bool relevant = every_unit;
     if (!relevant) {
       for (size_t k = 0; k < nt && !relevant; k++) {
         if (strcmp(ctx->source, target_reals[k]) == 0) relevant = true;
@@ -2708,7 +2766,7 @@ static bool workdir_has_build_sidecar_sites(const char *workdir, uint64_t build_
     if (pn <= 0 || (size_t)pn >= sizeof(p)) continue;
     size_t sl = 0;
     char *data = tmt_read_file(p, &sl);
-    if (data && strstr(data, expected_build) != NULL && strstr(data, "\nSITE\t") != NULL) {
+    if (data && strstr(data, expected_build) != NULL && (strstr(data, "\nSITE2\t") != NULL || strstr(data, "\nSITE\t") != NULL)) {
       found = true;
     }
     free(data);
@@ -2845,7 +2903,12 @@ typedef struct worker_pool_s {
   size_t progress_last_emitted_completed;
   uint64_t progress_emitted;
   bool progress_is_tty;
+  /* What killed each mutant since the last unmutated run of it that passed: 0 nothing, 1 --test-cmd, 2 + i
+     test file i, KILLED_IN_COPY added for a kill in a build copy (NULL: out of memory, no kill is checked) */
+  uint32_t *killers;
 } worker_pool;
+
+#define KILLED_IN_COPY 0x80000000u
 
 /* Entries live on worker stacks and are visible only under mu, newest first. */
 static int run_probe(worker_pool *wp, const tmt_mutant *m, bool control, const char *cmd, const char *const *env,
@@ -3017,6 +3080,14 @@ static void *progress_monitor_fn(void *arg) {
   return NULL;
 }
 
+/* An unmutated run of a test command passed, alone in the tree: what it killed before that was not killed
+   by something an earlier trial left behind */
+static void trust_kills(worker_pool *wp, uint32_t killer) {
+  for (size_t i = 0; wp->killers && wp->jobs == 1 && i < wp->mutants->count; i++) {
+    if (wp->killers[i] == killer) wp->killers[i] = 0;
+  }
+}
+
 static void *eval_worker_fn(void *arg) {
   worker_pool *wp = (worker_pool *)arg;
   for (;;) {
@@ -3080,6 +3151,7 @@ static void *eval_worker_fn(void *arg) {
       if (sdet[0]) snprintf(m->detail, sizeof(m->detail), "%s", sdet);
       pthread_mutex_lock(&wp->mu);
       if (rebuilt) wp->stats->source_replays++;
+      if (wp->killers && m->verdict == TMT_V_KILLED) wp->killers[i] = 1u | KILLED_IN_COPY;
       note_repeated_compiles(wp, &compiles);
       wp_record_replay_locked(wp, m->duration_sec, build_sec, test_sec);
       record_checkpoint(wp->cfg->checkpoint_path, wp->ckpt_fp, m);
@@ -3216,6 +3288,7 @@ static void *eval_worker_fn(void *arg) {
              TMT_RT_ABI_VERSION, wp->manifest_bid, m->site_id, m->rule,
              m->mut_op_or_mode, m->is_unsigned ? 0u : 1u, m->param_u64);
 
+    uint32_t killer = 1;
     for (size_t ri = 0; ri < n_runs && !finalized; ri++) {
       double trial_limit = wp->mutant_timeout;
       char env_tf[768] = {0};
@@ -3223,6 +3296,7 @@ static void *eval_worker_fn(void *arg) {
       const char *run_label = wp->cfg->test_cmd;
       if (use_tf) {
         const test_file_cov *tf = &wp->test_files[tf_indices[ri]];
+        killer = 2 + (uint32_t)tf_indices[ri];
         snprintf(env_tf, sizeof(env_tf), "TMT_TEST_FILE=%s", tf->rel_path);
         cmd_str = wp->formatted_test_file_cmd;
         run_label = tf->rel_path;
@@ -3312,6 +3386,7 @@ static void *eval_worker_fn(void *arg) {
             const char *ctrl_env[2] = { env_tf[0] ? env_tf : NULL, NULL };
             int crc = run_probe(wp, m, true, cmd_str, ctrl_env, trial_limit, &ctrl_r);
             ok_kill = (crc == 0 && !ctrl_r.spawn_failed && ctrl_r.exit_code == 0 && !ctrl_r.timed_out);
+            if (ok_kill) trust_kills(wp, killer);
           }
           if (ok_kill) {
             m->verdict = TMT_V_KILLED;
@@ -3367,6 +3442,9 @@ static void *eval_worker_fn(void *arg) {
           tmt_proc_result ctrl_r, mut_r2;
           const char *ctrl_env[2] = { env_tf[0] ? env_tf : NULL, NULL };
           int crc = run_probe(wp, m, true, cmd_str, ctrl_env, trial_limit, &ctrl_r);
+          if (crc == 0 && !ctrl_r.spawn_failed && ctrl_r.exit_code == 0 && ctrl_r.term_sig == 0 && !ctrl_r.timed_out) {
+            trust_kills(wp, killer);
+          }
           int mrc = run_probe(wp, m, false, cmd_str, recheck_env, trial_limit, &mut_r2);
           trace_summary ts2;
           trace_summary_init_target(&ts2, m->site_id);
@@ -3491,6 +3569,7 @@ static void *eval_worker_fn(void *arg) {
 
     pthread_mutex_lock(&wp->mu);
     wp->stats->probe_replays++;
+    if (wp->killers && m->verdict == TMT_V_KILLED) wp->killers[i] = killer;
     if (inc_grace) wp->stats->grace_exited++;
     if (inc_force) wp->stats->forced_kills++;
     record_checkpoint(wp->cfg->checkpoint_path, wp->ckpt_fp, m);
@@ -3499,6 +3578,170 @@ static void *eval_worker_fn(void *arg) {
   }
 worker_done:
   return NULL;
+}
+
+/* Judges, one at a time, the mutants that have no verdict yet */
+static void run_serial_pass(worker_pool *wp, const char *label) {
+  size_t total = 0;
+  for (size_t j = 0; j < wp->mutants->count; j++) {
+    if (wp->mutants->items[j].verdict == 0 && !(wp->equiv_rep && wp->equiv_rep[j] >= 0)) total++;
+  }
+  double start = tmt_now_sec();
+  wp->next_idx = 0;
+  wp->progress_stop = false;
+  wp->progress_label = label;
+  wp->progress_start_sec = start;
+  wp->progress_last_sec = start;
+  wp->progress_total = total;
+  wp->source_total = wp->source_done = 0;
+  wp->jobs = 1;
+  wp->progress_completed = 0;
+  wp->progress_killed = 0;
+  wp->progress_survived = 0;
+  wp->progress_unreached = 0;
+  wp->progress_other = 0;
+  wp->progress_last_emitted_completed = 0;
+  wp->progress_emitted = 0;
+  pthread_mutex_init(&wp->mu, NULL);
+  wp_init_progress_cond(&wp->progress_cond, &wp->progress_cond_monotonic);
+  pthread_t prog_tid;
+  bool prog_started = !wp->cfg->quiet && total > 0 && wp->progress_interval_sec > 0.0 &&
+                      pthread_create(&prog_tid, NULL, progress_monitor_fn, wp) == 0;
+  eval_worker_fn(wp);
+  if (prog_started) {
+    pthread_mutex_lock(&wp->mu);
+    wp->progress_stop = true;
+    pthread_cond_signal(&wp->progress_cond);
+    pthread_mutex_unlock(&wp->mu);
+    pthread_join(prog_tid, NULL);
+  }
+  pthread_cond_destroy(&wp->progress_cond);
+  pthread_mutex_destroy(&wp->mu);
+}
+
+/* Probe kills of a pool of workers, judged again one at a time: every step-th of them (those a control and
+   a second run confirmed only when confirmed_too). Returns how many
+   were judged again; *changed counts those that are no kills on their own */
+static size_t rejudge_kills(worker_pool *wp, size_t step, bool confirmed_too, bool *done, size_t *changed) {
+  size_t seen = 0, picked = 0;
+  for (size_t j = 0; j < wp->mutants->count; j++) {
+    tmt_mutant *m = &wp->mutants->items[j];
+    if (!wp->killers[j] || (wp->killers[j] & KILLED_IN_COPY) || done[j] ||
+        (!confirmed_too && strstr(m->killed_by, " (confirmed)")) || seen++ % step != 0) continue;
+    done[j] = true;
+    picked++;
+    wp->killers[j] = 0;
+    m->verdict = 0;
+    m->evidence[0] = m->detail[0] = m->killed_by[0] = m->timeout_evidence[0] = '\0';
+  }
+  if (picked == 0) return 0;
+  run_serial_pass(wp, "recheck-progress");
+  for (size_t j = 0; j < wp->mutants->count; j++) {
+    if (done[j] && wp->mutants->items[j].verdict != TMT_V_KILLED) (*changed)++;
+  }
+  return picked;
+}
+
+/* Tests that run side by side share the project directory, ports and the like: a kill may be another
+   trial's doing. When the tests write to the tree every kill is judged again alone; else a sample
+   (about a fifth of the pool's time), and all of them once one of the sample proves false. */
+static void recheck_parallel_kills(worker_pool *wp, int njobs, bool tests_write) {
+  size_t kills = 0, changed = 0;
+  for (size_t j = 0; wp->killers && j < wp->mutants->count; j++) {
+    kills += wp->killers[j] && !(wp->killers[j] & KILLED_IN_COPY) &&
+             (tests_write || !strstr(wp->mutants->items[j].killed_by, " (confirmed)"));
+  }
+  bool *done = kills ? (bool *)calloc(wp->mutants->count, sizeof(bool)) : NULL;
+  if (!done) return;
+  size_t sample = 3 + kills / (size_t)(5 * njobs);
+  size_t step = tests_write || sample >= kills ? 1 : kills / sample;
+  if (!wp->cfg->quiet) {
+    fprintf(stderr, "[tmtc] judging %s kills of the %d workers again, one at a time (%s)\n", step == 1 ? "all" : "some",
+            njobs, tests_write ? "the tests write files in the project, which trials side by side share"
+                               : "a check that trials side by side do not disturb each other");
+  }
+  size_t again = rejudge_kills(wp, step, tests_write, done, &changed);
+  if (changed > 0 && !wp->stats->interrupted) {
+    if (!wp->cfg->quiet) {
+      fprintf(stderr, "[tmtc] %zu of %zu kill(s) did not repeat alone; judging the others again as well\n", changed, again);
+    }
+    changed = 0;
+    (void)rejudge_kills(wp, 1, true, done, &changed);
+  }
+  if (changed > 0 && !wp->stats->interrupted && !wp->cfg->quiet) {
+    fprintf(stderr, "[tmtc] note: %zu kill(s) of the parallel run were not repeated alone; the verdicts of the serial run "
+                    "count. The tests disturb each other: use --jobs 1\n", changed);
+  }
+  free(done);
+}
+
+/* A trial can leave behind what fails every test after it (a data file its failure kept it from
+   removing, a server on a port): each of those would pass for a kill. The unmutated tests run once
+   more at the end; when they fail, the kills since they last passed are not known to be kills. */
+static void check_after_kills(worker_pool *wp, tmt_stats *stats) {
+  const tmt_config *cfg = wp->cfg;
+  for (uint32_t killer = 1; wp->killers && killer < 2 + wp->test_file_count; killer++) {
+    size_t held = 0;
+    for (size_t j = 0; j < wp->mutants->count; j++) held += (wp->killers[j] & ~KILLED_IN_COPY) == killer;
+    if (held == 0) continue;
+    char env_tf[768] = "";
+    const char *cmd = cfg->test_cmd, *label = cfg->test_cmd;
+    if (killer >= 2) {
+      label = wp->test_files[killer - 2].rel_path;
+      snprintf(env_tf, sizeof(env_tf), "TMT_TEST_FILE=%s", label);
+      cmd = wp->formatted_test_file_cmd;
+    }
+    const char *env[2] = { env_tf[0] ? env_tf : NULL, NULL };
+    tmt_proc_result r;
+    int rc = tmt_runner_exec(NULL, cmd, wp->abs_proj, env, cfg->baseline_timeout_sec, cfg->kill_grace_sec, cfg->network_none, &r);
+    if (tmt_runner_interrupted(NULL)) return; /* the caller reports the run interrupted */
+    if (rc == 0 && !r.spawn_failed && !r.timed_out && r.exit_code == 0 && r.term_sig == 0) continue;
+    char clean[200];
+    tmt_sanitize_terminal(label, clean, sizeof(clean));
+    snprintf(stats->incomplete_reason, sizeof(stats->incomplete_reason),
+             "the unmutated tests (%s) fail after the mutants (exit=%d signal=%d): a trial left something behind that "
+             "fails the tests after it, so %zu kill(s) are not certain. Make the test command clean up before it starts",
+             clean, r.exit_code, r.term_sig, held);
+    fprintf(stderr, "targeted-mutation-c: error: %s\n", stats->incomplete_reason);
+    for (size_t j = 0; j < wp->mutants->count; j++) {
+      tmt_mutant *m = &wp->mutants->items[j];
+      if ((wp->killers[j] & ~KILLED_IN_COPY) != killer || m->verdict != TMT_V_KILLED) continue;
+      m->verdict = TMT_V_UNSTABLE;
+      m->killed_by[0] = m->timeout_evidence[0] = '\0';
+      snprintf(m->detail, sizeof(m->detail), "the unmutated tests failed after the mutants: an earlier trial may have "
+                                             "caused this kill");
+      record_checkpoint(cfg->checkpoint_path, wp->ckpt_fp, m);
+    }
+  }
+}
+
+/* A number that changes when a file below dir is written, made or removed: a file made and removed again
+   changes its directory's time */
+static uint64_t tree_stamp(const char *dir, const char *workdir, int depth) {
+  struct stat st;
+  uint64_t sum = 0;
+  DIR *d = depth < 32 ? opendir(dir) : NULL;
+  if (!d) return 0;
+  struct dirent *de;
+  if (fstat(dirfd(d), &st) == 0) {
+    sum += (uint64_t)TMT_STAT_MTIME(st).tv_sec * 1000003u + (uint64_t)TMT_STAT_MTIME(st).tv_nsec;
+  }
+  while ((de = readdir(d)) != NULL) {
+    char path[PATH_MAX];
+    if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0) continue;
+    if (depth == 0 && (strcmp(de->d_name, ".git") == 0 || strcmp(de->d_name, ".tmt-c-work") == 0)) continue;
+    int n = snprintf(path, sizeof(path), "%s/%s", dir, de->d_name);
+    if (n <= 0 || (size_t)n >= sizeof(path) || strcmp(path, workdir) == 0 || lstat(path, &st) != 0) continue;
+    if (S_ISDIR(st.st_mode)) {
+      sum += tree_stamp(path, workdir, depth + 1);
+    } else {
+      uint64_t id[4] = { (uint64_t)st.st_ino, (uint64_t)st.st_size, (uint64_t)TMT_STAT_MTIME(st).tv_sec,
+                         (uint64_t)TMT_STAT_MTIME(st).tv_nsec };
+      sum += tmt_fnv1a64((const char *)id, sizeof(id));
+    }
+  }
+  closedir(d);
+  return sum;
 }
 
 /* ---- Build copies: one source mutant compiled into several objects (see tmt_merge_policy.h) ---- */
@@ -3511,6 +3754,9 @@ static int cmp_source_mutant_key(const tmt_mutant *a, const tmt_mutant *b) {
   if (a->start_off != b->start_off) return a->start_off < b->start_off ? -1 : 1;
   if (a->end_off != b->end_off) return a->end_off < b->end_off ? -1 : 1;
   if (a->rule != b->rule) return a->rule < b->rule ? -1 : 1;
+  /* The replacement text is cut at its buffer: two thresholds of a long expression differ only here */
+  if (a->param_u64 != b->param_u64) return a->param_u64 < b->param_u64 ? -1 : 1;
+  if (a->mut_op_or_mode != b->mut_op_or_mode) return a->mut_op_or_mode < b->mut_op_or_mode ? -1 : 1;
   return strcmp(a->replacement, b->replacement);
 }
 
@@ -3854,6 +4100,8 @@ typedef struct {
   const char *path;
 } out_entry;
 
+static bool parse_output_record(char *line, out_entry *e);
+
 static bool entry_is(const out_entry *entry, const struct stat *st) {
   return S_ISREG(st->st_mode) && (unsigned long long)st->st_dev == entry->dev &&
          (unsigned long long)st->st_ino == entry->ino && (long long)st->st_size == entry->size &&
@@ -3863,6 +4111,27 @@ static bool entry_is(const out_entry *entry, const struct stat *st) {
 static bool logged_output_matches(const out_entry *entry) {
   struct stat st;
   return lstat(entry->path, &st) == 0 && entry_is(entry, &st);
+}
+
+/* How many outputs of the log (left as it is) still stand as the build wrote them; *changed is the first
+   that does not, in a buffer of its own */
+static size_t count_standing_outputs(const char *log, const char **changed) {
+  static char first[PATH_MAX];
+  size_t standing = 0;
+  char *copy = log ? strdup(log) : NULL;
+  for (char *line = copy, *nl; line && (nl = strchr(line, '\n')) != NULL; line = nl + 1) {
+    *nl = '\0';
+    out_entry e;
+    if (!parse_output_record(line, &e) || e.link || e.stale) continue;
+    if (logged_output_matches(&e)) {
+      standing++;
+    } else if (changed && !*changed) {
+      snprintf(first, sizeof(first), "%s", e.path);
+      *changed = first;
+    }
+  }
+  free(copy);
+  return standing;
 }
 
 /* Up to five names of a list, relative to the project, for a message */
@@ -4090,6 +4359,10 @@ static bool restore_output(const char *log_path, const char *path, const replace
     ok = false;
     errno = EEXIST; /* whose file this is, is not known */
   }
+  if (ok && r->instrumented && tmt_file_holds_instrumented_code(path)) {
+    ok = false;
+    errno = EEXIST; /* instrumented still, whatever rewrote it: not what the user would keep */
+  }
   if (ok && fstatat(dirfd, name, &st, AT_SYMLINK_NOFOLLOW) == 0) {
     if (!S_ISREG(st.st_mode) || !(cut || (r->remains.link == 'F' && entry_is(&r->remains, &st)))) {
       unlink(saved); /* something wrote it after the build: that one counts */
@@ -4311,7 +4584,7 @@ static size_t settle_instrumented_outputs(const tmt_config *cfg, const char *log
   const out_entry **gone = (const out_entry **)calloc(n ? n : 1, sizeof(*gone));
   size_t nremoved = 0, nkept = 0, ngone = 0;
   for (size_t i = 0; removed && kept && gone && i < n; i++) {
-    const out_entry *e = &entries[i];
+    out_entry *e = &entries[i];
     bool later = false; /* the last record of a path is the one that counts */
     for (size_t j = i + 1; j < n && !later; j++) later = strcmp(entries[j].path, e->path) == 0;
     if (later || (stale_only && !e->stale) ||
@@ -4336,7 +4609,20 @@ static size_t settle_instrumented_outputs(const tmt_config *cfg, const char *log
       if (!e->stale) gone[ngone++] = e; /* removed, or renamed (built as app.tmp, then moved to app) */
       continue;
     }
-    if (!logged_output_matches(e)) continue;
+    if (!logged_output_matches(e)) {
+      /* Rewritten after the link. strip or codesign leave it as instrumented as it was: still this
+         run's output. Anything else that stands there is someone's own */
+      char saved[1200];
+      if (!cfg->restore_outputs || e->stale || e->keep) continue;
+      saved_output_path(log_path, e->path, saved); /* only where the user's own program waits to go back */
+      if (access(saved, F_OK) != 0 || lstat(e->path, &st) != 0 || !S_ISREG(st.st_mode) ||
+          !tmt_file_holds_instrumented_code(e->path)) continue;
+      e->dev = (unsigned long long)st.st_dev;
+      e->ino = (unsigned long long)st.st_ino;
+      e->size = (long long)st.st_size;
+      e->sec = (long long)TMT_STAT_MTIME(st).tv_sec;
+      e->nsec = (long)TMT_STAT_MTIME(st).tv_nsec;
+    }
     int gone_now = -1;
     if (!cfg->keep_instrumented_outputs && !e->keep && (!e->stale || owns_tree_lock)) {
       char dir[PATH_MAX];
@@ -4578,6 +4864,32 @@ static int run_analyze_locked(const tmt_config *cfg_in, tmt_mutant_list *mutants
   return rc;
 }
 
+/* What the verdicts alone would pass over: a run that judged nothing, or not all it was asked for, is
+   incomplete, not clean */
+static void note_inconclusive(const tmt_config *cfg, const tmt_mutant_list *mutants, bool copies_fail, tmt_stats *stats) {
+  char why[600] = "";
+  if (stats->non_viable > 0 && stats->non_viable + stats->ignored == stats->total_mutants) {
+    const tmt_mutant *first = NULL;
+    for (size_t i = 0; i < mutants->count && !first; i++) {
+      if (mutants->items[i].verdict == TMT_V_NON_VIABLE) first = &mutants->items[i];
+    }
+    snprintf(why, sizeof(why), "all %u mutants are non-viable, so the tests judged none. First: %s:%u: %s", stats->non_viable,
+             first ? first->file : "?", first ? first->line : 0, first && first->detail[0] ? first->detail : "no reason recorded");
+  }
+  size_t missing = 0;
+  for (size_t i = 0; cfg->candidates_from && i < cfg->candidate_count; i++) missing += !cfg->candidates[i].matched;
+  if (missing > 0) {
+    snprintf(why, sizeof(why), "%zu of the %zu candidates --candidates-from selects were not judged: this run has no such "
+             "mutant (give the targets, --lines and profile of the run that named them)", missing, cfg->candidate_count);
+    char clean[600];
+    tmt_sanitize_terminal(why, clean, sizeof(clean));
+    fprintf(stderr, "targeted-mutation-c: error: %s\n", clean);
+  }
+  if (!why[0] && !copies_fail) return;
+  if (why[0]) snprintf(stats->incomplete_reason, sizeof(stats->incomplete_reason), "%s", why);
+  if (stats->incomplete == 0) stats->incomplete = 1;
+}
+
 /* What a step that ran out of time says: the limit and how to raise it (a loaded machine makes
    builds and tests slower than they are alone); empty when it did not time out */
 static void time_limit_note(bool timed_out, double limit_sec, const char *option, const char *key, char *out,
@@ -4754,8 +5066,10 @@ static int run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_s
   char *targets_text = NULL; /* ... and what it held, which the build must not change */
   size_t targets_len = 0;
   snprintf(env_cxx, sizeof(env_cxx), "CXX=%s/tmt-cxx", bin_dir);
+  /* Copies are built with it in every mode: it sees what a build compiles, and refuses outputs outside
+     the copy */
+  snprintf(eff_cfg.source_cc, sizeof(eff_cfg.source_cc), "%s/tmt-source-cc", bin_dir);
   if (is_source_only) {
-    snprintf(eff_cfg.source_cc, sizeof(eff_cfg.source_cc), "%s/tmt-source-cc", bin_dir);
     snprintf(env_cc, sizeof(env_cc), "CC=%s", cfg->source_cc);
   } else {
     snprintf(env_cc, sizeof(env_cc), "CC=%s/tmt-cc", bin_dir);
@@ -4825,18 +5139,13 @@ static int run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_s
     if (temp_workdir) rm_rf_dir(workdir);
     return 1;
   }
-  const char *build_env_inst[] = {
-    env_cc, env_cxx, env_wd, env_pr, env_rt, env_bid, env_prof, env_targets,
-    "TMT_HEADER_CONTEXTS=1",
-    cfg->outputs_log[0] ? env_outlog : NULL, env_saved[0] ? env_saved : NULL, NULL
-  };
   char env_compiles[PATH_MAX + 32] = "", compile_key[65] = "";
-  if (is_source_only) {
+  if (is_source_only || cfg->checkpoint_path[0]) {
     /* Compiles are known again in the next run only for the same build command and compiler */
     const char *real_cc = getenv("TMT_REAL_CC");
     tmt_strbuf kb;
     sb_init(&kb);
-    if (sb_appendf(&kb, "%s\n%s\n", TMT_VERSION, real_cc ? real_cc : "") == 0 &&
+    if (sb_appendf(&kb, "%s\n%s\n%s", TMT_VERSION, real_cc ? real_cc : "", is_source_only ? "" : "instrumented\n") == 0 &&
         sb_append_str(&kb, cfg->build_cmd) == 0) {
       append_build_env_fingerprint(&kb);
       tmt_sha256_hex((const uint8_t *)kb.data, kb.len, compile_key);
@@ -4844,6 +5153,15 @@ static int run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_s
     }
     sb_free(&kb);
   }
+  const char *build_env_inst[] = {
+    env_cc, env_cxx, env_wd, env_pr, env_rt, env_bid, env_prof, env_targets,
+    "TMT_HEADER_CONTEXTS=1",
+    cfg->outputs_log[0] ? env_outlog : NULL, NULL, NULL, NULL
+  };
+  size_t inst_n = 0;
+  while (build_env_inst[inst_n]) inst_n++;
+  if (env_saved[0]) build_env_inst[inst_n++] = env_saved;
+  if (env_compiles[0]) build_env_inst[inst_n++] = env_compiles;
   const char *build_env_plain[] = {
     env_cc, env_cxx, env_wd, env_pr, env_rt, env_bid, "TMT_RECORD_CXX=1",
     env_compiles[0] ? env_compiles : NULL, NULL
@@ -4855,7 +5173,7 @@ static int run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_s
   tmt_proc_result bres;
   tmt_setup_progress build_phase = tmt_setup_start(cfg, "baseline-build", 1);
   int brc = tmt_runner_exec_setup(&build_phase, cfg->build_cmd, abs_proj, is_source_only ? build_env_plain : build_env_inst,
-                            cfg->build_timeout_sec, cfg->kill_grace_sec, false, &bres);
+                            cfg->build_timeout_sec, cfg->kill_grace_sec, cfg->network_none, &bres);
   time_t first_build_end = time(NULL);
   stats->baseline_build_sec = bres.elapsed_sec;
   uint32_t build_signal = 0;
@@ -4883,7 +5201,7 @@ static int run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_s
         while (nanosleep(&delay, &delay) != 0 && errno == EINTR && !tmt_runner_interrupted(&build_signal)) {}
       }
       brc = tmt_runner_exec_setup(&build_phase, cfg->build_cmd, abs_proj, build_env_inst, cfg->build_timeout_sec,
-                            cfg->kill_grace_sec, false, &bres);
+                            cfg->kill_grace_sec, cfg->network_none, &bres);
       stats->baseline_build_sec += bres.elapsed_sec;
     }
   }
@@ -4940,6 +5258,7 @@ static int run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_s
   uint64_t manifest_bid = build_id;
   bool obj_mismatch = false;
   int manifest_count = 0;
+  size_t linked_sites = 0; /* those of the instrumented programs */
   size_t direct_files_scanned = 0;
   bool rejected_outside = false;
 
@@ -5033,6 +5352,7 @@ static int run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_s
     }
   } else {
     load_manifests(workdir, build_id, &manifest_bid, &sites, &obj_mismatch, &manifest_count);
+    linked_sites = sites.count;
     tmt_strbuf scanned;
     sb_init(&scanned);
     tmt_scan_records_load_paths(workdir, build_id, &stats->scan, &scanned);
@@ -5186,9 +5506,12 @@ static int run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_s
 
   /* 2b. Diagnose missing C instrumentation (even when mixed with headers) and unmatched target patterns */
   if (!empty_since) {
-    if (!is_source_only && manifest_count == 0 && workdir_has_build_sidecar_sites(workdir, build_id)) {
-      snprintf(stats->incomplete_reason, sizeof(stats->incomplete_reason),
-               "instrumented objects with mutation sites were compiled, but no linked manifest was produced");
+    if (!is_source_only && linked_sites == 0 && workdir_has_build_sidecar_sites(workdir, build_id)) {
+      snprintf(stats->incomplete_reason, sizeof(stats->incomplete_reason), "%s",
+               manifest_count == 0
+                 ? "instrumented objects with mutation sites were compiled, but no linked manifest was produced"
+                 : "instrumented objects with mutation sites were compiled, but no program linked through $CC holds any "
+                   "of them (an object changed after its compile, or a target the build does not link)");
       if (!cfg->quiet) {
         fprintf(stderr, "[tmtc] error: %s; reporting incomplete\n", stats->incomplete_reason);
       }
@@ -5375,6 +5698,8 @@ static int run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_s
      the build copy check runs the unmutated build and test in the exact replay environment. Skip
      the duplicate project-dir baseline test to avoid running heavy tests (e.g. formal proofs) twice. */
   bool skip_proj_baseline = false;
+  bool stamp_tree = cfg->jobs > 1 && has_probe_sites && !cfg->report_only;
+  uint64_t tree_before = stamp_tree ? tree_stamp(abs_proj, workdir, 0) : 0;
   if (!use_test_files && is_source_only && !has_probe_sites && !cfg->report_only && cfg->clone_exclude_count > 0) {
     for (size_t mi = 0; mi < mutants->count; mi++) {
       if (copy_may_rewrite(cfg, abs_proj, workdir, is_source_only, &mutants->items[mi])) {
@@ -5538,6 +5863,8 @@ static int run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_s
     if (has_probe_sites) collect_trace_dir(base_tdir, manifest_bid, tres.stderr_tail, tres.saw_rt_err, &base_ts);
   }
 
+  bool tests_write = stamp_tree && tree_stamp(abs_proj, workdir, 0) != tree_before;
+
   bool baseline_trace_incomplete = tmt_baseline_is_incomplete(
       is_source_only, has_probe_sites,
       base_ts.expected_build_starts, base_ts.done_count,
@@ -5626,7 +5953,7 @@ static int run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_s
   }
 
   /* Record merged baseline translation units so isolated source replays can verify target recompilation. */
-  write_baseline_tus_file(workdir, build_id, abs_proj, is_source_only, compile_key);
+  write_baseline_tus_file(workdir, build_id, abs_proj, compile_key);
 
   /* 4. Apply checkpoint with full fingerprint (only when --checkpoint is configured) */
   char ckpt_fp[65] = {0};
@@ -5672,7 +5999,7 @@ static int run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_s
                cfg->kill_grace_sec, cfg->since_rev);
     /* A test may behave differently with a TMPDIR of its own */
     sb_appendf(&fp_in, "|TD%d", cfg->shared_tmpdir ? 1 : 0);
-    append_build_env_fingerprint(&fp_in);
+    if (!append_test_env_fingerprint(&fp_in)) sb_appendf(&fp_in, "|V_INCOMPLETE:%ld:%" PRIu64, (long)getpid(), build_id);
     append_external_includes_fingerprint(workdir, build_id, abs_proj, mutants, is_source_only, compile_key, cfg->quiet, &fp_in);
     if (is_source_only) sb_append_str(&fp_in, "|SO1");
     if (cfg->has_test_killed_exit) {
@@ -5730,7 +6057,8 @@ static int run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_s
       }
       stats->baseline_failed = true;
       snprintf(stats->baseline_error, sizeof(stats->baseline_error),
-               "checkpoint '%s' fingerprint mismatch (use --checkpoint-reset-on-mismatch to reset)", cfg->checkpoint_path);
+               "checkpoint '%s' fingerprint mismatch (use --checkpoint-reset-on-mismatch to reset); sources, commands, "
+               "options, headers and environment variables count", cfg->checkpoint_path);
       trace_summary_free(&base_ts);
       sb_free(&formatted_tf_cmd);
       free(tf_cov);
@@ -5781,13 +6109,18 @@ static int run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_s
   copy_ctx sctx = {sanitizer_cfg, abs_proj, workdir, is_source_only};
   size_t ncopy = 0, nsan = 0;
   const char **copy_touch = NULL, **san_touch = NULL;
-  bool want_copy = !cfg->report_only && cfg->clone_exclude_count > 0;
+  bool want_copy = !cfg->report_only;
+  bool copies_fail = false; /* no verdict from a build copy counts */
   if (want_copy) copy_touch = touch_list(mutants, &ncopy, keep_copy, &cctx);
   if (sanitizer_cfg) san_touch = touch_list(mutants, &nsan, keep_sanitizer, &sctx);
   /* Without its list a check cannot run, and a failure of the copy itself would be blamed on mutants */
   bool touch_oom = (want_copy && !copy_touch) || (sanitizer_cfg && !san_touch);
   bool check_copy = ncopy > 0 || skip_proj_baseline;
   bool check_sanitizer = nsan > 0;
+  /* A copy that cannot be made says so in its check */
+  if (check_copy || check_sanitizer || (cfg->proof_cmd[0] && !cfg->report_only)) {
+    (void)tmt_source_replay_take_snapshot(cfg, abs_proj, workdir);
+  }
   if (!check_copy && !check_sanitizer && !touch_oom) {
     free(copy_touch);
     free(san_touch);
@@ -5801,9 +6134,22 @@ static int run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_s
       double copy_limit = use_baseline_limit ? cfg->baseline_timeout_sec : mutant_timeout;
       const char *copy_flag = use_baseline_limit ? "--baseline-timeout" : "--timeout";
       double copy_test_sec = 0.0;
+      size_t log_len = 0;
+      char *log = cfg->outputs_log[0] ? tmt_read_file(cfg->outputs_log, &log_len) : NULL;
+      size_t standing = count_standing_outputs(log, NULL);
       copy_rc = tmt_source_replay_check_copy(cfg, abs_proj, workdir, copy_limit, copy_flag,
                                              ncopy > 0 ? copy_touch : NULL, ncopy,
                                              false, &copy_test_sec, stats->baseline_error, sizeof(stats->baseline_error));
+      const char *overwritten = NULL;
+      if (copy_rc == 0 && count_standing_outputs(log, &overwritten) < standing) {
+        /* Not by the compiler, whose outputs are checked: ar, ld, a script */
+        char clean[300];
+        tmt_sanitize_terminal(overwritten ? overwritten : "?", clean, sizeof(clean));
+        snprintf(stats->baseline_error, sizeof(stats->baseline_error),
+                 "the build in a build copy writes to the project itself (%s changed): name outputs relative to the project", clean);
+        copy_rc = -1;
+      }
+      free(log);
       if (copy_rc == 0 && skip_proj_baseline) {
         stats->baseline_sec = copy_test_sec;
         mutant_timeout = replay_timeout(cfg->timeout_sec, stats->baseline_sec);
@@ -5830,9 +6176,22 @@ static int run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_s
         }
       }
     }
+    if (copy_rc != 0 && check_copy && !check_sanitizer && !touch_oom && cfg->clone_exclude_count == 0 &&
+        !tmt_runner_interrupted(NULL)) {
+      /* The probes do not depend on copies: they are judged, and the run ends incomplete */
+      copies_fail = true;
+      copy_rc = 0;
+      snprintf(stats->incomplete_reason, sizeof(stats->incomplete_reason), "%s", stats->baseline_error);
+      stats->baseline_error[0] = '\0';
+      char clean[700];
+      tmt_sanitize_terminal(stats->incomplete_reason, clean, sizeof(clean));
+      fprintf(stderr, "targeted-mutation-c: error: %s\n", clean);
+      refuse_copies(mutants, &cctx, strstr(clean, "ran past their time limit") != NULL, stats->incomplete_reason);
+    }
     free(copy_touch);
     free(san_touch);
     if (copy_rc != 0) {
+      tmt_source_replay_drop_snapshot();
       uint32_t sig_code = 0;
       int exit_code = 1;
       if (tmt_runner_interrupted(&sig_code)) {
@@ -5930,6 +6289,8 @@ static int run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_s
     wp.formatted_test_file_cmd = formatted_tf_cmd.data;
     wp.mutants = mutants;
     wp.stats = stats;
+    wp.killers = (uint32_t *)calloc(mutants->count, sizeof(*wp.killers));
+    if (!wp.killers) fprintf(stderr, "targeted-mutation-c: warning: out of memory: kills are not checked by a last unmutated run\n");
     wp.progress_label = "progress";
     pthread_mutex_init(&wp.mu, NULL);
     wp_init_progress_cond(&wp.progress_cond, &wp.progress_cond_monotonic);
@@ -6010,6 +6371,8 @@ static int run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_s
     pthread_cond_destroy(&wp.progress_cond);
     pthread_mutex_destroy(&wp.mu);
 
+    if (njobs > 1 && !stats->interrupted) recheck_parallel_kills(&wp, njobs, tests_write);
+
     /* Propagate F*-verified equivalent representative verdicts (only for semantic outcomes;
        if representative suffered an operational failure like timeout/error/unstable, evaluate independently) */
     bool need_fallback_pass = false;
@@ -6031,6 +6394,7 @@ static int run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_s
           }
           if (rep->killed_by[0]) memcpy(m->killed_by, rep->killed_by, sizeof(m->killed_by));
           if (rep->witness[0] && !m->witness[0]) memcpy(m->witness, rep->witness, sizeof(m->witness));
+          if (wp.killers) wp.killers[j] = wp.killers[(size_t)equiv_rep[j]];
           stats->avoided_replays++;
           record_checkpoint(cfg->checkpoint_path, ckpt_fp, m);
         } else {
@@ -6040,47 +6404,13 @@ static int run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_s
     }
     free(equiv_rep);
     if (need_fallback_pass && !stats->interrupted) {
-      size_t fb_total = 0;
-      for (size_t j = 0; j < mutants->count; j++) {
-        if (mutants->items[j].verdict == 0) fb_total++;
-      }
-      double fb_start = tmt_now_sec();
       wp.equiv_rep = NULL;
-      wp.next_idx = 0;
-      wp.progress_stop = false;
-      wp.progress_label = "fallback-progress";
-      wp.progress_start_sec = fb_start;
-      wp.progress_last_sec = fb_start;
-      wp.progress_total = fb_total;
-      wp.source_total = wp.source_done = 0;
-      wp.jobs = 1;
-      wp.progress_completed = 0;
-      wp.progress_killed = 0;
-      wp.progress_survived = 0;
-      wp.progress_unreached = 0;
-      wp.progress_other = 0;
-      wp.progress_last_emitted_completed = 0;
-      wp.progress_emitted = 0;
-      pthread_mutex_init(&wp.mu, NULL);
-      wp_init_progress_cond(&wp.progress_cond, &wp.progress_cond_monotonic);
-      pthread_t fb_prog_tid;
-      bool fb_prog_started = false;
-      if (!cfg->quiet && wp.progress_total > 0 && wp.progress_interval_sec > 0.0) {
-        if (pthread_create(&fb_prog_tid, NULL, progress_monitor_fn, &wp) == 0) {
-          fb_prog_started = true;
-        }
-      }
-      eval_worker_fn(&wp);
-      if (fb_prog_started) {
-        pthread_mutex_lock(&wp.mu);
-        wp.progress_stop = true;
-        pthread_cond_signal(&wp.progress_cond);
-        pthread_mutex_unlock(&wp.mu);
-        pthread_join(fb_prog_tid, NULL);
-      }
-      pthread_cond_destroy(&wp.progress_cond);
-      pthread_mutex_destroy(&wp.mu);
+      run_serial_pass(&wp, "fallback-progress");
     }
+    /* Not when the unmutated tests ran in a build copy alone (--source-only with --clone-exclude): the
+       project may not even pass them */
+    if (!stats->interrupted && !skip_proj_baseline) check_after_kills(&wp, stats);
+    free(wp.killers);
 
     if (stats->interrupted) {
       for (size_t j = 0; j < mutants->count; j++) {
@@ -6090,7 +6420,7 @@ static int run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_s
   }
 
   /* 5b. --audit N: cross-check up to N probe-evaluated mutants against isolated source rebuild */
-  if (cfg->audit_count > 0 && cfg->test_cmd[0] && !stats->interrupted && !cfg->report_only) {
+  if (cfg->audit_count > 0 && cfg->test_cmd[0] && !stats->interrupted && !cfg->report_only && !copies_fail) {
     int audited = 0;
     for (size_t i = 0; i < mutants->count && audited < cfg->audit_count; i++) {
       uint32_t sig_code = 0;
@@ -6162,6 +6492,7 @@ static int run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_s
     run_proofs(cfg, abs_proj, workdir, mutants, stats);
     stats->proof_sec = tmt_now_sec() - start;
   }
+  tmt_source_replay_drop_snapshot();
   mark_out_of_bounds_suspects(abs_proj, mutants);
 
   /* 6. Apply baseline suppression if configured */
@@ -6181,6 +6512,7 @@ static int run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_s
     }
   }
   compute_stats(mutants, stats);
+  if (!cfg->report_only && !stats->interrupted) note_inconclusive(cfg, mutants, copies_fail, stats);
   stats->total_sec = tmt_now_sec() - t_start;
   if (stats->setup_sec == 0) stats->setup_sec = stats->total_sec - stats->sanitizer_sec - stats->proof_sec;
 
@@ -6196,14 +6528,18 @@ static int run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_s
     }
   }
 
+  /* --report-only judges no mutant: what the baseline reached is its evidence */
+  bool any_reached = stats->reached_evidence > 0;
+  for (size_t i = 0; cfg->report_only && !any_reached && i < mutants->count; i++) {
+    any_reached = mutant_baseline_reached(&mutants->items[i], &base_ts);
+  }
   trace_summary_free(&base_ts);
   sb_free(&formatted_tf_cmd);
   free(tf_cov);
   tmt_site_list_free(&sites);
   if (temp_workdir) rm_rf_dir(workdir);
 
-  bool empty_or_gate = (cfg->fail_on_empty && stats->total_mutants == 0) ||
-                       (cfg->require_reached && stats->reached_evidence == 0);
+  bool empty_or_gate = (cfg->fail_on_empty && stats->total_mutants == 0) || (cfg->require_reached && !any_reached);
   double denom = (double)(stats->killed + stats->survived);
   bool below_min = (!cfg->report_only && cfg->min_score >= 0.0 &&
                     ((denom > 0.0 && (100.0 * (double)stats->killed / denom) < cfg->min_score) ||
