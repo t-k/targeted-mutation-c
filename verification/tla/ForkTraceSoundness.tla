@@ -31,7 +31,7 @@
  *)
 EXTENDS Naturals
 
-CONSTANT IgnoreForkLock
+CONSTANTS IgnoreForkLock, KillOnPass
 
 VARIABLES
   phase,               (* "init", "fork_step", "baseline_done", "replay_pub", "done" *)
@@ -218,7 +218,8 @@ FinalizeReplay ==
             verdict' = "incomplete"
           ELSE IF pub_overflow THEN
             verdict' = "non_viable"
-          ELSE IF tf /\ pub_diverged THEN
+          (* KillOnPass is the bug of calling a passing test a kill *)
+          ELSE IF (tf \/ KillOnPass) /\ pub_diverged THEN
             verdict' = "killed"
           ELSE IF pub_diverged THEN
             verdict' = "assertion_gap"
@@ -256,6 +257,10 @@ NoFalseUnreached ==
 
 NoFalseInputGap ==
   (verdict = "input_gap") => (~diverged_root /\ ~diverged_fork /\ ~overflow_fork /\ (reached_root \/ reached_fork))
+
+(* A mutant counts as killed only when it ran, it changed something, and the test failed *)
+NoFalseKilled ==
+  (verdict = "killed") => (did_replay /\ test_failed /\ (diverged_root \/ diverged_fork))
 
 NoShortcutWhenActiveOrAliveFork ==
   (ForkLockHeld \/ (ForkStartEmitted /\ ~fork_done)) => ~shortcuts_allowed

@@ -15,7 +15,7 @@
  *)
 EXTENDS Naturals, FiniteSets
 
-CONSTANTS Threads, Values, DropPostFlush
+CONSTANTS Threads, Values, DropPostFlush, ForkKeepsState
 
 VARIABLES
   (* Published slot state: values and flags *)
@@ -32,13 +32,15 @@ VARIABLES
   observed_pre_flush,
   (* Ground truth of whether any thread observed a value after flush *)
   saw_post_flush,
+  (* This process is a fork child that has recorded nothing of its own yet *)
+  fresh_child,
   (* Per-thread PC and pending value *)
   pc,
   pending_val
 
 vars == <<has_below, max_below, has_eq, has_above, min_above,
           lock_holder, flushed, post_flush_obs, observed_pre_flush,
-          saw_post_flush, pc, pending_val>>
+          saw_post_flush, fresh_child, pc, pending_val>>
 
 K == 2  (* threshold *)
 
@@ -53,6 +55,7 @@ TypeOK ==
   /\ post_flush_obs \in BOOLEAN
   /\ observed_pre_flush \subseteq Values
   /\ saw_post_flush \in BOOLEAN
+  /\ fresh_child \in BOOLEAN
   /\ pc \in [Threads -> {"idle", "check_fast", "locked_write_val", "locked_pub_flag", "done"}]
   /\ pending_val \in [Threads -> Values]
 
@@ -67,6 +70,7 @@ Init ==
   /\ post_flush_obs = FALSE
   /\ observed_pre_flush = {}
   /\ saw_post_flush = FALSE
+  /\ fresh_child = FALSE
   /\ pc = [t \in Threads |-> "idle"]
   /\ pending_val = [t \in Threads |-> K]
 
@@ -81,6 +85,7 @@ StartObs(t, v) ==
   /\ pc[t] = "idle"
   /\ pc' = [pc EXCEPT ![t] = "check_fast"]
   /\ pending_val' = [pending_val EXCEPT ![t] = v]
+  /\ fresh_child' = FALSE
   /\ UNCHANGED <<has_below, max_below, has_eq, has_above, min_above,
                  lock_holder, flushed, post_flush_obs, observed_pre_flush, saw_post_flush>>
 
@@ -92,7 +97,7 @@ FastSkip(t) ==
   /\ observed_pre_flush' = observed_pre_flush \cup {pending_val[t]}
   /\ pc' = [pc EXCEPT ![t] = "done"]
   /\ UNCHANGED <<has_below, max_below, has_eq, has_above, min_above,
-                 lock_holder, flushed, post_flush_obs, saw_post_flush, pending_val>>
+                 lock_holder, flushed, post_flush_obs, saw_post_flush, fresh_child, pending_val>>
 
 (* Slow path: acquire lock *)
 AcquireLock(t) ==
@@ -102,7 +107,7 @@ AcquireLock(t) ==
   /\ lock_holder' = t
   /\ pc' = [pc EXCEPT ![t] = "locked_write_val"]
   /\ UNCHANGED <<has_below, max_below, has_eq, has_above, min_above,
-                 flushed, post_flush_obs, observed_pre_flush, saw_post_flush, pending_val>>
+                 flushed, post_flush_obs, observed_pre_flush, saw_post_flush, fresh_child, pending_val>>
 
 (* Under lock: write payload value FIRST before publishing flag (release order) *)
 WriteVal(t) ==
@@ -119,7 +124,7 @@ WriteVal(t) ==
        /\ min_above' = IF v > K /\ (~has_above \/ v < min_above) THEN v ELSE min_above
        /\ UNCHANGED <<has_below, has_eq, has_above, post_flush_obs, saw_post_flush>>
   /\ pc' = [pc EXCEPT ![t] = "locked_pub_flag"]
-  /\ UNCHANGED <<lock_holder, flushed, pending_val>>
+  /\ UNCHANGED <<lock_holder, flushed, fresh_child, pending_val>>
 
 (* Under lock: publish flag AFTER value is written, then release lock *)
 PublishAndUnlock(t) ==
@@ -134,29 +139,36 @@ PublishAndUnlock(t) ==
        /\ UNCHANGED <<has_below, has_eq, has_above>>
   /\ lock_holder' = 0
   /\ pc' = [pc EXCEPT ![t] = "done"]
-  /\ UNCHANGED <<max_below, min_above, flushed, post_flush_obs, observed_pre_flush, saw_post_flush, pending_val>>
+  /\ UNCHANGED <<max_below, min_above, flushed, post_flush_obs, observed_pre_flush, saw_post_flush, fresh_child, pending_val>>
 
 (* Flush acquires lock, marks flushed = TRUE, releases lock *)
 Flush ==
   /\ ~flushed
   /\ lock_holder = 0
   /\ flushed' = TRUE
+  /\ fresh_child' = FALSE
   /\ UNCHANGED <<has_below, max_below, has_eq, has_above, min_above,
                  lock_holder, post_flush_obs, observed_pre_flush, saw_post_flush, pc, pending_val>>
 
-(* Fork child resets slot/flush state under atfork prepare/child lock *)
+(* Fork child resets slot/flush state under atfork prepare/child lock.
+   ForkKeepsState is the bug of leaving the parent's published state in the child: the ground truth
+   of the child starts empty either way *)
 ForkChildReset ==
   /\ lock_holder = 0
   /\ \A t \in Threads : pc[t] \in {"idle", "done"}
-  /\ has_below' = FALSE
-  /\ max_below' = 0
-  /\ has_eq' = FALSE
-  /\ has_above' = FALSE
-  /\ min_above' = 99
-  /\ flushed' = FALSE
-  /\ post_flush_obs' = FALSE
+  /\ IF ForkKeepsState THEN
+       UNCHANGED <<has_below, max_below, has_eq, has_above, min_above, flushed, post_flush_obs>>
+     ELSE
+       /\ has_below' = FALSE
+       /\ max_below' = 0
+       /\ has_eq' = FALSE
+       /\ has_above' = FALSE
+       /\ min_above' = 99
+       /\ flushed' = FALSE
+       /\ post_flush_obs' = FALSE
   /\ observed_pre_flush' = {}
   /\ saw_post_flush' = FALSE
+  /\ fresh_child' = TRUE
   /\ pc' = [t \in Threads |-> "idle"]
   /\ UNCHANGED <<lock_holder, pending_val>>
 
@@ -184,5 +196,21 @@ FlushSound ==
 (* Safety Invariant 3: Any post-flush observation is always flagged via post_flush_obs *)
 PostFlushDetected ==
   saw_post_flush => post_flush_obs
+
+(* Safety Invariant 4: a fork child starts with clean slots, unflushed: nothing of the parent *)
+ForkChildClean ==
+  fresh_child =>
+    /\ ~has_below /\ max_below = 0
+    /\ ~has_eq
+    /\ ~has_above /\ min_above = 99
+    /\ ~flushed /\ ~post_flush_obs
+    /\ lock_holder = 0
+
+(* Safety Invariant 5: nothing is published that this process did not observe, so a value seen only
+   by the parent never reaches the child's trace *)
+PublishedObserved ==
+  /\ has_below => max_below \in observed_pre_flush
+  /\ has_eq => K \in observed_pre_flush
+  /\ has_above => min_above \in observed_pre_flush
 
 =============================================================================

@@ -14,8 +14,13 @@ HOST_SRCS = src/c/main.c src/c/util.c src/c/config.c src/c/candidates.c src/c/as
             src/c/tmt_cc.c src/c/cc_flags.c src/c/header_context.c src/c/scan_diag.c src/c/proc_stop.c src/c/runner.c src/c/baseline.c src/c/source_replay.c src/c/campaign.c src/c/report.c
 HOST_OBJS = $(patsubst src/c/%.c,$(BUILD)/%.o,$(HOST_SRCS))
 RT_OBJS = $(BUILD)/tmt_c_rt_core.o
+# Each object records the headers it read in a .d file next to it (included at the end of this file)
+DEP_FLAGS = -MMD -MP
 
-.PHONY: all build test sanitize tsan fuzz-build fuzz-smoke verify-fstar verify-pal verify-tla verify-tmc verify-all install uninstall clean
+# Test suites run at a time by `make test` (1: one after the other)
+TEST_JOBS ?= $(shell nproc 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || echo 4)
+
+.PHONY: all build test sanitize tsan fuzz-build fuzz-smoke verify-fstar verify-pal verify-tla verify-pict verify-tmc verify-all install uninstall clean
 
 all: build
 
@@ -28,15 +33,15 @@ $(BUILD)/runtime/tmt_c_rt.h: src/runtime/tmt_c_rt.h src/runtime/tmt_c_rt_core.c 
 
 $(BUILD)/Custard.o: src/generated/Custard.c src/generated/Custard.h
 	@mkdir -p $(BUILD)
-	$(CC) $(GEN_CFLAGS) -c src/generated/Custard.c -o $@
+	$(CC) $(GEN_CFLAGS) $(DEP_FLAGS) -c src/generated/Custard.c -o $@
 
 $(BUILD)/tmt_c_rt_core.o: src/runtime/tmt_c_rt_core.c src/runtime/tmt_c_rt.h
 	@mkdir -p $(BUILD)
-	$(CC) $(CFLAGS) -c src/runtime/tmt_c_rt_core.c -o $@
+	$(CC) $(CFLAGS) $(DEP_FLAGS) -c src/runtime/tmt_c_rt_core.c -o $@
 
-$(BUILD)/%.o: src/c/%.c src/c/tmt_internal.h src/c/tmt_trace_policy.h src/c/tmt_merge_policy.h src/generated/Custard.h src/runtime/tmt_c_rt.h
+$(BUILD)/%.o: src/c/%.c src/c/tmt_internal.h src/c/tmt_trace_policy.h src/c/tmt_merge_policy.h src/generated/Custard.h $(wildcard src/runtime/*.h)
 	@mkdir -p $(BUILD)
-	$(CC) $(CFLAGS) -c $< -o $@
+	$(CC) $(CFLAGS) $(DEP_FLAGS) -c $< -o $@
 
 $(BUILD)/targeted-mutation-c: $(HOST_OBJS) $(RT_OBJS) $(BUILD)/Custard.o
 	$(CC) $(CFLAGS) $^ $(LDFLAGS) -o $@
@@ -50,21 +55,26 @@ $(BUILD)/tmt-cc $(BUILD)/tmt-source-cc: $(BUILD)/targeted-mutation-c
 $(BUILD)/tmt-cxx: $(BUILD)/targeted-mutation-c
 	ln -sf targeted-mutation-c $@
 
-$(BUILD)/test_core: tests/test_core.c src/c/tmt_trace_policy.h src/c/tmt_merge_policy.h src/runtime/tmt_c_rt_core.c src/runtime/tmt_c_rt.c $(BUILD)/Custard.o
+$(BUILD)/tmt_c_rt.o: src/runtime/tmt_c_rt.c src/runtime/tmt_c_rt.h
 	@mkdir -p $(BUILD)
-	$(CC) $(CFLAGS) tests/test_core.c src/runtime/tmt_c_rt_core.c src/runtime/tmt_c_rt.c $(BUILD)/Custard.o -lm -lpthread -o $@
+	$(CC) $(CFLAGS) $(DEP_FLAGS) -c src/runtime/tmt_c_rt.c -o $@
 
-# Includes campaign.c to reach its static manifest reader
-$(BUILD)/test_manifest: tests/test_manifest.c src/c/campaign.c $(filter-out $(BUILD)/main.o $(BUILD)/campaign.o,$(HOST_OBJS)) $(RT_OBJS) $(BUILD)/Custard.o
-	$(CC) $(CFLAGS) tests/test_manifest.c $(filter-out $(BUILD)/main.o $(BUILD)/campaign.o,$(HOST_OBJS)) $(RT_OBJS) $(BUILD)/Custard.o $(LDFLAGS) -o $@
+# test_manifest.c and test_proc_stop.c include campaign.c and proc_stop.c to reach their static functions
+$(BUILD)/tests/%.o: tests/%.c src/runtime/tmt_c_rt.h
+	@mkdir -p $(BUILD)/tests
+	$(CC) $(CFLAGS) $(DEP_FLAGS) -c $< -o $@
 
-$(BUILD)/test_scan_diag: tests/test_scan_diag.c src/c/scan_diag.c src/c/util.c src/c/cc_flags.c src/c/tmt_internal.h
-	@mkdir -p $(BUILD)
-	$(CC) $(CFLAGS) tests/test_scan_diag.c src/c/scan_diag.c src/c/util.c src/c/cc_flags.c $(LDFLAGS) -o $@
+$(BUILD)/test_core: $(BUILD)/tests/test_core.o $(RT_OBJS) $(BUILD)/tmt_c_rt.o $(BUILD)/Custard.o
+	$(CC) $(CFLAGS) $^ -lm -lpthread -o $@
 
-$(BUILD)/test_proc_stop: tests/test_proc_stop.c src/c/proc_stop.c src/c/tmt_internal.h
-	@mkdir -p $(BUILD)
-	$(CC) $(CFLAGS) tests/test_proc_stop.c $(LDFLAGS) -o $@
+$(BUILD)/test_manifest: $(BUILD)/tests/test_manifest.o $(filter-out $(BUILD)/main.o $(BUILD)/campaign.o,$(HOST_OBJS)) $(RT_OBJS) $(BUILD)/Custard.o
+	$(CC) $(CFLAGS) $^ $(LDFLAGS) -o $@
+
+$(BUILD)/test_scan_diag: $(BUILD)/tests/test_scan_diag.o $(BUILD)/scan_diag.o $(BUILD)/util.o $(BUILD)/cc_flags.o
+	$(CC) $(CFLAGS) $^ $(LDFLAGS) -o $@
+
+$(BUILD)/test_proc_stop: $(BUILD)/tests/test_proc_stop.o
+	$(CC) $(CFLAGS) $^ $(LDFLAGS) -o $@
 
 verify-fstar:
 	sh scripts/verify-fstar.sh
@@ -79,28 +89,20 @@ verify-tmc:
 verify-tla:
 	sh scripts/verify-tla.sh
 
-verify-all: verify-fstar verify-pal verify-tla
+# Every table in verification/pict against its model and its mandatory rows (needs pict and pict-check)
+verify-pict:
+	sh scripts/verify-pict.sh
 
+verify-all: verify-fstar verify-pal verify-tla verify-pict
+
+# The C unit tests first, then the end-to-end suites side by side (tests/run_tests_parallel.py).
 # test_scan_diag works in a fresh directory under $(BUILD)
 test: build $(BUILD)/test_core $(BUILD)/test_scan_diag $(BUILD)/test_manifest $(BUILD)/test_proc_stop
 	./$(BUILD)/test_core
 	./$(BUILD)/test_scan_diag "$$(mktemp -d $(BUILD)/scan-diag-XXXXXX)"
 	./$(BUILD)/test_manifest "$$(mktemp -d $(BUILD)/manifest-XXXXXX)"
 	./$(BUILD)/test_proc_stop
-	TMT_BUILD_DIR=$(BUILD) sh tests/test_semantics.sh
-	TMT_BUILD_DIR=$(BUILD) sh tests/test_cli.sh
-	python3 tests/cli_bounds.py "$(abspath $(BUILD))/tmtc"
-	python3 tests/cli_replay_options.py "$(abspath $(BUILD))/tmtc"
-	python3 tests/cli_gates.py "$(abspath $(BUILD))/tmtc"
-	python3 tests/cli_builtin_headers.py "$(abspath $(BUILD))/tmtc"
-	python3 tests/cli_replay_env.py "$(abspath $(BUILD))/tmtc"
-	python3 tests/cli_probe_limits.py "$(abspath $(BUILD))/tmtc"
-	python3 tests/cli_setup.py "$(abspath $(BUILD))/tmtc"
-	python3 tests/cli_scan_cases.py "$(abspath $(BUILD))/tmtc"
-	python3 tests/cli_selector_cases.py "$(abspath $(BUILD))/tmtc"
-	python3 tests/cli_san_cases.py "$(abspath $(BUILD))/tmtc"
-	python3 tests/cli_proof_mode.py "$(abspath $(BUILD))/tmtc"
-	python3 tests/cli_audit_hardening.py "$(abspath $(BUILD))/tmtc"
+	TEST_JOBS="$(TEST_JOBS)" python3 tests/run_tests_parallel.py "$(BUILD)"
 
 # ---- Dynamic analysis (see README "Development") ----
 # ASan + UBSan over the whole test suite. UBSan aborts on the first finding.
@@ -160,7 +162,7 @@ FUZZ_LIB_SRCS = $(filter-out src/c/main.c src/c/campaign.c,$(HOST_SRCS)) src/run
 
 # fuzz_trace includes campaign.c itself to reach its static trace/manifest parsers
 FUZZ_DEPS = fuzz/fuzz_common.h $(HOST_SRCS) $(FUZZ_LIB_SRCS) src/c/tmt_internal.h \
-            src/c/tmt_trace_policy.h src/c/tmt_merge_policy.h src/generated/Custard.h src/runtime/tmt_c_rt.h
+            src/c/tmt_trace_policy.h src/c/tmt_merge_policy.h src/generated/Custard.h $(wildcard src/runtime/*.h)
 build-fuzz/fuzz_trace: fuzz/fuzz_trace.c $(FUZZ_DEPS)
 	@mkdir -p build-fuzz
 	$(FUZZ_CC) $(FUZZ_CFLAGS) fuzz/fuzz_trace.c $(FUZZ_LIB_SRCS) $(LDFLAGS) -o $@
@@ -199,3 +201,5 @@ uninstall:
 
 clean:
 	rm -rf build build-asan build-tsan build-fuzz
+
+-include $(wildcard $(BUILD)/*.d $(BUILD)/tests/*.d)

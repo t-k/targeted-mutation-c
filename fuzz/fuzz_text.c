@@ -14,10 +14,11 @@ static int ref_glob(const char *p, const char *t, long *budget) {
   while (*p) {
     if (p[0] == '*' && p[1] == '*') {
       while (*p == '*') p++;
-      if (*p == '/') p++;
+      int dir = *p == '/'; /* a double star and a slash stand for whole directories */
+      if (dir) p++;
       if (!*p) return 1;
       for (const char *s = t; ; s++) {
-        int r = ref_glob(p, s, budget);
+        int r = !dir || s == t || s[-1] == '/' ? ref_glob(p, s, budget) : 0;
         if (r != 0) return r;
         if (!*s) break;
       }

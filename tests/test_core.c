@@ -1,5 +1,6 @@
 #include <assert.h>
 #include <limits.h>
+#include <math.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -75,6 +76,80 @@ static void test_rank_and_parse(void) {
   assert(tmt_rt_parse_mutant_spec("1:0:7:99:1:0:0", &sp) == -1 && sp.invalid == 1);
   /* Truncated */
   assert(tmt_rt_parse_mutant_spec("1:0:7", &sp) == -1 && sp.invalid == 1);
+}
+
+/* 4 types x 6 operators x (lhs below, equal to, above rhs) against a table written by hand. The
+   operands differ in the sign bit, and the 64-bit ones only above bit 31, so that a kernel that
+   compares with the wrong signedness or width gives another answer too. */
+static void test_eval_cmp_table(void) {
+  static const struct { uint32_t op; int below, equal, above; } want[] = {
+    { TMT_OP_LT, 1, 0, 0 }, { TMT_OP_LE, 1, 1, 0 }, { TMT_OP_GT, 0, 0, 1 },
+    { TMT_OP_GE, 0, 1, 1 }, { TMT_OP_EQ, 0, 1, 0 }, { TMT_OP_NE, 1, 0, 1 },
+  };
+  int cases = 0;
+#define CHECK_CMP(fn, type, small, large) \
+  do { \
+    const type lo = (small), hi = (large); \
+    for (size_t i = 0; i < sizeof(want) / sizeof(want[0]); i++) { \
+      assert(fn(want[i].op, lo, hi) == want[i].below); cases++; \
+      assert(fn(want[i].op, lo, lo) == want[i].equal); cases++; \
+      assert(fn(want[i].op, hi, lo) == want[i].above); cases++; \
+    } \
+    /* A code that names no operator is false, whatever the operands */ \
+    assert(fn(0u, lo, hi) == 0 && fn(0u, lo, lo) == 0 && fn(0u, hi, lo) == 0); \
+    assert(fn(TMT_OP_NE + 1u, lo, hi) == 0 && fn(UINT32_MAX, lo, lo) == 0); \
+  } while (0)
+  CHECK_CMP(tmt_rt_eval_cmp_i32_op, int32_t, INT32_MIN, 1);
+  CHECK_CMP(tmt_rt_eval_cmp_u32_op, uint32_t, 1u, UINT32_MAX);
+  CHECK_CMP(tmt_rt_eval_cmp_i64_op, int64_t, -(INT64_C(1) << 32), INT64_C(1) << 32);
+  CHECK_CMP(tmt_rt_eval_cmp_u64_op, uint64_t, UINT64_C(1) << 32, UINT64_C(1) << 63);
+#undef CHECK_CMP
+  assert(cases == 72);
+  printf("Comparison kernels: %d/72 cases verified.\n", cases);
+}
+
+/* The rules of tmt_rt_slot_merge that the split/merge check below cannot reach */
+static void test_slot_merge_rules(void) {
+  tmt_rt_slot a = {0}, b = {0};
+  tmt_rt_slot_record_u64(&a, TMT_DOM_U32, TMT_OP_LT, 3, 10);
+  tmt_rt_slot_record_u64(&b, TMT_DOM_U64, TMT_OP_GE, 12, 10);
+  const tmt_rt_slot empty = {0}, a0 = a, b0 = b;
+
+  /* An empty source changes nothing; an empty destination becomes the source */
+  tmt_rt_slot_merge(&a, &empty);
+  assert(memcmp(&a, &a0, sizeof(a)) == 0);
+  tmt_rt_slot c = {0};
+  tmt_rt_slot_merge(&c, &b0);
+  assert(memcmp(&c, &b0, sizeof(c)) == 0);
+
+  /* The destination keeps its domain and operator; the source is left alone */
+  tmt_rt_slot_merge(&a, &b);
+  assert(memcmp(&b, &b0, sizeof(b)) == 0);
+  assert(a.dom == TMT_DOM_U32 && a.op == TMT_OP_LT && a.count == 2);
+  assert(a.order_mask == (TMT_MASK_BELOW | TMT_MASK_ABOVE));
+  assert(a.has_below == 1 && a.max_below == 3 && a.has_above == 1 && a.min_above == 12 && a.has_eq == 0);
+  assert(a.rhs_init == 1 && a.rhs_const == 1 && a.last_rhs == 10);
+
+  /* Another right-hand side ends the constant one; the flags add up; the count saturates */
+  b.last_rhs = 11;
+  b.diverged = 1;
+  b.count = UINT64_MAX - 1;
+  tmt_rt_slot_merge(&a, &b);
+  assert(a.rhs_const == 0 && a.last_rhs == 10);
+  assert(a.diverged == 1 && a.overflow_hit == 0 && a.count == UINT64_MAX);
+  b.rhs_init = 0;
+  b.overflow_hit = 1;
+  b.count = 0;
+  tmt_rt_slot_merge(&a, &b);
+  assert(a.overflow_hit == 1 && a.last_rhs == 10 && a.count == UINT64_MAX);
+
+  /* A destination without a right-hand side takes the one of the source */
+  tmt_rt_slot d = a0;
+  d.rhs_init = 0;
+  d.rhs_const = 0;
+  tmt_rt_slot_merge(&d, &b0);
+  assert(d.rhs_init == 1 && d.rhs_const == 1 && d.last_rhs == 10);
+  printf("Slot merge rules verified.\n");
 }
 
 /* Exhaustive 8-bit value-pair check: split/merge order invariance + soundness */
@@ -190,11 +265,63 @@ static uint32_t parse_op_name(const char *s) {
   return 0;
 }
 
+static uint32_t parse_mask_name(const char *s) {
+  if (strcmp(s, "EMPTY") == 0) return 0;
+  if (strcmp(s, "BELOW_ONLY") == 0) return TMT_MASK_BELOW;
+  if (strcmp(s, "EQ_ONLY") == 0) return TMT_MASK_EQ;
+  if (strcmp(s, "ABOVE_ONLY") == 0) return TMT_MASK_ABOVE;
+  if (strcmp(s, "BELOW_EQ") == 0) return TMT_MASK_BELOW | TMT_MASK_EQ;
+  if (strcmp(s, "BELOW_ABOVE") == 0) return TMT_MASK_BELOW | TMT_MASK_ABOVE;
+  if (strcmp(s, "EQ_ABOVE") == 0) return TMT_MASK_EQ | TMT_MASK_ABOVE;
+  if (strcmp(s, "ALL_THREE") == 0) return TMT_MASK_BELOW | TMT_MASK_EQ | TMT_MASK_ABOVE;
+  if (strcmp(s, "UNORDERED") == 0) return TMT_MASK_UNORDERED;
+  assert(0 && "unknown ObsMask");
+  return 0;
+}
+
+static int eval_f64_ref(uint32_t op, double x, double k) {
+  switch (op) {
+    case TMT_OP_LT: return x < k;
+    case TMT_OP_LE: return x <= k;
+    case TMT_OP_GT: return x > k;
+    case TMT_OP_GE: return x >= k;
+    case TMT_OP_EQ: return x == k;
+    case TMT_OP_NE: return x != k;
+    default: return 0;
+  }
+}
+
+/* A double comparison has no thresholds to synthesize: a mutant is ruled out by the order classes
+   seen. Runs one value of each class of the mask through the runtime, then expects two operators
+   to agree on the mask exactly when they agree on those values, and never once a NaN was seen. */
+static void check_f64_row(uint32_t op, const char *mask_name) {
+  static const struct { uint32_t bit; double x; } classes[] = {
+    { TMT_MASK_BELOW, 1.5 }, { TMT_MASK_EQ, 2.5 }, { TMT_MASK_ABOVE, 3.5 }, { TMT_MASK_UNORDERED, NAN },
+  };
+  const double k = 2.5;
+  uint32_t mask = parse_mask_name(mask_name);
+  for (size_t c = 0; c < sizeof(classes) / sizeof(classes[0]); c++) {
+    if (!(mask & classes[c].bit)) continue;
+    assert(tmt_rt_cmp_f64(0, classes[c].x, k, op) == eval_f64_ref(op, classes[c].x, k));
+    assert(tmt_rt_gate_f64(0, classes[c].x, k, op) == eval_f64_ref(op, classes[c].x, k));
+  }
+  for (uint32_t other = TMT_OP_LT; other <= TMT_OP_NE; other++) {
+    bool agree = !(mask & TMT_MASK_UNORDERED);
+    for (size_t c = 0; c < sizeof(classes) / sizeof(classes[0]); c++) {
+      if ((mask & classes[c].bit) &&
+          eval_f64_ref(op, classes[c].x, k) != eval_f64_ref(other, classes[c].x, k)) {
+        agree = false;
+      }
+    }
+    assert(TmtCInterval_eval_order_mask_agrees(op, other, mask) == agree);
+  }
+}
+
 static void test_pict_table(const char *path) {
   FILE *fp = fopen(path, "r");
   assert(fp != NULL);
   char line[256];
-  int rows = 0;
+  int rows = 0, f64_rows = 0;
   /* Skip header */
   assert(fgets(line, sizeof(line), fp) != NULL);
   while (fgets(line, sizeof(line), fp)) {
@@ -204,18 +331,8 @@ static void test_pict_table(const char *path) {
     assert(op >= 1 && op <= 6);
 
     if (strcmp(dom, "F64") == 0) {
-      uint32_t m = 0;
-      if (strcmp(mask, "UNORDERED") == 0) m = TMT_MASK_UNORDERED;
-      else if (strcmp(mask, "BELOW_ONLY") == 0) m = TMT_MASK_BELOW;
-      else if (strcmp(mask, "EQ_ONLY") == 0) m = TMT_MASK_EQ;
-      else if (strcmp(mask, "ABOVE_ONLY") == 0) m = TMT_MASK_ABOVE;
-      else if (strcmp(mask, "BELOW_EQ") == 0) m = TMT_MASK_BELOW | TMT_MASK_EQ;
-      else if (strcmp(mask, "BELOW_ABOVE") == 0) m = TMT_MASK_BELOW | TMT_MASK_ABOVE;
-      else if (strcmp(mask, "EQ_ABOVE") == 0) m = TMT_MASK_EQ | TMT_MASK_ABOVE;
-      else if (strcmp(mask, "ALL_THREE") == 0) m = TMT_MASK_BELOW | TMT_MASK_EQ | TMT_MASK_ABOVE;
-      if (m == TMT_MASK_UNORDERED) {
-        assert(!TmtCInterval_eval_order_mask_agrees(op, TmtCTypes_flip_cmp_op(op), m));
-      }
+      check_f64_row(op, mask);
+      f64_rows++;
       rows++;
       continue;
     }
@@ -262,8 +379,8 @@ static void test_pict_table(const char *path) {
     rows++;
   }
   fclose(fp);
-  assert(rows == 60);
-  printf("PICT core matrix: %d/60 rows verified.\n", rows);
+  assert(rows == 60 && f64_rows == 15);
+  printf("PICT core matrix: %d/60 rows verified (%d of them F64).\n", rows, f64_rows);
 }
 
 static void test_equiv_boundary_threshold_and_order_mask(void) {
@@ -524,6 +641,8 @@ static void test_build_copy_plan(void) {
 int main(void) {
   test_types_and_exit_codes();
   test_rank_and_parse();
+  test_eval_cmp_table();
+  test_slot_merge_rules();
   test_exhaustive_8bit_merge_and_soundness();
   test_64bit_endpoints_and_nan();
   test_pulse_patch();

@@ -1,13 +1,35 @@
 #!/bin/sh
+# End-to-end checks of the tmtc command line, in sections that share nothing but the binary.
+# Usage: test_cli.sh [section...]   (all of them without arguments)
+#        test_cli.sh --list         (their names; tests/run_tests_parallel.py runs one job for each)
+# The checks written in Python (tests/cli_*.py) are jobs of tests/run_tests_parallel.py.
 set -eu
 cd "$(dirname "$0")/.."
+if [ "${1:-}" = "--list" ]; then
+  sed -n 's/^if section \([a-z0-9-]*\); then$/\1/p' tests/test_cli.sh
+  exit 0
+fi
+for name in "$@"; do
+  grep -q "^if section $name; then\$" tests/test_cli.sh || { echo "test_cli.sh: no section named $name" >&2; exit 1; }
+done
+WANTED=" $* "
+section() {
+  case $WANTED in
+    "  "|*" $1 "*) echo "[cli] -- $1" ;;
+    *) return 1 ;;
+  esac
+}
+
 # Run from make (make test, make sanitize CC=...), the variables given to it reach every make the
 # fixtures run through MAKEFLAGS, and a CC there overrides the CC tmtc sets for an instrumented build
 unset MAKEFLAGS MFLAGS MAKELEVEL MAKEOVERRIDES 2>/dev/null || true
 
 TMTC="$(pwd)/${TMT_BUILD_DIR:-build}/tmtc"
 TMPDIR_TEST=$(mktemp -d)
-trap 'rm -rf "$TMPDIR_TEST"' EXIT
+GIT_DIR_TEST="" HDR_DIR_TEST="" OUTSIDE_HDR="" GIT_HDR_TEST="" OPT_DIR_TEST=""
+trap 'rm -rf "$TMPDIR_TEST" ${GIT_DIR_TEST:+"$GIT_DIR_TEST"} ${HDR_DIR_TEST:+"$HDR_DIR_TEST"} ${OUTSIDE_HDR:+"$OUTSIDE_HDR"} ${GIT_HDR_TEST:+"$GIT_HDR_TEST"} ${OPT_DIR_TEST:+"$OPT_DIR_TEST"}' EXIT
+
+if section basics; then
 
 # 1. Basic CLI commands & typo suggestion
 "$TMTC" --version | grep -q "targeted-mutation-c"
@@ -77,14 +99,22 @@ assert len(sarif["runs"][0]["results"]) >= 1
 print("[cli] INPUT GAP + accounting + SARIF verified.")
 PY
 
-# Verify --emit-todos refuses to overwrite existing file
+# Verify --emit-todos refuses to overwrite an existing file: the file stays as it is, a line on
+# stderr says so, and the exit code is still that of the findings (survivors: 2)
+echo "- [x] kept by hand" > "$TMPDIR_TEST/todos_kept.md"
+cp "$TMPDIR_TEST/todos_kept.md" "$TMPDIR_TEST/todos.md"
 set +e
 "$TMTC" analyze --dir "$TMPDIR_TEST" --include "elig.c" \
   --build-cmd '$CC -std=c11 elig.c -o elig_bin' --test-cmd './elig_bin' \
-  --emit-todos "$TMPDIR_TEST/todos.md" >/dev/null 2>&1
+  --emit-todos "$TMPDIR_TEST/todos.md" >/dev/null 2>"$TMPDIR_TEST/todos.err"
 RC_TODO=$?
 set -e
-# Report write warns on existing todo file; verify baseline suppresses gaps -> exit 0
+test "$RC_TODO" -eq 2
+cmp "$TMPDIR_TEST/todos_kept.md" "$TMPDIR_TEST/todos.md"
+grep -q -- "--emit-todos refuses to overwrite existing file" "$TMPDIR_TEST/todos.err"
+echo "[cli] --emit-todos overwrite refusal verified."
+
+# Verify baseline suppresses gaps -> exit 0
 "$TMTC" analyze \
   --dir "$TMPDIR_TEST" \
   --deterministic \
@@ -114,11 +144,10 @@ int main(void) {
 }
 EOF
 
-NET_FLAG="--network inherit"
-if [ "$(uname)" = "Darwin" ]; then
-  NET_FLAG="--network none"
-elif unshare --user --map-root-user --net true 2>/dev/null; then
-  NET_FLAG="--network none"
+NET_FLAG="--network none"
+if [ "$(uname)" != "Darwin" ] && ! unshare --user --map-root-user --net true 2>/dev/null; then
+  NET_FLAG="--network inherit"
+  echo "[cli] SKIP --network none: unshare cannot create a user and network namespace here"
 fi
 
 # shellcheck disable=SC2086
@@ -130,12 +159,12 @@ fi
   $NET_FLAG \
   --format json > "$TMPDIR_TEST/clean.json"
 
-python3 - "$TMPDIR_TEST/clean.json" <<'PY'
+python3 - "$TMPDIR_TEST/clean.json" "$NET_FLAG" <<'PY'
 import json, sys
 r = json.load(open(sys.argv[1]))
 s = r["summary"]
 assert s["survived"] == 0 and s["incomplete"] == 0 and s["killed"] >= 3, s
-print(f"[cli] Clean run (with --network none): {s['killed']} killed, 100% score.")
+print(f"[cli] Clean run (with {sys.argv[2]}): {s['killed']} killed, 100% score.")
 PY
 
 # 3. Verify --source-only -j 2 and --audit 4
@@ -173,10 +202,11 @@ s = r["summary"]
 assert s["incomplete"] == 0 and s["source_replays"] >= 3, s
 print(f"[cli] --audit 4 cross-check verified: 0 disagreements ({s['source_replays']} audited).")
 PY
+fi
 
+if section untested-change; then
 # 4. Verify --since HEAD --undo-changes detects untested-change
 GIT_DIR_TEST=$(mktemp -d)
-trap 'rm -rf "$TMPDIR_TEST" "$GIT_DIR_TEST"' EXIT
 git -C "$GIT_DIR_TEST" init -q
 git -C "$GIT_DIR_TEST" config user.email "test@example.com"
 git -C "$GIT_DIR_TEST" config user.name "Test"
@@ -230,10 +260,11 @@ r = json.load(open(sys.argv[1]))
 assert any(f["verdict"] == "untested-change" and f["rule"] == "pr-revert" for f in r["findings"]), r["findings"]
 print("[cli] --since HEAD --undo-changes -> untested-change verified.")
 PY
+fi
 
+if section headers; then
 # 5. Verify header-only analyze, --source-only independence, zero-site diagnostics, and ETA (PICT 15 rows)
 HDR_DIR_TEST=$(mktemp -d)
-trap 'rm -rf "$TMPDIR_TEST" "$GIT_DIR_TEST" "$HDR_DIR_TEST"' EXIT
 mkdir -p "$HDR_DIR_TEST/inc" "$HDR_DIR_TEST/src"
 cat > "$HDR_DIR_TEST/inc/order.h" <<'EOF'
 #ifndef ORDER_H
@@ -389,12 +420,8 @@ for idx, row in enumerate(rows, 1):
 print(f"[cli] PICT header/analyze matrix: {len(rows)}/{len(rows)} rows verified.")
 PY
 
-python3 tests/cli_header_baseline_trace.py "$TMTC" "$TMPDIR_TEST" \
-  "verification/pict/header_baseline_trace.tsv"
-
 # 5b. Verify path normalization (--lines abs/./..), outside-project rejection (../ & symlink), and --include-headers attribution
 OUTSIDE_HDR=$(mktemp -d)
-trap 'rm -rf "$TMPDIR_TEST" "$GIT_DIR_TEST" "$HDR_DIR_TEST" "$OUTSIDE_HDR"' EXIT
 cat > "$OUTSIDE_HDR/ext.h" <<'EOF'
 static inline int ext_fn(int v) { return v > 1; }
 EOF
@@ -462,10 +489,11 @@ assert files_by_expr.get("a > 3") == "inc/child.h", files_by_expr
 assert files_by_expr.get("a < 9") == "inc/parent.h", files_by_expr
 print("[cli] --include-headers per-file attribution verified.")
 PY
+fi
 
+if section header-diff; then
 # 6. Verify --since HEAD detects header-only git diff (including non-ASCII filename)
 GIT_HDR_TEST=$(mktemp -d)
-trap 'rm -rf "$TMPDIR_TEST" "$GIT_DIR_TEST" "$HDR_DIR_TEST" "$OUTSIDE_HDR" "$GIT_HDR_TEST"' EXIT
 git -C "$GIT_HDR_TEST" init -q
 git -C "$GIT_HDR_TEST" config user.email "test@example.com"
 git -C "$GIT_HDR_TEST" config user.name "Test"
@@ -532,10 +560,11 @@ assert any(f["file"] == "calc.h" and f["verdict"] == "untested-change" for f in 
 assert any(f["file"] == "境界.h" and f["verdict"] == "source-survivor" for f in r["findings"]), r["findings"]
 print("[cli] --since HEAD --undo-changes on header-only diff (incl. non-ASCII) verified.")
 PY
+fi
 
+if section pruning; then
 # 7. Verify Phase 1-3 optimizations: F64 pruning (no NaN) vs NaN non-pruning, equiv reuse, --test-file-cmd/--test-files, --jobs auto, and stderr-closed runner
 OPT_DIR_TEST=$(mktemp -d)
-trap 'rm -rf "$TMPDIR_TEST" "$GIT_DIR_TEST" "$HDR_DIR_TEST" "$OUTSIDE_HDR" "$GIT_HDR_TEST" "$OPT_DIR_TEST"' EXIT
 mkdir -p "$OPT_DIR_TEST/tests"
 cat > "$OPT_DIR_TEST/opt.c" <<'EOF'
 #include <math.h>
@@ -592,7 +621,9 @@ fn = [f for f in r["findings"] if f["fn"] == "cmp_f_nan" and f["rule"] == "compa
 assert len(fn) == 1 and fn[0]["evidence"] == "replayed", fn
 print(f"[cli] Phase 1-3 optimizations + --test-file-cmd + --jobs auto + --audit 10 verified (avoided={s['avoided_replays']}).")
 PY
+fi
 
+if section cross-check; then
 # --- TS 0.11.6 cross-check regression tests (A, B, C, E, F, G, H, L) ---
 
 # A: nested src/node_modules/core.c must be discovered; root node_modules/ must be skipped
@@ -778,7 +809,9 @@ assert inc_files == ["src/case?.c"], f"Expected only literal file, got {inc_file
 assert exc_files == ["src/case1.c"], f"Expected only case1.c after excluding literal, got {exc_files}"
 print("[cli] Cross-check E (literal path with glob metacharacters) verified.")
 PY
+fi
 
+if section cross-check-gates; then
 # G: --source-only with harness in excluded .worktree/ (exit 127 in isolated trial) must report incomplete (exit 3)
 DIR_G="$TMPDIR_TEST/case_g"
 mkdir -p "$DIR_G/.worktree"
@@ -931,7 +964,9 @@ r = json.load(open(sys.argv[1]))
 assert r["evaluation"] == "interrupted" and r["summary"]["interrupted"] is True, r
 print("[cli] Cross-check F & L (SIGTERM partial report + exit 143) verified.")
 PY
+fi
 
+if section fork-trace; then
 # S11 / O15: fork() + SIGKILL / _exit() / normal exit() / root _exit() trace soundness
 DIR_FK="$TMPDIR_TEST/case_fork_sigkill"
 mkdir -p "$DIR_FK"
@@ -1129,7 +1164,9 @@ r = json.load(open(sys.argv[1]))
 assert r["summary"]["incomplete"] > 0, r["summary"]
 print("[cli] S11 root _exit(0) missing .done still rejected as incomplete (exit 3).")
 PY
+fi
 
+if section config-include; then
 # S12: CLI positional [paths...] / --include overrides tmt.toml include (PICT 14 rows + 16-entry cap + --help)
 "$TMTC" --help | grep -q "overrides tmt.toml include"
 
@@ -1417,7 +1454,9 @@ assert locs == {("b.c", 3)}, f"expected only ('b.c', 3), got {locs}"
 assert any(f["verdict"] == "input-gap" for f in r["findings"]), r["findings"]
 print("[cli] S12 --since HEAD + CLI positional override of tmt.toml include (exact line + a.c excluded) verified.")
 PY
+fi
 
+if section command-limit; then
 # S13: build_cmd / test_cmd / test_file_cmd 8191-byte limit, explicit overflow error, and dynamic test_file_cmd expansion
 DIR_S13="$TMPDIR_TEST/s13_cmd_limit"
 mkdir -p "$DIR_S13"
@@ -1640,7 +1679,9 @@ assert ph.returncode == 0 and "8191 bytes" in ph.stdout, ph.stdout
 
 print(f"[cli] S13 command length limit PICT matrix ({len(rows)} cases) + edge cases verified.")
 PY
+fi
 
+if section fork-exec; then
 # S14a / O18: fork()+exec()/_exit()/SIGKILL without touching any probe preserves baseline shortcuts
 DIR_FKE="$TMPDIR_TEST/case_fork_exec_noprobe"
 mkdir -p "$DIR_FKE"
@@ -1747,7 +1788,9 @@ assert len(gap_gt) == 1 and gap_gt[0]["verdict"] == "input-gap" and gap_gt[0]["e
 assert len(by_fn["fn_killed"]) == 4 and all(f["verdict"] == "killed" for f in by_fn["fn_killed"]), by_fn["fn_killed"]
 print("[cli] S14a fork()+exec()/_exit()/SIGKILL without probe preserves baseline shortcuts.")
 PY
+fi
 
+if section progress; then
 # S14b / O19: non-TTY periodic progress logging on stderr (and --quiet / interval=0 / short-run silence)
 DIR_PROG="$TMPDIR_TEST/case_nontty_progress"
 mkdir -p "$DIR_PROG"
@@ -1823,7 +1866,9 @@ assert "[tmtc] progress:" not in p4.stderr, p4.stderr
 
 print(f"[cli] S14b non-TTY periodic progress logging verified ({len(plines)} lines emitted).")
 PY
+fi
 
+if section fork-alive; then
 # S14c / O18: un-waited alive un-exec'd fork child disables baseline shortcuts via inherited flock
 DIR_ALIVE="$TMPDIR_TEST/case_fork_alive"
 mkdir -p "$DIR_ALIVE"
@@ -1842,8 +1887,9 @@ int main(void) {
   pid_t p = fork();
   assert(p >= 0);
   if (p == 0) {
-    /* Stay alive past parent exit without exec(), then exit without touching probe */
-    struct timespec ts = { 0, 250000000L };
+    /* Stay alive past parent exit without exec(), then exit without touching probe. Long enough
+       for a busy machine to collect the trace first; nothing waits for it. */
+    struct timespec ts = { 5, 0 };
     nanosleep(&ts, NULL);
     _exit(0);
   }
@@ -1937,97 +1983,9 @@ r = json.load(open(sys.argv[1]))
 assert r["summary"]["incomplete"] > 0, r["summary"]
 print("[cli] S14d fork child EMFILE + stderr=/dev/null on lazy .start fails closed (exit 3).")
 PY
+fi
 
-# S15: zero-site runs report libclang diagnostics, parser arguments and exclusion counts
-mkdir -p "$TMPDIR_TEST/s15_zero_site"
-python3 tests/cli_zero_site_diagnostics.py "$TMTC" "$TMPDIR_TEST/s15_zero_site" \
-  "$(pwd)/verification/pict/zero_site_diagnostics.tsv"
-
-# S16: one source compiled into several executables yields one finding per source mutant
-mkdir -p "$TMPDIR_TEST/s16_build_copies"
-python3 tests/cli_proof.py "$TMTC"
-python3 tests/cli_source_margin.py "$TMTC"
-python3 tests/cli_build_copy_merge.py "$TMTC" "$TMPDIR_TEST/s16_build_copies" \
-  "$(pwd)/verification/pict/build_copy_merge.tsv"
-
-# S17: source replay must rebuild under build tools with one-second timestamps (GNU make 3.81)
-mkdir -p "$TMPDIR_TEST/s17_source_replay_make"
-python3 tests/cli_source_replay_make.py "$TMTC" "$TMPDIR_TEST/s17_source_replay_make"
-
-# S18: the instrumented source keeps its own feature-test macros (no system header before line 1)
-mkdir -p "$TMPDIR_TEST/s18_feature_macros"
-python3 tests/cli_instrumented_feature_macros.py "$TMTC" "$TMPDIR_TEST/s18_feature_macros"
-
-# S19: source mutants are rebuilt in a copy without the excluded paths, other worktrees or the work directory
-mkdir -p "$TMPDIR_TEST/s19_clone_exclude"
-python3 tests/cli_clone_exclude.py "$TMTC" "$TMPDIR_TEST/s19_clone_exclude" \
-  "$(pwd)/verification/pict/clone_exclude.tsv"
-
-# S20: tmt-cc hands libclang every flag that can change parsing, and falls back when libclang rejects one
-python3 tests/cli_replay_eta.py "$TMTC" verification/pict/replay_eta.tsv
-python3 tests/cli_lines_direct.py "$TMTC" verification/pict/lines_direct.tsv
-
-mkdir -p "$TMPDIR_TEST/source_context"
-python3 tests/cli_source_context.py "$TMTC" "$TMPDIR_TEST/source_context" "$(pwd)/verification/pict/source_context.tsv"
-
-mkdir -p "$TMPDIR_TEST/header_unit"
-python3 tests/cli_header_unit.py "$TMTC" "$TMPDIR_TEST/header_unit" "$(pwd)/verification/pict/header_unit.tsv"
-
-mkdir -p "$TMPDIR_TEST/context_reuse"
-python3 tests/cli_context_reuse.py "$TMTC" "$TMPDIR_TEST/context_reuse" "$(pwd)/verification/pict/context_reuse.tsv"
-
-mkdir -p "$TMPDIR_TEST/restore_outputs"
-python3 tests/cli_restore_outputs.py "$TMTC" "$TMPDIR_TEST/restore_outputs" "$(pwd)/verification/pict/restore_outputs.tsv"
-
-mkdir -p "$TMPDIR_TEST/header_build_context"
-python3 tests/cli_report_only.py "$TMTC"
-python3 tests/cli_cxx.py "$TMTC"
-python3 tests/cli_header_build_context.py "$TMTC" "$TMPDIR_TEST/header_build_context" \
-  "$(pwd)/verification/pict/header_build_context.tsv"
-
-mkdir -p "$TMPDIR_TEST/s20_cc_parse_flags"
-python3 tests/cli_cc_parse_flags.py "$TMTC" "$TMPDIR_TEST/s20_cc_parse_flags" \
-  "$(pwd)/verification/pict/cc_parse_flags.tsv"
-
-# S21: tmt:ignore[rule@col] hides only the named rules at that column, and rule names match whole
-mkdir -p "$TMPDIR_TEST/s21_tmt_ignore"
-python3 tests/cli_tmt_ignore.py "$TMTC" "$TMPDIR_TEST/s21_tmt_ignore" \
-  "$(pwd)/verification/pict/tmt_ignore.tsv"
-
-# S22: sanitizer_build_cmd re-runs survivors in a sanitizer build; bounds on indexes are flagged
-mkdir -p "$TMPDIR_TEST/s22_sanitizer_replay"
-python3 tests/cli_sanitizer_replay.py "$TMTC" "$TMPDIR_TEST/s22_sanitizer_replay" \
-  "$(pwd)/verification/pict/sanitizer_replay.tsv"
-
-python3 tests/cli_sanitizer_timeouts.py "$TMTC" "$TMPDIR_TEST/sanitizer_timeouts" "$(pwd)/verification/pict/sanitizer_timeouts.tsv"
-python3 tests/cli_sanitizer_scope_progress.py "$TMTC" "$TMPDIR_TEST/sanitizer_scope_progress" "$(pwd)/verification/pict/sanitizer_scope_progress.tsv"
-
-# S24: a TMPDIR of its own per command; leftovers at fixed paths are named; early stops say why
-mkdir -p "$TMPDIR_TEST/s24_tmpdir"
-python3 tests/cli_tmpdir.py "$TMTC" "$TMPDIR_TEST/s24_tmpdir" "$(pwd)/verification/pict/tmpdir.tsv"
-
-# No process of a command stopped by a timeout, a signal or the death of tmtc outlives it
-python3 tests/cli_leftover_processes.py "$TMTC" "$TMPDIR_TEST/leftover_processes" "$(pwd)/verification/pict/leftover_processes.tsv"
-
-# S25: repeatable target options up to their limits, an error beyond; --since takes every hunk
-mkdir -p "$TMPDIR_TEST/s25_limits"
-python3 tests/cli_limits.py "$TMTC" "$TMPDIR_TEST/s25_limits"
-
-# S26: report format choice, baseline interrupts, multi-line source mutants, parse arguments,
-# instrumented outputs, the logic profile, limit guards and the leftover warning
-python3 tests/cli_remaining.py "$TMTC" "$TMPDIR_TEST/s26_remaining" "$(pwd)/verification/pict"
-
-# S27: every option --help lists is documented in README.md
-python3 tests/readme_options.py "$TMTC" README.md src/c/config.c
-
-# S29: --name=value for every option that takes a value, and errors for the rest
-python3 tests/cli_long_option_equals.py "$TMTC" "$TMPDIR_TEST/s29_long_option_equals" src/c/config.c \
-  "$(pwd)/verification/pict/long_option_equals.tsv"
-
-# S28: the --full rules judged by rebuilding the source make the mutants they promise
-mkdir -p "$TMPDIR_TEST/s28_full_rules"
-python3 tests/cli_full_rules.py "$TMTC" "$TMPDIR_TEST/s28_full_rules" "$(pwd)/verification/pict/full_rules.tsv"
-
+if section resource-dir; then
 # S23: the build's -resource-dir names the builtin headers; libclang does not put its own first
 S23="$TMPDIR_TEST/s23_resource_dir"
 mkdir -p "$S23/res/include"
@@ -2046,8 +2004,6 @@ r = json.load(sys.stdin)
 assert r["scan"]["parse_errors"] == 0 and r["summary"]["mutants_total"] > 0, r["scan"]
 '
 echo "[cli] S23 -resource-dir (and -resource-dir=) picks the builtin headers verified."
+fi
 
-python3 tests/cli_review.py "$TMTC"
-python3 tests/cli_candidates_from.py "$TMTC" "$(pwd)/verification/pict/candidates_from.tsv"
-python3 tests/cli_release_regressions.py "$TMTC"
 echo "test_cli: ALL PASSED"
