@@ -10,6 +10,11 @@
  * predefined macros, which match <stdint.h> on GCC and clang. */
 #if defined(TMT_RT_INSTRUMENTED_TU) && defined(__INT32_TYPE__) && defined(__UINT32_TYPE__) && \
     defined(__INT64_TYPE__) && defined(__UINT64_TYPE__)
+/* The user's own warning flags (-Werror -Wfloat-equal -Wcast-qual -Wpedantic ...) are not about this
+ * header. In an instrumented translation unit only: tmtc's own build keeps its warnings. */
+#if defined(__GNUC__)
+#pragma GCC system_header
+#endif
 typedef __INT32_TYPE__ tmt_rt_i32;
 typedef __UINT32_TYPE__ tmt_rt_u32;
 typedef __INT64_TYPE__ tmt_rt_i64;
@@ -93,11 +98,11 @@ void tmt_rt_mark_reached(tmt_rt_u32 site_id);
  */
 extern tmt_rt_u32 tmt_rt_fast_active_site;
 
-static inline tmt_rt_u32 tmt_rt_load_fast_site(void) {
+static __inline__ tmt_rt_u32 tmt_rt_load_fast_site(void) {
   return __atomic_load_n(&tmt_rt_fast_active_site, __ATOMIC_ACQUIRE);
 }
 
-static inline int tmt_rt_gate_i32(tmt_rt_u32 site_id, tmt_rt_i32 lhs, tmt_rt_i32 rhs, tmt_rt_u32 op) {
+static __inline__ int tmt_rt_gate_i32(tmt_rt_u32 site_id, tmt_rt_i32 lhs, tmt_rt_i32 rhs, tmt_rt_u32 op) {
   tmt_rt_u32 act = tmt_rt_load_fast_site();
   if (__builtin_expect(act != TMT_RT_FAST_SLOWPATH && act != site_id && site_id < TMT_RT_MAX_SITES, 1)) {
     switch (op) {
@@ -113,7 +118,7 @@ static inline int tmt_rt_gate_i32(tmt_rt_u32 site_id, tmt_rt_i32 lhs, tmt_rt_i32
   return tmt_rt_cmp_i32(site_id, lhs, rhs, op);
 }
 
-static inline int tmt_rt_gate_u32(tmt_rt_u32 site_id, tmt_rt_u32 lhs, tmt_rt_u32 rhs, tmt_rt_u32 op) {
+static __inline__ int tmt_rt_gate_u32(tmt_rt_u32 site_id, tmt_rt_u32 lhs, tmt_rt_u32 rhs, tmt_rt_u32 op) {
   tmt_rt_u32 act = tmt_rt_load_fast_site();
   if (__builtin_expect(act != TMT_RT_FAST_SLOWPATH && act != site_id && site_id < TMT_RT_MAX_SITES, 1)) {
     switch (op) {
@@ -129,7 +134,7 @@ static inline int tmt_rt_gate_u32(tmt_rt_u32 site_id, tmt_rt_u32 lhs, tmt_rt_u32
   return tmt_rt_cmp_u32(site_id, lhs, rhs, op);
 }
 
-static inline int tmt_rt_gate_i64(tmt_rt_u32 site_id, tmt_rt_i64 lhs, tmt_rt_i64 rhs, tmt_rt_u32 op) {
+static __inline__ int tmt_rt_gate_i64(tmt_rt_u32 site_id, tmt_rt_i64 lhs, tmt_rt_i64 rhs, tmt_rt_u32 op) {
   tmt_rt_u32 act = tmt_rt_load_fast_site();
   if (__builtin_expect(act != TMT_RT_FAST_SLOWPATH && act != site_id && site_id < TMT_RT_MAX_SITES, 1)) {
     switch (op) {
@@ -145,7 +150,7 @@ static inline int tmt_rt_gate_i64(tmt_rt_u32 site_id, tmt_rt_i64 lhs, tmt_rt_i64
   return tmt_rt_cmp_i64(site_id, lhs, rhs, op);
 }
 
-static inline int tmt_rt_gate_u64(tmt_rt_u32 site_id, tmt_rt_u64 lhs, tmt_rt_u64 rhs, tmt_rt_u32 op) {
+static __inline__ int tmt_rt_gate_u64(tmt_rt_u32 site_id, tmt_rt_u64 lhs, tmt_rt_u64 rhs, tmt_rt_u32 op) {
   tmt_rt_u32 act = tmt_rt_load_fast_site();
   if (__builtin_expect(act != TMT_RT_FAST_SLOWPATH && act != site_id && site_id < TMT_RT_MAX_SITES, 1)) {
     switch (op) {
@@ -161,7 +166,7 @@ static inline int tmt_rt_gate_u64(tmt_rt_u32 site_id, tmt_rt_u64 lhs, tmt_rt_u64
   return tmt_rt_cmp_u64(site_id, lhs, rhs, op);
 }
 
-static inline int tmt_rt_gate_f64(tmt_rt_u32 site_id, double lhs, double rhs, tmt_rt_u32 op) {
+static __inline__ int tmt_rt_gate_f64(tmt_rt_u32 site_id, double lhs, double rhs, tmt_rt_u32 op) {
   tmt_rt_u32 act = tmt_rt_load_fast_site();
   if (__builtin_expect(act != TMT_RT_FAST_SLOWPATH && act != site_id && site_id < TMT_RT_MAX_SITES, 1)) {
     switch (op) {
@@ -177,15 +182,15 @@ static inline int tmt_rt_gate_f64(tmt_rt_u32 site_id, double lhs, double rhs, tm
   return tmt_rt_cmp_f64(site_id, lhs, rhs, op);
 }
 
-static inline int tmt_rt_gate_ptr(tmt_rt_u32 site_id, const void *lhs, const void *rhs, tmt_rt_u32 op) {
+static __inline__ int tmt_rt_gate_ptr(tmt_rt_u32 site_id, const volatile void *lhs, const volatile void *rhs, tmt_rt_u32 op) {
   tmt_rt_u32 act = tmt_rt_load_fast_site();
   if (__builtin_expect(act != TMT_RT_FAST_SLOWPATH && act != site_id && site_id < TMT_RT_MAX_SITES, 1)) {
     return (op == TMT_OP_EQ) ? (lhs == rhs ? 1 : 0) : (op == TMT_OP_NE ? (lhs != rhs ? 1 : 0) : 0);
   }
-  return tmt_rt_cmp_ptr(site_id, lhs, rhs, op);
+  return tmt_rt_cmp_ptr(site_id, (const void *)lhs, (const void *)rhs, op);
 }
 
-static inline tmt_rt_u32 tmt_rt_gate_logic_mode(tmt_rt_u32 site_id) {
+static __inline__ tmt_rt_u32 tmt_rt_gate_logic_mode(tmt_rt_u32 site_id) {
   tmt_rt_u32 act = tmt_rt_load_fast_site();
   if (__builtin_expect(act != TMT_RT_FAST_SLOWPATH && act != site_id && site_id < TMT_RT_MAX_SITES, 1)) {
     return 0u;

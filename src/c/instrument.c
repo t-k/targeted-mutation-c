@@ -7,6 +7,7 @@
 #include <limits.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 typedef struct span_node_s {
   const tmt_site *site;
@@ -82,7 +83,8 @@ static void render_probe_node(const char *src, const span_node *nodes, size_t n_
         sb_appendf(out, "tmt_rt_gate_f64(%uu, (double)(float)(%s), (double)(float)(%s), %uu)", sid, lhs.data ? lhs.data : "", rhs.data ? rhs.data : "", s->op);
         break;
       case TMT_DOM_PTR:
-        sb_appendf(out, "tmt_rt_gate_ptr(%uu, (const void *)(%s), (const void *)(%s), %uu)", sid, lhs.data ? lhs.data : "", rhs.data ? rhs.data : "", s->op);
+        /* a cast that drops no qualifier (-Wcast-qual); __extension__ for function pointers (-Wpedantic) */
+        sb_appendf(out, "tmt_rt_gate_ptr(%uu, __extension__ (const volatile void *)(%s), __extension__ (const volatile void *)(%s), %uu)", sid, lhs.data ? lhs.data : "", rhs.data ? rhs.data : "", s->op);
         break;
       default:
         sb_append(out, src + s->start_off, s->end_off - s->start_off);
@@ -145,6 +147,35 @@ static void render_range_with_children(const char *src, uint32_t range_start, ui
   if (range_end > cursor) {
     sb_append(out, src + cursor, range_end - cursor);
   }
+}
+
+/* The source as the compile command names it, for #line: __FILE__ then expands as in the plain build */
+static char g_source_name[PATH_MAX];
+
+/* Set (or with NULL clear) that name. tmt-cc knows the command line; without it line_name() derives
+   the name from the working directory. */
+void tmt_instrument_set_source_name(const char *path) {
+  int n = snprintf(g_source_name, sizeof(g_source_name), "%s", path ? path : "");
+  if (n < 0 || (size_t)n >= sizeof(g_source_name)) g_source_name[0] = '\0';
+}
+
+/* The name for #line of a source at rel under the project: as the command gave it when known, else
+   relative to the working directory when it lies below it (cd src && cc -c a.c), else absolute (an
+   out-of-source build names it so) */
+static void line_name(const char *rel, char out[PATH_MAX]) {
+  if (g_source_name[0]) {
+    snprintf(out, PATH_MAX, "%s", g_source_name);
+    return;
+  }
+  snprintf(out, PATH_MAX, "%s", rel);
+  const char *env = getenv("TMT_PROJECT_ROOT");
+  char root[PATH_MAX], cwd[PATH_MAX], path[PATH_MAX];
+  if (!env || !env[0] || rel[0] == '/' || !realpath(env, root) || !getcwd(cwd, sizeof(cwd)) || strcmp(root, cwd) == 0) return;
+  int n = snprintf(path, sizeof(path), "%s/%s", strcmp(root, "/") == 0 ? "" : root, rel);
+  if (n < 0 || (size_t)n >= sizeof(path)) return;
+  size_t len = strlen(cwd);
+  bool below = strncmp(path, cwd, len) == 0 && path[len] == '/';
+  snprintf(out, PATH_MAX, "%s", below ? path + len + 1 : path);
 }
 
 /*
@@ -255,11 +286,21 @@ int tmt_instrument_source(const char *src, size_t src_len,
   /* The runtime header then includes no system header (see tmt_c_rt.h) */
   sb_append_str(&final_src, "#define TMT_RT_INSTRUMENTED_TU 1\n#include \"tmt_c_rt.h\"\n#undef TMT_RT_INSTRUMENTED_TU\n");
   if (sites->count > 0 && sites->items[0].file[0]) {
-    sb_appendf(&final_src, "#line 1 \"%s\"\n", sites->items[0].file);
+    char name[PATH_MAX];
+    line_name(sites->items[0].file, name);
+    sb_append_str(&final_src, "#line 1 \"");
+    for (const char *c = name; *c; c++) {
+      if (*c == '"' || *c == '\\') sb_append(&final_src, "\\", 1);
+      sb_append(&final_src, c, 1);
+    }
+    sb_append_str(&final_src, "\"\n");
   } else {
     sb_append_str(&final_src, "#line 1\n");
   }
-  sb_append(&final_src, (const char *)patched, written);
+  /* A UTF-8 byte order mark is one at the start of a file only, and the source is not at it any more
+     (no site starts before it: the text there is as it was) */
+  size_t bom = written >= 3 && memcmp(patched, "\xef\xbb\xbf", 3) == 0 ? 3 : 0;
+  sb_append(&final_src, (const char *)patched + bom, written - bom);
   free(patched);
 
   sb_appendf(&final_src,
@@ -270,8 +311,8 @@ int tmt_instrument_source(const char *src, size_t src_len,
     "\nstatic const char tmt_rt_tu_mark_%016" PRIx64 "[] = \"tmt-c-\" \"instrumented-tu:%08x\";\n"
     "__attribute__((constructor)) static void tmt_rt_tu_reg_%016" PRIx64 "(void) { "
     "(void)*(volatile const char *)tmt_rt_tu_mark_%016" PRIx64 "; "
-    "tmt_rt_register_build((tmt_rt_u64)0x%016" PRIx64 "ULL, %uu); }\n",
-    build_id, base_site_id, build_id, build_id, build_id, (uint32_t)sites->count);
+    "tmt_rt_register_build((tmt_rt_u64)0x%08xu << 32 | 0x%08xu, %uu); }\n", /* no ULL: C89 has none */
+    build_id, base_site_id, build_id, build_id, (uint32_t)(build_id >> 32), (uint32_t)build_id, (uint32_t)sites->count);
 
   *out_src = final_src.data;
   *out_len = final_src.len;
@@ -543,9 +584,66 @@ static char *block_line_comments(const char *src, size_t s0, size_t s1, const ch
   return out;
 }
 
+/* A replacement too long for its record names parts of the expression by their offsets in it,
+   "r->first <marker 8:293> > 99", and is put together from the source when it is written.
+   An expression that holds the marker itself is never recorded as it is (render_replacement). */
+#define SLICE_OPEN "/*...expr["
+#define SLICE_FMT SLICE_OPEN "%u:%u]...*/"
+
+/* The replacement with its slices filled in from the expression's source text, or NULL when one does
+   not lie in it (or out of memory). *sliced: it had any */
+static char *fill_slices(const char *expr, size_t elen, const char *repl, bool *sliced) {
+  tmt_strbuf sb;
+  sb_init(&sb);
+  *sliced = false;
+  bool ok = sb_append_str(&sb, "") == 0;
+  while (ok && *repl) {
+    const char *at = strstr(repl, SLICE_OPEN);
+    ok = sb_append(&sb, repl, at ? (size_t)(at - repl) : strlen(repl)) == 0;
+    if (!at) break;
+    unsigned a = 0, b = 0;
+    int n = 0;
+    ok = ok && sscanf(at, SLICE_FMT "%n", &a, &b, &n) == 2 && n > 0 && a <= b && b <= elen &&
+         sb_append(&sb, expr + a, b - a) == 0;
+    *sliced = true;
+    repl = at + n;
+  }
+  if (ok && sb.data) return sb.data;
+  sb_free(&sb);
+  return NULL;
+}
+
+/* Whether text can be cut before t[at] without parting a token, a literal or a comment */
+static bool token_boundary(const char *t, size_t n, size_t at) {
+  if (at == 0 || at >= n) return true;
+  for (size_t k = 0; k < at;) {
+    size_t j = skip_literal(t, k, n);
+    if (j == k && t[k] == '/' && k + 1 < n && t[k + 1] == '/') {
+      while (j < n && t[j] != '\n') j++;
+      if (at <= j) return false; /* also at its end: what follows would join the comment */
+    }
+    if (j == k) j += splice_len(t, k, n);
+    if (j == k) j++;
+    if (at < j) return false;
+    k = j;
+  }
+  char a = t[at - 1], b = t[at];
+#define TOKEN_CH(c) (isalnum((unsigned char)(c)) || (c) == '_' || (c) == '.' || (unsigned char)(c) >= 0x80)
+#define PUNCT_CH(c) (strchr("+-*/%&|^<>=!:#?", (c)) != NULL)
+  if (TOKEN_CH(a) && (TOKEN_CH(b) || b == '"' || b == '\'')) return false; /* L"x" is one token */
+  if (PUNCT_CH(a) && PUNCT_CH(b)) return false;
+  /* the sign of an exponent: 1e+5 */
+  if (strchr("eEpP", a) && (b == '+' || b == '-')) return false;
+  if ((a == '+' || a == '-') && at > 1 && strchr("eEpP", t[at - 2]) && TOKEN_CH(b)) return false;
+#undef TOKEN_CH
+#undef PUNCT_CH
+  return true;
+}
+
+/* A replacement that fills its record may have been cut off there. (An expression cut off in its own
+   record is read from the source.) */
 bool tmt_mutant_texts_whole(const tmt_mutant *m) {
-  return strnlen(m->original, sizeof(m->original)) < sizeof(m->original) - 1 &&
-         strnlen(m->replacement, sizeof(m->replacement)) < sizeof(m->replacement) - 1;
+  return strnlen(m->replacement, sizeof(m->replacement)) < sizeof(m->replacement) - 1;
 }
 
 int tmt_apply_single_source_mutant(const char *src, size_t src_len,
@@ -553,29 +651,38 @@ int tmt_apply_single_source_mutant(const char *src, size_t src_len,
   uint32_t starts[1] = { m->start_off };
   uint32_t ends[1] = { m->end_off };
   uint32_t roffs[1] = { 0 };
-  uint32_t rlens[1] = { (uint32_t)strlen(m->replacement) };
-  const char *repl = m->replacement;
+  uint32_t rlens[1] = { 0 };
   /* When the source span is the recorded expression (line breaks aside), write only the part
      where the replacement differs from it: line breaks and comments in the expression stay, so
      "x < // why\n 10" becomes "x <= // why\n 10", not a "10" inside the comment */
   size_t olen = strlen(m->original);
-  /* A text that fills its record may have been cut off there (an expression longer than the record,
-     or a replacement that did not fit): what it would write is not known, so the rewrite is refused */
+  /* What a cut-off replacement would write is not known, so the rewrite is refused */
   if (!tmt_mutant_texts_whole(m)) return -1;
   size_t span = m->end_off >= m->start_off && m->end_off <= src_len ? (size_t)(m->end_off - m->start_off) : 0;
-  bool same = span > 0 && span == olen;
-  for (size_t i = 0; same && i < olen; i++) same = flat_char(src[m->start_off + i]) == flat_char(m->original[i]);
+  const char *orig = src + (span > 0 ? m->start_off : 0);
+  /* A record that is full holds the beginning of a longer expression (a character of several bytes that
+     did not fit is left out whole) */
+  bool same = span > 0 && (span == olen || (span > olen && olen >= sizeof(m->original) - 4));
+  for (size_t i = 0; same && i < olen; i++) same = flat_char(orig[i]) == flat_char(m->original[i]);
   /* A recorded text that is not the source's (the record drops what a terminal would misread, such
      as a bidirectional control in a string): a rewrite from it would change that text too */
   if (!same) return -1;
+  bool sliced = false;
+  char *filled = fill_slices(orig, span, m->replacement, &sliced);
+  if (!filled) return -1;
+  const char *repl = filled;
   {
-    size_t rlen = rlens[0];
+    size_t rlen = strlen(repl);
     size_t pre = 0;
-    while (pre < olen && pre < rlen && flat_char(m->original[pre]) == flat_char(repl[pre])) pre++;
+    while (pre < span && pre < rlen && flat_char(orig[pre]) == flat_char(repl[pre])) pre++;
     size_t post = 0;
-    while (post < olen - pre && post < rlen - pre &&
-           flat_char(m->original[olen - 1 - post]) == flat_char(repl[rlen - 1 - post])) {
+    while (post < span - pre && post < rlen - pre && flat_char(orig[span - 1 - post]) == flat_char(repl[rlen - 1 - post])) {
       post++;
+    }
+    /* Line breaks go after the written part (below): not into a name its end shares with the
+       expression's ("n1 +<line break>area(w, h1)" as "(n" + line break + "1)") */
+    if (memchr(orig + pre, '\n', span - post - pre)) {
+      while (post > 0 && !token_boundary(repl, rlen, rlen - post)) post--;
     }
     starts[0] = m->start_off + (uint32_t)pre;
     ends[0] = m->end_off - (uint32_t)post;
@@ -593,10 +700,14 @@ int tmt_apply_single_source_mutant(const char *src, size_t src_len,
       lost += src[k] == '\n';
       flattened |= src[k] == '\n' || src[k] == '\r' || src[k] == '\t';
     }
-    if (flattened) {
+    /* (filled in from the source, it has the source's own line breaks, comments and splices) */
+    if (flattened && !sliced) {
       size_t slen = 0;
       spliced = restore_splices(src, starts[0], ends[0], repl, rlens[0], &slen);
-      if (!spliced) return -1;
+      if (!spliced) {
+        free(filled);
+        return -1;
+      }
       repl = spliced;
       rlens[0] = (uint32_t)slen;
     }
@@ -608,13 +719,19 @@ int tmt_apply_single_source_mutant(const char *src, size_t src_len,
         if (memcmp(repl + k, "__LINE__", 8) == 0 ||
             (k + 14 <= rlens[0] && memcmp(repl + k, "__builtin_LINE", 14) == 0)) {
           free(spliced);
+          free(filled);
           return -1;
         }
       }
-      size_t wlen = 0;
-      with_breaks = block_line_comments(src, starts[0], ends[0], repl, rlens[0], lost, &wlen);
+      size_t wlen = rlens[0];
+      if (!sliced) {
+        with_breaks = block_line_comments(src, starts[0], ends[0], repl, rlens[0], lost, &wlen);
+      } else if ((with_breaks = (char *)malloc(wlen + lost + 1)) != NULL) {
+        memcpy(with_breaks, repl, wlen);
+      }
       if (!with_breaks) {
         free(spliced);
+        free(filled);
         return -1;
       }
       memset(with_breaks + wlen, '\n', lost);
@@ -646,6 +763,7 @@ int tmt_apply_single_source_mutant(const char *src, size_t src_len,
       if (!spaced) {
         free(with_breaks);
         free(spliced);
+        free(filled);
         return -1;
       }
       size_t w = 0;
@@ -666,6 +784,7 @@ int tmt_apply_single_source_mutant(const char *src, size_t src_len,
   if (!dst) {
     free(with_breaks);
     free(spliced);
+    free(filled);
     free(spaced);
     return -1;
   }
@@ -675,6 +794,7 @@ int tmt_apply_single_source_mutant(const char *src, size_t src_len,
     1, starts, ends, roffs, rlens, dst, needed);
   free(with_breaks);
   free(spliced);
+  free(filled);
   free(spaced);
   if (written == TmtCPatch_patch_invalid) {
     free(dst);
@@ -721,21 +841,83 @@ static void push_mutant(tmt_mutant_list *out, const tmt_site *s, uint64_t build_
   } else if (s->ignore_spec[0]) {
     m.ignore_unmatched = 1;
   }
-  tmt_compute_mutant_id(m.file, m.enclosing_fn, m.original, s->occurrence,
-                        tmt_rule_name(rule), m.replacement, m.id);
+  char id_rule[96];
+  snprintf(id_rule, sizeof(id_rule), "%s", tmt_rule_name(rule));
+  if (strstr(m.replacement, SLICE_OPEN)) {
+    /* The texts show a part of the expression only: what the mutant does goes into its id too (the
+       ids of those written in full stay what they were) */
+    snprintf(id_rule, sizeof(id_rule), "%s#%u:%" PRIx64, tmt_rule_name(rule), mut_op, param_u64);
+  }
+  tmt_compute_mutant_id(m.file, m.enclosing_fn, m.original, s->occurrence, id_rule, m.replacement, m.id);
   tmt_mutant_list_push(out, &m);
 }
 
-static void replace_op_in_expr(const tmt_site *s, const char *new_op, char *out, size_t cap) {
-  size_t olen = strlen(s->expr_text);
-  if (s->op_start_off >= s->start_off && s->op_end_off <= s->end_off &&
-      s->op_end_off - s->start_off <= olen) {
-    size_t pre = s->op_start_off - s->start_off;
-    size_t post = s->op_end_off - s->start_off;
-    snprintf(out, cap, "%.*s%s%s", (int)pre, s->expr_text, new_op, s->expr_text + post);
-  } else {
-    snprintf(out, cap, "%s", new_op);
+/* A piece of a replacement: a text, or (text NULL) the expression's bytes [a, b) */
+typedef struct {
+  const char *text;
+  uint32_t a, b;
+} repl_part;
+#define LIT(t) { (t), 0, 0 }
+#define SRC(from, to) { NULL, (from) - s->start_off, (to) - s->start_off }
+
+/* Puts a replacement together. When it does not fit its record, or a part lies beyond what the site
+   records of a long expression, the longer parts are named by their offsets (SLICE_FMT); whether it
+   does is decided by offsets alone, so that a scan and the record read back agree on the id. */
+static bool render_replacement(const tmt_site *s, const repl_part *parts, size_t n, char *out, size_t cap) {
+  const char *expr = s->expr_text;
+  uint32_t held = (uint32_t)strlen(expr), span = s->end_off - s->start_off;
+  bool cut = span >= sizeof(s->expr_text);
+  if (cut && held > sizeof(s->expr_text) - 4) held = sizeof(s->expr_text) - 4; /* its last character may be cut */
+  bool named = cut || strstr(expr, SLICE_OPEN) != NULL;
+  size_t total = 0;
+  for (size_t i = 0; i < n; i++) {
+    if (!parts[i].text && parts[i].a > parts[i].b) return false;
+    total += parts[i].text ? strlen(parts[i].text) : parts[i].b - parts[i].a;
   }
+  named = named || total >= cap - 1;
+  size_t len = 0;
+  bool headed = false;
+  for (size_t i = 0; i < n; i++) {
+    int w;
+    if (parts[i].text) {
+      w = snprintf(out + len, cap - len, "%s", parts[i].text);
+    } else {
+      uint32_t a = parts[i].a < held || named ? parts[i].a : held, b = parts[i].b < held || named ? parts[i].b : held;
+      uint32_t shown = b;
+      if (named) {
+        /* Written out only where line breaks read as spaces change nothing: no comment, literal or
+           splice. The first long part shows how it begins */
+        uint32_t most = b - a <= 24 ? b : headed ? a : a + 32;
+        shown = a;
+        while (shown < most && shown < held && !strchr("/\\\"'", expr[shown])) shown++;
+        while (shown < b && shown > a && ((unsigned char)expr[shown] & 0xc0) == 0x80) shown--;
+        if (b - a <= 24 && shown < b) shown = a;
+        headed = headed || b - a > 24;
+      }
+      w = shown == b ? snprintf(out + len, cap - len, "%.*s", (int)(b - a), expr + (a < held ? a : held))
+                     : snprintf(out + len, cap - len, "%.*s" SLICE_FMT, (int)(shown - a), expr + (a < held ? a : held), shown, b);
+    }
+    if (w < 0 || (size_t)w >= cap - len) return false;
+    len += (size_t)w;
+  }
+  return len > 0 && len < cap - 1;
+}
+
+/* The expression with new_op for its operator */
+static bool replace_op_in_expr(const tmt_site *s, const char *new_op, char *out, size_t cap) {
+  if (s->op_start_off < s->start_off || s->op_end_off < s->op_start_off || s->op_end_off > s->end_off) {
+    snprintf(out, cap, "%s", new_op);
+    return true;
+  }
+  const repl_part parts[] = { SRC(s->start_off, s->op_start_off), LIT(new_op), SRC(s->op_end_off, s->end_off) };
+  return render_replacement(s, parts, 3, out, cap);
+}
+
+/* before, the expression's part [a, b), after */
+static bool wrap_part(const tmt_site *s, const char *before, uint32_t a, uint32_t b, const char *after, char *out, size_t cap) {
+  if (a < s->start_off || b <= a || b > s->end_off) return false;
+  const repl_part parts[] = { LIT(before), SRC(a, b), LIT(after) };
+  return render_replacement(s, parts, 3, out, cap);
 }
 
 int tmt_margin_source_form(const tmt_mutant *m, char *out, size_t cap) {
@@ -743,7 +925,7 @@ int tmt_margin_source_form(const tmt_mutant *m, char *out, size_t cap) {
       m->orig_op < TMT_OP_LT || m->orig_op > TMT_OP_GE || (m->mut_op_or_mode != 1u && m->mut_op_or_mode != 2u)) {
     return -1;
   }
-  if (!tmt_mutant_texts_whole(m)) return -1;
+  if (!tmt_mutant_texts_whole(m) || strstr(m->replacement, SLICE_OPEN)) return -1;
   const char *orig = m->original;
   size_t olen = strlen(orig);
   /* An expression a comment cuts: the form puts it on one line. (One cut at the record's length
@@ -821,38 +1003,34 @@ int tmt_margin_source_form(const tmt_mutant *m, char *out, size_t cap) {
   return n > 0 && (size_t)n < cap && (size_t)n < sizeof(m->replacement) - 1 ? 0 : -1;
 }
 
-/* The text of [a, b) of the site's expression (empty when it does not lie in it) */
-static int site_part(const tmt_site *s, uint32_t a, uint32_t b, const char **text) {
-  size_t olen = strlen(s->expr_text);
-  if (a < s->start_off || b < a || b - s->start_off > olen) return -1;
-  *text = s->expr_text + (a - s->start_off);
-  return (int)(b - a);
-}
-
 /* The operator swapped where it is written, with a blank on a side where it touches another
    character (a+-b as a - -b, not a--b): for operators of the same precedence and associativity,
    whose operands then group as before; comments, line breaks and columns stay */
 static bool swap_op_in_place(const tmt_site *s, const char *op, char *out, size_t cap) {
-  size_t olen = strlen(s->expr_text);
-  if (s->op_start_off < s->start_off || s->op_end_off <= s->op_start_off || s->op_end_off - s->start_off > olen) {
-    return false;
-  }
+  size_t olen = strlen(s->expr_text), span = s->end_off - s->start_off;
+  if (s->op_start_off < s->start_off || s->op_end_off <= s->op_start_off || s->op_end_off > s->end_off) return false;
   size_t pre = s->op_start_off - s->start_off, post = s->op_end_off - s->start_off;
-  bool lpad = pre > 0 && !isspace((unsigned char)s->expr_text[pre - 1]);
-  bool rpad = post < olen && !isspace((unsigned char)s->expr_text[post]);
-  int n = snprintf(out, cap, "%.*s%s%s%s%s", (int)pre, s->expr_text, lpad ? " " : "", op, rpad ? " " : "",
-                   s->expr_text + post);
-  return n > 0 && (size_t)n < cap;
+  /* beyond the record of a long expression: a blank does no harm */
+  bool lpad = pre > 0 && (pre > olen || !isspace((unsigned char)s->expr_text[pre - 1]));
+  bool rpad = post < span && (post >= olen || !isspace((unsigned char)s->expr_text[post]));
+  const repl_part parts[] = { SRC(s->start_off, s->op_start_off), LIT(lpad ? " " : ""), LIT(op), LIT(rpad ? " " : ""),
+                              SRC(s->op_end_off, s->end_off) };
+  return render_replacement(s, parts, 5, out, cap);
 }
 
 /* "((L) op (R))": the operands as they are written, grouped as the original groups them */
 static bool binary_form(const tmt_site *s, const char *op, char *out, size_t cap) {
-  const char *l = NULL, *r = NULL;
-  int ll = site_part(s, s->lhs_start_off, s->lhs_end_off, &l);
-  int rl = site_part(s, s->rhs_start_off, s->rhs_end_off, &r);
-  if (ll <= 0 || rl <= 0) return false;
-  int n = snprintf(out, cap, "((%.*s) %s (%.*s))", ll, l, op, rl, r);
-  return n > 0 && (size_t)n < cap;
+  if (s->lhs_start_off < s->start_off || s->lhs_end_off <= s->lhs_start_off || s->rhs_start_off < s->lhs_end_off ||
+      s->rhs_end_off <= s->rhs_start_off || s->rhs_end_off > s->end_off) return false;
+  const repl_part parts[] = { LIT("(("), SRC(s->lhs_start_off, s->lhs_end_off), LIT(") "), LIT(op), LIT(" ("),
+                              SRC(s->rhs_start_off, s->rhs_end_off), LIT("))") };
+  return render_replacement(s, parts, 7, out, cap);
+}
+
+/* The operator a TMT_SRC_* code stands for */
+static const char *src_op_text(uint32_t kind) {
+  static const char *const names[] = { "", "+", "-", "*", "/", "%", "&", "|", "^", "<<", ">>" };
+  return kind < sizeof(names) / sizeof(names[0]) ? names[kind] : "";
 }
 
 /* The rules judged by rebuilding the source (none has a probe) */
@@ -875,10 +1053,8 @@ static void expand_source_rule(const tmt_site *s, uint64_t build_id, tmt_mutant_
       snprintf(desc, sizeof(desc), "replace %s with %s", from, to);
       push_mutant(out, s, build_id, TMT_RULE_ARITH_OP, 1u, 0, repl, desc, false);
     }
-    const char *l = NULL;
-    int ll = site_part(s, s->lhs_start_off, s->lhs_end_off, &l);
-    if ((kind == TMT_SRC_ADD || kind == TMT_SRC_SUB) && !rptr && ll > 0) {
-      snprintf(repl, sizeof(repl), "(%.*s)", ll, l);
+    if ((kind == TMT_SRC_ADD || kind == TMT_SRC_SUB) && !rptr &&
+        wrap_part(s, "(", s->lhs_start_off, s->lhs_end_off, ")", repl, sizeof(repl))) {
       snprintf(desc, sizeof(desc), "drop the right operand of %s", from);
       push_mutant(out, s, build_id, TMT_RULE_ARITH_OP, 2u, 0, repl, desc, false);
     }
@@ -897,23 +1073,18 @@ static void expand_source_rule(const tmt_site *s, uint64_t build_id, tmt_mutant_
     }
   } else if (s->rule == TMT_RULE_UNARY_OP) {
     /* the operator goes: -x and ~x become x, !x becomes !!x (an int still) */
-    const char *x = NULL;
-    int xl = site_part(s, s->lhs_start_off, s->lhs_end_off, &x);
-    if (xl <= 0) return;
-    if (s->op == 3u) snprintf(repl, sizeof(repl), "(!!(%.*s))", xl, x);
-    else snprintf(repl, sizeof(repl), "(%.*s)", xl, x);
+    if (!wrap_part(s, s->op == 3u ? "(!!(" : "(", s->lhs_start_off, s->lhs_end_off, s->op == 3u ? "))" : ")", repl,
+                   sizeof(repl))) return;
     snprintf(desc, sizeof(desc), "drop unary %s", s->op == 1u ? "-" : s->op == 2u ? "~" : "!");
     push_mutant(out, s, build_id, TMT_RULE_UNARY_OP, s->op, 0, repl, desc, false);
   } else if (s->rule == TMT_RULE_MEMCPY_LENGTH) {
     if (strstr(s->expr_text, "__tmt_copy_len")) return;
-    int n = snprintf(repl, sizeof(repl),
-                     "(__extension__ ({ __typeof__(sizeof(0)) __tmt_copy_len = (%s); "
-                     "__tmt_copy_len - (__tmt_copy_len != 0); }))", s->expr_text);
-    if (n < 0 || (size_t)n >= sizeof(repl) - 1) return;
+    if (!wrap_part(s, "(__extension__ ({ __typeof__(sizeof(0)) __tmt_copy_len = (", s->start_off, s->end_off,
+                   "); __tmt_copy_len - (__tmt_copy_len != 0); }))", repl, sizeof(repl))) return;
     push_mutant(out, s, build_id, TMT_RULE_MEMCPY_LENGTH, s->op, 0, repl,
                 "shorten a nonzero memcpy length by one byte", false);
   } else if (s->rule == TMT_RULE_INC_DEC) {
-    replace_op_in_expr(s, s->op == 1u ? "--" : "++", repl, sizeof(repl));
+    if (!replace_op_in_expr(s, s->op == 1u ? "--" : "++", repl, sizeof(repl))) return;
     push_mutant(out, s, build_id, TMT_RULE_INC_DEC, s->op, 0, repl,
                 s->op == 1u ? "replace ++ with --" : "replace -- with ++", false);
   } else if (s->rule == TMT_RULE_COMPOUND_ASSIGN) {
@@ -924,9 +1095,8 @@ static void expand_source_rule(const tmt_site *s, uint64_t build_id, tmt_mutant_
                      kind == TMT_SRC_XOR ? "|=" : kind == TMT_SRC_SHL ? ">>=" :
                      kind == TMT_SRC_SHR ? "<<=" : NULL;
     if (!to || s->op_end_off <= s->op_start_off) return;
-    replace_op_in_expr(s, to, repl, sizeof(repl));
-    snprintf(desc, sizeof(desc), "replace %.*s with %s", (int)(s->op_end_off - s->op_start_off),
-             s->expr_text + (s->op_start_off - s->start_off), to);
+    if (!replace_op_in_expr(s, to, repl, sizeof(repl))) return;
+    snprintf(desc, sizeof(desc), "replace %s= with %s", src_op_text(kind), to);
     push_mutant(out, s, build_id, TMT_RULE_COMPOUND_ASSIGN, 1u, 0, repl, desc, false);
   } else if (s->rule == TMT_RULE_COND_CONST) {
     /* A direct boolean argument (3 true, 4 false) has one type-preserving flip. */
@@ -943,8 +1113,7 @@ static void expand_source_rule(const tmt_site *s, uint64_t build_id, tmt_mutant_
     if (s->op != 2u) {
       push_mutant(out, s, build_id, TMT_RULE_COND_CONST, 2u, 0, "0", "replace the condition with 0 (always false)", false);
     }
-    if (strlen(s->expr_text) <= sizeof(repl) - 4) {
-      snprintf(repl, sizeof(repl), "!(%.*s)", (int)sizeof(repl) - 4, s->expr_text);
+    if (wrap_part(s, "!(", s->start_off, s->end_off, ")", repl, sizeof(repl))) {
       push_mutant(out, s, build_id, TMT_RULE_COND_NEGATE, 1u, 0, repl, "negate the condition", false);
     }
   } else if (s->rule == TMT_RULE_RETURN_VALUE) {
@@ -963,7 +1132,7 @@ static void expand_source_rule(const tmt_site *s, uint64_t build_id, tmt_mutant_
     push_mutant(out, s, build_id, TMT_RULE_STMT_REMOVE, 1u, 0, "(void)0", "remove the statement", false);
   } else if (s->rule == TMT_RULE_MACRO_SWAP) {
     if (!s->alt_text[0] || s->op_end_off <= s->op_start_off) return;
-    replace_op_in_expr(s, s->alt_text, repl, sizeof(repl));
+    if (!replace_op_in_expr(s, s->alt_text, repl, sizeof(repl))) return;
     snprintf(desc, sizeof(desc), "replace macro %.*s with %s",
              (int)(s->op_end_off - s->op_start_off), s->expr_text + (s->op_start_off - s->start_off),
              s->alt_text);
@@ -980,14 +1149,14 @@ void tmt_expand_site_mutants(const tmt_site *s, uint64_t build_id, int profile,
   if (s->rule == TMT_RULE_CMP_BOUNDARY || s->rule == TMT_RULE_CMP_NEGATION) {
     if (s->op >= TMT_OP_LT && s->op <= TMT_OP_GE && s->dom != TMT_DOM_PTR) {
       uint32_t flipped = TmtCTypes_flip_cmp_op(s->op);
-      replace_op_in_expr(s, tmt_op_symbol(flipped), repl, sizeof(repl));
       snprintf(desc, sizeof(desc), "replace %s with %s", tmt_op_symbol(s->op), tmt_op_symbol(flipped));
-      push_mutant(out, s, build_id, TMT_RULE_CMP_BOUNDARY, flipped, 0, repl, desc, probe);
+      if (replace_op_in_expr(s, tmt_op_symbol(flipped), repl, sizeof(repl)))
+        push_mutant(out, s, build_id, TMT_RULE_CMP_BOUNDARY, flipped, 0, repl, desc, probe);
     }
     uint32_t neg = TmtCTypes_negate_cmp_op(s->op);
-    replace_op_in_expr(s, tmt_op_symbol(neg), repl, sizeof(repl));
     snprintf(desc, sizeof(desc), "replace %s with %s", tmt_op_symbol(s->op), tmt_op_symbol(neg));
-    push_mutant(out, s, build_id, TMT_RULE_CMP_NEGATION, neg, 0, repl, desc, probe);
+    if (replace_op_in_expr(s, tmt_op_symbol(neg), repl, sizeof(repl)))
+      push_mutant(out, s, build_id, TMT_RULE_CMP_NEGATION, neg, 0, repl, desc, probe);
 
     /* Constant integer threshold K-1 / K+1 (checked in common type T before generating) */
     if (profile == TMT_PROFILE_LOGIC) {
@@ -1014,91 +1183,79 @@ void tmt_expand_site_mutants(const tmt_site *s, uint64_t build_id, int profile,
         if (k < UINT64_MAX) { can_inc = true; k_inc = k + 1ULL; }
       }
 
-      size_t lhs_len = (s->op_end_off >= s->start_off) ? (s->op_end_off - s->start_off) : 0;
-      if (lhs_len > strlen(s->expr_text)) lhs_len = strlen(s->expr_text);
-      if (can_dec) {
-        char lit[64];
-        tmt_format_literal(s->dom, k_dec, lit, sizeof(lit));
-        snprintf(repl, sizeof(repl), "%.*s %s", (int)lhs_len, s->expr_text, lit);
-        snprintf(desc, sizeof(desc), "decrement threshold to %s", lit);
-        push_mutant(out, s, build_id, TMT_RULE_INT_THRESHOLD, s->op, k_dec, repl, desc, probe);
-      }
-      if (can_inc) {
-        char lit[64];
-        tmt_format_literal(s->dom, k_inc, lit, sizeof(lit));
-        snprintf(repl, sizeof(repl), "%.*s %s", (int)lhs_len, s->expr_text, lit);
-        snprintf(desc, sizeof(desc), "increment threshold to %s", lit);
-        push_mutant(out, s, build_id, TMT_RULE_INT_THRESHOLD, s->op, k_inc, repl, desc, probe);
+      for (int inc = 0; inc < 2; inc++) {
+        if (!(inc ? can_inc : can_dec)) continue;
+        char lit[65] = " ";
+        tmt_format_literal(s->dom, inc ? k_inc : k_dec, lit + 1, sizeof(lit) - 1);
+        snprintf(desc, sizeof(desc), "%s threshold to %s", inc ? "increment" : "decrement", lit + 1);
+        if (wrap_part(s, "", s->start_off, s->op_end_off, lit, repl, sizeof(repl)))
+          push_mutant(out, s, build_id, TMT_RULE_INT_THRESHOLD, s->op, inc ? k_inc : k_dec, repl, desc, probe);
       }
     } else if (!s->rhs_is_const && s->op >= TMT_OP_LT && s->op <= TMT_OP_GE &&
                s->dom >= TMT_DOM_I32 && s->dom <= TMT_DOM_U64 &&
                (probe || (source_margins && !s->skip_reason[0]))) {
       /* Variable RHS margin: cast RHS to the exact common comparison type T so probe & source match */
-      size_t lhs_len = (s->op_end_off >= s->start_off) ? (s->op_end_off - s->start_off) : 0;
-      size_t roff = (s->rhs_start_off >= s->start_off) ? (s->rhs_start_off - s->start_off) : 0;
-      size_t rlen = (s->rhs_end_off >= s->rhs_start_off) ? (s->rhs_end_off - s->rhs_start_off) : 0;
-      size_t elen = strlen(s->expr_text);
       const char *cast_ty = (s->dom == TMT_DOM_I32) ? "int" :
                             (s->dom == TMT_DOM_U32) ? "unsigned int" :
                             (s->dom == TMT_DOM_I64) ? "long long" : "unsigned long long";
       const char *one_lit = (s->dom == TMT_DOM_I32) ? "1" :
                             (s->dom == TMT_DOM_U32) ? "1U" :
                             (s->dom == TMT_DOM_I64) ? "1LL" : "1ULL";
-      if (lhs_len <= elen && roff + rlen <= elen && rlen > 0) {
-        snprintf(repl, sizeof(repl), "%.*s ((%s)(%.*s) - %s)",
-                 (int)lhs_len, s->expr_text, cast_ty, (int)rlen, s->expr_text + roff, one_lit);
-        push_mutant(out, s, build_id, TMT_RULE_CMP_MARGIN, 1u, 0, repl, "variable RHS margin -1", probe);
-        snprintf(repl, sizeof(repl), "%.*s ((%s)(%.*s) + %s)",
-                 (int)lhs_len, s->expr_text, cast_ty, (int)rlen, s->expr_text + roff, one_lit);
-        push_mutant(out, s, build_id, TMT_RULE_CMP_MARGIN, 2u, 0, repl, "variable RHS margin +1", probe);
+      /* a long one has no overflow-free source form (tmt_margin_source_form): probes only */
+      bool held = s->end_off - s->start_off < sizeof(s->expr_text);
+      if ((held || probe) && s->op_end_off > s->start_off && s->rhs_start_off >= s->op_end_off &&
+          s->rhs_end_off > s->rhs_start_off && s->rhs_end_off <= s->end_off) {
+        char open[32], close[2][16];
+        snprintf(open, sizeof(open), " ((%s)(", cast_ty);
+        snprintf(close[0], sizeof(close[0]), ") - %s)", one_lit);
+        snprintf(close[1], sizeof(close[1]), ") + %s)", one_lit);
+        for (uint32_t inc = 0; inc < 2; inc++) {
+          const repl_part parts[] = { SRC(s->start_off, s->op_end_off), LIT(open), SRC(s->rhs_start_off, s->rhs_end_off),
+                                      LIT(close[inc]) };
+          if (render_replacement(s, parts, 4, repl, sizeof(repl)))
+            push_mutant(out, s, build_id, TMT_RULE_CMP_MARGIN, inc + 1u, 0, repl,
+                        inc ? "variable RHS margin +1" : "variable RHS margin -1", probe);
+        }
       }
     }
   } else if (s->rule == TMT_RULE_LOGICAL_OP) {
     const char *flip = (s->op == 1u) ? "||" : "&&";
-    replace_op_in_expr(s, flip, repl, sizeof(repl));
+    snprintf(desc, sizeof(desc), "replace %s with %s", s->op == 1u ? "&&" : "||", flip);
     /* Flipping an outer && leaves an inner && beside ||, rejected by -Werror=parentheses.
        Keep the spelling of simple flips, which is also part of the mutant ID. */
-    if (s->op != 1u || strstr(repl, "&&")) {
+    size_t elen = strlen(s->expr_text), pre = s->op_start_off - s->start_off, post = s->op_end_off - s->start_off;
+    const char *inner = strstr(s->expr_text, "&&");
+    while (inner && (size_t)(inner - s->expr_text) < post && (size_t)(inner - s->expr_text) + 2 > pre) {
+      inner = strstr(inner + 1, "&&"); /* the operator itself */
+    }
+    bool wrap = s->op != 1u || inner || elen < s->end_off - s->start_off;
+    bool operands = s->lhs_start_off >= s->start_off && s->lhs_end_off > s->lhs_start_off &&
+                    s->op_start_off >= s->lhs_end_off && s->rhs_start_off >= s->op_end_off &&
+                    s->rhs_end_off > s->rhs_start_off && s->rhs_end_off <= s->end_off;
+    bool made;
+    if (wrap && operands) {
       /* The outer || of a || b || c written as "a || b && c" would read a || (b && c): both
          operands are parenthesized, (a || b) && (c), as the probe evaluates them. Always: a || may
          hide in either as "or" (<iso646.h>) or in a macro (#define EITHER a || b), where nothing
-         in the text shows it. "||" and "&&" have one length, so the operands stand where they did */
-      size_t lo = s->lhs_start_off - s->start_off;
-      size_t ll = (s->lhs_end_off > s->lhs_start_off) ? (size_t)(s->lhs_end_off - s->lhs_start_off) : 0;
-      size_t ro = s->rhs_start_off - s->start_off;
-      size_t rl_ = (s->rhs_end_off > s->rhs_start_off) ? (size_t)(s->rhs_end_off - s->rhs_start_off) : 0;
-      size_t total = strlen(repl);
-      if (s->lhs_start_off >= s->start_off && s->rhs_start_off >= s->lhs_end_off && ll > 0 && rl_ > 0 &&
-          lo + ll <= ro && ro + rl_ <= total) {
-        /* cut off when it does not fit: the source rewrite then refuses it */
-        char wrapped[sizeof(repl) + 4];
-        snprintf(wrapped, sizeof(wrapped), "%.*s(%.*s)%.*s(%.*s)%s", (int)lo, repl, (int)ll, repl + lo,
-                 (int)(ro - lo - ll), repl + lo + ll, (int)rl_, repl + ro, repl + ro + rl_);
-        snprintf(repl, sizeof(repl), "%.*s", (int)sizeof(repl) - 1, wrapped);
-      }
+         in the text shows it.
+         Group the entire flip inside a longer chain: an inner || needs it for precedence,
+         an inner && for -Wlogical-op-parentheses. */
+      const repl_part parts[] = { LIT("("), SRC(s->start_off, s->lhs_start_off), LIT("("), SRC(s->lhs_start_off, s->lhs_end_off),
+                                  LIT(")"), SRC(s->lhs_end_off, s->op_start_off), LIT(flip),
+                                  SRC(s->op_end_off, s->rhs_start_off), LIT("("), SRC(s->rhs_start_off, s->rhs_end_off),
+                                  LIT(")"), SRC(s->rhs_end_off, s->end_off), LIT(")") };
+      made = render_replacement(s, parts, sizeof(parts) / sizeof(parts[0]), repl, sizeof(repl));
+    } else {
+      const repl_part parts[] = { LIT("("), SRC(s->start_off, s->op_start_off), LIT(flip), SRC(s->op_end_off, s->end_off), LIT(")") };
+      made = render_replacement(s, parts, sizeof(parts) / sizeof(parts[0]), repl, sizeof(repl));
     }
-    /* Group the entire flip inside a longer chain. An inner || needs it for precedence,
-       an inner && for -Wlogical-op-parentheses. A full record is refused at rewrite time. */
-    char grouped[sizeof(repl) + 2];
-    snprintf(grouped, sizeof(grouped), "(%s)", repl);
-    snprintf(repl, sizeof(repl), "%.*s", (int)sizeof(repl) - 1, grouped);
-    snprintf(desc, sizeof(desc), "replace %s with %s", s->op == 1u ? "&&" : "||", flip);
-    push_mutant(out, s, build_id, TMT_RULE_LOGICAL_OP, 1u, 0, repl, desc, probe);
+    if (made) push_mutant(out, s, build_id, TMT_RULE_LOGICAL_OP, 1u, 0, repl, desc, probe);
 
     /* Logical operand drop: source & probe both use (!!(lhs)) / (!!(rhs)) so values match */
-    size_t llen = (s->lhs_end_off >= s->lhs_start_off && s->lhs_start_off >= s->start_off)
-                  ? (s->lhs_end_off - s->lhs_start_off) : 0;
-    size_t rlen = (s->rhs_end_off >= s->rhs_start_off && s->rhs_start_off >= s->start_off)
-                  ? (s->rhs_end_off - s->rhs_start_off) : 0;
-    size_t loff = s->lhs_start_off - s->start_off;
-    size_t roff = s->rhs_start_off - s->start_off;
-    size_t elen = strlen(s->expr_text);
-    if (loff + llen <= elen && llen > 0) {
-      snprintf(repl, sizeof(repl), "(!!(%.*s))", (int)llen, s->expr_text + loff);
+    if (wrap_part(s, "(!!(", s->lhs_start_off, s->lhs_end_off, "))", repl, sizeof(repl))) {
       push_mutant(out, s, build_id, TMT_RULE_LOGICAL_OPERAND, 2u, 0, repl, "replace logical expr with !!(lhs)", probe);
     }
-    if (roff + rlen <= elen && rlen > 0) {
-      snprintf(repl, sizeof(repl), "(!!(%.*s))", (int)rlen, s->expr_text + roff);
+    if (wrap_part(s, "(!!(", s->rhs_start_off, s->rhs_end_off, "))", repl, sizeof(repl))) {
       push_mutant(out, s, build_id, TMT_RULE_LOGICAL_OPERAND, 3u, 0, repl, "replace logical expr with !!(rhs)", probe);
     }
   } else if (s->rule == TMT_RULE_LOOP_CONTROL) {
