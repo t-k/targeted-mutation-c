@@ -354,6 +354,53 @@ static char *include_runtime_by_path(const char *inst_src, size_t *inst_len, con
   return out;
 }
 
+/* The instrumented unit lies elsewhere than its source, so a quoted #include of the source's own
+   directory is written with its full path. An -iquote of that directory would also be searched for
+   the includes nested in the project's headers, before the -I that the plain compile finds them by.
+   NULL when that cannot be done for every include (a macro names one, __has_include asks for one):
+   the caller then falls back to -iquote */
+static char *include_own_dir_by_path(const char *src, size_t *len, const char *own_dir) {
+  if (strpbrk(own_dir, "\"\\\n\r") || strstr(src, "__has_include") || strstr(src, "__has_embed") ||
+      strstr(src, "include_next")) return NULL;
+  tmt_strbuf out;
+  sb_init(&out);
+  bool ok = true;
+  for (const char *line = src, *next; *line && ok; line = next) {
+    const char *nl = strchr(line, '\n');
+    next = nl ? nl + 1 : line + strlen(line);
+    const char *p = line + strspn(line, " \t");
+    const char *name = NULL, *close_quote = NULL;
+    if (*p == '#') {
+      p += 1 + strspn(p + 1, " \t");
+      size_t word = strspn(p, "abcdefghijklmnopqrstuvwxyz_");
+      if (word == 5 && memcmp(p, "embed", 5) == 0) ok = false;
+      if ((word == 7 && memcmp(p, "include", 7) == 0) || (word == 6 && memcmp(p, "import", 6) == 0)) {
+        p += word + strspn(p + word, " \t");
+        if (*p == '"') {
+          name = p + 1;
+          close_quote = memchr(name, '"', (size_t)(next - name));
+        }
+        if (*p != '<' && !close_quote) ok = false;
+      }
+    }
+    char path[PATH_MAX];
+    int n = close_quote && *name != '/' ? snprintf(path, sizeof(path), "%s/%.*s", own_dir, (int)(close_quote - name), name) : 0;
+    if (n > 0 && (size_t)n < sizeof(path) && access(path, F_OK) == 0) {
+      sb_append(&out, line, (size_t)(name - line));
+      sb_append(&out, path, (size_t)n);
+      sb_append(&out, close_quote, (size_t)(next - close_quote));
+    } else {
+      sb_append(&out, line, (size_t)(next - line));
+    }
+  }
+  if (!ok || !out.data) {
+    sb_free(&out);
+    return NULL;
+  }
+  *len = out.len;
+  return out.data;
+}
+
 static bool has_ext(const char *path, const char *ext) {
   size_t lp = strlen(path), le = strlen(ext);
   return lp > le && strcmp(path + lp - le, ext) == 0;
@@ -1376,15 +1423,14 @@ static void record_inst_failure(const char *workdir, const char *src_path, const
   close(fd);
 }
 
-static void record_compile_failure(const char *workdir, const char *rel_src, const char *first_err) {
-  char reason[640];
-  if (first_err[0]) snprintf(reason, sizeof(reason), "instrumented-compile-failed: %s", first_err);
-  else snprintf(reason, sizeof(reason), "instrumented-compile-failed");
-  record_inst_failure(workdir, rel_src, reason);
+/* Where the sidecar of the object with these bytes is kept, whatever name the build gives it later
+   (cc -o b.tmp.o && mv b.tmp.o b.o) and whatever the next compile writes at its first path */
+static void content_sidecar_path(const char *workdir, const char *obj_sha, char out[1280]) {
+  snprintf(out, 1280, "%s/objs/%s.obj.tsv", workdir, obj_sha);
 }
 
 static void write_obj_sidecar(const char *workdir, const char *obj_path, const seen_file *obj, int profile,
-                              uint64_t build_id, const tmt_site_list *sites) {
+                              uint64_t build_id, uint32_t base_id, const tmt_site_list *sites) {
   clear_probe_export(workdir, obj_path);
   char obj_sha[65];
   size_t obj_len = 0;
@@ -1413,6 +1459,7 @@ static void write_obj_sidecar(const char *workdir, const char *obj_path, const s
              key_path, obj_sha, sites->skipped_macro, sites->skipped_const_ctx,
              sites->skipped_unsupported_type, sites->skipped_side_effect, sites->parse_errors);
   sb_appendf(&sb, "BUILD\t%016" PRIx64 "\n", build_id);
+  sb_appendf(&sb, "TU\t%08x\n", base_id); /* the id in the marker the object carries */
   for (int i = 0; i < nslices; i++) sb_appendf(&sb, "SLICE\t%s\n", slice_shas[i]);
   for (size_t i = 0; i < sites->count; i++) {
     const tmt_site *s = &sites->items[i];
@@ -1430,6 +1477,9 @@ static void write_obj_sidecar(const char *workdir, const char *obj_path, const s
                s->format_min, s->format_max, s->alt_text[0] ? s->alt_text : "-");
   }
   tmt_write_file_atomic(sc_path, sb.data ? sb.data : "", sb.len);
+  char content_path[1280];
+  content_sidecar_path(workdir, obj_sha, content_path);
+  tmt_write_file_atomic(content_path, sb.data ? sb.data : "", sb.len);
   sb_free(&sb);
   append_expected_obj(workdir, key_path);
 
@@ -1673,13 +1723,52 @@ static void replace_source_target(tmt_strbuf *buf, const char *tmp_src, const ch
   sb_free(&to);
 }
 
+/* The headers beside the source were included by full path (include_own_dir_by_path): put them as the
+   plain compile names them, after the source as the command gives it (src/foo.c: src/foo.h). A full
+   path into this tree would make make take the headers of the original for those of a copy, and see
+   nothing to rebuild there. Left alone when the command itself names that directory in full */
+static void spell_own_dir_as_given(tmt_strbuf *buf, const char *orig_src, const arg_vec *args) {
+  char path[PATH_MAX], dir[PATH_MAX];
+  if (!buf->data || orig_src[0] == '/' || !named_source(orig_src, path, dir) || strcmp(dir, "/") == 0) return;
+  for (int i = 0; i < args->count; i++) {
+    if (strstr(args->items[i], dir)) return;
+  }
+  const char *slash = strrchr(orig_src, '/');
+  char *given = strndup(orig_src, slash ? (size_t)(slash - orig_src) + 1 : 0);
+  tmt_strbuf from, to, out;
+  sb_init(&from);
+  sb_init(&to);
+  sb_init(&out);
+  make_escape(dir, &from);
+  sb_append(&from, "/", 1);
+  if (given) make_escape(given, &to);
+  for (const char *p = buf->data; given && *p;) {
+    bool starts = p == buf->data || strchr(" \t\n", p[-1]);
+    if (starts && strncmp(p, from.data, from.len) == 0) {
+      if (to.len) sb_append(&out, to.data, to.len);
+      p += from.len;
+    } else {
+      sb_append(&out, p++, 1);
+    }
+  }
+  if (given && out.data) {
+    sb_free(buf);
+    *buf = out;
+  } else {
+    sb_free(&out);
+  }
+  free(given);
+  sb_free(&from);
+  sb_free(&to);
+}
+
 /* The dependency file of an instrumented compile, made what the plain compile writes: the source is
    the original one, and the runtime header (and its -MP rule) is left out, so the next plain build
    does not depend on where tmtc is installed. A target named after what this compile was given is
    put right too: tmp_obj (may be NULL) becomes target, and the name GCC makes of the source for
    -Wp,-MMD (tu_1_2.o) becomes the one it makes of the original (foo.o) */
 static void fix_depfile(const char *dep_path_in, const char *tmp_src, const char *orig_src, const char *tmp_obj,
-                        const char *target, const char *rt_dir) {
+                        const char *target, const char *rt_dir, const arg_vec *args) {
   /* Only a regular file is rewritten: -MF/dev/null keeps the device, and a link keeps pointing at
      its target, which is the file rewritten */
   char resolved[PATH_MAX];
@@ -1700,6 +1789,7 @@ static void fix_depfile(const char *dep_path_in, const char *tmp_src, const char
   make_escape(tmp_src, &tmp_esc);
   make_escape(orig_src, &orig_esc);
   replace_all(&buf, tmp_esc.data, orig_esc.data);
+  spell_own_dir_as_given(&buf, orig_src, args);
   if (tmp_obj) {
     tmt_strbuf from, to;
     sb_init(&from);
@@ -2196,6 +2286,111 @@ static bool has_only_old_registration(const char *path, uint64_t build_id) {
   return waited == pid && WIFEXITED(status) && WEXITSTATUS(status) == 0 && old && !current;
 }
 
+/* The sidecar this build wrote for a linked object, found by the object's content (the build may have
+   renamed or copied it), else by its path: *same tells whether it describes these very bytes. NULL
+   when there is none; sc_path is where it was read */
+static char *linked_object_sidecar(const char *workdir, const char *obj, const char *build_record, char sc_path[1280],
+                                   size_t *len, bool *same) {
+  char obj_sha[65], key_sha[65];
+  bool hashed = tmt_sha256_file_hex(obj, obj_sha) == 0;
+  if (hashed) {
+    content_sidecar_path(workdir, obj_sha, sc_path);
+    char *sc = tmt_read_file(sc_path, len);
+    if (sc && strstr(sc, build_record)) {
+      *same = true;
+      return sc;
+    }
+    free(sc);
+  }
+  tmt_sha256_hex((const uint8_t *)obj, strlen(obj), key_sha);
+  snprintf(sc_path, 1280, "%s/objs/%s.sites.tsv", workdir, key_sha);
+  char *sc = tmt_read_file(sc_path, len);
+  if (!sc || !strstr(sc, build_record)) {
+    free(sc);
+    return NULL;
+  }
+  *same = hashed && strstr(sc, obj_sha) != NULL;
+  return sc;
+}
+
+/* Whether another link of this build (a relocatable one, cc -r) lists the unit with this TU line */
+static bool earlier_manifest_lists(const char *mdir, uint64_t build_id, const char *tu_line) {
+  char prefix[20];
+  snprintf(prefix, sizeof(prefix), "%016" PRIx64 "-", build_id);
+  DIR *dir = opendir(mdir);
+  bool found = false;
+  struct dirent *de;
+  while (dir && !found && (de = readdir(dir)) != NULL) {
+    if (strncmp(de->d_name, prefix, 17) != 0 || !has_ext(de->d_name, ".tsv")) continue;
+    char path[1400];
+    snprintf(path, sizeof(path), "%s/%s", mdir, de->d_name);
+    size_t len = 0;
+    char *text = tmt_read_file(path, &len);
+    found = text && strstr(text, tu_line);
+    free(text);
+  }
+  if (dir) closedir(dir);
+  return found;
+}
+
+static bool bytes_hold(const char *data, size_t len, const char *text, size_t n) {
+  for (const char *p = data, *end = data + len; (size_t)(end - p) >= n; p++) {
+    p = memchr(p, text[0], (size_t)(end - p) - n + 1);
+    if (!p) return false;
+    if (memcmp(p, text, n) == 0) return true;
+  }
+  return false;
+}
+
+/* Whether a linked object without the runtime's symbols holds this text: a string of the program's own,
+   not the marker of an instrumented unit */
+static bool plain_object_spells(const arg_vec *objs, const char *text, size_t n) {
+  bool found = false;
+  for (int i = 0; i < objs->count && !found; i++) {
+    size_t len = 0;
+    char *data = tmt_read_file(objs->items[i], &len);
+    found = data && bytes_hold(data, len, text, n) && !bytes_hold(data, len, "tmt_rt_", 7);
+    free(data);
+  }
+  return found;
+}
+
+/* Every instrumented unit the program holds must be in a manifest: one that is not (an object changed
+   after it was compiled, or linked by a tool tmt-cc does not see) would drop its mutants in silence.
+   Each is added as a mismatch, which leaves the run incomplete */
+static void check_linked_units(const char *mdir, uint64_t build_id, const char *program, const arg_vec *objs,
+                               const char *out, size_t len, tmt_strbuf *manifest) {
+  static const char part1[] = "tmt-c-", part2[] = "instrumented-tu:"; /* as in member_in_link_output */
+  char mark[40];
+  volatile size_t l1 = sizeof(part1) - 1, l2 = sizeof(part2) - 1;
+  memcpy(mark, part1, l1);
+  memcpy(mark + l1, part2, l2);
+  size_t ml = l1 + l2;
+  size_t missing = 0;
+  for (const char *p = out, *end = out + len; p && (size_t)(end - p) >= ml + 8; p++) {
+    p = memchr(p, 't', (size_t)(end - p) - ml - 8 + 1);
+    if (!p) break;
+    if (memcmp(p, mark, ml) != 0) continue;
+    bool spelled = true;
+    for (size_t k = 0; k < 8; k++) spelled = spelled && isxdigit((unsigned char)p[ml + k]);
+    if (!spelled) continue;
+    char tu_line[20];
+    snprintf(tu_line, sizeof(tu_line), "\nTU\t%.8s\n", p + ml);
+    if ((manifest->data && strstr(manifest->data, tu_line)) || earlier_manifest_lists(mdir, build_id, tu_line)) continue;
+    if (plain_object_spells(objs, p, ml + 8)) continue;
+    /* once for each unit, whatever the number of slices or copies of the marker */
+    char line[80];
+    snprintf(line, sizeof(line), "MISMATCH\tunit %.8s", p + ml);
+    if (manifest->data && strstr(manifest->data, line)) continue;
+    sb_appendf(manifest, "%s of %s has no record\n", line, program);
+    missing++;
+  }
+  if (missing > 0) {
+    fprintf(stderr, "[tmt-cc] WARNING: %s holds %zu instrumented unit(s) whose mutants are not known (an object changed "
+                    "after it was compiled, or left by an earlier run?)\n", program, missing);
+  }
+}
+
 /* Finalize link-time manifest from verified .o sidecars, and those of the objects in the static
    archives the link takes */
 /* Returns the number of instrumented objects (with a matching sidecar) linked */
@@ -2217,13 +2412,11 @@ static int finalize_link_manifest(const char *workdir, uint64_t build_id,
   for (int i = 0; i < linked_objs->count; i++) {
     char abs_obj[PATH_MAX];
     const char *key_path = realpath(linked_objs->items[i], abs_obj) ? abs_obj : linked_objs->items[i];
-    char key_sha[65];
-    tmt_sha256_hex((const uint8_t *)key_path, strlen(key_path), key_sha);
     char sc_path[1280];
-    snprintf(sc_path, sizeof(sc_path), "%s/objs/%s.sites.tsv", workdir, key_sha);
     size_t slen = 0;
-    char *sc = tmt_read_file(sc_path, &slen);
-    if (!sc || !strstr(sc, build_record)) {
+    bool same = false;
+    char *sc = linked_object_sidecar(workdir, key_path, build_record, sc_path, &slen, &same);
+    if (!sc) {
       seen_file f;
       if (getenv("TMT_OUTPUTS_LOG") && see_file(key_path, &f)) {
         if (holds_instrumented_code(&f) && has_only_old_registration(key_path, build_id)) {
@@ -2232,13 +2425,10 @@ static int finalize_link_manifest(const char *workdir, uint64_t build_id,
         }
         unsee(&f);
       }
-      free(sc);
       continue;
     }
 
-    /* Verify OBJ SHA-256 matches actual linked .o content */
-    char actual_sha[65];
-    if (tmt_sha256_file_hex(key_path, actual_sha) == 0 && strstr(sc, actual_sha) != NULL) {
+    if (same) {
       sb_append(&manifest, sc, slen);
       av_push(&added, sc_path);
       instrumented++;
@@ -2262,6 +2452,7 @@ static int finalize_link_manifest(const char *workdir, uint64_t build_id,
   }
   g_link_out_data = NULL;
   g_link_out_len = 0;
+  if (out_data) check_linked_units(mdir, build_id, out_bin ? out_bin : "a.out", linked_objs, out_data, out_len, &manifest);
   free(out_data);
   av_free(&added);
 
@@ -2284,10 +2475,73 @@ static int finalize_link_manifest(const char *workdir, uint64_t build_id,
 
 static void append_extra_parse_args(arg_vec *parse_args);
 
-/* libclang arguments: -iquote <source dir> first, then the command's flags, then --parse-arg */
-static void build_parse_args(arg_vec *out, const char *orig_dir, const arg_vec *flags) {
-  av_push(out, "-iquote");
-  av_push(out, orig_dir);
+/* Where an instrumented unit is written. With -save-temps the compiler names the files it keeps after
+   its input: the unit then has the source's own name, in a directory of its own */
+static void instrumented_source_path(const char *inst_dir, uint32_t base_id, const char *src, bool save_temps,
+                                     char out[1280]) {
+  if (!save_temps) {
+    snprintf(out, 1280, "%s/tu_%ld_%u.c", inst_dir, (long)getpid(), base_id);
+    return;
+  }
+  const char *slash = strrchr(src, '/');
+  int n = snprintf(out, 1280, "%s/tu_%ld_%u", inst_dir, (long)getpid(), base_id);
+  tmt_mkdir_p(out);
+  if (n > 0 && n < 1280) snprintf(out + n, 1280 - (size_t)n, "/%s", slash ? slash + 1 : src);
+}
+
+static bool keeps_temps(const arg_vec *args) {
+  for (int i = 0; i < args->count; i++) {
+    const char *a = args->items[i];
+    if (strncmp(a, "-save-temps", 11) == 0 || strncmp(a, "--save-temps", 12) == 0) return true;
+    i += option_values(a);
+  }
+  return false;
+}
+
+/* Instrumentation that failed for a source ("<file>", "<reason>" pairs). It counts only if the plain
+   command then compiles the source: a probe meant to fail (./configure asking whether a header exists)
+   leaves no object, and no mutant is lost */
+static arg_vec g_failures;
+
+static void note_failure(const char *rel_src, const char *reason) {
+  av_push(&g_failures, rel_src);
+  av_push(&g_failures, reason);
+}
+
+static void note_compile_failure(const char *rel_src, const char *first_err) {
+  char reason[640];
+  if (first_err[0]) snprintf(reason, sizeof(reason), "instrumented-compile-failed: %s", first_err);
+  else snprintf(reason, sizeof(reason), "instrumented-compile-failed");
+  note_failure(rel_src, reason);
+}
+
+static void record_failures(const char *workdir, bool plain_compiled) {
+  for (int i = 0; plain_compiled && i + 1 < g_failures.count; i += 2) {
+    record_inst_failure(workdir, g_failures.items[i], g_failures.items[i + 1]);
+  }
+  av_free(&g_failures);
+}
+
+static bool names_include_path(const arg_vec *flags) {
+  static const char *const k_options[] = { "-I", "-iquote", "-isystem", "-idirafter", "-include", "-F", "--include" };
+  for (int i = 0; i < flags->count; i++) {
+    for (size_t k = 0; k < sizeof(k_options) / sizeof(k_options[0]); k++) {
+      if (strncmp(flags->items[i], k_options[k], strlen(k_options[k])) == 0) return true;
+    }
+  }
+  return false;
+}
+
+/* libclang arguments: the command's flags, then --parse-arg. The source is parsed under its own name,
+   which finds the headers beside it. Its directory is given as well only when no other one is searched:
+   before a -I directory it would decide which file a header there includes */
+static void build_parse_args(arg_vec *out, const char *input, const arg_vec *flags) {
+  if (!names_include_path(flags)) {
+    char dir[PATH_MAX];
+    snprintf(dir, sizeof(dir), "%s", input);
+    av_push(out, "-iquote");
+    av_push(out, dirname(dir));
+  }
   for (int i = 0; i < flags->count; i++) av_push(out, flags->items[i]);
   append_extra_parse_args(out);
 }
@@ -2339,11 +2593,11 @@ static bool drop_rejected_flags(const arg_vec *flags, const tmt_site_list *sites
 
 /* Scan again with flags; keep that result when it parses where the kept one did not, or with
    fewer errors */
-static void rescan_if_better(const char *input, const char *rel_src, const char *orig_dir,
+static void rescan_if_better(const char *input, const char *rel_src,
                              const arg_vec *flags, const tmt_scan_opts *sopts, int *rc,
                              tmt_site_list *sites, arg_vec *used) {
   arg_vec retry = {0};
-  build_parse_args(&retry, orig_dir, flags);
+  build_parse_args(&retry, input, flags);
   tmt_site_list alt;
   int alt_rc = tmt_ast_scan_file(input, rel_src, (const char *const *)retry.items, retry.count, sopts, &alt);
   if (alt_rc == 0 && (*rc != 0 || alt.parse_errors < sites->parse_errors)) {
@@ -2364,21 +2618,21 @@ static void rescan_if_better(const char *input, const char *rel_src, const char 
    without the flags libclang named, which keeps everything else that selects code (-O2 defines
    __OPTIMIZE__), and then, if errors remain, with the narrower pre-0.4 set. The result with the
    fewest errors is kept, and the scan record names its arguments.
-   input, orig_dir: the source and its directory as the command names them (named_source); abs_src,
-   links resolved, is what the record goes by. */
+   input: the source as the command names it (named_source); abs_src, links resolved, is what the
+   record goes by. */
 static int scan_source_one_arch(const char *workdir, uint64_t build_id, const char *abs_src, const char *rel_src,
-                                const char *input, const char *orig_dir, const arg_vec *full, const arg_vec *narrow,
+                                const char *input, const arg_vec *full, const arg_vec *narrow,
                                 const tmt_scan_opts *sopts, tmt_site_list *sites);
 
 /* libclang parses for one target: a universal compile (-arch arm64 -arch x86_64) is parsed for its
    first; the instrumented compile still builds every slice from the same text */
 static int scan_source(const char *workdir, uint64_t build_id, const char *abs_src, const char *rel_src,
-                       const char *input, const char *orig_dir, const arg_vec *full, const arg_vec *narrow,
+                       const char *input, const arg_vec *full, const arg_vec *narrow,
                        const tmt_scan_opts *sopts, tmt_site_list *sites) {
   arg_vec one_full = {0}, one_narrow = {0};
   one_arch_flags(full, &one_full);
   one_arch_flags(narrow, &one_narrow);
-  int rc = scan_source_one_arch(workdir, build_id, abs_src, rel_src, input, orig_dir, &one_full, &one_narrow, sopts,
+  int rc = scan_source_one_arch(workdir, build_id, abs_src, rel_src, input, &one_full, &one_narrow, sopts,
                                 sites);
   av_free(&one_full);
   av_free(&one_narrow);
@@ -2386,10 +2640,10 @@ static int scan_source(const char *workdir, uint64_t build_id, const char *abs_s
 }
 
 static int scan_source_one_arch(const char *workdir, uint64_t build_id, const char *abs_src, const char *rel_src,
-                                const char *input, const char *orig_dir, const arg_vec *full, const arg_vec *narrow,
+                                const char *input, const arg_vec *full, const arg_vec *narrow,
                                 const tmt_scan_opts *sopts, tmt_site_list *sites) {
   arg_vec used = {0};
-  build_parse_args(&used, orig_dir, full);
+  build_parse_args(&used, input, full);
   int rc = tmt_ast_scan_file(input, rel_src, (const char *const *)used.items, used.count, sopts, sites);
   /* Only the first TMT_SCAN_DIAG_MAX diagnostics are kept, so drop rejected flags in rounds */
   arg_vec kept = {0};
@@ -2401,7 +2655,7 @@ static int scan_source_one_arch(const char *workdir, uint64_t build_id, const ch
       break;
     }
     uint32_t before = sites->parse_errors;
-    rescan_if_better(input, rel_src, orig_dir, &pruned, sopts, &rc, sites, &used);
+    rescan_if_better(input, rel_src, &pruned, sopts, &rc, sites, &used);
     bool improved = sites->parse_errors < before;
     av_free(&kept);
     kept = pruned;
@@ -2409,7 +2663,7 @@ static int scan_source_one_arch(const char *workdir, uint64_t build_id, const ch
   }
   av_free(&kept);
   if ((rc != 0 || sites->parse_errors > 0) && narrow->count < full->count) {
-    rescan_if_better(input, rel_src, orig_dir, narrow, sopts, &rc, sites, &used);
+    rescan_if_better(input, rel_src, narrow, sopts, &rc, sites, &used);
   }
   if (rc == 0) {
     tmt_scan_record_write(workdir, build_id, abs_src, rel_src, sites,
@@ -2512,120 +2766,148 @@ static bool command_compiles(const dep_args *d) {
   return true;
 }
 
-/* Check whether an output path (which may not exist yet) points inside orig and outside copy. */
-static bool output_path_is_foreign(const char *path, const char *orig, const char *copy) {
-  if (!path || !path[0] || strcmp(path, "-") == 0 || strcmp(path, "/dev/null") == 0) return false;
+/* Where a build replayed in a copy of the project may write, and what it is judged by. All resolved
+   paths; empty when not given */
+typedef struct {
+  char orig[PATH_MAX];   /* the project the copy was made of */
+  char out[PATH_MAX];    /* the directory made for this copy, which holds it: ../out lies in it as well */
+  char tmp[PATH_MAX];    /* the TMPDIR of the build */
+  char target[PATH_MAX]; /* the mutated source, in the project (none in the check of the copy) */
+} replay_roots;
+
+static void replay_root(const char *name, char out[PATH_MAX]) {
+  const char *v = getenv(name);
+  if (!v || !v[0] || !realpath(v, out)) out[0] = '\0';
+}
+
+/* An output (which may not exist yet) outside the copy and the build's TMPDIR: the user's own build
+   directory, or one that every other replay writes as well */
+static bool output_path_is_foreign(const char *path, const replay_roots *r) {
+  if (!path || !path[0] || strcmp(path, "-") == 0 || strncmp(path, "/dev/", 5) == 0 || !r->out[0]) return false;
   char resolved[PATH_MAX];
-  if (realpath(path, resolved)) {
-    return path_under(resolved, orig) && !path_under(resolved, copy);
+  if (!realpath(path, resolved)) {
+    char parent[PATH_MAX];
+    snprintf(parent, sizeof(parent), "%s", path);
+    if (!realpath(dirname(parent), resolved)) return false; /* no such directory: the compiler says so */
   }
-  char parent_buf[PATH_MAX];
-  snprintf(parent_buf, sizeof(parent_buf), "%s", path);
-  char *dir = dirname(parent_buf);
-  if (realpath(dir, resolved)) {
-    return path_under(resolved, orig) && !path_under(resolved, copy);
+  return !path_under(resolved, r->out) && !(r->tmp[0] && path_under(resolved, r->tmp));
+}
+
+/* The copy stands alone in a directory of its own, so an output directory beside the project (../out)
+   does not exist beside the copy. It is made there, empty, when the project has one */
+static void make_directory_beside_copy(const char *path, const replay_roots *r) {
+  char parent[PATH_MAX], at[PATH_MAX], real_at[PATH_MAX], beside[PATH_MAX];
+  if (!path || !path[0] || !r->out[0] || !r->orig[0]) return;
+  snprintf(at, sizeof(at), "%s", path);
+  snprintf(parent, sizeof(parent), "%s", dirname(at));
+  if (access(parent, F_OK) == 0) return;
+  size_t kept = strlen(parent); /* of parent: the part that exists */
+  do {
+    while (kept > 0 && parent[kept - 1] != '/') kept--;
+    while (kept > 1 && parent[kept - 1] == '/') kept--;
+    snprintf(at, sizeof(at), "%.*s", kept ? (int)kept : 1, kept ? parent : ".");
+  } while (kept > 1 && access(at, F_OK) != 0);
+  if (!realpath(at, real_at) || !path_under(real_at, r->out)) return;
+  const char *slash = strrchr(r->orig, '/');
+  int n = snprintf(beside, sizeof(beside), "%.*s%s/%s", (int)(slash - r->orig), r->orig, real_at + strlen(r->out),
+                   parent + (kept ? kept : 0));
+  struct stat st;
+  if (n > 0 && (size_t)n < sizeof(beside) && stat(beside, &st) == 0 && S_ISDIR(st.st_mode)) (void)tmt_mkdir_p(parent);
+}
+
+/* True when the output is refused, with the line that tells tmtc */
+static bool refuse_output(const char *path, const char *what, const replay_roots *r, tmt_strbuf *lines) {
+  make_directory_beside_copy(path, r);
+  if (!output_path_is_foreign(path, r)) return false;
+  char clean[PATH_MAX];
+  tmt_sanitize_terminal(path, clean, sizeof(clean));
+  fprintf(stderr, "tmt-cc: refused: this build runs in a copy of the project, but it writes %s %s outside the copy. "
+                  "Name outputs relative to the build directory, not by absolute path\n", what, clean);
+  sb_appendf(lines, "FOREIGN_OUT\t%s\n", clean);
+  return true;
+}
+
+/* The files a command names for writing: -o, -MJ, the dependency file, the linker's -o and map, and,
+   when it names no output, the directory it runs in. False when one of them is refused */
+static bool replay_outputs_allowed(const arg_vec *raw, const dep_args *deps, bool compiles, const replay_roots *r,
+                                   tmt_strbuf *lines) {
+  bool allowed = true, named = false;
+  const arg_vec *rest = &deps->rest;
+  for (int i = 0; i < rest->count; i++) {
+    const char *a = rest->items[i];
+    const char *next = i + 1 < rest->count ? rest->items[i + 1] : NULL;
+    if (strcmp(a, "-o") == 0 || strcmp(a, "--output") == 0) {
+      named = true;
+      allowed &= !refuse_output(next, "the output", r, lines);
+    } else if (strcmp(a, "-MJ") == 0 || strcmp(a, "--serialize-diagnostics") == 0) {
+      allowed &= !refuse_output(next, "the file", r, lines);
+    } else if (strncmp(a, "--output=", 9) == 0) {
+      named = true;
+      allowed &= !refuse_output(a + 9, "the output", r, lines);
+    } else if (a[0] == '-' && a[1] == 'o' && a[2] != '\0' && strcmp(a, "-object") != 0 &&
+               strncmp(a, "-objcmt-", 8) != 0 && strncmp(a, "-object-file-name", 17) != 0) {
+      named = true;
+      allowed &= !refuse_output(a + 2, "the output", r, lines);
+    } else if (strcmp(a, "-E") == 0) {
+      named = true; /* standard output */
+    }
+    i += option_values(a);
   }
-  return false;
+  /* The linker's own options, as the driver hands them on: -Wl,a,b and -Xlinker a */
+  arg_vec seq = {0};
+  bool *linker = (bool *)calloc(TMT_LINK_ARGS_CAP + 1, sizeof(bool));
+  if (linker) flatten_link_args(raw, &seq, linker);
+  for (int t = 0; linker && t < seq.count; t++) {
+    if (!linker[t]) continue;
+    const char *tk = seq.items[t];
+    const char *next = t + 1 < seq.count && linker[t + 1] ? seq.items[t + 1] : NULL;
+    if (strcmp(tk, "-o") == 0 || strcmp(tk, "--output") == 0) allowed &= !refuse_output(next, "the linker output", r, lines);
+    else if (strncmp(tk, "--output=", 9) == 0) allowed &= !refuse_output(tk + 9, "the linker output", r, lines);
+    else if (strcmp(tk, "-Map") == 0 || strcmp(tk, "-map") == 0) allowed &= !refuse_output(next, "the map", r, lines);
+    else if (strncmp(tk, "-Map=", 5) == 0) allowed &= !refuse_output(tk + 5, "the map", r, lines);
+    else if (!linker_option_takes_value(tk)) continue;
+    if (next) t++;
+  }
+  free(linker);
+  av_free(&seq);
+  if (deps->file[0]) allowed &= !refuse_output(deps->file, "the dependency file", r, lines);
+  if (!named && compiles) allowed &= !refuse_output(".", "into the directory", r, lines);
+  return allowed;
+}
+
+/* Add lines to the record of the replayed build (several compiles write it at the same time) */
+static void append_replay_record(const char *file, const tmt_strbuf *lines) {
+  if (!file || !file[0] || !lines->len) return;
+  int fd = open(file, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC | O_NOFOLLOW, 0600);
+  bool ok = fd >= 0 && lock_fd(fd, true) && write(fd, lines->data, lines->len) == (ssize_t)lines->len;
+  if (!ok) fprintf(stderr, "tmt-cc: cannot record the compile in %s: %s\n", file, strerror(errno));
+  if (fd >= 0) close(fd); /* and unlocks */
 }
 
 /* A command of a build replayed in a copy of the project. The sources it compiles are added to file,
    "<real path>\t<argument>" each, the proof that the mutated copy took part in the build. False when
-   the command is to be refused: it names a source or output of the original project (TMT_REPLAY_ORIG_ROOT)
-   outside the copy (TMT_REPLAY_COPY_ROOT), so it would test unmutated code or write into the
-   original's outputs, beside other replays */
+   the command is to be refused: it compiles the mutated source of the original project, not of the copy,
+   so it would test unmutated code, or writes outside the copy */
 static bool record_replay_compile(int argc, char **argv, const char *file) {
-  const char *orig = getenv("TMT_REPLAY_ORIG_ROOT"), *copy = getenv("TMT_REPLAY_COPY_ROOT");
-  char orig_real[PATH_MAX], copy_real[PATH_MAX];
-  bool check = orig && orig[0] && copy && copy[0];
-  if (check && realpath(orig, orig_real)) orig = orig_real;
-  if (check && realpath(copy, copy_real)) copy = copy_real;
+  static replay_roots r;
+  replay_root("TMT_REPLAY_ORIG_ROOT", r.orig);
+  replay_root("TMT_REPLAY_OUT_ROOT", r.out);
+  if (!r.out[0]) replay_root("TMT_REPLAY_COPY_ROOT", r.out);
+  replay_root("TMPDIR", r.tmp);
+  replay_root("TMT_REPLAY_TARGET", r.target);
   arg_vec args = {0}, srcs = {0};
   dep_args deps;
   read_command_args(argc, argv, &args);
   split_dep_args(&args, &deps);
   collect_compile_sources(&deps.rest, &srcs);
-  bool compiles = command_compiles(&deps), allowed = true;
+  bool compiles = command_compiles(&deps);
   tmt_strbuf lines;
   sb_init(&lines);
-  if (check) {
-    /* Also reject output paths (-o, --output, -MJ, -MF, -Wp,-MMD,..., -Wl,-o) pointing into the original tree. */
-    for (int i = 0; i < deps.rest.count; i++) {
-      const char *a = deps.rest.items[i];
-      const char *out_target = NULL;
-      if ((strcmp(a, "-o") == 0 || strcmp(a, "--output") == 0 || strcmp(a, "-MJ") == 0) && i + 1 < deps.rest.count) {
-        out_target = deps.rest.items[++i];
-      } else if (strncmp(a, "--output=", 9) == 0) {
-        out_target = a + 9;
-      } else if (a[0] == '-' && a[1] == 'o' && a[2] != '\0' && strcmp(a, "-object") != 0 &&
-                 strncmp(a, "-objcmt-", 8) != 0 && strncmp(a, "-object-file-name", 17) != 0) {
-        out_target = a + 2;
-      } else if (strncmp(a, "-Wl,", 4) == 0) {
-        const char *p = a + 4;
-        while (*p) {
-          const char *comma = strchr(p, ',');
-          size_t tl = comma ? (size_t)(comma - p) : strlen(p);
-          if ((tl == 2 && memcmp(p, "-o", 2) == 0) || (tl == 8 && memcmp(p, "--output", 8) == 0)) {
-            if (comma && comma[1]) {
-              const char *v = comma + 1;
-              const char *next_c = strchr(v, ',');
-              size_t vl = next_c ? (size_t)(next_c - v) : strlen(v);
-              if (vl > 0 && vl < PATH_MAX) {
-                char lout[PATH_MAX];
-                memcpy(lout, v, vl);
-                lout[vl] = '\0';
-                if (output_path_is_foreign(lout, orig, copy)) {
-                  char clean[PATH_MAX];
-                  tmt_sanitize_terminal(lout, clean, sizeof(clean));
-                  fprintf(stderr, "tmt-cc: refused: isolated build writes linker output %s inside the original project tree\n", clean);
-                  sb_appendf(&lines, "FOREIGN_OUT\t%s\n", clean);
-                  allowed = false;
-                }
-              }
-            }
-          } else if (tl > 9 && memcmp(p, "--output=", 9) == 0 && tl - 9 < PATH_MAX) {
-            char lout[PATH_MAX];
-            memcpy(lout, p + 9, tl - 9);
-            lout[tl - 9] = '\0';
-            if (output_path_is_foreign(lout, orig, copy)) {
-              char clean[PATH_MAX];
-              tmt_sanitize_terminal(lout, clean, sizeof(clean));
-              fprintf(stderr, "tmt-cc: refused: isolated build writes linker output %s inside the original project tree\n", clean);
-              sb_appendf(&lines, "FOREIGN_OUT\t%s\n", clean);
-              allowed = false;
-            }
-          }
-          p = comma ? comma + 1 : p + tl;
-        }
-      } else if (strcmp(a, "-Xlinker") == 0 && i + 1 < deps.rest.count) {
-        const char *lk = deps.rest.items[++i];
-        if ((strcmp(lk, "-o") == 0 || strcmp(lk, "--output") == 0) &&
-            i + 2 < deps.rest.count && strcmp(deps.rest.items[i + 1], "-Xlinker") == 0) {
-          out_target = deps.rest.items[i + 2];
-          i += 2;
-        } else if (strncmp(lk, "--output=", 9) == 0) {
-          out_target = lk + 9;
-        }
-      }
-      if (out_target && output_path_is_foreign(out_target, orig, copy)) {
-        char clean[PATH_MAX];
-        tmt_sanitize_terminal(out_target, clean, sizeof(clean));
-        fprintf(stderr, "tmt-cc: refused: isolated build writes output %s inside the original project tree\n", clean);
-        sb_appendf(&lines, "FOREIGN_OUT\t%s\n", clean);
-        allowed = false;
-      }
-    }
-    if (deps.file[0] && output_path_is_foreign(deps.file, orig, copy)) {
-      char clean[PATH_MAX];
-      tmt_sanitize_terminal(deps.file, clean, sizeof(clean));
-      fprintf(stderr, "tmt-cc: refused: isolated build writes dependency file %s inside the original project tree\n", clean);
-      sb_appendf(&lines, "FOREIGN_OUT\t%s\n", clean);
-      allowed = false;
-    }
-  }
+  bool allowed = !r.orig[0] || replay_outputs_allowed(&args, &deps, compiles && srcs.count > 0, &r, &lines);
   for (int i = 0; i < srcs.count; i++) {
     char abs_src[PATH_MAX], clean[PATH_MAX];
     if (!realpath(srcs.items[i], abs_src)) continue; /* the compiler says so */
-    bool foreign = check && path_under(abs_src, orig) && !path_under(abs_src, copy);
+    bool foreign = r.target[0] && strcmp(abs_src, r.target) == 0;
     if (foreign) {
       tmt_sanitize_terminal(srcs.items[i], clean, sizeof(clean));
       fprintf(stderr, "tmt-cc: refused: this build runs in a copy of the project, but it compiles %s of the original. "
@@ -2641,17 +2923,113 @@ static bool record_replay_compile(int argc, char **argv, const char *file) {
     }
     sb_append(&lines, "\n", 1);
   }
-  if (file && file[0] && lines.len) {
-    int fd = open(file, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC | O_NOFOLLOW, 0600);
-    bool ok = fd >= 0 && lock_fd(fd, true) && write(fd, lines.data, lines.len) == (ssize_t)lines.len;
-    if (!ok) fprintf(stderr, "tmt-cc: cannot record the compile in %s: %s\n", file, strerror(errno));
-    if (fd >= 0) close(fd); /* and unlocks */
-  }
+  append_replay_record(file, &lines);
   sb_free(&lines);
   dep_args_free(&deps);
   av_free(&srcs);
   av_free(&args);
   return allowed;
+}
+
+/* The standard output of a command, NULL when it fails. Its messages are dropped */
+static char *capture_stdout(char *const *argv) {
+  int fds[2];
+  if (pipe(fds) != 0) return NULL;
+  pid_t pid = fork();
+  if (pid == 0) {
+    int null_fd = open("/dev/null", O_WRONLY);
+    if (null_fd < 0 || dup2(fds[1], STDOUT_FILENO) < 0 || dup2(null_fd, STDERR_FILENO) < 0) _exit(127);
+    close(fds[0]);
+    close(fds[1]);
+    execvp(argv[0], argv);
+    _exit(127);
+  }
+  close(fds[1]);
+  tmt_strbuf text;
+  sb_init(&text);
+  char buf[8192];
+  ssize_t n = 0;
+  bool whole = pid > 0;
+  while (whole && ((n = read(fds[0], buf, sizeof(buf))) > 0 || (n < 0 && errno == EINTR))) {
+    if (n > 0) whole = sb_append(&text, buf, (size_t)n) == 0;
+  }
+  close(fds[0]);
+  int status = 0;
+  pid_t waited = -1;
+  while (pid > 0 && (waited = waitpid(pid, &status, 0)) < 0 && errno == EINTR) {}
+  if (!whole || n < 0 || waited != pid || !WIFEXITED(status) || WEXITSTATUS(status) != 0 || !text.data) {
+    sb_free(&text);
+    return NULL;
+  }
+  return text.data;
+}
+
+/* The files of a Make dependency list, resolved, as "DEP\t<path>" lines: those of the project or of
+   its copy */
+static void dependency_lines(const char *text, const replay_roots *r, tmt_strbuf *lines) {
+  char name[PATH_MAX], resolved[PATH_MAX];
+  size_t n = 0;
+  for (const char *p = text;; p++) {
+    bool ends = !*p || isspace((unsigned char)*p) || (*p == '\\' && (p[1] == '\n' || p[1] == '\r'));
+    if (!ends) {
+      if ((*p == '\\' && (p[1] == ' ' || p[1] == '#')) || (*p == '$' && p[1] == '$')) p++;
+      if (n + 1 < sizeof(name)) name[n++] = *p;
+      continue;
+    }
+    name[n] = '\0';
+    if (n > 0 && name[n - 1] != ':' && realpath(name, resolved) && !strpbrk(resolved, "\t\r\n") &&
+        (path_under(resolved, r->orig) || path_under(resolved, r->out))) {
+      sb_appendf(lines, "DEP\t%s\n", resolved);
+    }
+    n = 0;
+    if (!*p) break;
+  }
+}
+
+/* In the check of the copy (TMT_REPLAY_LIST_DEPS): every file the compile read, by the compiler's own
+   -M, so that tmtc knows which sources the build takes from the copy, and which from the original (an
+   absolute -I, a link) */
+static void record_replay_deps(const char *real_cc, int argc, char **argv, const char *file) {
+  static replay_roots r;
+  replay_root("TMT_REPLAY_ORIG_ROOT", r.orig);
+  replay_root("TMT_REPLAY_OUT_ROOT", r.out);
+  if (!file || !file[0] || !r.orig[0] || !r.out[0]) return;
+  arg_vec args = {0}, srcs = {0}, cmd = {0};
+  dep_args deps;
+  read_command_args(argc, argv, &args);
+  split_dep_args(&args, &deps);
+  collect_compile_sources(&deps.rest, &srcs);
+  av_push(&cmd, real_cc);
+  av_push(&cmd, "-M");
+  av_push(&cmd, "-w");
+  int at = 0;
+  for (int i = 0; i < deps.rest.count; i++) {
+    const char *a = deps.rest.items[i];
+    if (a[0] != '-') {
+      if (at < srcs.count && strcmp(a, srcs.items[at]) == 0) at++, av_push(&cmd, a);
+      continue;
+    }
+    int nval = 0;
+    bool keep = tmt_cc_flag_class(a, &nval) == TMT_CCF_PARSE;
+    if (keep) av_push(&cmd, a);
+    for (; nval > 0 && i + 1 < deps.rest.count; nval--) {
+      i++;
+      if (keep) av_push(&cmd, deps.rest.items[i]);
+    }
+  }
+  if (at > 0 && command_compiles(&deps)) {
+    char *text = capture_stdout(cmd.items);
+    tmt_strbuf lines;
+    sb_init(&lines);
+    if (text) dependency_lines(text, &r, &lines);
+    append_replay_record(file, &lines);
+    sb_free(&lines);
+    free(text);
+  }
+  dep_args_free(&deps);
+  av_free(&cmd);
+  av_free(&srcs);
+  av_free(&args);
 }
 
 int tmt_cc_main(int argc, char **argv, bool is_cxx, bool record_only) {
@@ -2671,7 +3049,9 @@ int tmt_cc_main(int argc, char **argv, bool is_cxx, bool record_only) {
   if ((replay_record && replay_record[0]) || (replay_orig && replay_orig[0])) {
     if (!record_replay_compile(argc, argv, replay_record)) return 1;
     argv[0] = (char *)real_cc;
-    return run_argv_sync(argv);
+    int rc = run_argv_sync(argv);
+    if (rc == 0 && getenv("TMT_REPLAY_LIST_DEPS")) record_replay_deps(real_cc, argc, argv, replay_record);
+    return rc;
   }
 
   const char *workdir = getenv("TMT_WORK_DIR");
@@ -2746,16 +3126,14 @@ int tmt_cc_main(int argc, char **argv, bool is_cxx, bool record_only) {
          a flag's separate value is never taken for an input file */
       int nval = 0;
       int cls = tmt_cc_flag_class(a, &nval);
-      const char *val = nval > 0 ? flags->items[i + 1] : NULL; /* items[count] is NULL */
-      if (val) i++;
       arg_vec *dest = cls == TMT_CCF_PARSE ? &clang_parse_flags : cls == TMT_CCF_COMPILE ? &compile_flags : NULL;
-      if (dest) {
-        av_push(dest, a);
-        if (val) av_push(dest, val);
-      }
-      if (tmt_cc_flag_conservative(a)) { /* a subset of TMT_CCF_PARSE (test_cc_flags) */
-        av_push(&narrow_parse_flags, a);
-        if (val) av_push(&narrow_parse_flags, val);
+      bool narrow = tmt_cc_flag_conservative(a); /* a subset of TMT_CCF_PARSE (test_cc_flags) */
+      if (dest) av_push(dest, a);
+      if (narrow) av_push(&narrow_parse_flags, a);
+      for (; nval > 0 && i + 1 < flags->count; nval--) { /* -sectcreate takes three */
+        i++;
+        if (dest) av_push(dest, flags->items[i]);
+        if (narrow) av_push(&narrow_parse_flags, flags->items[i]);
       }
     } else {
       if (has_ext(a, ".c")) av_push(&c_inputs, a);
@@ -2832,6 +3210,10 @@ int tmt_cc_main(int argc, char **argv, bool is_cxx, bool record_only) {
   const char *header_env = getenv("TMT_HEADER_CONTEXTS");
   bool capture_headers = !passthrough && header_env && strcmp(header_env, "1") == 0;
   uint64_t build_id = current_build_id(workdir);
+  /* Also the compiles no target needs: a header outside the project that only a test reads decides
+     verdicts as well, and the next build may keep the test's object */
+  compile_outputs outputs = { .compile_only = compile_only, .out_path = out_path };
+  if (compile_only && !passthrough && getenv("TMT_COMPILE_RECORDS")) note_compile_outputs(&args, &outputs);
   if (passthrough || (c_inputs.count == 0 && o_inputs.count == 0 && !archive_link)) {
     arg_vec pass = {0};
     av_push(&pass, real_cc);
@@ -2839,7 +3221,7 @@ int tmt_cc_main(int argc, char **argv, bool is_cxx, bool record_only) {
     int rc = 0;
     if (compile_only) record_plain_compile(workdir, &args, out_path, pass.items, &rc); /* assembly, C++ */
     else rc = run_argv_sync(pass.items);
-    if (capture_headers && rc == 0) record_header_contexts(workdir, build_id, &args, &clang_parse_flags, NULL);
+    if (capture_headers && rc == 0) record_header_contexts(workdir, build_id, &args, &clang_parse_flags, &outputs);
     av_free(&pass); av_free(&args); av_free(&c_inputs); av_free(&o_inputs);
     av_free(&abi_flags); av_free(&clang_parse_flags); av_free(&narrow_parse_flags); av_free(&compile_flags);
     return rc;
@@ -2890,13 +3272,14 @@ int tmt_cc_main(int argc, char **argv, bool is_cxx, bool record_only) {
       tmt_scan_opts sopts = { .project_root = proj_root, .profile = profile, .include_headers = false,
                               .line_ranges = targets.lrs, .line_range_count = targets.nlr };
       tmt_site_list sites;
-      int scan_rc = scan_source(workdir, build_id, abs_src, rel_src, input, orig_dir, &clang_parse_flags,
+      int scan_rc = scan_source(workdir, build_id, abs_src, rel_src, input, &clang_parse_flags,
                                 &narrow_parse_flags, &sopts, &sites);
 
       if (scan_rc == 0 && sites.count > 0) {
         size_t slen = 0;
         char *src = tmt_read_file(abs_src, &slen);
         uint32_t base_id = assign_site_ids(workdir, &sites);
+        tmt_instrument_set_source_name(c_inputs.items[0]);
         char *inst_src = NULL;
         size_t inst_len = 0;
         char *by_path = NULL;
@@ -2904,14 +3287,22 @@ int tmt_cc_main(int argc, char **argv, bool is_cxx, bool record_only) {
             (by_path = include_runtime_by_path(inst_src, &inst_len, rt_dir)) != NULL) {
           free(inst_src);
           inst_src = by_path;
+          char *own = include_own_dir_by_path(inst_src, &inst_len, orig_dir);
+          if (own) {
+            free(inst_src);
+            inst_src = own;
+          }
           char tmp_c[1280];
-          snprintf(tmp_c, sizeof(tmp_c), "%s/tu_%ld_%u.c", inst_dir, (long)getpid(), base_id);
+          instrumented_source_path(inst_dir, base_id, c_inputs.items[0], keeps_temps(&args), tmp_c);
           tmt_write_file_atomic(tmp_c, inst_src, inst_len);
 
           arg_vec cc_cmd = {0};
           av_push(&cc_cmd, real_cc);
-          av_push(&cc_cmd, "-iquote");
-          av_push(&cc_cmd, orig_dir);
+          av_push(&cc_cmd, "-w"); /* the probes' warnings are not the project's: -Werror must not stop on them */
+          if (!own) {
+            av_push(&cc_cmd, "-iquote");
+            av_push(&cc_cmd, orig_dir);
+          }
           /* -MF - writes to standard output: through a file here, put right, then copied */
           bool dep_to_stdout = explicit_mf && strcmp(explicit_mf, "-") == 0;
           char stdout_dep[1024];
@@ -2948,13 +3339,13 @@ int tmt_cc_main(int argc, char **argv, bool is_cxx, bool record_only) {
           if (rc == 0) {
             seen_file made;
             if (see_file(obj_path, &made) && state_changed(&obj_before, &made.st)) {
-              write_obj_sidecar(workdir, obj_path, &made, profile, build_id, &sites);
+              write_obj_sidecar(workdir, obj_path, &made, profile, build_id, base_id, &sites);
               (void)record_seen(&made, 'O');
             }
             unsee(&made);
             if (has_dep_gen) {
               if (dep_to_stdout) {
-                fix_depfile(stdout_dep, tmp_c, c_inputs.items[0], NULL, NULL, rt_dir);
+                fix_depfile(stdout_dep, tmp_c, c_inputs.items[0], NULL, NULL, rt_dir, &args);
                 print_dep_file(stdout_dep);
               } else {
                 /* Fix only the dependency file(s) actually created or modified by this compile. */
@@ -2962,33 +3353,33 @@ int tmt_cc_main(int argc, char **argv, bool is_cxx, bool record_only) {
                 bool mf_updated = explicit_mf && stat(explicit_mf, &after_st) == 0 &&
                                   state_changed(&mf_dep_before, &after_st);
                 if (mf_updated) {
-                  fix_depfile(explicit_mf, tmp_c, c_inputs.items[0], NULL, NULL, rt_dir);
+                  fix_depfile(explicit_mf, tmp_c, c_inputs.items[0], NULL, NULL, rt_dir, &args);
                 } else if (dep_path[0] && stat(dep_path, &after_st) == 0 &&
                            state_changed(&def_dep_before, &after_st)) {
-                  fix_depfile(dep_path, tmp_c, c_inputs.items[0], NULL, NULL, rt_dir);
+                  fix_depfile(dep_path, tmp_c, c_inputs.items[0], NULL, NULL, rt_dir, &args);
                 } else if (explicit_mf) {
-                  fix_depfile(explicit_mf, tmp_c, c_inputs.items[0], NULL, NULL, rt_dir);
+                  fix_depfile(explicit_mf, tmp_c, c_inputs.items[0], NULL, NULL, rt_dir, &args);
                 } else if (dep_path[0]) {
-                  fix_depfile(dep_path, tmp_c, c_inputs.items[0], NULL, NULL, rt_dir);
+                  fix_depfile(dep_path, tmp_c, c_inputs.items[0], NULL, NULL, rt_dir, &args);
                 }
               }
             }
-            if (capture_headers) record_header_contexts(workdir, build_id, &args, &clang_parse_flags, NULL);
+            if (capture_headers) record_header_contexts(workdir, build_id, &args, &clang_parse_flags, &outputs);
             free(inst_src); free(src); tmt_site_list_free(&sites);
             targets_free(&targets); av_free(&final_cmd); av_free(&linked_objs); av_free(&args);
             av_free(&c_inputs); av_free(&o_inputs); av_free(&abi_flags); av_free(&clang_parse_flags); av_free(&narrow_parse_flags); av_free(&compile_flags);
             return 0;
           }
           if (dep_to_stdout) unlink(stdout_dep);
-          record_compile_failure(workdir, rel_src, first_err);
+          note_compile_failure(rel_src, first_err);
           free(inst_src);
         } else if (src && inst_src) {
           free(inst_src);
-          record_inst_failure(workdir, rel_src, "runtime-include-failed");
+          note_failure(rel_src, "runtime-include-failed");
         }
         free(src);
       } else if (scan_rc != 0) {
-        record_inst_failure(workdir, rel_src, "libclang-parse-failed");
+        note_failure(rel_src, "libclang-parse-failed");
       }
       tmt_site_list_free(&sites);
     }
@@ -2996,7 +3387,8 @@ int tmt_cc_main(int argc, char **argv, bool is_cxx, bool record_only) {
     for (int i = 0; i < args.count; i++) av_push(&final_cmd, args.items[i]);
     int rc = 0;
     record_plain_compile(workdir, &args, out_path, final_cmd.items, &rc);
-    if (capture_headers && rc == 0) record_header_contexts(workdir, build_id, &args, &clang_parse_flags, NULL);
+    record_failures(workdir, rc == 0);
+    if (capture_headers && rc == 0) record_header_contexts(workdir, build_id, &args, &clang_parse_flags, &outputs);
     targets_free(&targets); av_free(&final_cmd); av_free(&linked_objs); av_free(&args);
     av_free(&c_inputs); av_free(&o_inputs); av_free(&abi_flags); av_free(&clang_parse_flags); av_free(&narrow_parse_flags); av_free(&compile_flags);
     return rc;
@@ -3036,7 +3428,7 @@ int tmt_cc_main(int argc, char **argv, bool is_cxx, bool record_only) {
         arg_vec in_parse = {0}, in_narrow = {0};
         flags_for_input(&clang_parse_flags, &args, i, &in_parse);
         flags_for_input(&narrow_parse_flags, &args, i, &in_narrow);
-        int scan_rc = scan_source(workdir, build_id, abs_src, rel_src, input, orig_dir, &in_parse,
+        int scan_rc = scan_source(workdir, build_id, abs_src, rel_src, input, &in_parse,
                                   &in_narrow, &sopts, &sites);
         av_free(&in_narrow);
 
@@ -3044,6 +3436,7 @@ int tmt_cc_main(int argc, char **argv, bool is_cxx, bool record_only) {
           size_t slen = 0;
           char *src = tmt_read_file(abs_src, &slen);
           uint32_t base_id = assign_site_ids(workdir, &sites);
+          tmt_instrument_set_source_name(a);
           char *inst_src = NULL;
           size_t inst_len = 0;
           char *by_path = NULL;
@@ -3051,15 +3444,23 @@ int tmt_cc_main(int argc, char **argv, bool is_cxx, bool record_only) {
               (by_path = include_runtime_by_path(inst_src, &inst_len, rt_dir)) != NULL) {
             free(inst_src);
             inst_src = by_path;
+            char *own = include_own_dir_by_path(inst_src, &inst_len, orig_dir);
+            if (own) {
+              free(inst_src);
+              inst_src = own;
+            }
             char tmp_c[1280], tmp_o[1280];
-            snprintf(tmp_c, sizeof(tmp_c), "%s/tu_%ld_%u.c", inst_dir, (long)getpid(), base_id);
+            instrumented_source_path(inst_dir, base_id, a, keeps_temps(&args), tmp_c);
             snprintf(tmp_o, sizeof(tmp_o), "%s/tu_%ld_%u.o", inst_dir, (long)getpid(), base_id);
             tmt_write_file_atomic(tmp_c, inst_src, inst_len);
 
             arg_vec cc_cmd = {0};
             av_push(&cc_cmd, real_cc);
-            av_push(&cc_cmd, "-iquote");
-            av_push(&cc_cmd, orig_dir);
+            av_push(&cc_cmd, "-w");
+            if (!own) {
+              av_push(&cc_cmd, "-iquote");
+              av_push(&cc_cmd, orig_dir);
+            }
             /* The command's own flags minus output, dependency, linker and warning flags */
             for (int j = 0; j < in_parse.count; j++) av_push(&cc_cmd, in_parse.items[j]);
             for (int j = 0; j < compile_flags.count; j++) av_push(&cc_cmd, compile_flags.items[j]);
@@ -3118,8 +3519,8 @@ int tmt_cc_main(int argc, char **argv, bool is_cxx, bool record_only) {
             if (crc == 0) {
               seen_file made;
               (void)see_file(tmp_o, &made);
-              write_obj_sidecar(workdir, tmp_o, &made, profile, build_id, &sites);
-              if (has_dep_gen && dep_path[0]) fix_depfile(dep_path, tmp_c, a, tmp_o, dep_target, rt_dir);
+              write_obj_sidecar(workdir, tmp_o, &made, profile, build_id, base_id, &sites);
+              if (has_dep_gen && dep_path[0]) fix_depfile(dep_path, tmp_c, a, tmp_o, dep_target, rt_dir, &args);
               if (has_dep_gen && dep_path[0] && !compile_only && !dep_to_stdout && last_source &&
                   strcmp(a, last_source) == 0) {
                 free(last_dep_text);
@@ -3146,14 +3547,14 @@ int tmt_cc_main(int argc, char **argv, bool is_cxx, bool record_only) {
             }
             /* Never fall back to the plain source silently: its sites would vanish from the report */
             if (dep_to_stdout) unlink(dep_path);
-            record_compile_failure(workdir, rel_src, first_err);
+            note_compile_failure(rel_src, first_err);
           } else {
-            if (src && inst_src) record_inst_failure(workdir, rel_src, "runtime-include-failed");
+            if (src && inst_src) note_failure(rel_src, "runtime-include-failed");
             free(inst_src);
             free(src);
           }
         } else if (scan_rc != 0) {
-          record_inst_failure(workdir, rel_src, "libclang-parse-failed");
+          note_failure(rel_src, "libclang-parse-failed");
         }
         tmt_site_list_free(&sites);
         av_free(&in_parse);
@@ -3248,6 +3649,7 @@ int tmt_cc_main(int argc, char **argv, bool is_cxx, bool record_only) {
     if (last_dep_text && final_keeps_dep_flags) tmt_write_file_atomic(last_dep_path, last_dep_text, last_dep_len);
   }
   free(last_dep_text);
+  record_failures(workdir, rc == 0);
   /* (a dry run, -###, never gets here: it is passed through) The output may be named to the
      linker alone (-Wl,-o,app): the manifest is written all the same, and only an output seen
      written is recorded for removal */
@@ -3260,7 +3662,7 @@ int tmt_cc_main(int argc, char **argv, bool is_cxx, bool record_only) {
   if (!compile_only) record_instrumented_archives(workdir, &archives);
   av_free(&archives);
 
-  if (capture_headers && rc == 0) record_header_contexts(workdir, build_id, &args, &clang_parse_flags, NULL);
+  if (capture_headers && rc == 0) record_header_contexts(workdir, build_id, &args, &clang_parse_flags, &outputs);
   targets_free(&targets); av_free(&final_cmd); av_free(&linked_objs); av_free(&args);
   av_free(&c_inputs); av_free(&o_inputs); av_free(&abi_flags); av_free(&clang_parse_flags); av_free(&narrow_parse_flags); av_free(&compile_flags);
   return rc;

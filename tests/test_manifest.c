@@ -416,6 +416,92 @@ static void test_slow_baseline_note_and_exit_filter(void) {
   assert(tmt_classify_test_exit(&cfg, 0, SIGABRT) == TMT_TEST_EXIT_KILLED);
 }
 
+/* Two mutants whose texts were cut to the same prefix differ in their parameter */
+static void test_source_mutant_key(void) {
+  tmt_mutant a, b;
+  memset(&a, 0, sizeof(a));
+  snprintf(a.file, sizeof(a.file), "f.c");
+  a.rule = TMT_RULE_INT_THRESHOLD;
+  snprintf(a.replacement, sizeof(a.replacement), "a_long_operand");
+  a.param_u64 = 99;
+  b = a;
+  assert(cmp_source_mutant_key(&a, &b) == 0);
+  b.param_u64 = 101;
+  assert(cmp_source_mutant_key(&a, &b) < 0 && cmp_source_mutant_key(&b, &a) > 0);
+  b = a;
+  b.mut_op_or_mode = a.mut_op_or_mode + 1;
+  assert(cmp_source_mutant_key(&a, &b) < 0 && cmp_source_mutant_key(&b, &a) > 0);
+}
+
+/* Sidecars of this build with sites are found whichever record names the site; another build's are not */
+static void test_sidecar_sites(const char *dir) {
+  char objs[640], path[700];
+  snprintf(objs, sizeof(objs), "%s/objs", dir);
+  mkdir(objs, 0700);
+  snprintf(path, sizeof(path), "%s/o.tsv", objs);
+  const char *const bodies[] = { "", "SITE2\t" FIELDS "\t-\n", "SITE\t" FIELDS "\t-\n" };
+  for (size_t i = 0; i < sizeof(bodies) / sizeof(bodies[0]); i++) {
+    FILE *f = fopen(path, "w");
+    assert(f);
+    fprintf(f, "OBJ\tx\nBUILD\t00000000000000ab\n%s", bodies[i]);
+    fclose(f);
+    assert(workdir_has_build_sidecar_sites(dir, 0xabULL) == (i > 0));
+    assert(!workdir_has_build_sidecar_sites(dir, 0xacULL));
+  }
+  unlink(path);
+}
+
+static void test_environment_fingerprint(void) {
+  assert(volatile_env("PWD=/x") && volatile_env("SHLVL=2") && volatile_env("_=/bin/sh") && volatile_env("TERM_SESSION_ID=1"));
+  assert(!volatile_env("PWDX=1") && !volatile_env("CFLAGS=-O2") && !volatile_env("TEST_FULL=1") && !volatile_env("X=PWD="));
+  tmt_strbuf one, two;
+  sb_init(&one);
+  sb_init(&two);
+  assert(setenv("TMT_TEST_VARIABLE", "1", 1) == 0 && append_test_env_fingerprint(&one));
+  assert(setenv("SHLVL", "99", 1) == 0 && append_test_env_fingerprint(&two));
+  assert(strcmp(one.data, two.data) == 0);
+  sb_free(&two);
+  sb_init(&two);
+  assert(setenv("TMT_TEST_VARIABLE", "2", 1) == 0 && append_test_env_fingerprint(&two));
+  assert(strcmp(one.data, two.data) != 0);
+  sb_free(&one);
+  sb_free(&two);
+  unsetenv("TMT_TEST_VARIABLE");
+}
+
+/* A run that judged nothing, or less than it was asked for, is not clean */
+static void test_inconclusive_runs(void) {
+  static tmt_config cfg;
+  tmt_config_init_defaults(&cfg);
+  cfg.quiet = true;
+  tmt_mutant_list list = {0};
+  tmt_mutant m;
+  memset(&m, 0, sizeof(m));
+  snprintf(m.file, sizeof(m.file), "f.c");
+  m.verdict = TMT_V_IGNORED;
+  tmt_mutant_list_push(&list, &m);
+  tmt_stats stats;
+  memset(&stats, 0, sizeof(stats));
+  compute_stats(&list, &stats);
+  note_inconclusive(&cfg, &list, false, &stats);
+  assert(stats.incomplete == 0); /* all ignored: that is what was asked for */
+  m.verdict = TMT_V_NON_VIABLE;
+  snprintf(m.detail, sizeof(m.detail), "f.c:1: error: first");
+  tmt_mutant_list_push(&list, &m);
+  compute_stats(&list, &stats);
+  note_inconclusive(&cfg, &list, false, &stats);
+  assert(stats.incomplete == 1 && strstr(stats.incomplete_reason, "error: first"));
+  m.verdict = TMT_V_UNREACHED;
+  tmt_mutant_list_push(&list, &m);
+  stats.incomplete_reason[0] = '\0';
+  compute_stats(&list, &stats);
+  note_inconclusive(&cfg, &list, false, &stats);
+  assert(stats.incomplete == 0 && !stats.incomplete_reason[0]);
+  note_inconclusive(&cfg, &list, true, &stats); /* no build copy could be used */
+  assert(stats.incomplete == 1);
+  tmt_mutant_list_free(&list);
+}
+
 int main(int argc, char **argv) {
   test_slow_baseline_note_and_exit_filter();
   tmt_proc_result child;
@@ -428,6 +514,10 @@ int main(int argc, char **argv) {
   test_margin_source_form();
   assert(argc == 2);
   const char *dir = argv[1];
+  test_source_mutant_key();
+  test_sidecar_sites(dir);
+  test_environment_fingerprint();
+  test_inconclusive_runs();
   /* SITE2: the site's tmt:ignore directives as a spec ("<entries>\x1e<reason>", joined by \x1f) */
   expect_site(dir, "SITE2\t" FIELDS "\t-", 0, "", "");
   expect_site(dir, "SITE2\t" FIELDS "\t*\x1e" "equivalent", 1, "*\x1e" "equivalent", "equivalent");
