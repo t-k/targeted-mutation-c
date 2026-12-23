@@ -218,6 +218,16 @@ static bool parse_int_range_strict(const char *value, int min, int max, int *out
   return true;
 }
 
+/* INDEX/COUNT and nothing after it */
+static bool parse_shard(const char *value, int *index, int *count) {
+  char first[16];
+  const char *slash = strchr(value, '/');
+  if (!slash || (size_t)(slash - value) >= sizeof(first)) return false;
+  memcpy(first, value, (size_t)(slash - value));
+  first[slash - value] = '\0';
+  return parse_int_range_strict(slash + 1, 1, INT_MAX, count) && parse_int_range_strict(first, 1, *count, index);
+}
+
 static bool parse_jobs(const char *value, int *out) {
   if (strcmp(value, "auto") != 0) return parse_int_range_strict(value, 1, 64, out);
   long ncpu = sysconf(_SC_NPROCESSORS_ONLN);
@@ -333,13 +343,40 @@ static void trim_ws(char *s) {
   while (n > 0 && isspace((unsigned char)s[n - 1])) s[--n] = '\0';
 }
 
-static void unquote_str(char *s) {
-  trim_ws(s);
-  size_t n = strlen(s);
-  if (n >= 2 && ((s[0] == '"' && s[n - 1] == '"') || (s[0] == '\'' && s[n - 1] == '\''))) {
-    memmove(s, s + 1, n - 2);
-    s[n - 2] = '\0';
+/* The quote that ends the string opened at open, or NULL. A backslash escapes in "..." only */
+static char *closing_quote(char *open) {
+  for (char *p = open + 1; *p; p++) {
+    if (*p == '\\' && *open == '"' && p[1]) p++;
+    else if (*p == *open) return p;
   }
+  return NULL;
+}
+
+/* Take the blanks and the quotes off the value of a key, in place. Returns what is wrong with the
+   value, or NULL: a value read otherwise than it was meant (a pattern with a stray quote matches no
+   file) would change the run without a word. An unquoted value is taken as it stands. */
+static const char *take_toml_value(char *v, bool list_ok) {
+  trim_ws(v);
+  if (!*v) return "the value is missing (\"\" is an empty string)";
+  if (*v == '[' && !list_ok) {
+    return "arrays are not supported: give one quoted string, and repeat the key for more "
+           "(include, exclude, parse_arg, clone_exclude)";
+  }
+  if (*v == '"' || *v == '\'') {
+    char *end = closing_quote(v);
+    if (!end) return "the closing quote is missing";
+    if (end[1]) return "there is text after the closing quote";
+    size_t n = (size_t)(end - v) - 1;
+    memmove(v, v + 1, n);
+    v[n] = '\0';
+    return NULL;
+  }
+  for (char *p = v; *p; p++) {
+    if (*p != '"' && *p != '\'') continue;
+    p = closing_quote(p);
+    if (!p) return "a quote is not closed";
+  }
+  return NULL;
 }
 
 static void strip_toml_comment(char *line) {
@@ -357,7 +394,11 @@ static void strip_toml_comment(char *line) {
   }
 }
 
-/* Append one libclang-only parser argument; rejects overflow and control characters instead of truncating */
+/* cc_flags.c */
+const char *tmt_cc_parse_arg_refusal(const char *prev, const char *arg);
+
+/* Append one libclang-only parser argument; rejects overflow and control characters instead of
+   truncating, and options that make libclang do more than parse */
 static int add_parse_arg(tmt_config *cfg, const char *val, const char *where, char *err, size_t err_cap) {
   size_t len = strlen(val);
   if (len == 0) {
@@ -378,6 +419,12 @@ static int add_parse_arg(tmt_config *cfg, const char *val, const char *where, ch
   }
   if (cfg->parse_arg_count >= TMT_PARSE_ARG_MAX) {
     snprintf(err, err_cap, "%stoo many parse arguments (maximum %d)", where, TMT_PARSE_ARG_MAX);
+    return -1;
+  }
+  const char *prev = cfg->parse_arg_count > 0 ? cfg->parse_args[cfg->parse_arg_count - 1] : NULL;
+  const char *refused = tmt_cc_parse_arg_refusal(prev, val);
+  if (refused) {
+    snprintf(err, err_cap, "%sparse argument '%.80s' is refused: %s", where, val, refused);
     return -1;
   }
   memcpy(cfg->parse_args[cfg->parse_arg_count++], val, len + 1);
@@ -485,7 +532,12 @@ int tmt_config_load_file(tmt_config *cfg, const char *path, char *err, size_t er
     char *k = line;
     char *v = eq + 1;
     trim_ws(k);
-    unquote_str(v);
+    const char *malformed = take_toml_value(v, strcmp(k, "test_killed_exit") == 0 || strcmp(k, "test_error_exit") == 0);
+    if (malformed) {
+      snprintf(err, err_cap, "%s:%d: malformed value for '%.64s': %s", path, lineno, k, malformed);
+      free(buf);
+      return -1;
+    }
     bool valid = true;
 
     if (strcmp(k, "build_cmd") == 0) {
@@ -755,7 +807,7 @@ int tmt_cli_parse(int argc, char **argv, tmt_config *cfg, char *err, size_t err_
 
 static int parse_split_args(int argc, char **argv, tmt_config *cfg, char *err, size_t err_cap) {
   int i = 1;
-  bool cli_has_include = false;
+  bool cli_has_include = false, cli_has_killed_exit = false, cli_has_error_exit = false;
   if (i < argc && argv[i][0] != '-') {
     if (strcmp(argv[i], "analyze") == 0 || strcmp(argv[i], "list") == 0 ||
         strcmp(argv[i], "explain") == 0 || strcmp(argv[i], "baseline") == 0 ||
@@ -960,8 +1012,13 @@ static int parse_split_args(int argc, char **argv, tmt_config *cfg, char *err, s
     } else if (strcmp(a, "--sanitizer-scope") == 0 && i + 1 < argc) {
       if (set_sanitizer_scope(cfg, argv[++i], "--sanitizer-scope", err, err_cap) != 0) return -1;
     } else if (strcmp(a, "--test-killed-exit") == 0 && i + 1 < argc) {
+      /* The first one replaces the codes of tmt.toml; the ones after it add to it */
+      if (!cli_has_killed_exit) memset(cfg->test_killed_exit_mask, 0, sizeof(cfg->test_killed_exit_mask));
+      cli_has_killed_exit = true;
       if (add_exit_code_list(cfg->test_killed_exit_mask, &cfg->has_test_killed_exit, argv[++i], "--test-killed-exit", err, err_cap) != 0) return -1;
     } else if (strcmp(a, "--test-error-exit") == 0 && i + 1 < argc) {
+      if (!cli_has_error_exit) memset(cfg->test_error_exit_mask, 0, sizeof(cfg->test_error_exit_mask));
+      cli_has_error_exit = true;
       if (add_exit_code_list(cfg->test_error_exit_mask, &cfg->has_test_error_exit, argv[++i], "--test-error-exit", err, err_cap) != 0) return -1;
     } else if (strcmp(a, "--sanitizer-jobs") == 0 && i + 1 < argc) {
       const char *value = argv[++i];
@@ -1028,8 +1085,7 @@ static int parse_split_args(int argc, char **argv, tmt_config *cfg, char *err, s
     } else if (strcmp(a, "--allow-concurrent-runs") == 0) {
       cfg->allow_concurrent_runs = true;
     } else if (strcmp(a, "--shard") == 0 && i + 1 < argc) {
-      if (sscanf(argv[++i], "%d/%d", &cfg->shard_index, &cfg->shard_count) != 2 ||
-          cfg->shard_index < 1 || cfg->shard_count < 1 || cfg->shard_index > cfg->shard_count) {
+      if (!parse_shard(argv[++i], &cfg->shard_index, &cfg->shard_count)) {
         snprintf(err, err_cap, "invalid --shard (expected INDEX/COUNT)");
         return -1;
       }

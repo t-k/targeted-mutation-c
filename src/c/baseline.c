@@ -129,6 +129,22 @@ int tmt_baseline_apply(const char *path, tmt_mutant_list *mutants, char *err, si
   return 0;
 }
 
+/* A survivor, which the baseline lists */
+static bool is_gap(uint32_t v) {
+  return v == TMT_V_INPUT_GAP || v == TMT_V_ASSERTION_GAP || v == TMT_V_SOURCE_SURVIVOR ||
+         v == TMT_V_PROBED_SURVIVOR || v == TMT_V_UNTESTED_CHANGE || v == TMT_V_WEAKENED_TEST;
+}
+
+/* Whether this run judged the mutant: killed, or a survivor. One the tests did not reach, one that
+   was ignored or did not compile says nothing of the entry an earlier run wrote */
+static bool judged_here(const tmt_mutant_list *mutants, const char *id) {
+  for (size_t i = 0; i < mutants->count; i++) {
+    const tmt_mutant *m = &mutants->items[i];
+    if ((m->verdict == TMT_V_KILLED || is_gap(m->verdict)) && strcmp(m->id, id) == 0) return true;
+  }
+  return false;
+}
+
 int tmt_baseline_write(const char *path, const tmt_mutant_list *mutants,
                        bool replace, const tmt_stats *stats, char *err, size_t err_cap) {
   if (stats->interrupted || stats->incomplete > 0 || (stats->diagnostic_complete && stats->unevaluated > 0)) {
@@ -146,7 +162,7 @@ int tmt_baseline_write(const char *path, const tmt_mutant_list *mutants,
   sb_init(&sb);
   bool ok = sb_append_str(&sb, BASELINE_HEADER "\n") == 0;
 
-  /* Preserve existing out-of-scope entries when merging (!replace) */
+  /* When merging (!replace), keep the entries of mutants this run did not judge */
   if (old && !replace) {
     char *save;
     for (char *line = strtok_r(old, "\n", &save); ok && line; line = strtok_r(NULL, "\n", &save)) {
@@ -154,21 +170,16 @@ int tmt_baseline_write(const char *path, const tmt_mutant_list *mutants,
       char *id = line + 5;
       char *tab = strchr(id, '\t');
       *tab = '\0';
-      bool in_current = false;
-      for (size_t i = 0; i < mutants->count; i++) {
-        if (strcmp(mutants->items[i].id, id) == 0) { in_current = true; break; }
-      }
+      const bool judged = judged_here(mutants, id);
       *tab = '\t';
-      if (!in_current) ok = sb_append_str(&sb, line) == 0 && sb_append(&sb, "\n", 1) == 0;
+      if (!judged) ok = sb_append_str(&sb, line) == 0 && sb_append(&sb, "\n", 1) == 0;
     }
   }
   free(old);
 
   for (size_t i = 0; ok && i < mutants->count; i++) {
     const tmt_mutant *m = &mutants->items[i];
-    if (m->verdict == TMT_V_INPUT_GAP || m->verdict == TMT_V_ASSERTION_GAP ||
-        m->verdict == TMT_V_SOURCE_SURVIVOR || m->verdict == TMT_V_PROBED_SURVIVOR ||
-        m->verdict == TMT_V_UNTESTED_CHANGE || m->verdict == TMT_V_WEAKENED_TEST) {
+    if (is_gap(m->verdict)) {
       char o_clean[256], r_clean[256];
       tmt_sanitize_terminal(m->original, o_clean, sizeof(o_clean));
       tmt_sanitize_terminal(m->replacement, r_clean, sizeof(r_clean));

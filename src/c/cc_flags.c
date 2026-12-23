@@ -49,6 +49,24 @@ static const flag_rule k_value_flags[] = {
   { "-unexported_symbols_list", TMT_CCF_DROP }, { "-bundle_loader", TMT_CCF_DROP },
 };
 
+/* Options of Apple's linker that the driver takes with their values (as many arguments as named
+   here): without them in the table the instrumented compile got the option and lost its -c or -o to
+   it, and a value was read as an input */
+static const struct {
+  const char *name;
+  int values;
+} k_linker_flags[] = {
+  { "-sectcreate", 3 }, { "-sectalign", 3 }, { "-sectorder", 3 }, { "-segcreate", 3 }, { "-segprot", 3 },
+  { "-sectobjectsymbols", 2 }, { "-segaddr", 2 },
+  { "-force_load", 1 }, { "-filelist", 1 }, { "-weak_library", 1 }, { "-reexport_library", 1 },
+  { "-reexport_framework", 1 }, { "-lazy_library", 1 }, { "-lazy_framework", 1 }, { "-umbrella", 1 },
+  { "-sub_library", 1 }, { "-sub_umbrella", 1 }, { "-allowable_client", 1 }, { "-client_name", 1 },
+  { "-dylib_file", 1 }, { "-dylinker_install_name", 1 }, { "-image_base", 1 }, { "-pagezero_size", 1 },
+  { "-init", 1 }, { "-multiply_defined", 1 }, { "-multiply_defined_unused", 1 }, { "-read_only_relocs", 1 },
+  { "-seg_addr_table", 1 }, { "-seg_addr_table_filename", 1 }, { "-segs_read_only_addr", 1 },
+  { "-segs_read_write_addr", 1 },
+};
+
 /* Exact spellings without a value that a prefix rule below would misfile */
 static const flag_rule k_exact_flags[] = {
   { "-nobuiltininc", TMT_CCF_PARSE }, { "-nostdlibinc", TMT_CCF_PARSE }, { "-nostdinc", TMT_CCF_PARSE }, { "-nostdinc++", TMT_CCF_PARSE },
@@ -146,6 +164,12 @@ int tmt_cc_flag_class(const char *flag, int *value_args) {
       return k_value_flags[i].cls;
     }
   }
+  for (size_t i = 0; i < COUNT_OF(k_linker_flags); i++) {
+    if (strcmp(flag, k_linker_flags[i].name) == 0) {
+      *value_args = k_linker_flags[i].values;
+      return TMT_CCF_DROP;
+    }
+  }
   for (size_t i = 0; i < COUNT_OF(k_exact_flags); i++) {
     if (strcmp(flag, k_exact_flags[i].name) == 0) return k_exact_flags[i].cls;
   }
@@ -158,6 +182,67 @@ int tmt_cc_flag_class(const char *flag, int *value_args) {
     }
   }
   return TMT_CCF_PARSE;
+}
+
+static bool has_prefix(const char *s, const char *prefix) {
+  return strncmp(s, prefix, strlen(prefix)) == 0;
+}
+
+/* An option for the preprocessor (after -Xpreprocessor, or one item of -Wp,) that only defines a
+   macro or names an include directory. The rest reaches clang's internal options, which write files
+   and load plugins under other names (-dependency-file, -load) */
+static bool plain_preprocessor_option(const char *opt) {
+  return has_prefix(opt, "-D") || has_prefix(opt, "-U") || has_prefix(opt, "-I");
+}
+
+/* Why libclang must not get arg from --parse-arg or parse_arg, or NULL when it may. tmt.toml comes
+   with the project, and `tmtc list` on it must not write a file or load code: libclang itself writes
+   dependency files, compilation database fragments and module caches, wherever the option says.
+   prev is the argument before it (NULL: none). Every argument is judged as an option, also one that
+   is the value of another: no disagreement with clang over which options take a value can then let
+   one through. config.c declares this one itself */
+const char *tmt_cc_parse_arg_refusal(const char *prev, const char *arg);
+
+const char *tmt_cc_parse_arg_refusal(const char *prev, const char *arg) {
+  static const char k_writes[] = "it can make libclang write a file";
+  static const char k_loads[] = "it can load or run code outside the parser";
+  static const char k_hides[] = "it passes on options that are not checked; give -D, -U and -I directly";
+  /* By prefix, after one dash or two */
+  static const struct {
+    const char *name, *why;
+  } k_refused[] = {
+    { "output", k_writes }, { "dependencies", k_writes }, { "user-dependencies", k_writes },
+    { "write-dependencies", k_writes }, { "write-user-dependencies", k_writes }, { "dependency-", k_writes },
+    { "gen-cdb-fragment-path", k_writes }, { "gen-reproducer", k_writes }, { "serialize-diagnostic", k_writes },
+    { "save-temps", k_writes }, { "save-stats", k_writes }, { "dumpdir", k_writes }, { "dumpbase", k_writes },
+    { "dsym-dir", k_writes }, { "aux-info", k_writes }, { "emit-", k_writes }, { "symbol-graph-dir", k_writes },
+    { "fmodules-cache-path", k_writes }, { "fmodules-user-build-path", k_writes },
+    { "fmodule-output", k_writes }, { "fapinotes-cache-path", k_writes }, { "ftime-trace", k_writes },
+    { "fproc-stat-report", k_writes }, { "fcrash-diagnostics-dir", k_writes },
+    { "foptimization-record-file", k_writes }, { "fsave-optimization-record", k_writes },
+    { "fcas", k_writes }, { "fdepscan", k_writes },
+    { "fplugin", k_loads }, { "fpass-plugin", k_loads }, { "wrapper", k_loads }, { "specs", k_loads },
+    { "config", k_hides }, { "driver-mode", k_hides }, { "cc1", k_hides }, { "mllvm", k_hides },
+  };
+  /* -fopenmp: the way Apple clang is told of OpenMP */
+  if (prev && strcmp(prev, "-Xpreprocessor") == 0) {
+    return plain_preprocessor_option(arg) || strcmp(arg, "-fopenmp") == 0 ? NULL : k_hides;
+  }
+  if (arg[0] != '-') return NULL;
+  if (has_prefix(arg, "-M") || has_prefix(arg, "-o")) return k_writes;
+  if (has_prefix(arg, "-Wp,")) {
+    for (const char *p = arg + 3; *p == ','; p += strcspn(p, ",")) {
+      if (!plain_preprocessor_option(++p)) return k_hides;
+    }
+    return NULL;
+  }
+  /* The option after -Xarch_<arch> is one of the driver, judged when its turn comes */
+  if (has_prefix(arg, "-X") && !has_prefix(arg, "-Xarch_") && strcmp(arg, "-Xpreprocessor") != 0) return k_hides;
+  const char *name = arg + (arg[1] == '-' ? 2 : 1);
+  for (size_t i = 0; i < COUNT_OF(k_refused); i++) {
+    if (has_prefix(name, k_refused[i].name)) return k_refused[i].why;
+  }
+  return NULL;
 }
 
 bool tmt_cc_flag_conservative(const char *flag) {

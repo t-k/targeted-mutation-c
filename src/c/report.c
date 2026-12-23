@@ -16,16 +16,31 @@ static bool outside_success_range(const tmt_mutant *m) {
 }
 
 /* Why a survivor was not re-run in the sanitizer build */
-/* A Markdown table cell: "|" (as in a || b) would end the cell, even in a code span; a line break
-   (a source-only original over two lines) the row */
-/* A Markdown code span of text (already escaped for a table cell): its fence is one backtick
-   longer than the longest run inside, with a space at an end that is a backtick (CommonMark) */
-static const char *md_code(const char *text, char *out, size_t cap) {
+/* The longest run of backticks in text */
+static size_t longest_backticks(const char *text) {
   size_t run = 0, longest = 0;
   for (const char *p = text; *p; p++) {
     run = *p == '`' ? run + 1 : 0;
     if (run > longest) longest = run;
   }
+  return longest;
+}
+
+/* A fenced Markdown block of text (test output, paths). Its fence is longer than any run of
+   backticks inside, so no line of the text can end it (CommonMark) */
+static void md_fenced(FILE *fp, const char *text) {
+  size_t fence = longest_backticks(text) + 1;
+  if (fence < 3) fence = 3;
+  for (size_t i = 0; i < fence; i++) fputc('`', fp);
+  fprintf(fp, "\n%s%s", text, *text && text[strlen(text) - 1] == '\n' ? "" : "\n");
+  for (size_t i = 0; i < fence; i++) fputc('`', fp);
+  fputc('\n', fp);
+}
+
+/* A Markdown code span of text (already escaped for a table cell): its fence is one backtick
+   longer than the longest run inside, with a space at an end that is a backtick (CommonMark) */
+static const char *md_code(const char *text, char *out, size_t cap) {
+  size_t longest = longest_backticks(text);
   char fence[520]; /* a cell holds at most 2 * 256 bytes */
   if (longest > sizeof(fence) - 2) longest = sizeof(fence) - 2;
   memset(fence, '`', longest + 1);
@@ -36,11 +51,24 @@ static const char *md_code(const char *text, char *out, size_t cap) {
   return out;
 }
 
+/* Text on one line: a line break (a source-only original over two lines, a file name) would end the
+   list item or the table row it stands in */
+static const char *md_line(const char *s, char *buf, size_t cap) {
+  size_t o = 0;
+  for (const char *p = s; *p && o + 1 < cap; p++) buf[o++] = *p == '\n' || *p == '\r' || *p == '\t' ? ' ' : *p;
+  buf[o] = '\0';
+  return buf;
+}
+
+/* A Markdown table cell: also "|" (as in a || b) would end the cell, even in a code span */
 static const char *md_cell(const char *s, char *buf, size_t cap) {
   size_t o = 0;
-  for (const char *p = s; *p && o + 3 < cap; p++) {
-    if (*p == '|') buf[o++] = '\\';
-    /* a line break would start another row */
+  for (const char *p = s; *p && o + 4 < cap; p++) {
+    if (*p == '|') {
+      /* "\|" in the text: the two backslashes would make a pair and leave the "|" bare */
+      if (p > s && p[-1] == '\\') buf[o++] = ' ';
+      buf[o++] = '\\';
+    }
     buf[o++] = *p == '\n' || *p == '\r' || *p == '\t' ? ' ' : *p;
   }
   buf[o] = '\0';
@@ -377,8 +405,9 @@ static void emit_jsonl(const tmt_config *cfg, const tmt_mutant_list *mutants, co
   sb_append_str(&sb, "{\"type\":\"summary\",\"schema\":1,");
   append_evaluation(&sb, cfg, stats);
   if (stats->link_args_limit) sb_append_str(&sb, "\"link_args_limit\":true,");
-  sb_appendf(&sb, "\"killed\":%u,\"survived\":%u,\"incomplete\":%u,\"timed_out\":%u,\"kill_grace_exited\":%u,\"forced_kills\":%u}\n",
-             stats->killed, stats->survived, stats->incomplete,
+  /* The number of lines that follow: --candidates-from tells a report cut between two lines by it */
+  sb_appendf(&sb, "\"mutants_total\":%zu,\"killed\":%u,\"survived\":%u,\"incomplete\":%u,\"timed_out\":%u,\"kill_grace_exited\":%u,\"forced_kills\":%u}\n",
+             mutants->count, stats->killed, stats->survived, stats->incomplete,
              stats->timed_out, stats->grace_exited, stats->forced_kills);
   for (size_t i = 0; i < mutants->count; i++) {
     tmt_append_mutant_json(&sb, &mutants->items[i]);
@@ -431,15 +460,19 @@ static void emit_sarif(const tmt_mutant_list *mutants, const tmt_stats *stats, F
 
 static void emit_scan_markdown(const tmt_stats *stats, FILE *fp) {
   if (!tmt_scan_summary_notable(&stats->scan, stats->total_mutants)) return;
-  fprintf(fp, "\n### Scan diagnostics\n\n```\n");
-  emit_scan_text(stats, fp);
-  fprintf(fp, "```\n");
+  tmt_strbuf sb;
+  sb_init(&sb);
+  tmt_scan_summary_text(&stats->scan, stats->total_mutants, &sb);
+  fprintf(fp, "\n### Scan diagnostics\n\n");
+  md_fenced(fp, sb.data ? sb.data : "");
+  sb_free(&sb);
 }
 
 static void emit_markdown(const tmt_config *cfg, const tmt_mutant_list *mutants,
                           const tmt_stats *stats, FILE *fp) {
   if (stats->baseline_failed) {
-    fprintf(fp, "## targeted-mutation-c: Baseline Failed\n\n```\n%s\n```\n", stats->baseline_error);
+    fprintf(fp, "## targeted-mutation-c: Baseline Failed\n\n");
+    md_fenced(fp, stats->baseline_error);
     emit_scan_markdown(stats, fp);
     return;
   }
@@ -484,10 +517,13 @@ static void emit_markdown(const tmt_config *cfg, const tmt_mutant_list *mutants,
     if (!is_gap_verdict(m->verdict) || m->suppressed) continue;
     char orig_cell[2 * sizeof(m->original)], repl_cell[2 * sizeof(m->replacement)], wit_cell[2 * sizeof(m->witness)];
     char orig_code[3 * sizeof(orig_cell) + 8], repl_code[3 * sizeof(repl_cell) + 8];
-    fprintf(fp, "| `%s`%s%s%s | `%s:%u` | `%s` | %s -> %s | %s |\n",
+    char place[sizeof(m->file) + 16], place_cell[2 * sizeof(place)], place_code[3 * sizeof(place_cell) + 8];
+    snprintf(place, sizeof(place), "%s:%u", m->file, m->line);
+    fprintf(fp, "| `%s`%s%s%s | %s | `%s` | %s -> %s | %s |\n",
             tmt_verdict_name(m->verdict), m->oob_suspect ? " (out-of-bounds suspect)" : "",
             m->limit_suspect ? " (limit guard suspect)" : "",
-            m->ignore_unmatched ? " (not covered by the tmt:ignore here)" : "", m->file, m->line,
+            m->ignore_unmatched ? " (not covered by the tmt:ignore here)" : "",
+            md_code(md_cell(place, place_cell, sizeof(place_cell)), place_code, sizeof(place_code)),
             tmt_rule_name(m->rule), md_code(md_cell(m->original, orig_cell, sizeof(orig_cell)), orig_code, sizeof(orig_code)),
             md_code(md_cell(m->replacement, repl_cell, sizeof(repl_cell)), repl_code, sizeof(repl_code)),
             m->witness[0] ? md_cell(m->witness, wit_cell, sizeof(wit_cell)) : "-");
@@ -644,9 +680,15 @@ int tmt_report_emit_todos(const char *path, const tmt_mutant_list *mutants,
   for (size_t i = 0; i < mutants->count; i++) {
     const tmt_mutant *m = &mutants->items[i];
     if (!is_gap_verdict(m->verdict) || m->suppressed) continue;
-    fprintf(fp, "- [ ] `[%s]` `%s:%u` (%s): `%s` -> `%s` %s\n",
-            m->id, m->file, m->line, tmt_rule_name(m->rule),
-            m->original, m->replacement, m->witness);
+    char place[sizeof(m->file) + 16], place_code[3 * sizeof(place) + 8];
+    char orig[sizeof(m->original)], orig_code[3 * sizeof(orig) + 8];
+    char repl[sizeof(m->replacement)], repl_code[3 * sizeof(repl) + 8], wit[sizeof(m->witness)];
+    snprintf(place, sizeof(place), "%s:%u", m->file, m->line);
+    md_line(place, place, sizeof(place));
+    fprintf(fp, "- [ ] `[%s]` %s (%s): %s -> %s %s\n", m->id, md_code(place, place_code, sizeof(place_code)),
+            tmt_rule_name(m->rule), md_code(md_line(m->original, orig, sizeof(orig)), orig_code, sizeof(orig_code)),
+            md_code(md_line(m->replacement, repl, sizeof(repl)), repl_code, sizeof(repl_code)),
+            md_line(m->witness, wit, sizeof(wit)));
   }
   fclose(fp);
   return 0;
