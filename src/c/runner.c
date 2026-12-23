@@ -533,6 +533,60 @@ static void remove_private_tmpdir(const char *dir, const struct stat *id) {
   }
 }
 
+/* Remove a directory tree without crossing mount boundaries or following symlinks. */
+bool tmt_runner_rm_rf_safe(const char *dir) {
+  if (!dir || !dir[0]) return true;
+  char clean[PATH_MAX];
+  size_t len = strlen(dir);
+  while (len > 1 && dir[len - 1] == '/') len--;
+  if (len == 0 || len >= sizeof(clean)) return false;
+  memcpy(clean, dir, len);
+  clean[len] = '\0';
+  if (strcmp(clean, "/") == 0) return false;
+
+  const char *slash = strrchr(clean, '/');
+  char parent[PATH_MAX];
+  const char *leaf = clean;
+  if (!slash) {
+    snprintf(parent, sizeof(parent), ".");
+  } else if (slash == clean) {
+    snprintf(parent, sizeof(parent), "/");
+    leaf = slash + 1;
+  } else {
+    size_t plen = (size_t)(slash - clean);
+    memcpy(parent, clean, plen);
+    parent[plen] = '\0';
+    leaf = slash + 1;
+  }
+  if (!leaf[0] || strcmp(leaf, ".") == 0 || strcmp(leaf, "..") == 0) return false;
+
+  int pfd = open(parent, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+#if defined(__linux__)
+  if (pfd < 0) pfd = open(parent, O_PATH | O_DIRECTORY | O_CLOEXEC);
+#elif defined(O_SEARCH)
+  if (pfd < 0) pfd = open(parent, O_SEARCH | O_DIRECTORY | O_CLOEXEC);
+#endif
+  if (pfd < 0) return errno == ENOENT;
+
+  long mnt = -1;
+#ifdef __linux__
+  mnt = mount_id(pfd);
+#endif
+  struct stat st;
+  bool ok = true;
+  if (fstatat(pfd, leaf, &st, AT_SYMLINK_NOFOLLOW) == 0) {
+    if (S_ISDIR(st.st_mode)) {
+      ok = remove_entry(pfd, leaf, st.st_dev, mnt, 0, NULL);
+    } else {
+      ok = unlinkat(pfd, leaf, 0) == 0 || errno == ENOENT;
+    }
+  } else if (errno != ENOENT) {
+    ok = false;
+  }
+  close(pfd);
+  return ok;
+}
+
 static pthread_mutex_t g_spawn_mu = PTHREAD_MUTEX_INITIALIZER;
 
 /* Every fork of tmtc's worker threads holds this from creating its descriptors to forking, so no

@@ -581,6 +581,7 @@ void tmt_scan_summary_text(const tmt_scan_summary *sum, uint32_t total_mutants, 
 void tmt_scan_summary_json(const tmt_scan_summary *sum, tmt_strbuf *out);
 
 /* instrument.c */
+void tmt_instrument_set_source_name(const char *path);
 int tmt_instrument_source(const char *src, size_t src_len,
                           const tmt_site_list *sites, uint32_t base_site_id,
                           uint64_t build_id, char **out_src, size_t *out_len);
@@ -733,6 +734,7 @@ typedef struct tmt_tmp_snapshot_s {
 void tmt_tmp_snapshot_take(tmt_tmp_snapshot snaps[2]);
 size_t tmt_tmp_snapshot_report(tmt_tmp_snapshot snaps[2], FILE *fp);
 bool tmt_runner_interrupted(uint32_t *out_code);
+bool tmt_runner_rm_rf_safe(const char *dir);
 int tmt_runner_exec(const tmt_mutant *mutant, const char *cmd, const char *cwd, const char *const *extra_env,
                     double timeout_sec, double kill_grace_sec, bool network_none,
                     tmt_proc_result *out);
