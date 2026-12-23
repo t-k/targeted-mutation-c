@@ -90,6 +90,8 @@ typedef struct report_reader_s {
   size_t findings, selected;
   const char *end; /* of the last object at the root */
   bool summary;    /* the object at the root is a jsonl summary */
+  bool has_total;  /* the summary says how many findings follow */
+  unsigned long long total;
   bool whole;      /* an object with a findings array was read: nothing may follow it */
   const char *why; /* what is wrong with a finding; NULL: the text is no JSON */
 } report_reader;
@@ -206,7 +208,8 @@ static bool read_array(report_reader *r, report_place place, int depth) {
 
 static bool read_object(report_reader *r, report_place place, int depth) {
   json_text id = {0}, verdict = {0}, type = {0};
-  bool has_id = false, has_verdict = false, has_type = false, has_findings = false;
+  bool has_id = false, has_verdict = false, has_type = false, has_findings = false, has_total = false;
+  unsigned long long total = 0;
   r->p++;
   skip_ws(r);
   for (bool first = true; *r->p != '}'; first = false) {
@@ -231,6 +234,12 @@ static bool read_object(report_reader *r, report_place place, int depth) {
     has_verdict |= is_verdict;
     has_findings |= is_findings;
     if (is_findings && *r->p != '[') return false;
+    /* A number read twice, or no whole number, matches no count of findings */
+    if (place == PLACE_ROOT && text_is(key, "mutants_total")) {
+      char *end;
+      total = has_total || !isdigit((unsigned char)*r->p) ? ULLONG_MAX : strtoull(r->p, &end, 10);
+      has_total = true;
+    }
     json_text *into = is_id ? &id : is_verdict ? &verdict : is_type ? &type : NULL;
     if (into && *r->p == '"') {
       if (!read_string(r, into)) return false;
@@ -249,6 +258,8 @@ static bool read_object(report_reader *r, report_place place, int depth) {
   if (place == PLACE_OTHER || has_findings) return true;
   if (place == PLACE_ROOT && !has_id && !has_verdict && text_is(type, "summary")) {
     r->summary = true;
+    r->has_total = has_total;
+    r->total = total;
     return true;
   }
   return take_finding(r, id, verdict);
@@ -283,6 +294,14 @@ static int load_report(tmt_config *cfg, const char *path, const char *buf, char 
     if (apart && *r.p == '{' && read_value(&r, PLACE_ROOT, 0) && (first || (!r.whole && !r.summary))) continue;
     snprintf(err, err_cap, "--candidates-from: '%.300s' %s", path,
              r.why ? r.why : "is not a complete tmtc JSON or JSONL report");
+    return -1;
+  }
+  /* Cut between two lines, the rest reads as a whole report: the mutants after the cut would be
+     left out in silence */
+  if (r.has_total && r.total != r.findings) {
+    snprintf(err, err_cap, "--candidates-from: '%.300s' holds %zu findings, but its summary counts another number: "
+                           "the report is cut short (for a selection of findings, leave the summary line out)",
+             path, r.findings);
     return -1;
   }
   if (!r.findings) {

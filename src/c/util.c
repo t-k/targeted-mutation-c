@@ -756,10 +756,12 @@ static bool spec_append_item(char *spec, size_t cap, const char *entries, const 
 
 bool tmt_ignore_spec_append(char *spec, size_t cap, const char *after_tag) {
   const char *entries = "*", *entries_end = entries + 1, *reason_src = after_tag;
-  if (after_tag[0] == '[') {
-    const char *close = selector_delimiter(after_tag + 1, after_tag + strlen(after_tag), ']');
+  /* Blanks before the bracket: read as the reason, "[rule]" would ignore every rule */
+  const char *open = after_tag + strspn(after_tag, " \t");
+  if (*open == '[') {
+    const char *close = selector_delimiter(open + 1, open + strlen(open), ']');
     if (!*close) return false;
-    entries = after_tag + 1;
+    entries = open + 1;
     entries_end = close;
     reason_src = close + 1;
   }
