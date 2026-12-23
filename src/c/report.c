@@ -428,7 +428,11 @@ static void emit_sarif(const tmt_mutant_list *mutants, const tmt_stats *stats, F
   if (stats->interrupted && stats->interrupted_code > 128) {
     /* Stopped by a signal: interrupted_code is the exit code, 128+N */
     unsigned signo = stats->interrupted_code - 128u;
-    const char *sig_name = signo == 2 ? "SIGINT" : signo == 15 ? "SIGTERM" : NULL;
+    const char *sig_name = signo == 1 ? "SIGHUP"
+                         : signo == 2 ? "SIGINT"
+                         : signo == 3 ? "SIGQUIT"
+                         : signo == 15 ? "SIGTERM"
+                         : NULL;
     sb_appendf(&sb, ",\"exitCode\":%u,\"exitSignalNumber\":%u", stats->interrupted_code, signo);
     if (sig_name) sb_appendf(&sb, ",\"exitSignalName\":\"%s\"", sig_name);
   }

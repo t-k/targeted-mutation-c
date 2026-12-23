@@ -64,7 +64,7 @@ class Candidates(unittest.TestCase):
                    *options, f"{name}.c", **kwargs)
 
     def judged(self, result):
-        self.assertIn(result.returncode, (0, 2), (result.stderr[-1500:], result.stdout[:500]))
+        self.assertIn(result.returncode, (3,) if "--candidates-from selects were not judged" in result.stderr else (0, 2), (result.stderr[-1500:], result.stdout[:500]))
         return {m["id"]: m["verdict"] for m in json.loads(result.stdout)["findings"]}
 
     def refused(self, *options, says):

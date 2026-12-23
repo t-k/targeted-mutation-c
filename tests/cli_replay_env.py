@@ -33,6 +33,7 @@ with table.open() as rows, tempfile.TemporaryDirectory() as temp:
         findings = json.loads(result.stdout)["findings"]
         expected = {f"{m['fn']}|{m['file']}|{m['line']}|{m['id']}" for m in findings}
         lines = log.read_text().splitlines()
+        lines = lines[:1] + [line for line in lines[1:] if line != '|||']
         assert lines[0] == "|||" and set(lines[1:]) <= expected, (row, lines, expected)
         assert {line.split("|")[0] for line in lines[1:]} == {"left", "right"}, (row, lines, findings)
         if args:

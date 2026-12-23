@@ -885,11 +885,9 @@ int main(void) { } /* no return: a return-value mutant there would be reached */
 EOF
 cat > "$DIR_H_TO/run_to.sh" <<'EOF'
 #!/bin/sh
-if [ ! -f "$1" ]; then
+if [ -z "${TMT_MUTANT_ID:-}" ]; then
   ./dead_bin
-  rc=$?
-  touch "$1"
-  exit $rc
+  exit $?
 fi
 sleep 8
 EOF

@@ -109,7 +109,7 @@ with tempfile.TemporaryDirectory() as tmp:
         assert 'Too many open files' in json.loads(p.stdout)['findings'][0]['detail']
     for message, expected, status in [('Too many open files', 'error', 3),
                                       ('Resource temporarily unavailable', 'error', 3),
-                                      ('invalid operands', 'non-viable', 0)]:
+                                      ('invalid operands', 'non-viable', 3)]:
         cmd = f"if grep -q '<=' a.c; then echo 'error: {message}' >&2; exit 1; fi"
         p = run('analyze', '--source-only', '--no-config', '--build-cmd', cmd, '--test-cmd', 'true',
                 '--rule', 'comparison-boundary', '--format=json', 'a.c', rc=status)

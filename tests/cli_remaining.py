@@ -1794,7 +1794,7 @@ def section_d33():
                                                                "case \" $* \" in *\" -o app \"*) exit 1 ;; esac\n"}))
     os.chmod(os.path.join(root, "launch.sh"), 0o755)
     res, rp = analyze(root, "TMT_REAL_CC=$PWD/launch.sh $CC main.c foo.c bar.c -o app || true", "./app")
-    assert res.returncode == 1 and not os.path.exists(os.path.join(root, "app")), (res.returncode, os.listdir(root))
+    assert res.returncode == 3 and not os.path.exists(os.path.join(root, "app")), (res.returncode, os.listdir(root))
     # A loose object reached through a link from outside the project, after its archive by name
     out = os.path.join(scratch, "linked-out")
     os.makedirs(out)

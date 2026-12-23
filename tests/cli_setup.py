@@ -42,7 +42,7 @@ for mode, files, extra in rows:
         if mode in ("disabled", "quiet"):
             assert not lines, lines
         else:
-            expected = {"baseline-build", "baseline-test", "sanitizer-build", "sanitizer-test"}
+            expected = {"copy-build", "copy-test", "baseline-build", "baseline-test", "sanitizer-build", "sanitizer-test"}
             if files == "multiple":
                 expected.add("test-files")
                 assert any("test-files 1/2" in line for line in lines), lines

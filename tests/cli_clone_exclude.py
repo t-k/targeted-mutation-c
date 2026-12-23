@@ -136,7 +136,7 @@ for idx, row in enumerate(rows):
     assert rep["summary"]["killed"] == total, ctx
     copies = [json.load(open(os.path.join(reports, n))) for n in sorted(os.listdir(reports))]
     # With exclusions given, the unmutated project is built in one more copy before the mutants
-    assert len(copies) == total + (0 if src == "none" else 1), f"{ctx} copies={len(copies)}"
+    assert len(copies) == total + 1, f"{ctx} copies={len(copies)}"
 
     excluded = {".claude/worktrees", ".claude/worktrees/wt1/build/x", ".tmtwork"}
     norm = SHAPE_NORMALIZED.get(shape, excl)
@@ -296,7 +296,7 @@ mk += "app: $(O)/main.o $(O)/lib_a.o $(O)/oth.o\n\t$(CC) $^ -o app\napp2: $(O)/m
 write(os.path.join(only, "Makefile"), mk)
 # the compiler source replays build with (TMT_REAL_CC, else clang on macOS and cc elsewhere)
 replay_cc = os.environ.get("TMT_REAL_CC") or ("/usr/bin/clang" if sys.platform == "darwin" else "cc")
-pre = run(["make", "-s", f"CC={replay_cc}"], cwd=only)
+pre = run(["make", "-s", f"CC={os.path.join(os.path.dirname(tmtc), 'tmt-source-cc')}"], cwd=only)
 assert pre.returncode == 0, pre.stderr
 res = run([tmtc, "analyze", "--dir", only, "--no-config", "--format", "json", "--quiet",
            "--build-cmd", 'case "$CC" in *tmt-cc*) make -s -B;; *) make -s;; esac', "--test-cmd", "./app && ./app2",

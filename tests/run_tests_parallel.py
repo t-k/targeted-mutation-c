@@ -51,6 +51,8 @@ PYTHON_SUITES = [
     ("cli_audit_hardening", ""),
     ("cli_scan_v024", ""),
     ("cli_config_report_v024", ""),
+    ("cli_runtime_runner_v024", ""),
+    ("cli_campaign_v024", ""),
     ("cli_zero_site_diagnostics", "{tmp} {pict}/zero_site_diagnostics.tsv"),
     ("cli_cc_parse_flags", "{tmp} {pict}/cc_parse_flags.tsv"),
     ("cli_header_unit", "{tmp} {pict}/header_unit.tsv"),
