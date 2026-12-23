@@ -1284,6 +1284,73 @@ static void test_terminal_utf8(void) {
   assert(strcmp(small, "ab\xe3\x81\x82") == 0);
 }
 
+/* The regions OpenMP hides are a note among the diagnostics, not a parse error */
+static void test_openmp_note(void) {
+  static const char advice[] = "[tmtc]   libclang does not show the code in these regions, so none of it is mutated. "
+                               "To mutate it, run again with --source-only --parse-arg -fno-openmp\n";
+  const char *arg[] = { "-fopenmp" };
+  const char *first[] = { "OpenMP: 2 region(s) not scanned in 1 file(s) (first: a.c:5)" };
+  const char *second[] = { "OpenMP: 3 region(s) not scanned in 1 file(s) (first: b.c:9)" };
+  tmt_site_list a = make_sites(0, 0, first, 1), b = make_sites(0, 0, second, 1);
+  char expected[1024];
+
+  /* One note for all files, with the first place */
+  tmt_scan_summary sum;
+  memset(&sum, 0, sizeof(sum));
+  tmt_scan_summary_add(&sum, "a.c", &a, arg, 1);
+  tmt_scan_summary_add(&sum, "b.c", &b, arg, 1);
+  assert(sum.diag_count == 1 && sum.parse_errors == 0 && sum.parse_error_files == 0);
+  assert(strcmp(sum.diags[0], "OpenMP: 5 region(s) not scanned in 2 file(s) (first: a.c:5)") == 0);
+  assert(tmt_scan_summary_notable(&sum, 7));
+  char *out = warn_output(&sum);
+  snprintf(expected, sizeof(expected), "[tmtc] warning: %s\n%s", sum.diags[0], advice);
+  assert(strcmp(out, expected) == 0);
+  free(out);
+
+  tmt_strbuf sb;
+  sb_init(&sb);
+  tmt_scan_summary_text(&sum, 0, &sb);
+  assert(strstr(sb.data, "  not mutated: OpenMP: 5 region(s) not scanned in 2 file(s) (first: a.c:5)\n"));
+  assert(strstr(sb.data, "  no mutants: OpenMP regions were not scanned"));
+  assert(!strstr(sb.data, "parsed cleanly") && !strstr(sb.data, "parse error: ") && !strstr(sb.data, " more "));
+  sb_free(&sb);
+  sb_init(&sb);
+  tmt_scan_summary_json(&sum, &sb);
+  assert(strstr(sb.data, ",\"openmp_regions_not_scanned\":5"));
+  sb_free(&sb);
+
+  /* Among parse errors that fill the list it takes the last place, and the errors left out are counted */
+  const char *errors[] = { "e1", "e2", "e3", "e4" };
+  tmt_site_list bad = make_sites(0, 4, errors, 4);
+  memset(&sum, 0, sizeof(sum));
+  tmt_scan_summary_add(&sum, "bad.c", &bad, arg, 1);
+  tmt_scan_summary_add(&sum, "a.c", &a, arg, 1);
+  assert(sum.diag_count == TMT_SCAN_DIAG_MAX && strcmp(sum.diags[2], "e3") == 0);
+  assert(strcmp(sum.diags[3], first[0]) == 0);
+  out = warn_output(&sum);
+  snprintf(expected, sizeof(expected),
+           "[tmtc] warning: %s\n%s"
+           "[tmtc] warning: libclang reported 4 parse error(s) in 1 target file(s) (results may be partial)\n"
+           "[tmtc]   e1\n[tmtc]   e2\n[tmtc]   e3\n[tmtc]   ... 1 more\n"
+           "[tmtc]   parser arguments for 'bad.c': -fopenmp\n", first[0], advice);
+  assert(strcmp(out, expected) == 0);
+  free(out);
+  sb_init(&sb);
+  tmt_scan_summary_text(&sum, 1, &sb);
+  assert(count_occurrences(sb.data, "  parse error: ") == 3 && strstr(sb.data, "  ... 1 more parse error(s)\n"));
+  sb_free(&sb);
+
+  /* An error that only looks alike is an error, and no note means no field */
+  const char *alike[] = { "a.c:1:1: error: OpenMP: 2 region(s) not scanned in 1 file(s) (first: a.c:5)" };
+  tmt_site_list err = make_sites(0, 1, alike, 1);
+  memset(&sum, 0, sizeof(sum));
+  tmt_scan_summary_add(&sum, "a.c", &err, arg, 1);
+  sb_init(&sb);
+  tmt_scan_summary_json(&sum, &sb);
+  assert(!strstr(sb.data, "openmp_regions_not_scanned"));
+  sb_free(&sb);
+}
+
 int main(int argc, char **argv) {
   assert(argc == 2);
   test_parse_arg_resolution();
@@ -1307,6 +1374,7 @@ int main(int argc, char **argv) {
   test_notable();
   test_text();
   test_json();
+  test_openmp_note();
   printf("test_scan_diag: ALL PASSED\n");
   return 0;
 }

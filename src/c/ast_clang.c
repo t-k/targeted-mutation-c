@@ -90,6 +90,9 @@ typedef struct libclang_api_s {
   unsigned (*isExpression)(enum CXCursorKind);
   CXSourceLocation (*getCursorLocation)(CXCursor);
   double (*EvalResult_getAsDouble)(CXEvalResult);
+  CXCursor (*getCursorSemanticParent)(CXCursor);
+  CXString (*getCursorKindSpelling)(enum CXCursorKind);
+  int (*getFieldDeclBitWidth)(CXCursor);
 } libclang_api;
 
 static libclang_api g_lc;
@@ -254,6 +257,9 @@ static int load_libclang(void) {
   LOAD_SYM(isExpression, clang_isExpression);
   LOAD_SYM(getCursorLocation, clang_getCursorLocation);
   LOAD_SYM(EvalResult_getAsDouble, clang_EvalResult_getAsDouble);
+  LOAD_SYM(getCursorSemanticParent, clang_getCursorSemanticParent);
+  LOAD_SYM(getCursorKindSpelling, clang_getCursorKindSpelling);
+  LOAD_SYM(getFieldDeclBitWidth, clang_getFieldDeclBitWidth);
 #ifdef __linux__
   /* Use the loaded library's version, even when the build headers or PATH
      point to a different LLVM. Check both the loader path and its symlink target. */
@@ -301,6 +307,10 @@ typedef struct {
   uint32_t occ_src;
   uint32_t occ_memcpy;
   uint32_t occ_macro;
+  /* The operators written directly after "case K:": numbered apart from OCC_CASE_BASE on, so that the
+     occurrences, and the ids, of the sites after them stay what they were before these were scanned */
+  uint32_t occ_case;
+  bool case_body; /* the next cursor visited is such a statement */
   /* The written spans (expansion offsets) of the operators around the cursor being visited */
   unsigned enclosing_s[256], enclosing_e[256];
   int n_enclosing;
@@ -313,6 +323,23 @@ typedef struct {
   int no_probe_ctx;
   size_t src_seen_base;
 } function_state;
+
+#define OCC_CASE_BASE 0x10000u
+
+/* The occurrence counters a function ended with. Another function of the same name (a C++ overload)
+   counts on from them: the ids hash the name and the occurrence, and would be the same otherwise */
+typedef struct fn_occurrences_s {
+  char name[128];
+  uint32_t cmp, counter, src, memcpy_len, macro, case_body;
+} fn_occurrences;
+
+/* A cursor of the current function that starts at a macro expansion (its index in mx_s) */
+typedef struct macro_node_s {
+  size_t mx;
+  enum CXCursorKind kind;
+  CXFile file, token_file;
+  unsigned start, end, token;
+} macro_node;
 
 typedef struct scan_ctx_s {
   function_state fn;
@@ -348,7 +375,13 @@ typedef struct scan_ctx_s {
      judged by rebuilding the source overlaps none (built-in ones such as __COUNTER__ and __LINE__
      included: dropping or moving one changes what others expand to) */
   unsigned *mx_s, *mx_e;
+  CXCursor *mx_c;
   size_t n_mx, cap_mx;
+  macro_node *mnodes; /* of the outermost function being visited, by expansion */
+  size_t n_mnodes, cap_mnodes;
+  fn_occurrences *fns;
+  size_t n_fns, cap_fns;
+  uint32_t omp_regions, omp_first_line; /* OpenMP regions whose body libclang does not show */
   /* The source sites taken in this function (start, end, rule): a node GNU a ?: b holds twice is
      taken once */
   struct src_seen_s { unsigned s, e, rule; } *src_seen;
@@ -411,6 +444,26 @@ static bool subtree_has_side_effect(CXCursor c) {
   return st.unsafe;
 }
 
+/* Whether an operand's type comes from a bit-field wider than int: the member itself, through
+   conversions, parentheses and arithmetic (an explicit cast or a call gives it another type) */
+static bool has_wide_bitfield(CXCursor c) {
+  enum CXCursorKind k = g_lc.getCursorKind(c);
+  if (k == CXCursor_MemberRefExpr) return g_lc.getFieldDeclBitWidth(g_lc.getCursorReferenced(c)) > 32;
+  if (k != CXCursor_UnexposedExpr && k != CXCursor_ParenExpr && k != CXCursor_UnaryOperator &&
+      k != CXCursor_BinaryOperator && k != CXCursor_ConditionalOperator) return false;
+  if (k == CXCursor_BinaryOperator) {
+    enum CXBinaryOperatorKind bk = g_lc.getCursorBinaryOperatorKind(c);
+    if ((bk >= CXBinaryOperator_Cmp && bk <= CXBinaryOperator_NE) || bk == CXBinaryOperator_LAnd ||
+        bk == CXBinaryOperator_LOr) return false; /* an int */
+  }
+  child_pair cp = { .count = 0 };
+  g_lc.visitChildren(c, collect_two_children, &cp);
+  for (int i = k == CXCursor_ConditionalOperator ? 1 : 0; i < cp.count; i++) {
+    if (has_wide_bitfield(cp.c[i])) return true;
+  }
+  return false;
+}
+
 /* Classify canonical C type into TMT domain after usual arithmetic conversions */
 static bool is_unsigned_kind(enum CXTypeKind k) {
   return k == CXType_Bool || k == CXType_Char_U || k == CXType_UChar ||
@@ -429,6 +482,18 @@ static uint32_t classify_common_domain(CXCursor lhs, CXCursor rhs, bool *is_unsi
   /* No probe domain can hold 128 bits. Rewrite only the operator, leaving the
      comparison at the width selected by the compiler. */
   *wide = lt.kind == rt.kind && (lt.kind == CXType_Int128 || lt.kind == CXType_UInt128);
+  /* A complex value compared with a real one: a probe's cast to double would drop the imaginary
+     part. Only the operator is rewritten, as for 128 bits. */
+  if ((lt.kind == CXType_Complex) != (rt.kind == CXType_Complex)) {
+    *wide = true;
+    return 0;
+  }
+  /* GCC compares a bit-field wider than int in a type of its own width, where clang takes the
+     declared type: a probe's cast to a 64-bit type changes what -1 is equal to */
+  if (has_wide_bitfield(lhs) || has_wide_bitfield(rhs)) {
+    *wide = true;
+    return 0;
+  }
 
   if (lt.kind == CXType_Pointer || rt.kind == CXType_Pointer) {
     return TMT_DOM_PTR;
@@ -479,13 +544,17 @@ static const char *strip_dot_slash(const char *p) {
   return p;
 }
 
-static bool line_in_ranges(const scan_ctx *ctx, uint32_t line) {
+/* Whether --lines / --since takes a line of the text src[s, e) that starts on line: a condition
+   over several lines changes when any of them does */
+static bool span_in_ranges(const scan_ctx *ctx, unsigned line, unsigned s, unsigned e) {
   if (ctx->opts->line_range_count <= 0) return true;
+  unsigned last = line;
+  for (unsigned i = s; i < e && i < ctx->src_len; i++) last += ctx->src[i] == '\n';
   const char *rel = strip_dot_slash(ctx->rel_path);
   for (int i = 0; i < ctx->opts->line_range_count; i++) {
     const tmt_line_range *r = &ctx->opts->line_ranges[i];
     if (tmt_path_matches_pattern(ctx->opts->project_root, r->path, rel)) {
-      if (line >= r->first && line <= r->last) return true;
+      if (last >= r->first && line <= r->last) return true;
     }
   }
   return false;
@@ -716,7 +785,11 @@ static bool span_reads_its_line(const scan_ctx *ctx, unsigned s, unsigned e) {
    would change that text too */
 static bool span_records_whole(const scan_ctx *ctx, unsigned s, unsigned e) {
   char raw[sizeof(((tmt_site *)0)->expr_text)], clean[sizeof(raw) * 4];
-  if (e - s >= sizeof(raw)) return true; /* not recorded whole anyway: refused where it is rewritten */
+  if (e - s >= sizeof(raw)) {
+    /* recorded up to its cut, the rest rewritten from the source: what is recorded has to agree */
+    e = s + (unsigned)sizeof(raw) - 4;
+    while (e > s && ((unsigned char)ctx->src[e] & 0xc0) == 0x80) e--;
+  }
   memcpy(raw, ctx->src + s, e - s);
   raw[e - s] = '\0';
   if (strlen(raw) != e - s) return false; /* a NUL in it */
@@ -904,6 +977,9 @@ static enum CXChildVisitResult collect_macro_expansions(CXCursor c, CXCursor par
     unsigned *ne = (unsigned *)realloc(ctx->mx_e, ncap * sizeof(unsigned));
     if (!ne) return CXChildVisit_Break;
     ctx->mx_e = ne;
+    CXCursor *nc = (CXCursor *)realloc(ctx->mx_c, ncap * sizeof(CXCursor));
+    if (!nc) return CXChildVisit_Break;
+    ctx->mx_c = nc;
     ctx->cap_mx = ncap;
   }
   /* in source order; one inside another's arguments is within it */
@@ -913,6 +989,7 @@ static enum CXChildVisitResult collect_macro_expansions(CXCursor c, CXCursor par
   }
   ctx->mx_s[ctx->n_mx] = s;
   ctx->mx_e[ctx->n_mx] = e;
+  ctx->mx_c[ctx->n_mx] = c;
   ctx->n_mx++;
   return CXChildVisit_Continue;
 }
@@ -942,6 +1019,175 @@ static bool cursor_span(scan_ctx *ctx, CXCursor c, unsigned *s_off, unsigned *e_
   g_lc.getExpansionLocation(g_lc.getRangeStart(r), &f, NULL, NULL, s_off);
   g_lc.getExpansionLocation(g_lc.getRangeEnd(r), NULL, NULL, NULL, e_off);
   return f && *s_off < *e_off && *e_off <= ctx->src_len;
+}
+
+/* Whether a range ends inside a macro's argument. Its expansion offset is then the start of the
+   invocation, and the text up to there lacks the end of the expression (1 + ID(b) read as "1 + ") */
+static bool ends_in_macro_arg(CXSourceRange range) {
+  CXSourceLocation end = g_lc.getRangeEnd(range);
+  CXFile ef = NULL, sf = NULL;
+  unsigned eo = 0, so = 0;
+  g_lc.getExpansionLocation(end, &ef, NULL, NULL, &eo);
+  g_lc.getSpellingLocation(end, &sf, NULL, NULL, &so);
+  return eo != so || !ef || !sf || !g_lc.File_isEqual(ef, sf);
+}
+
+/* The first macro expansion that starts at or after off */
+static size_t expansion_from(const scan_ctx *ctx, unsigned off) {
+  size_t lo = 0, hi = ctx->n_mx;
+  while (lo < hi) {
+    size_t mid = lo + (hi - lo) / 2;
+    if (ctx->mx_s[mid] < off) lo = mid + 1;
+    else hi = mid;
+  }
+  return lo;
+}
+
+/* Where a node is written: its kind, its place in the source and the place of its first token, in the
+   macro's body for one that a macro wrote. clang_equalCursors cannot compare a node met from the
+   function with the same one met from an expression: only the first knows the declaration it is in. */
+static macro_node node_place(CXCursor c) {
+  macro_node m = { .kind = g_lc.getCursorKind(c) };
+  CXSourceRange r = g_lc.getCursorExtent(c);
+  g_lc.getExpansionLocation(g_lc.getRangeStart(r), &m.file, NULL, NULL, &m.start);
+  g_lc.getExpansionLocation(g_lc.getRangeEnd(r), NULL, NULL, NULL, &m.end);
+  g_lc.getSpellingLocation(g_lc.getRangeStart(r), &m.token_file, NULL, NULL, &m.token);
+  return m;
+}
+
+static bool same_place(const macro_node *a, const macro_node *b) {
+  if (a->kind != b->kind || a->start != b->start || a->token != b->token) return false;
+  /* The body of a predefined macro (__ATOMIC_SEQ_CST) is in no file */
+  if (!a->token_file || !b->token_file) return a->token_file == b->token_file;
+  return g_lc.File_isEqual(a->token_file, b->token_file) != 0;
+}
+
+static enum CXChildVisitResult collect_macro_nodes(CXCursor c, CXCursor parent, CXClientData data) {
+  (void)parent;
+  scan_ctx *ctx = (scan_ctx *)data;
+  macro_node m = node_place(c);
+  if (!m.file || !ctx->main_file || !g_lc.File_isEqual(m.file, ctx->main_file)) return CXChildVisit_Recurse;
+  m.mx = expansion_from(ctx, m.start);
+  if (m.mx == ctx->n_mx || ctx->mx_s[m.mx] != m.start) return CXChildVisit_Recurse;
+  if (ctx->n_mnodes == ctx->cap_mnodes) {
+    size_t ncap = ctx->cap_mnodes ? ctx->cap_mnodes * 2 : 64;
+    macro_node *n = (macro_node *)realloc(ctx->mnodes, ncap * sizeof(*n));
+    if (!n) return CXChildVisit_Break;
+    ctx->mnodes = n;
+    ctx->cap_mnodes = ncap;
+  }
+  ctx->mnodes[ctx->n_mnodes++] = m;
+  return CXChildVisit_Recurse;
+}
+
+static int cmp_macro_node(const void *a, const void *b) {
+  size_t x = ((const macro_node *)a)->mx, y = ((const macro_node *)b)->mx;
+  return x < y ? -1 : x > y ? 1 : 0;
+}
+
+typedef struct node_search_s {
+  const macro_node *nodes;
+  bool *found;
+  size_t n;
+} node_search;
+
+static enum CXChildVisitResult mark_macro_nodes(CXCursor c, CXCursor parent, CXClientData data) {
+  (void)parent;
+  node_search *st = (node_search *)data;
+  macro_node m = node_place(c);
+  /* One for each: M(x) with the body x || x writes the same token twice */
+  for (size_t i = 0; i < st->n; i++) {
+    if (st->found[i] || !same_place(&st->nodes[i], &m)) continue;
+    st->found[i] = true;
+    break;
+  }
+  return CXChildVisit_Recurse;
+}
+
+/* Whether expansion mx holds a part of the tree that is not in expr's and ends before `before` */
+static bool expansion_holds_more(const scan_ctx *ctx, size_t mx, CXCursor expr, unsigned before) {
+  size_t lo = 0, hi = ctx->n_mnodes;
+  while (lo < hi) {
+    size_t mid = lo + (hi - lo) / 2;
+    if (ctx->mnodes[mid].mx < mx) lo = mid + 1;
+    else hi = mid;
+  }
+  size_t n = 0;
+  while (lo + n < ctx->n_mnodes && ctx->mnodes[lo + n].mx == mx) n++;
+  if (n == 0) return false;
+  node_search st = { ctx->mnodes + lo, (bool *)calloc(n, sizeof(bool)), n };
+  if (!st.found) return true;
+  mark_macro_nodes(expr, expr, &st);
+  g_lc.visitChildren(expr, mark_macro_nodes, &st);
+  bool more = false;
+  for (size_t i = 0; i < n && !more; i++) more = !st.found[i] && st.nodes[i].end < before;
+  free(st.found);
+  return more;
+}
+
+/* Whether the body of the macro expansion mx refers to could start (first) or end an expression as
+   it is written: brackets that match, and no operator, comma or semicolon at that edge. The names in
+   it are not expanded in their turn. */
+static bool macro_body_edge_ok(const scan_ctx *ctx, size_t mx, bool first) {
+  static const char *const no_start[] = { "||", "&&", "|", "^", "==", "!=", "<", ">", "<=", ">=", "<<", ">>", "/", "%",
+                                          "?", ":", "=", ",", ";", ".", "->", ")", "]", "}" };
+  static const char *const may_end[] = { ")", "]", "}", "++", "--" };
+  CXCursor def = g_lc.getCursorReferenced(ctx->mx_c[mx]);
+  if (g_lc.getCursorKind(def) != CXCursor_MacroDefinition) return true; /* a built-in one */
+  CXToken *tokens = NULL;
+  unsigned n = 0;
+  g_lc.tokenize(ctx->tu, g_lc.getCursorExtent(def), &tokens, &n);
+  int depth = 0;
+  bool ok = true, seen = false, in_params = false;
+  unsigned name_end = 0;
+  for (unsigned i = 0; i < n; i++) {
+    CXTokenKind kind = g_lc.getTokenKind(tokens[i]);
+    if (kind == CXToken_Comment) continue;
+    CXSourceRange r = g_lc.getTokenExtent(ctx->tu, tokens[i]);
+    unsigned s = 0;
+    g_lc.getSpellingLocation(g_lc.getRangeStart(r), NULL, NULL, NULL, &s);
+    if (i == 0) {
+      g_lc.getSpellingLocation(g_lc.getRangeEnd(r), NULL, NULL, NULL, &name_end);
+      continue;
+    }
+    CXString spelling = g_lc.getTokenSpelling(ctx->tu, tokens[i]);
+    const char *text = g_lc.getCString(spelling);
+    if (!text) text = "";
+    if (i == 1 && s == name_end && strcmp(text, "(") == 0) in_params = true; /* NAME(x): the parameters */
+    if (in_params) {
+      if (strcmp(text, ")") == 0) in_params = false;
+      g_lc.disposeString(spelling);
+      continue;
+    }
+    if (strcmp(text, "(") == 0 || strcmp(text, "[") == 0 || strcmp(text, "{") == 0) depth++;
+    if (strcmp(text, ")") == 0 || strcmp(text, "]") == 0 || strcmp(text, "}") == 0) depth--;
+    if (depth < 0) ok = false;
+    if (first && !seen) {
+      for (size_t k = 0; k < sizeof(no_start) / sizeof(no_start[0]); k++) ok = ok && strcmp(text, no_start[k]) != 0;
+    }
+    seen = true;
+    if (!first && i + 1 == n && kind == CXToken_Punctuation) {
+      bool ends = false;
+      for (size_t k = 0; k < sizeof(may_end) / sizeof(may_end[0]); k++) ends = ends || strcmp(text, may_end[k]) == 0;
+      ok = ok && ends;
+    }
+    g_lc.disposeString(spelling);
+  }
+  if (tokens) g_lc.disposeTokens(ctx->tu, tokens, n);
+  return ok && depth == 0;
+}
+
+/* Whether the text src[s, e) of an expression is not that expression, because a macro at its start or
+   end also writes something else: size <= LIMIT with #define LIMIT limit || forced is
+   (size <= limit) || forced */
+static bool macro_cuts_expression(const scan_ctx *ctx, CXCursor expr, unsigned s, unsigned e) {
+  if (ends_in_macro_arg(g_lc.getCursorExtent(expr))) return true;
+  size_t at = expansion_from(ctx, s);
+  if (at < ctx->n_mx && ctx->mx_s[at] == s && ctx->mx_e[at] < e &&
+      (!macro_body_edge_ok(ctx, at, true) || expansion_holds_more(ctx, at, expr, e))) return true;
+  size_t last = expansion_from(ctx, e);
+  return last > 0 && ctx->mx_e[last - 1] == e && ctx->mx_s[last - 1] > s &&
+         (!macro_body_edge_ok(ctx, last - 1, false) || expansion_holds_more(ctx, last - 1, expr, UINT_MAX));
 }
 
 /* Peel array decay and parentheses. On the result side accept only integer
@@ -1094,6 +1340,15 @@ static bool ends_in_boolean_assignment(scan_ctx *ctx, CXCursor node, unsigned st
          !span_has_macro(ctx, start, rs);
 }
 
+/* The expression's text as far as the record holds it. A longer one is rewritten from the source by
+   its offsets (tmt_apply_single_source_mutant) */
+static void copy_expr_text(const scan_ctx *ctx, unsigned s, unsigned e, tmt_site *site) {
+  size_t len = e - s;
+  if (len >= sizeof(site->expr_text)) len = sizeof(site->expr_text) - 1;
+  memcpy(site->expr_text, ctx->src + s, len);
+  site->expr_text[len] = '\0';
+}
+
 /* Where the operator goes in a site's span */
 enum { SRC_OP_NONE, SRC_OP_PREFIX, SRC_OP_AFTER };
 
@@ -1128,21 +1383,22 @@ static void push_source_site_range(scan_ctx *ctx, CXCursor node, CXSourceRange r
   bool blocked = system_macro_arg ? span_reads_its_line(ctx, s_off, e_off) || !span_records_whole(ctx, s_off, e_off) :
                  span_has_macro(ctx, s_off, e_off) &&
                  !(rule == TMT_RULE_STMT_REMOVE && ends_in_boolean_assignment(ctx, node, s_off, e_off));
+  bool in_scope = span_in_ranges(ctx, line, s_off, e_off);
   if ((!boolean_ok && (blocked || (!system_macro_arg &&
-                                    !verify_tokens_non_macro(ctx, range, op_str, min_off, &op_s, &op_e)))) ||
+                                    (ends_in_macro_arg(range) ||
+                                     !verify_tokens_non_macro(ctx, range, op_str, min_off, &op_s, &op_e))))) ||
       (where == SRC_OP_PREFIX && op_s != s_off) || span_has_directive(ctx->src, s_off, e_off)) {
-    if (line_in_ranges(ctx, line)) record_skipped_macro(ctx, line);
+    if (in_scope) record_skipped_macro(ctx, line);
     return;
   }
   if (src_site_seen(ctx, s_off, e_off, rule)) return;
   uint32_t occ = rule == TMT_RULE_MEMCPY_LENGTH ? ++ctx->fn.occ_memcpy : ++ctx->fn.occ_src;
-  if (!line_in_ranges(ctx, line)) {
+  if (!in_scope) {
     ctx->out->skipped_out_of_range++;
     return;
   }
   tmt_site site;
   memset(&site, 0, sizeof(site));
-  if (e_off - s_off >= sizeof(site.expr_text)) return; /* a rewrite of a cut text would be refused */
   site.rule = rule;
   site.op = op;
   site.start_off = s_off;
@@ -1160,8 +1416,7 @@ static void push_source_site_range(scan_ctx *ctx, CXCursor node, CXSourceRange r
   site.probe_eligible = 0; /* evaluated via isolated source replay */
   snprintf(site.file, sizeof(site.file), "%s", ctx->rel_path);
   snprintf(site.enclosing_fn, sizeof(site.enclosing_fn), "%s", ctx->fn.name);
-  memcpy(site.expr_text, ctx->src + s_off, e_off - s_off);
-  site.expr_text[e_off - s_off] = '\0';
+  copy_expr_text(ctx, s_off, e_off, &site);
   apply_inline_ignore(&ctx->ignores, s_off, &site);
   tmt_site_list_push(ctx->out, &site);
 }
@@ -1256,6 +1511,16 @@ static unsigned decl_init_offset(const scan_ctx *ctx, unsigned name, unsigned en
     }
   }
   return UINT_MAX;
+}
+
+/* Whether src[s, e) holds word as a whole identifier */
+static bool span_has_word(const scan_ctx *ctx, unsigned s, unsigned e, const char *word) {
+  size_t n = strlen(word);
+  for (size_t i = s; i + n <= e && e <= ctx->src_len; i++) {
+    if (memcmp(ctx->src + i, word, n) == 0 && (i == 0 || !is_ident_char(ctx->src[i - 1])) &&
+        (i + n == ctx->src_len || !is_ident_char(ctx->src[i + n]))) return true;
+  }
+  return false;
 }
 
 /* A fortified system memcpy may forward its third argument through a macro to the builtin.
@@ -1565,7 +1830,7 @@ static void scan_macro_swaps(scan_ctx *ctx, unsigned fn_s, unsigned fn_e, bool d
     }
     if (e_off - s_off >= sizeof(((tmt_site *)0)->expr_text) || e_off <= s_off) continue;
     uint32_t occ = ++ctx->fn.occ_macro;
-    if (!line_in_ranges(ctx, mc->line)) {
+    if (!span_in_ranges(ctx, mc->line, mc->s, mc->e)) {
       ctx->out->skipped_out_of_range++;
       continue;
     }
@@ -1609,6 +1874,116 @@ static void scan_macro_swaps(scan_ctx *ctx, unsigned fn_s, unsigned fn_e, bool d
   }
 }
 
+/* A function's name with the C++ classes and namespaces around it (Upload::fits), as far as it fits */
+static void qualified_name(CXCursor cursor, char *out, size_t cap) {
+  CXString spelling = g_lc.getCursorSpelling(cursor);
+  const char *s = g_lc.getCString(spelling);
+  snprintf(out, cap, "%s", s ? s : "");
+  g_lc.disposeString(spelling);
+  for (CXCursor p = g_lc.getCursorSemanticParent(cursor);; p = g_lc.getCursorSemanticParent(p)) {
+    enum CXCursorKind k = g_lc.getCursorKind(p);
+    if (k == CXCursor_LinkageSpec) continue; /* extern "C++" { } */
+    if (k != CXCursor_Namespace && k != CXCursor_ClassDecl && k != CXCursor_StructDecl && k != CXCursor_UnionDecl &&
+        k != CXCursor_ClassTemplate && k != CXCursor_ClassTemplatePartialSpecialization) break;
+    spelling = g_lc.getCursorSpelling(p);
+    s = g_lc.getCString(spelling);
+    size_t len = strlen(out), add = s && s[0] ? strlen(s) + 2 : 0;
+    bool fits = len + add < cap;
+    if (fits && add) {
+      memmove(out + add, out, len + 1);
+      memcpy(out, s, add - 2);
+      memcpy(out + add - 2, "::", 2);
+    }
+    g_lc.disposeString(spelling);
+    if (!fits) break;
+  }
+}
+
+static fn_occurrences *find_occurrences(scan_ctx *ctx) {
+  for (size_t i = 0; i < ctx->n_fns; i++) {
+    if (strcmp(ctx->fns[i].name, ctx->fn.name) == 0) return &ctx->fns[i];
+  }
+  return NULL;
+}
+
+static void resume_occurrences(scan_ctx *ctx) {
+  const fn_occurrences *f = find_occurrences(ctx);
+  if (!f) return;
+  ctx->fn.occ_cmp = f->cmp;
+  ctx->fn.occ_counter = f->counter;
+  ctx->fn.occ_src = f->src;
+  ctx->fn.occ_memcpy = f->memcpy_len;
+  ctx->fn.occ_macro = f->macro;
+  ctx->fn.occ_case = f->case_body;
+}
+
+static void save_occurrences(scan_ctx *ctx) {
+  fn_occurrences *f = find_occurrences(ctx);
+  if (!f) {
+    if (ctx->n_fns == ctx->cap_fns) {
+      size_t ncap = ctx->cap_fns ? ctx->cap_fns * 2 : 32;
+      fn_occurrences *n = (fn_occurrences *)realloc(ctx->fns, ncap * sizeof(*n));
+      if (!n) return;
+      ctx->fns = n;
+      ctx->cap_fns = ncap;
+    }
+    f = &ctx->fns[ctx->n_fns++];
+    memcpy(f->name, ctx->fn.name, sizeof(f->name));
+  }
+  f->cmp = ctx->fn.occ_cmp;
+  f->counter = ctx->fn.occ_counter;
+  f->src = ctx->fn.occ_src;
+  f->memcpy_len = ctx->fn.occ_memcpy;
+  f->macro = ctx->fn.occ_macro;
+  f->case_body = ctx->fn.occ_case;
+}
+
+static enum CXChildVisitResult find_sizeof(CXCursor c, CXCursor parent, CXClientData data) {
+  (void)parent;
+  if (g_lc.getCursorKind(c) != CXCursor_UnaryExpr) return CXChildVisit_Recurse;
+  *(bool *)data = true;
+  return CXChildVisit_Break;
+}
+
+/* A test of a sizeof or _Alignof the compiler decides: if (sizeof(long) < 4) f(); calls no f() at run
+   time, and one hidden behind a probe would have to be linked */
+static bool is_compile_time_size_test(CXCursor c) {
+  bool has = false;
+  g_lc.visitChildren(c, find_sizeof, &has);
+  return has && const_truth(c) >= 0;
+}
+
+/* An OpenMP directive. libclang shows most regions as one statement without children: nothing in
+   those is mutated, and the scan says so */
+static bool scan_openmp_directive(scan_ctx *ctx, CXCursor cursor, enum CXCursorKind kind) {
+  if (kind < CXCursor_OMPParallelDirective || kind > CXCursor_LastStmt) return false;
+  CXString spelling = g_lc.getCursorKindSpelling(kind);
+  const char *name = g_lc.getCString(spelling);
+  bool omp = name && strncmp(name, "OMP", 3) == 0;
+  g_lc.disposeString(spelling);
+  if (!omp) return false;
+  child_list cl = { 0 };
+  g_lc.visitChildren(cursor, collect_children, &cl);
+  for (int i = 0; i < cl.count; i++) {
+    unsigned s = 0, e = 0, line = 0;
+    bool span = cursor_span(ctx, cl.c[i], &s, &e);
+    if (g_lc.getCursorKind(cl.c[i]) == CXCursor_UnexposedStmt) {
+      g_lc.getExpansionLocation(g_lc.getRangeStart(g_lc.getCursorExtent(cl.c[i])), NULL, &line, NULL, NULL);
+      if (span && !span_in_ranges(ctx, line, s, e)) continue;
+      if (ctx->omp_regions++ == 0) ctx->omp_first_line = line;
+      continue;
+    }
+    /* reduction(+ : c) holds a c + c that is nowhere in the source: both operands are the one name */
+    child_pair cp = { .count = 0 };
+    unsigned ls = 0, le = 0, rs = 0, re = 0;
+    g_lc.visitChildren(cl.c[i], collect_two_children, &cp);
+    if (cp.count == 2 && cursor_span(ctx, cp.c[0], &ls, &le) && cursor_span(ctx, cp.c[1], &rs, &re) && ls == rs) continue;
+    ast_visit_one(cl.c[i], cursor, ctx);
+  }
+  free(cl.c);
+  return true;
+}
+
 static enum CXChildVisitResult ast_visit_node(CXCursor cursor, CXCursor parent, CXClientData data) {
   scan_ctx *ctx = (scan_ctx *)data;
   enum CXCursorKind kind = g_lc.getCursorKind(cursor);
@@ -1627,7 +2002,11 @@ static enum CXChildVisitResult ast_visit_node(CXCursor cursor, CXCursor parent, 
     return CXChildVisit_Continue;
   }
 
-  if (kind == CXCursor_FunctionDecl || kind == CXCursor_CXXMethod) {
+  bool case_body = ctx->fn.case_body;
+  ctx->fn.case_body = false;
+
+  if (kind == CXCursor_FunctionDecl || kind == CXCursor_CXXMethod || kind == CXCursor_Constructor ||
+      kind == CXCursor_Destructor || kind == CXCursor_ConversionFunction || kind == CXCursor_FunctionTemplate) {
     bool definition = g_lc.isCursorDefinition(cursor) != 0;
     unsigned fn_s = 0, fn_e = 0;
     bool local_span = from_main && ctx->n_mcalls && cursor_span(ctx, cursor, &fn_s, &fn_e);
@@ -1637,12 +2016,16 @@ static enum CXChildVisitResult ast_visit_node(CXCursor cursor, CXCursor parent, 
     }
     function_state outer = ctx->fn;
     ctx->fn = (function_state){ .src_seen_base = ctx->n_src_seen };
-    CXString name = g_lc.getCursorSpelling(cursor);
-    const char *s = g_lc.getCString(name);
-    snprintf(ctx->fn.name, sizeof(ctx->fn.name), "%s", s ? s : "");
-    g_lc.disposeString(name);
+    qualified_name(cursor, ctx->fn.name, sizeof(ctx->fn.name));
+    resume_occurrences(ctx);
+    if (!outer.name[0] && ctx->n_mx > 0) {
+      ctx->n_mnodes = 0;
+      g_lc.visitChildren(cursor, collect_macro_nodes, ctx);
+      if (ctx->n_mnodes > 1) qsort(ctx->mnodes, ctx->n_mnodes, sizeof(macro_node), cmp_macro_node);
+    }
     g_lc.visitChildren(cursor, ast_visit, ctx);
     if (local_span) scan_macro_swaps(ctx, fn_s, fn_e, true);
+    save_occurrences(ctx);
     ctx->n_src_seen = ctx->fn.src_seen_base;
     ctx->fn = outer;
     return CXChildVisit_Continue;
@@ -1663,22 +2046,9 @@ static enum CXChildVisitResult ast_visit_node(CXCursor cursor, CXCursor parent, 
     child_list cl = { 0 };
     g_lc.visitChildren(cursor, collect_children, &cl);
     if (cl.count >= 2) {
-      /* A statement is visited itself; an expression, a break or a continue as 0.4.0 did: its
-         children only (so that the occurrences, and the ids, after it stay), the rules judged by
-         rebuilding the source on the node apart */
-      CXCursor body = cl.c[cl.count - 1];
-      enum CXCursorKind bk = g_lc.getCursorKind(body);
-      if (bk == CXCursor_IfStmt || bk == CXCursor_WhileStmt || bk == CXCursor_ForStmt || bk == CXCursor_DoStmt ||
-          bk == CXCursor_SwitchStmt || bk == CXCursor_ReturnStmt || bk == CXCursor_CompoundStmt ||
-          bk == CXCursor_CaseStmt || bk == CXCursor_DefaultStmt || bk == CXCursor_LabelStmt) {
-        ast_visit_one(body, cursor, ctx);
-      } else {
-        if (g_lc.isExpression(bk) && ctx->fn.no_src_rules == 0 && ctx->opts->profile != TMT_PROFILE_TARGETED &&
-            ctx->opts->profile != TMT_PROFILE_LOGIC) {
-          scan_source_rules(ctx, body, bk);
-        }
-        g_lc.visitChildren(body, ast_visit, ctx);
-      }
+      ctx->fn.case_body = true;
+      ast_visit_one(cl.c[cl.count - 1], cursor, ctx);
+      ctx->fn.case_body = false;
     }
     free(cl.c);
     return CXChildVisit_Continue;
@@ -1693,6 +2063,26 @@ static enum CXChildVisitResult ast_visit_node(CXCursor cursor, CXCursor parent, 
       scan_statement_removals(ctx, cursor, g_lc.getCursorKind(parent) == CXCursor_StmtExpr);
     }
     return CXChildVisit_Recurse;
+  }
+
+  if (ctx->fn.name[0] != '\0' && scan_openmp_directive(ctx, cursor, kind)) return CXChildVisit_Continue;
+
+  /* __builtin_choose_expr(c, a, b): c has to stay a constant */
+  if (kind == CXCursor_UnexposedExpr && ctx->fn.name[0] != '\0') {
+    static const char choose[] = "__builtin_choose_expr";
+    unsigned s = 0, e = 0;
+    if (cursor_span(ctx, cursor, &s, &e) && e - s >= sizeof(choose) && memcmp(ctx->src + s, choose, sizeof(choose) - 1) == 0) {
+      child_list cl = { 0 };
+      g_lc.visitChildren(cursor, collect_children, &cl);
+      for (int i = 0; cl.count == 3 && i < cl.count; i++) {
+        ctx->fn.no_probe_ctx += i == 0;
+        ast_visit_one(cl.c[i], cursor, ctx);
+        ctx->fn.no_probe_ctx -= i == 0;
+      }
+      bool taken = cl.count == 3;
+      free(cl.c);
+      if (taken) return CXChildVisit_Continue;
+    }
   }
 
   /* Inside a function, what is no run-time expression of a statement gets none of the rules
@@ -1723,13 +2113,17 @@ static enum CXChildVisitResult ast_visit_node(CXCursor cursor, CXCursor parent, 
     }
     unsigned init_off = UINT_MAX;
     bool all = kind == CXCursor_InitListExpr || kind == CXCursor_CompoundLiteralExpr;
+    bool is_constexpr = false;
     if (kind == CXCursor_VarDecl) {
       enum CX_StorageClass sc = g_lc.Cursor_getStorageClass(cursor);
       all = sc == CX_SC_Static || sc == CX_SC_Extern;
       unsigned ds = 0, de = 0, name = 0;
       CXFile nf = NULL;
       g_lc.getExpansionLocation(g_lc.getCursorLocation(cursor), &nf, NULL, NULL, &name);
-      if (!all && nf && cursor_span(ctx, cursor, &ds, &de)) init_off = decl_init_offset(ctx, name, de);
+      if (nf && cursor_span(ctx, cursor, &ds, &de)) {
+        if (!all) init_off = decl_init_offset(ctx, name, de);
+        is_constexpr = span_has_word(ctx, ds, name, "constexpr");
+      }
     }
     child_list cl = { 0 };
     g_lc.visitChildren(cursor, collect_children, &cl);
@@ -1744,6 +2138,7 @@ static enum CXChildVisitResult ast_visit_node(CXCursor cursor, CXCursor parent, 
       /* Automatic aggregate values can be probed. Only the designators need constants. */
       bool no_probe = gated && kind != CXCursor_InitListExpr &&
                       !(kind == CXCursor_CompoundLiteralExpr && g_lc.getCursorKind(cl.c[i]) == CXCursor_InitListExpr);
+      if (is_constexpr) no_probe = true; /* a rewritten constant is one still, a run-time call is not */
       if (gated) ctx->fn.no_src_rules++;
       if (no_probe) ctx->fn.no_probe_ctx++;
       ast_visit_one(cl.c[i], cursor, ctx);
@@ -1782,9 +2177,10 @@ static enum CXChildVisitResult ast_visit_node(CXCursor cursor, CXCursor parent, 
     /* arithmetic and bitwise operators only in run-time expressions of statements */
     bool want = (cmp_op != 0) || (!narrow && (is_logic || ((is_arith || is_bit) && ctx->fn.no_src_rules == 0)));
     if (!want && (is_logic || is_arith || is_bit)) {
-      unsigned pline = 0;
-      g_lc.getExpansionLocation(start_loc, NULL, &pline, NULL, NULL);
-      if (line_in_ranges(ctx, pline)) {
+      unsigned pline = 0, ps = 0, pe = 0;
+      g_lc.getExpansionLocation(start_loc, NULL, &pline, NULL, &ps);
+      g_lc.getExpansionLocation(g_lc.getRangeEnd(range), NULL, NULL, NULL, &pe);
+      if (span_in_ranges(ctx, pline, ps, pe)) {
         if (narrow) ctx->out->skipped_profile++;
         else ctx->out->skipped_const_ctx++;
       }
@@ -1796,7 +2192,7 @@ static enum CXChildVisitResult ast_visit_node(CXCursor cursor, CXCursor parent, 
       g_lc.getExpansionLocation(g_lc.getRangeEnd(range), NULL, NULL, NULL, &e_off);
 
       if (exp_file && s_off < e_off && e_off <= ctx->src_len) {
-        bool in_scope = line_in_ranges(ctx, line);
+        bool in_scope = span_in_ranges(ctx, line, s_off, e_off);
         /* the operator's spelling, to find it between the operands */
         const char *op_str = cmp_op ? tmt_op_symbol(cmp_op) : binop_spelling(bk);
         uint32_t op_s = 0, op_e = 0;
@@ -1819,7 +2215,8 @@ static enum CXChildVisitResult ast_visit_node(CXCursor cursor, CXCursor parent, 
               loc_in_file_offset(g_lc.getRangeEnd(lr), exp_file, &le, NULL, NULL) &&
               loc_in_file_offset(g_lc.getRangeStart(rr), exp_file, &rs, NULL, NULL) &&
               loc_in_file_offset(g_lc.getRangeEnd(rr), exp_file, &re, NULL, NULL) &&
-              s_off <= ls && ls < le && le <= op_s && op_s < op_e && op_e <= rs && rs < re && re <= e_off;
+              s_off <= ls && ls < le && le <= op_s && op_s < op_e && op_e <= rs && rs < re && re <= e_off &&
+              !ends_in_macro_arg(lr) && !macro_cuts_expression(ctx, cursor, s_off, e_off);
             /* An operator around this one (through casts and parentheses too) that covers the same
                text: a macro holds part of the expression (#define EITHER b || c; a || EITHER is
                (a || b) || c), and the text written there is not this expression */
@@ -1859,10 +2256,20 @@ static enum CXChildVisitResult ast_visit_node(CXCursor cursor, CXCursor parent, 
               if (in_scope) record_skipped_macro(ctx, line);
               return CXChildVisit_Recurse;
             }
-            uint32_t occ = (is_arith || is_bit) ? ++ctx->fn.occ_src : ++ctx->fn.occ_counter;
-            if (cmp_op) occ = ++ctx->fn.occ_cmp;
+            uint32_t occ = 0;
+            if (case_body) occ = OCC_CASE_BASE + ++ctx->fn.occ_case;
+            else {
+              occ = (is_arith || is_bit) ? ++ctx->fn.occ_src : ++ctx->fn.occ_counter;
+              if (cmp_op) occ = ++ctx->fn.occ_cmp;
+            }
             if (!in_scope) {
               ctx->out->skipped_out_of_range++;
+              return CXChildVisit_Recurse;
+            }
+            if ((cmp_op || is_logic) &&
+                (is_compile_time_size_test(cursor) ||
+                 (is_logic && (is_compile_time_size_test(cp.c[0]) || is_compile_time_size_test(cp.c[1]))))) {
+              ctx->out->skipped_const_ctx++;
               return CXChildVisit_Recurse;
             }
 
@@ -1881,10 +2288,7 @@ static enum CXChildVisitResult ast_visit_node(CXCursor cursor, CXCursor parent, 
             site.occurrence = occ;
             snprintf(site.file, sizeof(site.file), "%s", ctx->rel_path);
             snprintf(site.enclosing_fn, sizeof(site.enclosing_fn), "%s", ctx->fn.name);
-            size_t elen = e_off - s_off;
-            if (elen >= sizeof(site.expr_text)) elen = sizeof(site.expr_text) - 1;
-            memcpy(site.expr_text, ctx->src + s_off, elen);
-            site.expr_text[elen] = '\0';
+            copy_expr_text(ctx, s_off, e_off, &site);
 
             site.probe_eligible = !ctx->fn.no_probe_ctx && !ctx->opts->source_only &&
                                   ctx->opts->profile != TMT_PROFILE_SOURCE_ONLY;
@@ -1952,8 +2356,8 @@ static enum CXChildVisitResult ast_visit_node(CXCursor cursor, CXCursor parent, 
     g_lc.getExpansionLocation(g_lc.getRangeEnd(range), NULL, NULL, NULL, &exp_e);
     if (s_off < e_off && e_off <= ctx->src_len &&
         verify_tokens_non_macro(ctx, range, NULL, 0, NULL, NULL)) {
-      uint32_t occ = ++ctx->fn.occ_counter;
-      if (!line_in_ranges(ctx, line)) {
+      uint32_t occ = case_body ? OCC_CASE_BASE + ++ctx->fn.occ_case : ++ctx->fn.occ_counter;
+      if (!span_in_ranges(ctx, line, s_off, e_off)) {
         ctx->out->skipped_out_of_range++;
       } else if (kind == CXCursor_BreakStmt && ctx->fn.loop_depth == 0) {
         /* the break of a switch in no loop: continue would not compile (counted above all the
@@ -2161,11 +2565,21 @@ int tmt_ast_scan_file(const char *abs_path, const char *rel_path,
   CXCursor root = g_lc.getTranslationUnitCursor(tu);
   g_lc.visitChildren(root, collect_macro_expansions, &ctx);
   g_lc.visitChildren(root, ast_visit, &ctx);
+  if (ctx.omp_regions > 0) {
+    /* No error, so not counted in parse_errors: scan_diag.c knows it by its first word. It takes the
+       last place when errors fill them all */
+    uint32_t at = out->parse_diag_count < TMT_SCAN_DIAG_MAX ? out->parse_diag_count++ : TMT_SCAN_DIAG_MAX - 1;
+    snprintf(out->parse_diags[at], TMT_SCAN_DIAG_LEN, "OpenMP: %u region(s) not scanned in 1 file(s) (first: %.300s:%u)",
+             ctx.omp_regions, rel_path ? rel_path : "", ctx.omp_first_line);
+  }
   tmt_ignore_map_free(&ctx.ignores);
   free(ctx.seen_s);
   free(ctx.seen_op);
   free(ctx.mx_s);
   free(ctx.mx_e);
+  free(ctx.mx_c);
+  free(ctx.mnodes);
+  free(ctx.fns);
   free(ctx.mdefs);
   free(ctx.mcalls);
   free(ctx.src_seen);

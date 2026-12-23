@@ -70,7 +70,60 @@ static void summary_add_counts(tmt_scan_summary *sum, const char *rel_path, cons
   }
 }
 
+/* A diagnostic that is no parse error: the OpenMP regions ast_clang.c could not look into. Sets the
+   number of regions and files, and where the first one is */
+static bool parse_openmp_note(const char *diag, unsigned *regions, unsigned *files, const char **first) {
+  int at = 0;
+  if (sscanf(diag, "OpenMP: %u region(s) not scanned in %u file(s) (first: %n", regions, files, &at) != 2 || at == 0) {
+    return false;
+  }
+  *first = diag + at;
+  return true;
+}
+
+/* The place of the summary's OpenMP note (one for all files), or diag_count */
+static uint32_t openmp_note_index(const tmt_scan_summary *sum) {
+  unsigned regions, files;
+  const char *first;
+  uint32_t i = 0;
+  while (i < sum->diag_count && !parse_openmp_note(sum->diags[i], &regions, &files, &first)) i++;
+  return i;
+}
+
+static unsigned openmp_regions(const tmt_scan_summary *sum) {
+  unsigned regions = 0, files = 0;
+  const char *first;
+  uint32_t i = openmp_note_index(sum);
+  return i < sum->diag_count && parse_openmp_note(sum->diags[i], &regions, &files, &first) ? regions : 0;
+}
+
+/* How many of the diagnostics kept are parse errors */
+static uint32_t error_diag_count(const tmt_scan_summary *sum) {
+  return sum->diag_count - (openmp_note_index(sum) < sum->diag_count ? 1 : 0);
+}
+
+static void warn_openmp(const char *note, FILE *fp) {
+  fprintf(fp, "[tmtc] warning: %s\n"
+              "[tmtc]   libclang does not show the code in these regions, so none of it is mutated. "
+              "To mutate it, run again with --source-only --parse-arg -fno-openmp\n", note);
+}
+
 static void summary_add_diag(tmt_scan_summary *sum, const char *diag) {
+  unsigned regions, files;
+  const char *first;
+  if (parse_openmp_note(diag, &regions, &files, &first)) {
+    uint32_t at = openmp_note_index(sum);
+    unsigned had_regions, had_files;
+    const char *had_first;
+    if (at < sum->diag_count && parse_openmp_note(sum->diags[at], &had_regions, &had_files, &had_first)) {
+      char merged[TMT_SCAN_DIAG_LEN];
+      snprintf(merged, sizeof(merged), "OpenMP: %u region(s) not scanned in %u file(s) (first: %s",
+               had_regions + regions, had_files + files, had_first);
+      copy_one_line(sum->diags[at], TMT_SCAN_DIAG_LEN, merged);
+      return;
+    }
+    if (sum->diag_count == TMT_SCAN_DIAG_MAX) sum->diag_count--; /* it replaces an error, which "... more" then counts */
+  }
   if (sum->diag_count >= TMT_SCAN_DIAG_MAX || !diag[0]) return;
   copy_one_line(sum->diags[sum->diag_count], TMT_SCAN_DIAG_LEN, diag);
   sum->diag_count++;
@@ -102,7 +155,11 @@ void tmt_scan_summary_add(tmt_scan_summary *sum, const char *rel_path, const tmt
                      sites->skipped_profile, sites->skipped_macro, sites->skipped_const_ctx,
                      sites->skipped_unsupported_type);
   for (uint32_t i = 0; i < sites->parse_diag_count && i < TMT_SCAN_DIAG_MAX; i++) {
+    unsigned regions, files;
+    const char *first;
     summary_add_diag(sum, sites->parse_diags[i]);
+    /* A file scanned directly: tmt_scan_summary_warn speaks for the records of a build only */
+    if (parse_openmp_note(sites->parse_diags[i], &regions, &files, &first)) warn_openmp(sites->parse_diags[i], stderr);
   }
   for (size_t i = 0; i < sites->macro_line_count; i++) {
     summary_add_macro_line(sum, sites->macro_lines[i].file, sites->macro_lines[i].line,
@@ -251,14 +308,16 @@ void tmt_scan_records_load_paths(const char *workdir, uint64_t build_id, tmt_sca
 }
 
 void tmt_scan_summary_warn(const tmt_scan_summary *sum, FILE *fp) {
+  uint32_t note = openmp_note_index(sum);
+  if (note < sum->diag_count) warn_openmp(sum->diags[note], fp);
   if (sum->parse_error_files == 0) return;
   fprintf(fp, "[tmtc] warning: libclang reported %u parse error(s) in %u target file(s) (results may be partial)\n",
           sum->parse_errors, sum->parse_error_files);
   for (uint32_t i = 0; i < sum->diag_count; i++) {
-    fprintf(fp, "[tmtc]   %s\n", sum->diags[i]);
+    if (i != note) fprintf(fp, "[tmtc]   %s\n", sum->diags[i]);
   }
-  if (sum->parse_errors > sum->diag_count) {
-    fprintf(fp, "[tmtc]   ... %u more\n", sum->parse_errors - sum->diag_count);
+  if (sum->parse_errors > error_diag_count(sum)) {
+    fprintf(fp, "[tmtc]   ... %u more\n", sum->parse_errors - error_diag_count(sum));
   }
   if (sum->args_from_error_file) {
     fprintf(fp, "[tmtc]   parser arguments for '%s': %s\n", sum->args_file,
@@ -267,7 +326,7 @@ void tmt_scan_summary_warn(const tmt_scan_summary *sum, FILE *fp) {
 }
 
 bool tmt_scan_summary_notable(const tmt_scan_summary *sum, uint32_t total_mutants) {
-  return sum->unscanned_count || sum->parse_error_files > 0 || (total_mutants == 0 && sum->files_scanned > 0);
+  return sum->unscanned_count || sum->parse_error_files > 0 || openmp_regions(sum) > 0 || (total_mutants == 0 && sum->files_scanned > 0);
 }
 
 void tmt_scan_summary_text(const tmt_scan_summary *sum, uint32_t total_mutants, tmt_strbuf *out) {
@@ -281,14 +340,16 @@ void tmt_scan_summary_text(const tmt_scan_summary *sum, uint32_t total_mutants, 
   sb_appendf(out, "scan: %u file(s) parsed, %u with libclang parse errors (%u error(s))\n",
              sum->files_scanned, sum->parse_error_files, sum->parse_errors);
   for (uint32_t i = 0; i < sum->diag_count; i++) {
-    sb_appendf(out, "  parse error: %s\n", sum->diags[i]);
+    sb_appendf(out, "  %s: %s\n", i == openmp_note_index(sum) ? "not mutated" : "parse error", sum->diags[i]);
   }
-  if (sum->parse_errors > sum->diag_count) {
-    sb_appendf(out, "  ... %u more parse error(s)\n", sum->parse_errors - sum->diag_count);
+  if (sum->parse_errors > error_diag_count(sum)) {
+    sb_appendf(out, "  ... %u more parse error(s)\n", sum->parse_errors - error_diag_count(sum));
   }
   if (total_mutants == 0) {
     if (sum->parse_error_files > 0) {
       sb_append_str(out, "  no mutants: target source could not be fully parsed (not the same as \"no applicable rule\")\n");
+    } else if (openmp_regions(sum) > 0) {
+      sb_append_str(out, "  no mutants: OpenMP regions were not scanned (not the same as \"no applicable rule\")\n");
     } else {
       sb_append_str(out, "  no mutants: source parsed cleanly but no mutation rule produced a candidate in scope\n");
     }
@@ -326,6 +387,7 @@ void tmt_scan_summary_json(const tmt_scan_summary *sum, tmt_strbuf *out) {
   sb_append_json_escaped(out, sum->args_file);
   sb_append_str(out, ",\"parser_args\":");
   sb_append_json_escaped(out, sum->parser_args);
+  if (openmp_regions(sum) > 0) sb_appendf(out, ",\"openmp_regions_not_scanned\":%u", openmp_regions(sum));
   if (sum->macro_line_count > 0) {
     sb_append_str(out, ",\"macro_generated_lines\":[");
     for (uint32_t i = 0; i < sum->macro_line_count; i++) {
