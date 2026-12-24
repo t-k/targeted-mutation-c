@@ -104,9 +104,9 @@ int main(void) {
 
         rules = {fd["rule"] for fd in findings}
         if prof == "targeted":
-            assert "arithmetic-op" not in rules and "return-value" not in rules, (idx, row, rules)
+            assert "arithmetic-op" in rules and "return-value" not in rules, (idx, row, rules)
         elif prof == "logic":
-            assert "integer-threshold" not in rules and "arithmetic-op" not in rules, (idx, row, rules)
+            assert "integer-threshold" not in rules and "return-value" not in rules, (idx, row, rules)
         elif prof == "full" or (prof == "none" and so != "off"):
             assert "arithmetic-op" in rules and "return-value" in rules, (idx, row, rules)
 
@@ -148,7 +148,8 @@ int main(void) {
     rep = json.loads(res.stdout)
     assert rep["evaluation"] == "complete", (res.returncode, rep, res.stderr)
     rules = {fd["rule"] for fd in rep["findings"]}
-    assert rules <= {"comparison-boundary", "comparison-negation", "integer-threshold", "comparison-margin"}, rules
+    assert rules == {"comparison-boundary", "comparison-negation", "integer-threshold", "arithmetic-op",
+                     "guard-outcome"}, rules
     print("[cli] --source-only --mutators targeted without CC instrumentation verified.")
 
     # 2. stdbool.h return true/false + macro-swap + list per-line macro_generated

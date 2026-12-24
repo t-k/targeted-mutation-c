@@ -1,15 +1,20 @@
 # Changelog
 
-## Unreleased
+## 0.25.0 (2026-12-24)
 
 ### Added
 
+- `guard-outcome`: `if (bad) return ...;` (also `break`, `continue` and `goto`) tests its condition and goes on.
+- `--list-rules` shows the profile that makes each rule's mutants, and the options for comparisons only.
 - `--allow-signal-code` runs the mutants of files that send signals (see Security).
 - `--fail-on-gaps` (the default) and `--no-fail-on-gaps`, which exits `0` when a complete run leaves gaps. Errors (`1`), incomplete runs (`3`) and `--min-score` (`2`) are unchanged.
 - `make verify-cbmc`, and `scripts/check-proved-c.py` in `make test` and `scripts/check-toolchain-lock.sh`, which refuses a new C function with neither a proof nor an entry in `verification/unproved-c.tsv`.
 
 ### Changed
 
+- The default profile, `targeted`, mutates more than comparisons: `&&` and `||`, `!`, conditions that are plain values, guards that leave, and `+ - * / %` where no operand is a pointer (`logic` takes them as well). Where safe, they switch at run time in one instrumented build and skip mutants that no test reaches. Floating-point arithmetic, constant contexts, C++ operator conversions and expressions with lifetime constraints use source rebuilds. `arithmetic-op`, `unary-op` (`!`) and `condition-negate` are switched under `--full` as well, which built each of them before. A run makes more mutants and may find gaps that were not reported: for the mutants of before, pass `--rule comparison-boundary --rule comparison-negation --rule integer-threshold --rule comparison-margin`. The ids of existing mutants do not change; a `--baseline` file written before lacks the new ones.
+- The operator of integer `x + 0`, `x - 0` and `x * 0`, and of `x * 1` and `x / 1`, is no longer exchanged by `arithmetic-op`, also under `--full`: the mutants are equivalent, or always divide by zero. In C++ this holds for built-in operators only: where an operand is a class, an enumeration or of a template's type, `x + 0` still becomes `x - 0`. `--full` still drops the right operand of `x + 0`, whose type can differ from that of `x`.
+- A survivor of `arithmetic-op`, `unary-op`, `condition-negate` or `guard-outcome` that was reached and never changed a value is an `input-gap`.
 - `tmt.toml` sections are no longer skipped as if they were not there. Keys at the top level and in `[c]` apply; `[rust]`, `[go]`, `[kotlin]`, `[swift]`, `[python]`, `[ts]` and `[fstar]` are skipped with their subsections; any other section stops the run with exit `1`. A file with a section of its own, whose keys tmtc used to read, must move them to the top level or to `[c]`. A header TOML does not allow (`[rust.]`, `[go..build]`) is an error too; a quoted name (`["c"]`) is the section of that name.
 - Two options that name one output file, or an output and the file `--baseline` reads, stop the run with exit `1` before anything is built or written. Before, the later report replaced the earlier one. `--baseline f --write-baseline f` still works. The files are compared again before they are written, as a build can link one to another.
 - An output or baseline path that is missing, empty, longer than 511 bytes, or starts with `-` (`--out --format=json`, `--out -j2`) is an error. It was cut short, or the next option was taken for it. Write `./-name` for a file whose name starts with `-`.
@@ -22,6 +27,9 @@
 
 ### Fixed
 
+- `comparison-margin` mutants are rebuilt with GCC in C++ too, which has no `__auto_type` there: all of them were `non-viable`.
+- `if (init; condition)` (C++17) mutates its condition. The initializer was taken for it.
+- In C++, the probe of `a && b` and `a || b` wrote `!!(a)`, which calls a class's `operator!` where the source calls its `operator bool`.
 - The `baseline` subcommand ran a plain `analyze` and wrote its report to `--out`. `baseline --out <FILE>` now writes a baseline, exits `0` with gaps, and without `--out` is an error.
 
 ## 0.24.0 (2026-12-23)

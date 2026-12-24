@@ -5,6 +5,7 @@
 #include <stdint.h>
 
 #include "pal.h"
+#include "tmt_c_rt.h" /* rule numbers */
 
 /* Pure decisions behind the gates of a run: which mutants may run (code that sends signals), what may be
  * written, and which sections of tmt.toml are read. Every function here is proved against its contract by
@@ -370,6 +371,244 @@ static inline uint32_t tmt_toml_depth_next(uint32_t state, uint8_t c, uint32_t d
   }
   if ((c == ']' || c == '}') && depth > 0u) return depth - 1u;
   return depth;
+}
+
+/* ---- Which mutants a profile makes, and which run in the one instrumented build ---- */
+
+/* Whether a rule belongs to a profile. `narrow` is targeted and logic; the others take every rule.
+ * `no_bounds` is logic, which leaves out literal thresholds and margins. `strong` tells, for the three rules
+ * of which a narrow profile takes a part, whether this mutant is of that part (tmt_strong_mutant) */
+static inline bool tmt_profile_has_rule(bool narrow, bool no_bounds, uint32_t rule, bool strong)
+  _ensures(return == (!narrow || rule == TMT_RULE_CMP_BOUNDARY || rule == TMT_RULE_CMP_NEGATION ||
+                      rule == TMT_RULE_LOGICAL_OP || rule == TMT_RULE_LOGICAL_OPERAND || rule == TMT_RULE_GUARD_OUTCOME ||
+                      ((rule == TMT_RULE_INT_THRESHOLD || rule == TMT_RULE_CMP_MARGIN) && !no_bounds) ||
+                      ((rule == TMT_RULE_COND_NEGATE || rule == TMT_RULE_ARITH_OP || rule == TMT_RULE_UNARY_OP) && strong)))
+{
+  if (!narrow) return true;
+  if (rule == TMT_RULE_CMP_BOUNDARY) return true;
+  if (rule == TMT_RULE_CMP_NEGATION) return true;
+  if (rule == TMT_RULE_LOGICAL_OP) return true;
+  if (rule == TMT_RULE_LOGICAL_OPERAND) return true;
+  if (rule == TMT_RULE_GUARD_OUTCOME) return true;
+  if (rule == TMT_RULE_INT_THRESHOLD) return !no_bounds;
+  if (rule == TMT_RULE_CMP_MARGIN) return !no_bounds;
+  if (rule == TMT_RULE_COND_NEGATE) return strong;
+  if (rule == TMT_RULE_ARITH_OP) return strong;
+  if (rule == TMT_RULE_UNARY_OP) return strong;
+  return false;
+}
+
+/* The part of a rule that narrow profiles take: an arithmetic operator exchanged (mode 1; mode 2 drops the
+ * right operand) where no operand is a pointer, `!` dropped (mode 3; 1 and 2 are - and ~), and a condition
+ * negated that is a plain value (a comparison, && or ! in it has mutants of its own) */
+static inline bool tmt_strong_mutant(uint32_t rule, uint32_t mode, bool pointer, bool plain)
+  _ensures(return == ((rule == TMT_RULE_ARITH_OP && mode == 1u && !pointer) ||
+                      (rule == TMT_RULE_UNARY_OP && mode == 3u) || (rule == TMT_RULE_COND_NEGATE && plain)))
+{
+  if (rule == TMT_RULE_ARITH_OP) {
+    if (pointer) return false;
+    return mode == 1u;
+  }
+  if (rule == TMT_RULE_UNARY_OP) return mode == 3u;
+  if (rule == TMT_RULE_COND_NEGATE) return plain;
+  return false;
+}
+
+/* Codes of the arithmetic operators (TMT_SRC_ADD ... in tmt_internal.h have these values) */
+#define TMT_ARITH_NONE 0u
+#define TMT_ARITH_ADD  1u
+#define TMT_ARITH_SUB  2u
+#define TMT_ARITH_MUL  3u
+#define TMT_ARITH_DIV  4u
+#define TMT_ARITH_REM  5u
+
+/* The operator that takes the place of an arithmetic one. None where C has no such expression (a pointer on
+ * the right of + or -, % of floating values), where the result is the same for every left operand (integers
+ * x + 0 and x - 0; x * 1 and x / 1, also by -1), and where it always divides an integer by zero (x * 0). A floating
+ * x + 0.0 and x - 0.0 differ for x = -0.0, and x * 0.0 and x / 0.0 (an infinity) for nearly every x */
+static inline uint32_t tmt_arith_swap(uint32_t kind, bool right_pointer, bool floating, bool right_zero, bool right_unit)
+  _ensures(return == ((kind == TMT_ARITH_ADD && !right_pointer && (floating || !right_zero)) ? TMT_ARITH_SUB
+                      : (kind == TMT_ARITH_SUB && !right_pointer && (floating || !right_zero)) ? TMT_ARITH_ADD
+                      : (kind == TMT_ARITH_MUL && (floating || !right_zero) && !right_unit) ? TMT_ARITH_DIV
+                      : (kind == TMT_ARITH_DIV && !right_unit) ? TMT_ARITH_MUL
+                      : (kind == TMT_ARITH_REM && !floating) ? TMT_ARITH_MUL : TMT_ARITH_NONE))
+{
+  if (kind == TMT_ARITH_ADD) {
+    if (right_pointer) return TMT_ARITH_NONE;
+    if (floating) return TMT_ARITH_SUB;
+    if (right_zero) return TMT_ARITH_NONE;
+    return TMT_ARITH_SUB;
+  }
+  if (kind == TMT_ARITH_SUB) {
+    if (right_pointer) return TMT_ARITH_NONE;
+    if (floating) return TMT_ARITH_ADD;
+    if (right_zero) return TMT_ARITH_NONE;
+    return TMT_ARITH_ADD;
+  }
+  if (kind == TMT_ARITH_MUL) {
+    if (right_unit) return TMT_ARITH_NONE;
+    if (floating) return TMT_ARITH_DIV;
+    if (right_zero) return TMT_ARITH_NONE;
+    return TMT_ARITH_DIV;
+  }
+  if (kind == TMT_ARITH_DIV) {
+    if (right_unit) return TMT_ARITH_NONE;
+    return TMT_ARITH_MUL;
+  }
+  if (kind == TMT_ARITH_REM) {
+    if (floating) return TMT_ARITH_NONE;
+    return TMT_ARITH_MUL;
+  }
+  return TMT_ARITH_NONE;
+}
+
+/* Why a mutant cannot be switched at run time and is judged by rebuilding its source */
+#define TMT_SWITCH_OK          0u
+#define TMT_SWITCH_CONST       1u /* a call would stand where the compiler needs a constant */
+#define TMT_SWITCH_TYPE        2u /* pointers, 128 bits, vectors; C++ classes, enumerations and template types */
+#define TMT_SWITCH_BIT_FIELD   3u /* a bit-field wider than int: compilers differ on its type */
+#define TMT_SWITCH_FLOATING    4u /* a probe would change how the program rounds, or which exceptions it raises */
+#define TMT_SWITCH_LIFETIME    5u /* a compound literal or a temporary would end with the statement expression */
+#define TMT_SWITCH_WRAPS       6u /* signed arithmetic that wraps (-fwrapv): the probe compares the exact results */
+
+/* The first reason that holds, in the order above */
+static inline uint32_t tmt_switch_refusal(bool constant, bool type_ok, bool wide_field, bool floating, bool temporary, bool wraps)
+  _ensures(return == (constant ? TMT_SWITCH_CONST : !type_ok ? TMT_SWITCH_TYPE : wide_field ? TMT_SWITCH_BIT_FIELD
+                      : floating ? TMT_SWITCH_FLOATING : temporary ? TMT_SWITCH_LIFETIME
+                      : wraps ? TMT_SWITCH_WRAPS : TMT_SWITCH_OK))
+{
+  if (constant) return TMT_SWITCH_CONST;
+  if (!type_ok) return TMT_SWITCH_TYPE;
+  if (wide_field) return TMT_SWITCH_BIT_FIELD;
+  if (floating) return TMT_SWITCH_FLOATING;
+  if (temporary) return TMT_SWITCH_LIFETIME;
+  if (wraps) return TMT_SWITCH_WRAPS;
+  return TMT_SWITCH_OK;
+}
+
+/* Whether the sites of a source that are switched (not comparisons or && and ||) may take runtime slots:
+ * only while all of its probes stay below `limit`, which leaves the rest of the table to the others */
+static inline bool tmt_switches_fit(uint32_t used, uint32_t probes, uint32_t limit)
+  _ensures(return == ((_specint)used + (_specint)probes <= (_specint)limit))
+{
+  if (used > limit) return false;
+  return probes <= limit - used;
+}
+
+/* Whether a probe of this rule tells that the mutant changed a value: a survivor that was reached and never
+ * did is an input gap. The probes of && and || tell only that they were reached */
+static inline bool tmt_probe_shows_change(uint32_t rule)
+  _ensures(return == ((rule >= TMT_RULE_CMP_BOUNDARY && rule <= TMT_RULE_CMP_MARGIN) || rule == TMT_RULE_COND_NEGATE ||
+                      rule == TMT_RULE_ARITH_OP || rule == TMT_RULE_UNARY_OP || rule == TMT_RULE_GUARD_OUTCOME))
+{
+  if (rule >= TMT_RULE_CMP_BOUNDARY && rule <= TMT_RULE_CMP_MARGIN) return true;
+  if (rule == TMT_RULE_COND_NEGATE) return true;
+  if (rule == TMT_RULE_ARITH_OP) return true;
+  if (rule == TMT_RULE_UNARY_OP) return true;
+  return rule == TMT_RULE_GUARD_OUTCOME;
+}
+
+/* The rules whose probe switches an operator, a condition or a guard (not a comparison, && or ||) */
+static inline bool tmt_rule_is_switched(uint32_t rule)
+  _ensures(return == (rule == TMT_RULE_COND_CONST || rule == TMT_RULE_ARITH_OP || rule == TMT_RULE_UNARY_OP ||
+                      rule == TMT_RULE_GUARD_OUTCOME))
+{
+  if (rule == TMT_RULE_COND_CONST) return true;
+  if (rule == TMT_RULE_ARITH_OP) return true;
+  if (rule == TMT_RULE_UNARY_OP) return true;
+  return rule == TMT_RULE_GUARD_OUTCOME;
+}
+
+/* Which of the probes on one span encloses the others: the guard (0), then the condition (1), then the
+ * operator the condition consists of */
+static inline uint32_t tmt_same_span_depth(uint32_t rule)
+  _ensures(return == (rule == TMT_RULE_GUARD_OUTCOME ? 0u : rule == TMT_RULE_COND_CONST ? 1u : 2u))
+{
+  if (rule == TMT_RULE_GUARD_OUTCOME) return 0u;
+  if (rule == TMT_RULE_COND_CONST) return 1u;
+  return 2u;
+}
+
+/* Whether [s, e) lies in one of the spans [from[i], to[i]) and is not that span itself */
+static inline bool tmt_inside_larger_span(_array const uint32_t *from, _array const uint32_t *to, uint32_t n, uint32_t s, uint32_t e)
+  _requires(from._length == n && to._length == n)
+  _ensures(return == _exists(uint32_t k, k < n && from[k] <= s && to[k] >= e && (from[k] < s || to[k] > e)))
+{
+  for (uint32_t i = 0u; i < n; i++)
+    _invariant(i <= n && from._length == n && to._length == n)
+    _invariant(_forall(uint32_t k, k < i ==> !(from[k] <= s && to[k] >= e && (from[k] < s || to[k] > e))))
+  {
+    uint32_t a = from[i];
+    uint32_t b = to[i];
+    if (a <= s && b >= e && (a < s || b > e)) return true;
+  }
+  return false;
+}
+
+_include_pulse(TmtRuns,
+  (* How many bytes before n are an underscore without a break *)
+  let rec run (s: Seq.seq FStar.UInt8.t) (n: nat) : Tot nat (decreases n) =
+    if n = 0 || n > Seq.length s then 0 else if FStar.UInt8.v (Seq.index s (n - 1)) = 95 then 1 + run s (n - 1) else 0
+  (* The longest such run that ends at n or before *)
+  let rec longest (s: Seq.seq FStar.UInt8.t) (n: nat) : Tot nat (decreases n) =
+    if n = 0 then 0 else (let l = longest s (n - 1) in if run s n > l then run s n else l)
+  let rec run_fits (s: Seq.seq FStar.UInt8.t) (n: nat) : Lemma (ensures run s n <= n) (decreases n) =
+    if n > 0 then run_fits s (n - 1)
+  let rec longest_fits (s: Seq.seq FStar.UInt8.t) (n: nat) : Lemma (ensures longest s n <= n) (decreases n) =
+    run_fits s n;
+    if n > 0 then longest_fits s (n - 1)
+  (* What the name says: underscores from a up to b are no more than the longest run *)
+  let rec covers_run (s: Seq.seq FStar.UInt8.t) (a: nat) (b: nat) : Lemma
+    (requires a <= b /\ b <= Seq.length s /\ (forall (k: nat). (a <= k /\ k < b) ==> FStar.UInt8.v (Seq.index s k) = 95))
+    (ensures b - a <= run s b) (decreases b) =
+    if a < b then covers_run s a (b - 1)
+  let rec run_below (s: Seq.seq FStar.UInt8.t) (b: nat) (n: nat) : Lemma
+    (requires b <= n) (ensures run s b <= longest s n) (decreases n) =
+    if b < n then run_below s b (n - 1)
+  let covers (s: Seq.seq FStar.UInt8.t) (a: nat) (b: nat) : Lemma
+    (requires a <= b /\ b <= Seq.length s /\ (forall (k: nat). (a <= k /\ k < b) ==> FStar.UInt8.v (Seq.index s k) = 95))
+    (ensures b - a <= longest s (Seq.length s)) =
+    covers_run s a b;
+    run_below s b (Seq.length s)
+);
+
+/* The length of the longest run of '_' in the text: no name in it has one more of them in a row (TmtRuns.covers) */
+static inline uint32_t tmt_longest_underscores(_array const uint8_t *text, uint32_t len)
+  _requires(text._length == len)
+  _ensures(return <= len && (_specint)return == (_specint)_inline_pulse(TmtRuns.longest (reveal val_text) (UInt32.v $(len))))
+{
+  uint32_t best = 0u, run = 0u;
+  for (uint32_t i = 0u; i < len; i++)
+    _invariant(i <= len && text._length == len && run <= i && best <= i)
+    _invariant((_specint)run == (_specint)_inline_pulse(TmtRuns.run (reveal val_text) (UInt32.v $(i))))
+    _invariant((_specint)best == (_specint)_inline_pulse(TmtRuns.longest (reveal val_text) (UInt32.v $(i))))
+  {
+    uint8_t c = text[i];
+    if (c == '_') run = run + 1u;
+    else run = 0u;
+    if (run > best) best = run;
+  }
+  return best;
+}
+
+/* Whether the probe of a site of rule `site` switches mutants of the rule `made`: a run that wants none of the
+ * rules a probe serves (--rule, --exclude-rule) does without it */
+static inline bool tmt_probe_serves(uint32_t site, uint32_t made)
+  _ensures(return == (((site == TMT_RULE_CMP_BOUNDARY || site == TMT_RULE_CMP_NEGATION) &&
+                       made >= TMT_RULE_CMP_BOUNDARY && made <= TMT_RULE_CMP_MARGIN) ||
+                      (site == TMT_RULE_LOGICAL_OP && (made == TMT_RULE_LOGICAL_OP || made == TMT_RULE_LOGICAL_OPERAND)) ||
+                      (site == TMT_RULE_COND_CONST && made == TMT_RULE_COND_NEGATE) ||
+                      (site == made && (site == TMT_RULE_ARITH_OP || site == TMT_RULE_UNARY_OP || site == TMT_RULE_GUARD_OUTCOME))))
+{
+  if (site == TMT_RULE_CMP_BOUNDARY || site == TMT_RULE_CMP_NEGATION) {
+    return made >= TMT_RULE_CMP_BOUNDARY && made <= TMT_RULE_CMP_MARGIN;
+  }
+  if (site == TMT_RULE_LOGICAL_OP) return made == TMT_RULE_LOGICAL_OP || made == TMT_RULE_LOGICAL_OPERAND;
+  if (site == TMT_RULE_COND_CONST) return made == TMT_RULE_COND_NEGATE;
+  if (site == TMT_RULE_ARITH_OP) return made == TMT_RULE_ARITH_OP;
+  if (site == TMT_RULE_UNARY_OP) return made == TMT_RULE_UNARY_OP;
+  if (site == TMT_RULE_GUARD_OUTCOME) return made == TMT_RULE_GUARD_OUTCOME;
+  return false;
 }
 
 #endif

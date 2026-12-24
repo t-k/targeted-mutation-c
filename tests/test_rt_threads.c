@@ -6,6 +6,7 @@
  *
  * Usage: TMT_C_TRACE_DIR=<dir> test_rt_threads baseline
  *        TMT_C_TRACE_DIR=<dir> TMT_C_MUTANT=$(test_rt_threads spec) test_rt_threads replay
+ *        the same with spec-guard and replay-guard, for a guard that is switched
  */
 #define _POSIX_C_SOURCE 200809L
 
@@ -22,11 +23,12 @@
 
 #define THREADS 8
 #define ITERATIONS 20000
-#define SITES 6u
+#define SITES 8u
 #define MUTATED_SITE 3u
+#define GUARD_SITE 7u
 #define BUILD_ID 0x00c0ffee12345678ULL
 
-static int g_replay;
+static int g_replay, g_replay_guard;
 /* Times the mutated site returned the mutant's answer where it differs from the original */
 static _Atomic unsigned g_flipped;
 
@@ -43,12 +45,19 @@ static void *hammer(void *arg) {
       case 2: got = tmt_rt_gate_i64(site, (int64_t)v, 5, TMT_OP_LE); want = v <= 5; break;
       case 3: got = tmt_rt_gate_i32(site, v, 3, TMT_OP_GT); want = v > 3; break;
       case 4: got = tmt_rt_gate_u64(site, (uint64_t)(v + 20), 7u, TMT_OP_EQ); want = (uint64_t)(v + 20) == 7u; break;
+      /* sites that only record that they were reached */
+      case 5: got = (int)tmt_rt_gate_logic_mode(site); want = 0; break;
+      case GUARD_SITE: got = tmt_rt_gate_truth(site, v > 0); want = v > 0; break;
       default: got = tmt_rt_gate_f64(site, (double)v, 0.5, TMT_OP_NE); want = (double)v != 0.5; break;
     }
     if (g_replay && site == MUTATED_SITE) {
       /* The selected site computes the mutant (`>` replaced by `>=`) on every call */
       assert(got == (v >= 3));
       if (v == 3) atomic_fetch_add(&g_flipped, 1u);
+    } else if (g_replay_guard && site == GUARD_SITE) {
+      /* The guard never leaves */
+      assert(got == 0);
+      if (v > 0) atomic_fetch_add(&g_flipped, 1u);
     } else {
       /* Every other site, and every site in baseline mode, computes the original comparison */
       assert(got == want);
@@ -79,11 +88,17 @@ int main(int argc, char **argv) {
            TMT_RT_ABI_VERSION, (uint64_t)BUILD_ID, MUTATED_SITE, TMT_OP_GE);
     return 0;
   }
+  if (strcmp(argv[1], "spec-guard") == 0) {
+    printf("%u:%016" PRIx64 ":%u:%u:%u:0:0000000000000000\n",
+           TMT_RT_ABI_VERSION, (uint64_t)BUILD_ID, GUARD_SITE, TMT_RULE_GUARD_OUTCOME, TMT_TRUTH_SKIP);
+    return 0;
+  }
   /* The runtime reads its environment in a constructor, so the caller must have set it */
   const char *trace_dir = getenv("TMT_C_TRACE_DIR");
   assert(trace_dir && trace_dir[0]);
   g_replay = (strcmp(argv[1], "replay") == 0);
-  assert(g_replay == (getenv("TMT_C_MUTANT") != NULL));
+  g_replay_guard = (strcmp(argv[1], "replay-guard") == 0);
+  assert((g_replay || g_replay_guard) == (getenv("TMT_C_MUTANT") != NULL));
 
   pthread_t threads[THREADS];
   /* Registration races with the first probes, as it does when constructors and threads start together */
@@ -94,7 +109,7 @@ int main(int argc, char **argv) {
   for (int t = 0; t < THREADS; t++) assert(pthread_join(threads[t], NULL) == 0);
 
   /* Replay must have hit the boundary input, baseline must never deviate */
-  assert((atomic_load(&g_flipped) > 0) == (g_replay != 0));
+  assert((atomic_load(&g_flipped) > 0) == (g_replay || g_replay_guard));
   assert(count_suffix(trace_dir, ".start") == 1);
   assert(count_suffix(trace_dir, ".fail") == 0);
   printf("test_rt_threads (%s): %d threads x %d probes verified.\n", argv[1], THREADS, ITERATIONS);

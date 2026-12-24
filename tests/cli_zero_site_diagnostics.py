@@ -59,6 +59,8 @@ def run_case(proj, row, target_line):
         cmd += ["--quiet"]
     if row["Parse"] != "clean":
         cmd += ["--parse-arg", PARSER_ONLY_DEFINE]
+    # the && of the fixture's own test is not under test
+    cmd += ["--exclude-rule", "logical-op", "--exclude-rule", "logical-operand", "--exclude-rule", "unary-op"]
     cmd += ["--format", row["Format"], "a.c"]
     return subprocess.run(cmd, capture_output=True, text=True, timeout=120)
 
@@ -231,8 +233,9 @@ def test_failed_instrumented_compile_is_not_silent():
 
     # A kept --work-dir: the failure is reported again while it lasts, and is gone once the build is fixed
     work = os.path.join(proj, "kept-work")
-    args = ["analyze", "--dir", proj, "--no-config", "--work-dir", work, "--build-cmd", "$CC -std=c11 a.c -o a_bin",
-            "--test-cmd", "./a_bin", "--format", "json", "a.c"]
+    # the && in main() has survivors by design; this is about the comparison in in_range()
+    args = ["analyze", "--dir", proj, "--no-config", "--exclude-rule", "logical-op", "--exclude-rule",
+            "logical-operand", "--work-dir", work, "--build-cmd", "$CC -std=c11 a.c -o a_bin", "--test-cmd", "./a_bin", "--format", "json", "a.c"]
     res = run(args, env=env)
     assert res.returncode == 3, res
     res = run(args)

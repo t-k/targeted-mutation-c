@@ -11,5 +11,3 @@ IF [Rule] = "unary" THEN [Type] <> "pointer";
 IF [Rule] = "compound_assign" THEN [Type] <> "pointer" OR [Place] <> "const_ctx";
 # a statement, a return or a condition has no constant context of its own here
 IF [Rule] IN {"stmt_remove", "return_value", "cond_const", "cond_negate", "inc_dec", "compound_assign"} THEN [Place] <> "const_ctx";
-# the narrow profile makes none of them: the other columns do not matter there
-IF [Profile] = "targeted" THEN [Place] = "plain" AND [Ignore] = "none";

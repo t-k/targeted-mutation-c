@@ -2147,8 +2147,9 @@ def section_d37():
 def section_d38():
     root = project("phases", {"f.c": "int lt(int a, int b) { return a < b; }\n",
                               "t.c": "int lt(int, int);\nint main(void) { return lt(1, 2) && !lt(2, 2) ? 0 : 1; }\n"})
-    args = [tmtc, "analyze", "--dir", root, "--no-config", "--build-cmd", "$CC f.c t.c -o app",
-            "--test-cmd", "sleep 0.3; ./app", "f.c"]
+    # comparisons only: t.c then has no mutant
+    args = [tmtc, "analyze", "--dir", root, "--no-config", "--rule", "comparison-boundary", "--rule", "comparison-negation",
+            "--build-cmd", "$CC f.c t.c -o app", "--test-cmd", "sleep 0.3; ./app", "f.c"]
     res = run(args + ["--format", "json"])
     sm = json.loads(res.stdout)["summary"]
     ph = sm["phases"]

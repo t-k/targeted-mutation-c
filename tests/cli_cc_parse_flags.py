@@ -186,7 +186,7 @@ for idx, row in enumerate(rows):
         cmd = f"$CC {shell_join(words)}"
 
     args = [tmtc, "analyze", "--dir", proj, "--no-config", "--build-cmd", cmd, "--test-cmd", "./app",
-            "--format", "json", "--quiet", "prog.c"]
+            "--format", "json", "--quiet", "--exclude-rule", "logical-op", "--exclude-rule", "logical-operand", "prog.c"]
     if parse_arg == "given":
         args += ["--parse-arg", "-DTMT_EXTRA=1"]
     env = dict(os.environ, TMT_REAL_CC=wrapper)

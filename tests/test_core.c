@@ -8,6 +8,7 @@
 
 #include "Custard.h"
 #include "tmt_c_rt.h"
+#include "tmt_gate_policy.h"
 #include "tmt_merge_policy.h"
 #include "tmt_trace_policy.h"
 
@@ -640,8 +641,99 @@ static void test_build_copy_plan(void) {
   printf("Build-copy plan: reached count x trust x verify-unreached verified.\n");
 }
 
+/* Every pair of a narrow type, and the edges of the wide ones, against the two operators themselves */
+static void test_switched_operators(void) {
+  static const uint32_t kinds[] = { TMT_ARITH_ADD, TMT_ARITH_SUB, TMT_ARITH_MUL, TMT_ARITH_DIV, TMT_ARITH_REM };
+  for (size_t k = 0; k < 5; k++) {
+    uint32_t kind = kinds[k], other = tmt_arith_swap(kind, false, false, false, false);
+    assert(other != TMT_ARITH_NONE && other != kind);
+    for (int l = -128; l < 128; l++) {
+      for (int r = -128; r < 128; r++) {
+        int want = 1; /* a zero divisor on either side */
+        int v[6] = { 0, l + r, l - r, l * r, r ? l / r : 0, r ? l % r : 0 };
+        if (r != 0 || (kind <= TMT_ARITH_SUB)) want = v[kind] != v[other];
+        assert(tmt_rt_arith_differs_i64(kind, l, r) == want);
+        uint32_t ul = (uint32_t)l, ur = (uint32_t)r;
+        uint32_t u[6] = { 0, ul + ur, ul - ur, ul * ur, ur ? ul / ur : 0, ur ? ul % ur : 0 };
+        int uwant = r != 0 || kind <= TMT_ARITH_SUB ? u[kind] != u[other] : 1;
+        assert(tmt_rt_arith_differs_u64(kind, 0xffffffffu, ul, ur) == uwant);
+      }
+    }
+  }
+  /* no overflow and no trap at the edges */
+  assert(tmt_rt_arith_differs_i64(TMT_ARITH_DIV, INT64_MIN, -1) == 0);
+  assert(tmt_rt_arith_differs_i64(TMT_ARITH_MUL, INT64_MIN, INT64_MIN) == 1);
+  assert(tmt_rt_arith_differs_i64(TMT_ARITH_REM, INT64_MIN, -1) == 1);
+  assert(tmt_rt_arith_differs_i64(TMT_ARITH_ADD, INT64_MAX, INT64_MAX) == 1);
+  /* x + 2^31 is x - 2^31 in 32 bits, not in 64; the same for 2^63 in 64 */
+  assert(tmt_rt_arith_differs_u64(TMT_ARITH_ADD, 0xffffffffu, 5, 0x80000000u) == 0);
+  assert(tmt_rt_arith_differs_u64(TMT_ARITH_ADD, UINT64_MAX, 5, 0x80000000u) == 1);
+  assert(tmt_rt_arith_differs_u64(TMT_ARITH_SUB, UINT64_MAX, 5, 1ULL << 63) == 0);
+  assert(tmt_rt_arith_differs_i64(0, 1, 2) == 0 && tmt_rt_arith_differs_u64(6, UINT64_MAX, 1, 2) == 0);
+
+  static const int values[] = { INT_MIN, -1, 0, 1, INT_MAX };
+  for (size_t i = 0; i < 5; i++) {
+    int truth = values[i] != 0;
+    assert(tmt_rt_truth_next(0, values[i]) == truth);
+    assert(tmt_rt_truth_next(TMT_TRUTH_FLIP, values[i]) == !truth);
+    assert(tmt_rt_truth_next(TMT_TRUTH_DROP_NOT, values[i]) == !truth);
+    assert(tmt_rt_truth_next(TMT_TRUTH_SKIP, values[i]) == 0);
+  }
+  printf("Switched operators: every int8 pair of + - * / %%, edges and truth modes verified.\n");
+}
+
+static void test_profile_policy(void) {
+  for (uint32_t rule = 1; rule <= TMT_RULE_LAST; rule++) {
+    assert(tmt_profile_has_rule(false, false, rule, false));
+    bool cmp = rule <= TMT_RULE_CMP_MARGIN, whole = cmp || rule == TMT_RULE_LOGICAL_OP || rule == TMT_RULE_LOGICAL_OPERAND ||
+                                                    rule == TMT_RULE_GUARD_OUTCOME;
+    bool part = rule == TMT_RULE_COND_NEGATE || rule == TMT_RULE_ARITH_OP || rule == TMT_RULE_UNARY_OP;
+    assert(tmt_profile_has_rule(true, false, rule, false) == whole);
+    assert(tmt_profile_has_rule(true, false, rule, true) == (whole || part));
+    assert(tmt_profile_has_rule(true, true, rule, true) ==
+           ((whole || part) && rule != TMT_RULE_INT_THRESHOLD && rule != TMT_RULE_CMP_MARGIN));
+  }
+  assert(!tmt_strong_mutant(TMT_RULE_ARITH_OP, 1, true, false) && !tmt_strong_mutant(TMT_RULE_ARITH_OP, 2, false, false));
+  assert(tmt_strong_mutant(TMT_RULE_UNARY_OP, 3, false, false) && !tmt_strong_mutant(TMT_RULE_UNARY_OP, 1, false, false));
+  assert(tmt_arith_swap(TMT_ARITH_ADD, true, false, false, false) == TMT_ARITH_NONE);
+  assert(tmt_arith_swap(TMT_ARITH_REM, false, true, false, false) == TMT_ARITH_NONE);
+  assert(tmt_arith_swap(TMT_ARITH_MUL, false, false, true, false) == TMT_ARITH_NONE);
+  assert(tmt_arith_swap(TMT_ARITH_DIV, false, false, false, true) == TMT_ARITH_NONE);
+  assert(tmt_arith_swap(TMT_ARITH_ADD, false, false, true, false) == TMT_ARITH_NONE);
+  /* -0.0 + 0.0 is +0.0, -0.0 - 0.0 is -0.0 */
+  assert(tmt_arith_swap(TMT_ARITH_ADD, false, true, true, false) == TMT_ARITH_SUB);
+  assert(tmt_arith_swap(TMT_ARITH_SUB, false, true, true, false) == TMT_ARITH_ADD);
+  assert(tmt_arith_swap(TMT_ARITH_MUL, false, true, true, false) == TMT_ARITH_DIV); /* x / 0.0 is infinite */
+  assert(tmt_arith_swap(TMT_ARITH_MUL, false, true, false, true) == TMT_ARITH_NONE);
+  assert(tmt_switch_refusal(false, true, false, false, false, false) == TMT_SWITCH_OK);
+  assert(tmt_switch_refusal(false, true, false, false, false, true) == TMT_SWITCH_WRAPS);
+  assert(tmt_switch_refusal(false, true, false, false, true, true) == TMT_SWITCH_LIFETIME);
+  const uint8_t names[] = "a_b __c tmt_rt_l___0_ x__";
+  assert(tmt_longest_underscores(names, 0) == 0);
+  assert(tmt_longest_underscores(names, 3) == 1);
+  assert(tmt_longest_underscores(names, 6) == 2); /* a run the text ends in */
+  assert(tmt_longest_underscores(names, sizeof(names) - 1) == 3);
+  assert(tmt_switches_fit(0, TMT_RT_SWITCH_SITES, TMT_RT_SWITCH_SITES) && !tmt_switches_fit(1, TMT_RT_SWITCH_SITES, TMT_RT_SWITCH_SITES));
+  assert(!tmt_switches_fit(UINT32_MAX, 1, TMT_RT_SWITCH_SITES) && !tmt_switches_fit(1, UINT32_MAX, TMT_RT_SWITCH_SITES));
+  const uint32_t from[] = { 10, 40 }, to[] = { 20, 60 };
+  assert(tmt_inside_larger_span(from, to, 2, 10, 19) && tmt_inside_larger_span(from, to, 2, 41, 60));
+  assert(!tmt_inside_larger_span(from, to, 2, 10, 20) && !tmt_inside_larger_span(from, to, 2, 15, 45) && !tmt_inside_larger_span(from, to, 0, 1, 2));
+  /* what each probe switches: every rule the narrow profiles make is served by one, and by its own only */
+  for (uint32_t made = 1; made <= TMT_RULE_LAST; made++) {
+    const uint32_t site = made <= TMT_RULE_CMP_MARGIN ? TMT_RULE_CMP_NEGATION : made == TMT_RULE_LOGICAL_OPERAND ? TMT_RULE_LOGICAL_OP
+                          : made == TMT_RULE_COND_NEGATE ? TMT_RULE_COND_CONST : made;
+    for (uint32_t s = 1; s <= TMT_RULE_LAST; s++) {
+      const bool same = s == site || (made <= TMT_RULE_CMP_MARGIN && s == TMT_RULE_CMP_BOUNDARY);
+      assert(tmt_probe_serves(s, made) == (same && tmt_profile_has_rule(true, false, made, true)));
+    }
+  }
+  printf("Profile policy: rules by profile, exchanged operators, slot limit and spans verified.\n");
+}
+
 int main(void) {
   test_types_and_exit_codes();
+  test_switched_operators();
+  test_profile_policy();
   test_rank_and_parse();
   test_eval_cmp_table();
   test_slot_merge_rules();

@@ -54,7 +54,8 @@ for name, build in BUILDS.items():
     with open(os.path.join(proj, "prog.c"), "w") as f:
         f.write(PROG)
     res = subprocess.run([tmtc, "analyze", "--dir", proj, "--no-config", "--build-cmd", build,
-                          "--test-cmd", "./prog_bin", "--format", "json", "--quiet", "prog.c"],
+                          "--test-cmd", "./prog_bin", "--format", "json", "--quiet", "--exclude-rule", "logical-op", "--exclude-rule",
+                          "logical-operand", "prog.c"],
                          capture_output=True, text=True, timeout=300)
     ctx = f"{name}: rc={res.returncode} stderr={res.stderr} stdout={res.stdout[:2000]}"
     assert res.returncode == 0, ctx

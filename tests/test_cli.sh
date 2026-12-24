@@ -1550,7 +1550,7 @@ for idx, row in enumerate(rows, 1):
     if os.path.exists(bin_path):
         os.remove(bin_path)
 
-    cli_args = [tmtc, "analyze", "--dir", proj, "--show-killed", "--format", "json"]
+    cli_args = [tmtc, "analyze", "--dir", proj, "--show-killed", "--format", "json", "--exclude-rule", "guard-outcome"]
     if field == "test_file_cmd":
         cli_args.extend(["--test-files", "test_*.sh"])
 

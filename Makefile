@@ -141,9 +141,12 @@ build-tsan/test_rt_threads: tests/test_rt_threads.c src/runtime/tmt_c_rt.c src/r
 
 # Each run traces into a fresh directory under build-tsan/ (removed by `make clean`)
 tsan: build-tsan/test_rt_threads
-	@set -e; for mode in baseline replay; do \
+	@set -e; for mode in baseline replay replay-guard; do \
 	  dir=$$(mktemp -d build-tsan/trace-$$mode-XXXXXX); \
-	  if [ $$mode = replay ]; then export TMT_C_MUTANT="$$(./build-tsan/test_rt_threads spec)"; fi; \
+	  case $$mode in \
+	    replay) export TMT_C_MUTANT="$$(./build-tsan/test_rt_threads spec)" ;; \
+	    replay-guard) export TMT_C_MUTANT="$$(./build-tsan/test_rt_threads spec-guard)" ;; \
+	  esac; \
 	  TMT_C_TRACE_DIR="$$dir" TSAN_OPTIONS=$${TSAN_OPTIONS:-halt_on_error=1:second_deadlock_stack=1} \
 	    ./build-tsan/test_rt_threads $$mode; \
 	  if [ $$mode = baseline ]; then \

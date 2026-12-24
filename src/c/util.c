@@ -791,7 +791,7 @@ static bool ignore_entry_matches(const char *p, const char *e, uint32_t rule, ui
   }
   if (span_is(p, name_end, "*")) return true;
   /* tmt_rule_name answers "unknown" for a number that is no rule */
-  return rule >= 1 && rule <= TMT_RULE_MACRO_SWAP && span_is(p, name_end, tmt_rule_name(rule));
+  return rule >= 1 && rule <= TMT_RULE_LAST && span_is(p, name_end, tmt_rule_name(rule));
 }
 
 static bool ignore_spec_find(const char *spec, uint32_t rule, uint32_t col, const char *replacement,
@@ -1265,12 +1265,13 @@ const char *tmt_rule_name(uint32_t rule) {
     case TMT_RULE_PR_REVERT:       return "pr-revert";
     case TMT_RULE_MEMCPY_LENGTH:   return "memcpy-length";
     case TMT_RULE_MACRO_SWAP:      return "macro-swap";
+    case TMT_RULE_GUARD_OUTCOME:   return "guard-outcome";
     default:                       return "unknown";
   }
 }
 
 uint32_t tmt_rule_from_name(const char *name) {
-  for (uint32_t r = 1; r <= TMT_RULE_MACRO_SWAP; r++) {
+  for (uint32_t r = 1; r <= TMT_RULE_LAST; r++) {
     if (strcmp(name, tmt_rule_name(r)) == 0) return r;
   }
   return 0;

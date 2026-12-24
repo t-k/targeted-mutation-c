@@ -6,7 +6,8 @@ unary operator, an if condition, a return value, a call statement, a compound as
 increment) over a type, placed plainly, in a nested block, in a macro, in a constant context or
 outside --lines, and lists its mutants with a profile and a tmt:ignore. Where the rule applies, the
 mutants are the expected replacements, and each one, written into the source, compiles. In a
-macro, a constant context, outside the range or under the narrow profile there are none.
+macro, a constant context or outside the range there are none; the default profile takes the exchange of
+an arithmetic operator without a pointer and a plain condition negated, and nothing else of these.
 
 Usage: cli_full_rules.py <tmtc> <scratch dir> <pict tsv>
 """
@@ -111,7 +112,9 @@ for idx, row in enumerate(rows):
     assert res.stdout.strip(), (ctx, res.returncode, res.stderr[-400:])
     rp = json.loads(res.stdout)
     mine = [m for m in rp["findings"] if m["rule"] == RULE_NAME[rule]]
-    applies = profile != "targeted" and place in ("plain", "nested")
+    if profile == "targeted":  # no operand dropped, no pointer moved
+        expected = {r for r in expected if rule == "cond_negate" or (rule == "arith" and ty != "pointer" and r != "(a)")}
+    applies = bool(expected) and place in ("plain", "nested")
     if place == "const_ctx":
         mine = [m for m in mine if m["line"] <= 3]  # the enum and the array size
     else:
@@ -249,7 +252,10 @@ assert ("a[i += 1] += v", "a[i += 1] -= v") in of("nested_ca", "compound-assign"
 assert len(of("nested_ca", "compound-assign")) == 2, of("nested_ca")
 # macros (one expanding to two statements, __COUNTER__, __builtin_LINE() over two lines, a digraph directive)
 assert not of("macro_stmt", "statement-remove"), of("macro_stmt")
-assert not [o for o, _ in of("counter") if "__COUNTER__" in o], of("counter")
+assert not [f for f in fs if f["fn"] == "counter" and "__COUNTER__" in f["original"] and f["rule"] != "guard-outcome"], \
+    of("counter")
+# a guard's mutant writes the condition once, as it is, so __COUNTER__ keeps its value
+assert of("counter", "guard-outcome") == [("x + __COUNTER__", "((x + __COUNTER__) && 0)")], of("counter")
 assert not [o for o, _ in of("multiline") if "__builtin_LINE" in o], of("multiline")
 assert not [o for o, _ in of("digraph") if "FLAG" in o or "%:" in o], of("digraph")
 # constant contexts in a block: array sizes, designators, static initializers, bit-field widths
@@ -279,6 +285,10 @@ for prof_fs, extra in ((dflt, {}), (fs, {("loop", "continue"): "cfdfc851fdffb86c
            if m["fn"] != "sw" and (m["rule"].startswith("comparison") or m["rule"] in ("integer-threshold", "logical-op",
                                                                                       "logical-operand", "loop-control"))}
     assert got == {**OLD_IDS, **extra}, got
+# a rule the default profile takes a part of gives the ids of --full: numbering does not depend on the profile
+full_ids = {(m["rule"], m["line"], m["col"], m["replacement"]): m["id"] for m in fs}
+assert len(dflt) > 30 and all(full_ids.get((m["rule"], m["line"], m["col"], m["replacement"])) == m["id"] for m in dflt), \
+    [(m["rule"], m["original"], m["id"]) for m in dflt if full_ids.get((m["rule"], m["line"], m["col"], m["replacement"])) != m["id"]]
 # a break from a macro is not rewritten (the text there is the invocation)
 assert not of("mbreak", "loop-control"), of("mbreak")
 # what reads its own column, a string the record would not keep as it is: no site there
@@ -310,7 +320,8 @@ assert not of("np", "return-value"), of("np")
 
 # through the rebuild: none fails to compile, each written as listed
 # (--timeout-as-killed: a condition of while (1) made 0 never ends)
-res = subprocess.run([tmtc, "analyze", "--dir", proj, "--no-config", "--format", "json", "--full", "-j", "4",
+# (--source-only: every one through the rebuild, those with a probe too)
+res = subprocess.run([tmtc, "analyze", "--dir", proj, "--no-config", "--format", "json", "--source-only", "-j", "4",
                       "--timeout-as-killed",
                       "--build-cmd", "$CC -std=gnu11 -w f.c t.c -o app",
                       "--test-cmd", f'cp f.c "{dump}/$(mktemp -u XXXXXXXX).c"; ./app', "f.c"],
@@ -362,7 +373,7 @@ assert not [m for m in tf if m["fn"] in ("tri", "dig") and m["rule"] in ("arithm
 assert [m for m in tf if m["fn"] == "plain" and m["rule"] == "arithmetic-op"], tf
 print("[cli] S28 full rules: trigraph and spliced digraph directives.")
 
-# --- Sites without a probe take no runtime slot: 32768 helpers with arithmetic before a comparison
+# --- Switched operators take slots of a part of the table only: 32768 helpers with arithmetic before a comparison
 big = os.path.join(scratch, "slots")
 os.makedirs(big)
 with open(os.path.join(big, "f.c"), "w") as f:
@@ -377,4 +388,4 @@ res = subprocess.run([tmtc, "analyze", "--dir", big, "--no-config", "--format", 
 rp = json.loads(res.stdout) if res.stdout.strip() else None
 assert rp and rp["evaluation"] == "complete" and rp["summary"]["killed"] >= 1, \
     (res.returncode, rp and rp["summary"], res.stderr[-600:])
-print("[cli] S28 full rules: thousands of rebuilt sites leave the comparisons their runtime slots.")
+print("[cli] S28 full rules: thousands of arithmetic sites leave the comparisons their runtime slots.")

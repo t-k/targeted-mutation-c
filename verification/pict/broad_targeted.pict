@@ -1,0 +1,21 @@
+# The rules the default profile takes beside comparisons: what is made, how it is judged, and its verdict
+# (tests/cli_broad_targeted.py)
+Construct: add, sub, mul, div, rem, not, plain_if, plain_while, guard_return, guard_continue, and, or, null_eq
+Operand: int, unsigned, long, uchar, size, double, float, pointer, bitfield, fused, enum, class
+Place: plain, nested, return_expr, const_ctx, macro
+Test: kills, reaches, misses
+Profile: targeted, logic, full, source_only
+Compiler: c11, gnu89, cxx
+
+# the operand matters to arithmetic alone; what C does not allow is left out
+IF [Construct] IN {"not", "plain_if", "plain_while", "guard_return", "guard_continue", "and", "or"} THEN [Operand] IN {"int", "pointer", "double", "uchar", "enum", "class"};
+IF [Construct] = "null_eq" THEN [Operand] = "pointer";
+IF [Construct] IN {"mul", "div", "rem"} THEN [Operand] <> "pointer";
+IF [Construct] = "rem" THEN [Operand] <> "double" AND [Operand] <> "float" AND [Operand] <> "fused";
+IF [Operand] = "class" THEN [Compiler] = "cxx";
+IF [Operand] = "fused" THEN [Construct] IN {"add", "sub"};
+# a constant of its own exists for the integer operators only
+IF [Place] = "const_ctx" THEN [Construct] IN {"add", "sub", "mul", "div", "rem"} AND [Operand] = "int" AND [Test] = "misses";
+# a statement has no place in a return expression, nor inside a macro here
+IF [Construct] IN {"plain_if", "plain_while", "guard_return", "guard_continue"} THEN [Place] IN {"plain", "nested"};
+IF [Place] = "macro" THEN [Test] = "misses";

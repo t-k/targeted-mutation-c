@@ -528,15 +528,16 @@ static int load_manifests(const char *workdir, uint64_t expected_build_id,
         memset(&s, 0, sizeof(s));
         unsigned sid, rule, dom, op, so, eo, oso, oeo, lso, leo, rso, reo, ln, cl, occ, pe, rc, isu;
         unsigned long long rconst = 0;
-        char file[512] = {0}, fn[128] = {0}, expr[256] = {0}, ign[TMT_IGNORE_SPEC_LEN] = {0}, alt[64] = {0};
+        char file[512] = {0}, fn[128] = {0}, expr[256] = {0}, ign[TMT_IGNORE_SPEC_LEN] = {0}, alt[64] = {0}, why[64] = {0};
         int n;
         if (v2) {
           n = sscanf(fields,
-            "%u\t%u\t%u\t%u\t%u\t%u\t%u\t%u\t%u\t%u\t%u\t%u\t%u\t%u\t%u\t%u\t%u\t%u\t%llx\t%511[^\t]\t%127[^\t]\t%255[^\t]\t%255[^\t\n]\t%u\t%u\t%63[^\t\n]",
+            "%u\t%u\t%u\t%u\t%u\t%u\t%u\t%u\t%u\t%u\t%u\t%u\t%u\t%u\t%u\t%u\t%u\t%u\t%llx\t%511[^\t]\t%127[^\t]\t%255[^\t]\t%255[^\t\n]\t%u\t%u\t%63[^\t\n]\t%63[^\t\n]",
             &sid, &rule, &dom, &op, &so, &eo, &oso, &oeo, &lso, &leo, &rso, &reo, &ln, &cl, &occ,
-            &pe, &rc, &isu, &rconst, file, fn, expr, ign, &s.format_min, &s.format_max, alt);
+            &pe, &rc, &isu, &rconst, file, fn, expr, ign, &s.format_min, &s.format_max, alt, why);
           if (n < 25 || s.format_min > s.format_max) s.format_min = s.format_max = 0;
           if (n >= 26 && strcmp(alt, "-") != 0) snprintf(s.alt_text, sizeof(s.alt_text), "%s", alt);
+          if (n >= 27 && strcmp(why, "-") != 0) snprintf(s.skip_reason, sizeof(s.skip_reason), "%s", why);
         } else {
           /* Before 0.4.0: a reason other than "-" ignored every mutant of the site */
           n = sscanf(fields,
@@ -3580,7 +3581,7 @@ static void *eval_worker_fn(void *arg) {
         m->verdict = TMT_V_ERROR;
         snprintf(m->evidence, sizeof(m->evidence), "replayed");
         snprintf(m->detail, sizeof(m->detail), "missing .done trace on passing trial");
-      } else if ((provable_input_gap || (is_cmp_rule && any_slot_reached)) && !any_slot_diverged) {
+      } else if ((provable_input_gap || (tmt_probe_shows_change(m->rule) && any_slot_reached)) && !any_slot_diverged) {
         m->verdict = TMT_V_INPUT_GAP;
         snprintf(m->evidence, sizeof(m->evidence), "replayed");
       } else if (any_slot_diverged) {
@@ -3865,6 +3866,65 @@ static void remove_dropped_mutants(tmt_mutant_list *mutants, const bool *dropped
     kept++;
   }
   mutants->count = kept;
+}
+
+/* More than there are reasons: six of tmt_switch_refusal, two of tmt-cc's, and none */
+#define TMT_UNSWITCHED_REASONS 12
+
+/* Mutants of the default rules whose operator cannot be switched at run time, by reason */
+typedef struct {
+  size_t total, held;
+  struct { char why[64]; size_t n; } by[TMT_UNSWITCHED_REASONS];
+} tmt_unswitched_count;
+
+/* Marks the mutants [first, count) of a site without its switch with the reason. They are judged by rebuilding
+   the source, which takes --test-cmd: without one they are left out of the score rather than ending a run that
+   only has --test-file-cmd */
+static void note_unswitched(const tmt_config *cfg, const tmt_site *s, tmt_mutant_list *mutants, size_t first,
+                            tmt_unswitched_count *n) {
+  if (s->probe_eligible || s->ignored) return;
+  /* A comparison only where the compiler decides it or tmt-cc took its probe away: the other reasons are as old as they are, and end such a run */
+  if (!tmt_rule_is_switched(s->rule) && s->rule != TMT_RULE_LOGICAL_OP &&
+      strcmp(s->skip_reason, "const-expr") != 0 && strcmp(s->skip_reason, "probe-slots") != 0 &&
+      strcmp(s->skip_reason, "probe-not-compiled") != 0) return;
+  /* Without a reason: in a header, say, where comparisons have no probe either */
+  const char *why = s->skip_reason[0] ? s->skip_reason : "no-probe";
+  const bool can_rebuild = cfg->test_cmd[0] || cfg->report_only;
+  if (!s->skip_reason[0] && can_rebuild) return;
+  uint8_t k = 0;
+  while (k < TMT_UNSWITCHED_REASONS - 1 && n->by[k].why[0] && strcmp(n->by[k].why, why) != 0) k++;
+  snprintf(n->by[k].why, sizeof(n->by[k].why), "%s", why);
+  for (size_t i = first; i < mutants->count; i++) {
+    tmt_mutant *m = &mutants->items[i];
+    if (m->verdict != 0) continue;
+    m->unswitched = (uint8_t)(k + 1u);
+    if (can_rebuild) continue;
+    m->verdict = TMT_V_NON_VIABLE;
+    snprintf(m->evidence, sizeof(m->evidence), "static");
+    snprintf(m->detail, sizeof(m->detail), "cannot be switched at run time (%s); judging it by a rebuild needs --test-cmd",
+             why);
+  }
+}
+
+/* Counts one mutant the run took */
+static void count_unswitched(const tmt_mutant *m, tmt_unswitched_count *n) {
+  if (!m->unswitched) return;
+  n->total++;
+  n->held += m->verdict == TMT_V_NON_VIABLE;
+  n->by[m->unswitched - 1u].n++;
+}
+
+static void report_unswitched(const tmt_config *cfg, const tmt_unswitched_count *n) {
+  if (!n->total || cfg->quiet) return;
+  fprintf(stderr, "[tmtc] %zu mutant(s) cannot be switched at run time and %s:", n->total,
+          n->held ? "need --test-cmd to be judged by a rebuild (left out of the score)" : "are judged by rebuilding the source");
+  const char *sep = "";
+  for (size_t k = 0; k < TMT_UNSWITCHED_REASONS; k++) {
+    if (!n->by[k].n) continue;
+    fprintf(stderr, "%s %s %zu", sep, n->by[k].why, n->by[k].n);
+    sep = ",";
+  }
+  fprintf(stderr, "\n");
 }
 
 static bool mutant_uses_source_replay(const tmt_mutant *m, bool is_source_only) {
@@ -5171,6 +5231,8 @@ static int run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_s
       written = sb_appendf(&tb, "L\t%u\t%u\t%s\n", cfg->line_ranges[i].first, cfg->line_ranges[i].last,
                            cfg->line_ranges[i].path) == 0;
     }
+    for (int i = 0; i < cfg->only_rule_count && written; i++) written = sb_appendf(&tb, "R\t%s\n", cfg->only_rules[i]) == 0;
+    for (int i = 0; i < cfg->exclude_rule_count && written; i++) written = sb_appendf(&tb, "X\t%s\n", cfg->exclude_rules[i]) == 0;
     /* The libclang-only arguments, resolved against the project (control characters are refused
        in them, so one per line) */
     for (int i = 0; i < cfg->parse_arg_count && written; i++) {
@@ -5504,8 +5566,12 @@ static int run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_s
   /* Expand sites into mutants respecting rule/candidate/shard filters */
   size_t undo_count_before = undo_mutants.count;
   tmt_mutant_list all_mutants = {0};
+  const bool narrow = cfg->profile == TMT_PROFILE_TARGETED || cfg->profile == TMT_PROFILE_LOGIC;
+  tmt_unswitched_count unswitched = {0};
   for (size_t i = 0; i < sites.count; i++) {
+    size_t first = all_mutants.count;
     tmt_expand_site_mutants(&sites.items[i], manifest_bid, cfg->profile, is_source_only, source_margins_requested(cfg), &all_mutants);
+    if (narrow && !is_source_only) note_unswitched(cfg, &sites.items[i], &all_mutants, first, &unswitched);
   }
   for (size_t i = 0; i < undo_mutants.count; i++) {
     tmt_mutant_list_push(&all_mutants, &undo_mutants.items[i]);
@@ -5557,7 +5623,10 @@ static int run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_s
       continue;
     }
     tmt_mutant_list_push(mutants, &all_mutants.items[i]);
+    /* once for a source compiled into several objects: its copies stand together */
+    if (i == 0 || source_ordinal[i] != source_ordinal[i - 1]) count_unswitched(&all_mutants.items[i], &unswitched);
   }
+  report_unswitched(cfg, &unswitched);
   free(source_ordinal);
   tmt_mutant_list_free(&all_mutants);
   if (!cfg->report_only && signal_plan == TMT_SIGNAL_REFUSE_RUN) {
@@ -5697,7 +5766,7 @@ static int run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_s
 
   if (cfg->fail_on_empty && !cfg->report_only && mutants->count == 0) {
     fprintf(stderr, "targeted-mutation-c: --fail-on-empty: 0 mutants selected%s\n",
-            stats->scan.skipped_profile ? ", try --mutators logic or --full" : ", check targets and filters");
+            stats->scan.skipped_profile ? ", try --full" : ", check targets and filters");
     if (temp_workdir) rm_rf_dir(workdir);
     tmt_site_list_free(&sites);
     return 1;

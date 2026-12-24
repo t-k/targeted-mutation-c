@@ -651,7 +651,8 @@ def s9_configure_probes_that_fail(root):
     p = Project(root, a_c=SMALL, t_c=TEST)
     probe = ("printf '#include <no_such_header.h>\\nint f(int a) { return a < 3; }\\n' > conftest.c; "
              "if $CC -c conftest.c -o conftest.o 2>/dev/null; then exit 1; fi; rm -f conftest.c conftest.o; ")
-    p.analyze(build=probe + BUILD, target=None).expect(0, incomplete=0)
+    p.analyze("--exclude-rule", "logical-op", "--exclude-rule", "logical-operand", build=probe + BUILD,
+              target=None).expect(0, incomplete=0)
     # a target that only its instrumented form fails to compile is still told
     bad = "$CC -c b.c -o b.o 2>/dev/null; "
     p.write("b.c", "int broken(int a) { return a < ; }\n")

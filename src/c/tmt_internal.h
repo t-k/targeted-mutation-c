@@ -11,7 +11,7 @@
 #include "Custard.h"
 #include "tmt_c_rt.h"
 
-#define TMT_VERSION "0.24.0"
+#define TMT_VERSION "0.25.0"
 
 /* A struct stat's modification time as a struct timespec */
 #ifdef __APPLE__
@@ -93,6 +93,13 @@ typedef struct tmt_strbuf_s {
 #define TMT_SRC_LHS_PTR 0x100u
 #define TMT_SRC_RHS_PTR 0x200u
 #define TMT_SRC_FLOAT 0x400u
+#define TMT_SRC_RHS_ZERO 0x800u  /* the right operand is the constant 0 */
+#define TMT_SRC_RHS_UNIT 0x1000u /* ... the constant 1, or -1 of a signed type */
+/* On a condition: tested for its own value (no comparison, &&, || or ! at its top) */
+#define TMT_SRC_COND_PLAIN 0x2000u
+/* On a condition, a guard, !, && and || (C++): an operator written on an operand may call a function of the program
+   (a class, an enumeration, a template's type), so the rewrite asks for its truth with ?: alone */
+#define TMT_SRC_OVERLOADS 0x4000u
 
 /* The first site id of the sites judged by rebuilding the source (assign_site_ids in tmt_cc.c): far
    above any probe's, which count up from 0 */
@@ -100,7 +107,7 @@ typedef struct tmt_strbuf_s {
 
 typedef struct tmt_site_s {
   uint32_t site_id;          /* runtime slot index within build */
-  uint32_t rule;             /* primary rule (1..17) */
+  uint32_t rule;             /* primary rule (TMT_RULE_*) */
   uint32_t dom;              /* TMT_DOM_* */
   uint32_t op;               /* TMT_OP_* for comparisons */
   uint32_t start_off;        /* byte offset in source */
@@ -153,6 +160,7 @@ typedef struct tmt_site_list_s {
   uint32_t skipped_header;
   uint32_t skipped_out_of_range; /* mutable candidates outside --lines / --since ranges */
   uint32_t skipped_profile;      /* in-range operators only mutable with a wider profile (--full) */
+  uint32_t name_run;             /* longest run of '_' in a name the compiler sees that holds "tmt_rt_" */
   uint32_t parse_errors;
   uint32_t parse_diag_count;
   bool fragment_absent; /* the translation unit parsed did not reach the file asked for */
@@ -203,6 +211,7 @@ typedef struct tmt_mutant_s {
   uint8_t ignore_unmatched;  /* a tmt:ignore covers its expression, but none of its entries names this mutant */
   uint8_t sanitizer_result;  /* TMT_SAN_*: how a survivor fared in the sanitizer build */
   uint8_t sanitizer_skip;    /* TMT_SAN_SKIP_*: why it was not re-run there */
+  uint8_t unswitched;        /* 1 + why it has no switch (an entry of tmt_unswitched_count), 0: nothing to tell */
 } tmt_mutant;
 
 typedef struct tmt_mutant_list_s {
@@ -527,6 +536,7 @@ typedef struct tmt_scan_opts_s {
   const char *translation_unit;
   int profile;
   bool source_only;
+  bool signed_wraps; /* the command compiles with -fwrapv */
   bool include_headers;
   const tmt_line_range *line_ranges;
   int line_range_count;
@@ -597,6 +607,7 @@ int tmt_margin_source_form(const tmt_mutant *m, char *out, size_t cap);
 bool tmt_mutant_texts_whole(const tmt_mutant *m);
 int tmt_apply_single_source_mutant(const char *src, size_t src_len,
                                    const tmt_mutant *m, char **out_src, size_t *out_len);
+uint32_t tmt_site_arith_swap(uint32_t op);
 void tmt_expand_site_mutants(const tmt_site *s, uint64_t build_id, int profile,
                              bool source_only, bool source_margins, tmt_mutant_list *out);
 

@@ -123,7 +123,8 @@ uint32_t tmt_rt_fast_active_site = TMT_RT_FAST_SLOWPATH;
 /*
  * Lock-free atomic summary for baseline subsumption fast-path (TLA+ RuntimePublish.tla).
  * Allocated lazily ONLY in baseline mode (zero overhead in replay/control mode).
- * Flags bits: 1=rhs_init, 2=rhs_const_broken, 4=has_below, 8=has_eq, 16=has_above, 32=has_unordered.
+ * Flags bits: 1=rhs_init, 2=rhs_const_broken, 4=has_below, 8=has_eq, 16=has_above, 32=has_unordered,
+ * 64=reached (a site without operands: a flag with no payload, as has_eq is in the model).
  * Invariant: max_below / min_above / last_rhs are stored BEFORE publishing flags with release order.
  */
 #define TMT_FO_RHS_INIT   1u
@@ -132,6 +133,7 @@ uint32_t tmt_rt_fast_active_site = TMT_RT_FAST_SLOWPATH;
 #define TMT_FO_HAS_EQ     8u
 #define TMT_FO_HAS_ABOVE  16u
 #define TMT_FO_UNORDERED  32u
+#define TMT_FO_REACHED    64u
 
 typedef struct tmt_fast_obs_s {
   _Atomic uint64_t max_below;
@@ -178,6 +180,21 @@ static inline void fast_obs_u64_publish_locked(uint32_t site_id, const tmt_rt_sl
   if (s->has_eq) fl |= TMT_FO_HAS_EQ;
   if (s->has_above) fl |= TMT_FO_HAS_ABOVE;
   atomic_store_explicit(&fo->flags, fl, memory_order_release);
+}
+
+/* A site without operands (&& and ||, switched operators) has one thing to record. An operator in a hot
+ * loop would take the lock on every round otherwise */
+static inline bool fast_obs_reached(uint32_t site_id) {
+  if (__builtin_expect(site_id >= TMT_RT_MAX_SITES, 0)) return false;
+  if (__builtin_expect(atomic_load_explicit(&g_rt_flushed_atomic, memory_order_acquire) != 0, 0)) return false;
+  if (__builtin_expect(atomic_load_explicit(&g_rt_fork_start_pending, memory_order_acquire) != 0, 0)) return false;
+  tmt_fast_obs *arr = atomic_load_explicit(&g_fast_obs, memory_order_acquire);
+  return arr && (atomic_load_explicit(&arr[site_id].flags, memory_order_acquire) & TMT_FO_REACHED) != 0;
+}
+
+static inline void fast_obs_reached_publish_locked(uint32_t site_id) {
+  tmt_fast_obs *arr = atomic_load_explicit(&g_fast_obs, memory_order_relaxed);
+  if (arr) atomic_store_explicit(&arr[site_id].flags, TMT_FO_REACHED, memory_order_release);
 }
 
 static void tmt_rt_init_once(void);
@@ -247,7 +264,7 @@ int tmt_rt_parse_mutant_spec(const char *env, tmt_rt_mutant_spec *out) {
     out->invalid = 1;
     return -1;
   }
-  if (!parse_dec_u32(fields[3], lens[3], &rule) || rule < 1u || rule > 17u) {
+  if (!parse_dec_u32(fields[3], lens[3], &rule) || rule < 1u || rule > TMT_RULE_LAST) {
     out->invalid = 1;
     return -1;
   }
@@ -701,6 +718,7 @@ static void apply_observation(const tmt_rt_obs *o) {
     if (o->mask == TMT_MASK_EQ) s->has_eq = 1;
   }
   if (o->site_id + 1u > g_rt.max_touched_site) g_rt.max_touched_site = o->site_id + 1u;
+  if (o->dom == 0u) fast_obs_reached_publish_locked(o->site_id);
 }
 
 /* The caller is a signal handler on a thread that holds the lock */
@@ -1299,8 +1317,23 @@ uint32_t tmt_rt_logic_mode(uint32_t site_id) {
     return 0u;
   }
 
+  if (__builtin_expect(fast_obs_reached(site_id), 1)) return 0u;
   record_observation(&(tmt_rt_obs){ .site_id = site_id });
   return 0u;
+}
+
+/* The selected site's mutant gave another value than the source would have. The site was reached before
+ * (tmt_rt_logic_mode returned its mode) */
+void tmt_rt_mark_diverged(uint32_t site_id) {
+  if (mutant_matches(site_id)) record_replay_target(site_id, 0u, 0u, 1, 0);
+}
+
+int tmt_rt_truth(uint32_t site_id, int v) {
+  uint32_t mode = tmt_rt_logic_mode(site_id);
+  if (mode == 0u) return v;
+  int next = tmt_rt_truth_next(mode, v);
+  if ((next != 0) != (v != 0)) tmt_rt_mark_diverged(site_id);
+  return next;
 }
 
 void tmt_rt_mark_reached(uint32_t site_id) {

@@ -1,7 +1,33 @@
 # C functions without a proof that are new or changed since scripts/check-proved-c.py: <file>:<function>, why PAL does
 # not hold it, what checks it instead (tab-separated).
+src/c/ast_clang.c:arith_refusal	asks libclang about a cursor (calls through a table of functions); the decision, tmt_switch_refusal, is proved	tests/cli_broad_targeted.py (verification/pict/broad_targeted.tsv): the switched and fallback rows by operand type, constants and fused sums
+src/c/ast_clang.c:asks_for_constant	asks libclang for the name of a call (calls through a table of functions)	tests/cli_broad_targeted.py: constant_p
+src/c/ast_clang.c:binds_rvalue_reference	asks libclang about the types of a call or a cast (calls through a table of functions)	tests/cli_broad_targeted.py: rvalue_references (calls by name, by pointer and of a method, casts, a typedef; an lvalue reference keeps its probe)
+src/c/ast_clang.c:collect_file_names	libclang visitor through function pointers	tests/cli_broad_targeted.py: hidden_names
+src/c/ast_clang.c:collect_names	libclang visitor through function pointers	tests/cli_broad_targeted.py: hidden_names
+src/c/ast_clang.c:constant_condition_end	walks libclang tokens (calls through a table of functions)	tests/cli_broad_targeted.py: constant_conditions (comments, nested parentheses, an initializer, a macro for constexpr; a plain if keeps its probes)
+src/c/ast_clang.c:find_temporary	libclang visitor through function pointers	tests/cli_broad_targeted.py: lifetimes, rvalue_references
+src/c/ast_clang.c:is_plain_condition	asks libclang about a cursor (calls through a table of functions); no arithmetic	tests/cli_broad_targeted.py (verification/pict/broad_targeted.tsv): plain_if, plain_while, guard rows; cli_full_rules.py
+src/c/ast_clang.c:leaves	walks libclang cursors, recursively	tests/cli_broad_targeted.py (verification/pict/broad_targeted.tsv): guard_return, guard_continue against plain_if
+src/c/ast_clang.c:logic_refusal	queries libclang cursors and calls the proved tmt_switch_refusal	tests/cli_broad_targeted.py: lifetimes, dead_branches, constant_functions
+src/c/ast_clang.c:makes_temporary	calls clang_visitChildren through a function pointer	tests/cli_broad_targeted.py: lifetimes
+src/c/ast_clang.c:may_overload	walks implicit conversions through libclang function pointers	tests/cli_broad_targeted.py: cxx_operators, cxx_types
+src/c/ast_clang.c:note_name	asks libclang for a name (calls through a table of functions); how many "_" it has in a row, tmt_longest_underscores, is proved	tests/cli_broad_targeted.py: hidden_names (macros of a header, a pasted name, a continued line)
+src/c/ast_clang.c:profile_takes	reads the options behind a pointer; the decision, tmt_profile_has_rule with tmt_strong_mutant, is proved	test_profile_policy of tests/test_core.c, tests/cli_broad_targeted.py (verification/pict/broad_targeted.tsv): column Profile
+src/c/ast_clang.c:right_value_flags	asks libclang about a cursor (calls through a table of functions); no arithmetic; what follows from the flags, tmt_arith_swap, is proved	constants() of tests/cli_broad_targeted.py (x + 0, x * 1, x / 1, x * 0)
+src/c/ast_clang.c:scan_guard	asks libclang about a cursor (calls through a table of functions); and fills a site record; the overlap test, tmt_inside_larger_span, and the refusal are proved	tests/cli_broad_targeted.py (verification/pict/broad_targeted.tsv): guard rows; cli_full_rules.py: __COUNTER__ and macro cases
+src/c/ast_clang.c:set_switch	writes a site record with snprintf; the decision, tmt_switch_refusal, is proved	tests/cli_broad_targeted.py (verification/pict/broad_targeted.tsv): the switched and fallback rows
+src/c/ast_clang.c:starts_with_init	walks libclang tokens (calls through a table of functions)	tests/cli_broad_targeted.py: init_statements (an expression, a call, a declaration, nothing, a lambda; comments with ";" and ")"; plain if statements)
+src/c/ast_clang.c:strip_parens	walks libclang cursors	tests/cli_broad_targeted.py (verification/pict/broad_targeted.tsv): fused operands and nested conditions
+src/c/ast_clang.c:switch_refusal_text	a static table of string literals (PAL stops at the array)	tests/cli_broad_targeted.py: the reasons in the run's note
+src/c/ast_clang.c:type_is_switchable	asks libclang about a cursor (calls through a table of functions); no arithmetic	parity() of tests/cli_broad_targeted.py: eight operand types paired; pointer and class operands of the other cases
+src/c/ast_clang.c:visit_constant_if	visits libclang cursors	tests/cli_broad_targeted.py: constant_conditions, constant_functions
+src/c/ast_clang.c:wants_constant	asks libclang about a cursor (calls through a table of functions); no arithmetic	constants() and cxx() of tests/cli_broad_targeted.py (case, array size, _Static_assert, constexpr)
 src/c/baseline.c:tmt_baseline_write	reads and writes files; whether it may is decided by tmt_baseline_may_write, which is proved	test_baseline_of_an_unjudged_run of tests/test_manifest.c, GapGate of tests/cli_gate_flags.py
+src/c/campaign.c:count_unswitched	updates the selected report counters in a nested array indexed by a tag from note_unswitched	tests/cli_broad_targeted.py: selected_note, files_only
 src/c/campaign.c:mutant_list_has_build_copies	walks a list of structs from realloc	SignalGate of tests/cli_gate_flags.py (a refused build copy)
+src/c/campaign.c:note_unswitched	walks the mutant list and writes text with snprintf; which rules it is for, tmt_rule_is_switched, is proved	refused_probe() and files_only() of tests/cli_broad_targeted.py
+src/c/campaign.c:report_unswitched	prints to stderr	refused_probe() and files_only() of tests/cli_broad_targeted.py
 src/c/campaign.c:run_analyze	runs the campaign: processes, files, reports	SignalGate and GapGate of tests/cli_gate_flags.py, the campaign suites of make test
 src/c/campaign.c:tmt_run_list	runs the scan and writes reports	SignalGate and GapGate of tests/cli_gate_flags.py, the campaign suites of make test
 src/c/candidates.c:declares	PAL stops at the static table of string literals (an assignment to an array)	tables test_signal_calls and test_signal_text_table (verification/pict/signal_text.tsv) of tests/test_manifest.c, metamorphic check of fuzz/fuzz_records.c, SignalGate of tests/cli_gate_flags.py, all but the last also under make sanitize
@@ -41,6 +67,9 @@ src/c/config.c:tmt_config_check_outputs	walks pointers to the fields of tmt_conf
 src/c/config.c:tmt_config_init_defaults	one memset and assignments to a struct with arrays	every CLI suite of make test
 src/c/config.c:tmt_config_load_file	reads a file line by line and fills tmt_config with sscanf and snprintf	ConfigSections of tests/cli_gate_flags.py, make fuzz-smoke (config)
 src/c/config.c:use_baseline_command	copies paths between fields of tmt_config and formats messages with snprintf	GapGate (test_table, test_baseline_command_arguments) of tests/cli_gate_flags.py
+src/c/instrument.c:define_source_auto	allocates and copies a string	test_margin_type_definition of tests/test_manifest.c (a byte order mark, line numbers), tests/cli_broad_targeted.py: hidden_constexpr, gnu_margins
+src/c/instrument.c:set_name_gap	allocates and fills a string; how many "_" are enough, tmt_longest_underscores, is proved	tests/cli_broad_targeted.py: own_names
+src/c/instrument.c:tmt_site_arith_swap	unpacks a site's flags; the decision, tmt_arith_swap, is proved	the codes by _Static_assert beside it; tests/cli_broad_targeted.py (verification/pict/broad_targeted.tsv)
 src/c/main.c:main	parses the command line and runs the command	SignalGate and GapGate of tests/cli_gate_flags.py, the campaign suites of make test
 src/c/main.c:outputs_still_apart	system calls through tmt_config_check_outputs, clears fields of tmt_config	test_outputs_that_become_one_during_the_run and test_outputs_that_become_one_as_the_mutants_run of tests/cli_gate_flags.py
 src/c/main.c:print_help	writes text to stdout	tests/cli_gate_flags.py, the --help case of the CLI suites
@@ -51,7 +80,15 @@ src/c/source_replay.c:signal_refusal	formats a message with snprintf	test_rebuil
 src/c/source_replay.c:source_may_run	fills in a verdict with snprintf; what it finds is decided by tmt_text_signal_call	test_signal_targets of tests/test_manifest.c, SignalGate of tests/cli_gate_flags.py over verification/pict/signal_gate.tsv, verification/tla/SignalGate.tla
 src/c/source_replay.c:tmt_git_file_absent	runs git	the pr-revert cases of tests/cli_limits.py (files the change added, a Git that fails)
 src/c/source_replay.c:tmt_git_file_at	runs git; taken out of apply_mutant_in_copy unchanged	the pr-revert cases of tests/cli_limits.py
+src/c/tmt_cc.c:drop_unwanted_probes	walks an allocated site list through a struct member, using the proved tmt_probe_serves	tests/cli_broad_targeted.py: wanted_rules
 src/c/tmt_cc.c:record_replay_compile	walks argv, resolves paths and appends to a file	test_rebuild_table of tests/cli_gate_flags.py over verification/pict/signal_rebuild.tsv, verification/tla/SignalGate.tla, the replay suites of make test
 src/c/tmt_cc.c:record_signal_source	appends to a file of the work directory	test_compile_records and test_signal_targets of tests/test_manifest.c (a record cut at every byte, a NUL at every place), check_compile_record of fuzz/fuzz_records.c, damaged records of tests/cli_gate_flags.py, verification/tla/SignalGate.tla
 src/c/tmt_cc.c:replay_target_may_run	reads a file into memory from malloc; what it finds is decided by tmt_text_signal_call	test_rebuild_table of tests/cli_gate_flags.py over verification/pict/signal_rebuild.tsv, verification/tla/SignalGate.tla, the replay suites of make test
 src/c/tmt_cc.c:tmt_cc_main	runs the compiler and writes files	the tmt-cc suites of make test, SignalGate of tests/cli_gate_flags.py
+src/c/tmt_cc.c:unswitch_refused	retries the mutating site walk in three stages, with diagnostics written by snprintf	tests/cli_broad_targeted.py: refused_logic, refused_probe, hidden_constexpr
+src/c/tmt_cc.c:unswitch_sites	walks the site list and writes text with snprintf; which rules it is for, tmt_rule_is_switched, is proved	refused_probe() of tests/cli_broad_targeted.py
+src/runtime/tmt_c_rt.c:fast_obs_reached	reads atomics that other threads write	verification/tla/RuntimePublish.tla (a flag without a payload is its has_eq), make tsan, tests/cli_broad_targeted.py (verification/pict/broad_targeted.tsv): unreached and reached rows
+src/runtime/tmt_c_rt.c:fast_obs_reached_publish_locked	writes an atomic that other threads read	verification/tla/RuntimePublish.tla (a flag without a payload is its has_eq), make tsan
+src/runtime/tmt_c_rt.c:tmt_rt_mark_diverged	records an event behind the runtime's global state	tests/cli_broad_targeted.py (verification/pict/broad_targeted.tsv): input-gap against killed
+src/runtime/tmt_c_rt.c:tmt_rt_truth	reads the selected mutant from the runtime's global state; the value it returns, tmt_rt_truth_next, is proved	test_switched_operators of tests/test_core.c, tests/cli_broad_targeted.py (verification/pict/broad_targeted.tsv)
+src/runtime/tmt_c_rt.h:tmt_rt_gate_truth	reads the selected slot, an atomic of the runtime	tests/cli_broad_targeted.py (verification/pict/broad_targeted.tsv): baseline values and killed rows

@@ -1174,17 +1174,24 @@ static int parse_split_args(int argc, char **argv, tmt_config *cfg, char *err, s
       /* A rule name --list-rules prints; one misspelt would leave out every mutant, or none */
       bool only = strcmp(a, "--rule") == 0;
       const char *v = argv[++i];
-      if (tmt_rule_from_name(v) == 0) {
+      /* Expand the comparison family once so listing, instrumentation and replay use the same names. */
+      bool comparisons = strcmp(v, "comparison-*") == 0;
+      if (!comparisons && tmt_rule_from_name(v) == 0) {
         snprintf(err, err_cap, "unknown rule '%.64s' for %s (--list-rules prints them)", v, a);
         return -1;
       }
       int *count = only ? &cfg->only_rule_count : &cfg->exclude_rule_count;
-      if (*count >= 16) {
-        snprintf(err, err_cap, "too many %s values (maximum 16)", a);
-        return -1;
+      for (uint32_t rule = 1; rule <= TMT_RULE_LAST; rule++) {
+        const char *name = comparisons ? tmt_rule_name(rule) : v;
+        if (comparisons && strncmp(name, "comparison-", 11) != 0) continue;
+        if (*count >= 16) {
+          snprintf(err, err_cap, "too many %s values (maximum 16)", a);
+          return -1;
+        }
+        snprintf(only ? cfg->only_rules[*count] : cfg->exclude_rules[*count], 64, "%s", name);
+        (*count)++;
+        if (!comparisons) break;
       }
-      snprintf(only ? cfg->only_rules[*count] : cfg->exclude_rules[*count], 64, "%s", v);
-      (*count)++;
     } else if (strcmp(a, "--candidate") == 0 && i + 1 < argc) {
       if (tmt_candidate_add(cfg, argv[++i], err, err_cap) != 0) return -1;
     } else if (strcmp(a, "--candidates-from") == 0) {

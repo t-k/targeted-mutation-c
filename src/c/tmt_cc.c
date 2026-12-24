@@ -5,6 +5,7 @@
 #endif
 
 #include "tmt_internal.h"
+#include "tmt_gate_policy.h"
 
 #include <ctype.h>
 #include <errno.h>
@@ -455,42 +456,106 @@ static bool lock_fd(int fd, bool lock) {
   return rc == 0;
 }
 
-/* Atomically reserve [base, base + count) site IDs across parallel compiler invocations (counter:
-   the file in the work directory) */
-static uint32_t reserve_ids(const char *workdir, const char *counter, uint32_t count) {
-  char path[1024];
-  snprintf(path, sizeof(path), "%s/%s", workdir, counter);
+/* Choose and reserve a TU's range in one critical section (verification/tla/SlotReserve.tla).
+   If only the smaller range fits, leave switched operators to source replay. If neither fits,
+   reserve nothing and use the source range for the marker as well. UINT32_MAX signals an I/O error. */
+static uint32_t reserve_ids(const char *workdir, const char *counter, uint32_t all, uint32_t rest,
+                            uint32_t limit, uint32_t capacity, uint32_t *reserved) {
+  char path[1024], buf[64] = {0};
+  int len = snprintf(path, sizeof(path), "%s/%s", workdir, counter);
+  if (len < 0 || (size_t)len >= sizeof(path)) return UINT32_MAX;
   int fd = open(path, O_CREAT | O_RDWR, 0644);
-  if (fd < 0) return 0;
-  lock_fd(fd, true);
-  char buf[64] = {0};
+  if (fd < 0) return UINT32_MAX;
+  uint32_t base = UINT32_MAX;
+  if (!lock_fd(fd, true)) goto done;
   ssize_t n = read(fd, buf, sizeof(buf) - 1);
-  uint32_t cur = (n > 0) ? (uint32_t)strtoul(buf, NULL, 10) : 0u;
-  uint32_t next = cur + count;
-  lseek(fd, 0, SEEK_SET);
-  int wlen = snprintf(buf, sizeof(buf), "%u\n", next);
-  if (wlen > 0) {
-    if (ftruncate(fd, 0) == 0) {
-      ssize_t wr = write(fd, buf, (size_t)wlen);
-      (void)wr;
-    }
+  if (n < 0) goto done;
+  char *end;
+  unsigned long used = strtoul(buf, &end, 10);
+  if (used > capacity || (n && (end == buf || (*end == '\n' ? end + 1 : end) != buf + n))) goto done;
+  uint32_t cur = (uint32_t)used;
+  *reserved = tmt_switches_fit(cur, all, limit) ? all : tmt_switches_fit(cur, rest, capacity) ? rest : 0u;
+  if (*reserved) {
+    /* The counter only grows, so the new decimal representation cannot be shorter. */
+    int wlen = snprintf(buf, sizeof(buf), "%u\n", cur + *reserved);
+    if (wlen <= 0 || pwrite(fd, buf, (size_t)wlen, 0) != wlen) goto done;
   }
-  lock_fd(fd, false);
-  close(fd);
-  return cur;
+  base = cur;
+done:
+  close(fd); /* releases the record lock */
+  return base;
 }
 
-/* Site ids of a TU: the sites with a probe take runtime slots (from 0, one at least so that the
-   TU's marker is its own; past TMT_RT_MAX_SITES they overflow as before); the others, judged by
-   rebuilding the source, ids from TMT_SOURCE_SITE_BASE that take none (thousands of --full sites
-   would fill the slots of the comparisons otherwise), apart from any probe's.
-   Returns the TU's first slot id */
+/* Which probes unswitch_sites leaves out: those of switched operators, of && and || as well, or all */
+typedef enum { UNSWITCH_OPERATORS, UNSWITCH_LOGIC, UNSWITCH_ALL } unswitch_scope;
+
+/* Leaves the sites of the scope to source replay. Whether there were any */
+static bool unswitch_sites(tmt_site_list *sites, unswitch_scope scope, const char *why) {
+  bool any = false;
+  for (size_t i = 0; i < sites->count; i++) {
+    tmt_site *s = &sites->items[i];
+    if (!s->probe_eligible || !(scope == UNSWITCH_ALL || tmt_rule_is_switched(s->rule) ||
+                                (scope == UNSWITCH_LOGIC && s->rule == TMT_RULE_LOGICAL_OP))) continue;
+    s->probe_eligible = 0;
+    snprintf(s->skip_reason, sizeof(s->skip_reason), "%s", why);
+    any = true;
+  }
+  return any;
+}
+
+/* The compiler refused the instrumented source. A switched operator, or && and ||, may stand where it takes no
+   statement expression, and a comparison where it takes no call (a constexpr a macro hides from the scan): they lose
+   their probes in three steps, so that no more of them than needed are judged by rebuilding. Whether a step was left
+   to try */
+static bool unswitch_refused(tmt_site_list *sites) {
+  static const char why[] = "probe-not-compiled";
+  return unswitch_sites(sites, UNSWITCH_OPERATORS, why) || unswitch_sites(sites, UNSWITCH_LOGIC, why) ||
+         unswitch_sites(sites, UNSWITCH_ALL, why);
+}
+
+/* The rules a run wants (--rule, --exclude-rule): any but those left out, or of the ones asked for alone */
+typedef struct {
+  bool any_only, only[TMT_RULE_LAST + 1], except[TMT_RULE_LAST + 1];
+} wanted_rules;
+
+/* Leaves out the probes that no mutant the run wants would use. The sites stay in the record */
+static void drop_unwanted_probes(tmt_site_list *sites, const wanted_rules *w) {
+  for (size_t i = 0; i < sites->count; i++) {
+    bool used = false;
+    for (uint32_t r = 1; r <= TMT_RULE_LAST && !used; r++) {
+      used = tmt_probe_serves(sites->items[i].rule, r) && (!w->any_only || w->only[r]) && !w->except[r];
+    }
+    if (!used) sites->items[i].probe_eligible = 0;
+  }
+}
+
+/* Probe IDs are below TMT_RT_MAX_SITES, source IDs start at TMT_SOURCE_SITE_BASE.
+   The first ID also identifies the TU in its object marker. */
 static uint32_t assign_site_ids(const char *workdir, tmt_site_list *sites) {
-  uint32_t n_probe = 0;
-  for (size_t i = 0; i < sites->count; i++) n_probe += sites->items[i].probe_eligible && !sites->items[i].ignored;
-  uint32_t base = reserve_ids(workdir, "site_counter.dat", n_probe > 0 ? n_probe : 1u);
-  uint32_t n_other = (uint32_t)sites->count - n_probe;
-  uint32_t other = n_other ? TMT_SOURCE_SITE_BASE + reserve_ids(workdir, "site_counter_source.dat", n_other) : 0;
+  uint32_t n_probe = 0, n_kept = 0;
+  for (size_t i = 0; i < sites->count; i++) {
+    const tmt_site *s = &sites->items[i];
+    if (!s->probe_eligible || s->ignored) continue;
+    n_probe++;
+    n_kept += !tmt_rule_is_switched(s->rule);
+  }
+  uint32_t reserved = 0;
+  uint32_t base = reserve_ids(workdir, "site_counter.dat", n_probe, n_kept,
+                              TMT_RT_SWITCH_SITES, TMT_RT_MAX_SITES, &reserved);
+  if (base == UINT32_MAX) return UINT32_MAX;
+  if (reserved < n_probe) {
+    unswitch_sites(sites, reserved ? UNSWITCH_OPERATORS : UNSWITCH_ALL, "probe-slots");
+  }
+  uint32_t n_other = (uint32_t)sites->count - reserved;
+  uint32_t other = 0;
+  if (n_other) {
+    uint32_t count = 0;
+    uint32_t start = reserve_ids(workdir, "site_counter_source.dat", n_other, 0u,
+                                 TMT_SOURCE_SITE_BASE, TMT_SOURCE_SITE_BASE, &count);
+    if (start == UINT32_MAX || !count) return UINT32_MAX;
+    other = TMT_SOURCE_SITE_BASE + start;
+    if (!reserved) base = other;
+  }
   uint32_t p = 0, q = 0;
   for (size_t i = 0; i < sites->count; i++) {
     tmt_site *st = &sites->items[i];
@@ -1496,7 +1561,7 @@ static void write_obj_sidecar(const char *workdir, const char *obj_path, const s
     const tmt_site *s = &sites->items[i];
     char expr_clean[256];
     tmt_sanitize_terminal(s->expr_text, expr_clean, sizeof(expr_clean));
-    sb_appendf(&sb, "SITE2\t%u\t%u\t%u\t%u\t%u\t%u\t%u\t%u\t%u\t%u\t%u\t%u\t%u\t%u\t%u\t%u\t%u\t%u\t%016" PRIx64 "\t%s\t%s\t%s\t%s\t%u\t%u\t%s\n",
+    sb_appendf(&sb, "SITE2\t%u\t%u\t%u\t%u\t%u\t%u\t%u\t%u\t%u\t%u\t%u\t%u\t%u\t%u\t%u\t%u\t%u\t%u\t%016" PRIx64 "\t%s\t%s\t%s\t%s\t%u\t%u\t%s\t%s\n",
                s->site_id,
                s->rule, s->dom, s->op,
                s->start_off, s->end_off, s->op_start_off, s->op_end_off,
@@ -1505,7 +1570,8 @@ static void write_obj_sidecar(const char *workdir, const char *obj_path, const s
                (unsigned)s->probe_eligible, (unsigned)s->rhs_is_const,
                (unsigned)s->is_unsigned, s->rhs_const_u64,
                s->file, s->enclosing_fn, expr_clean, s->ignore_spec[0] ? s->ignore_spec : "-",
-               s->format_min, s->format_max, s->alt_text[0] ? s->alt_text : "-");
+               s->format_min, s->format_max, s->alt_text[0] ? s->alt_text : "-",
+               s->skip_reason[0] ? s->skip_reason : "-");
   }
   tmt_write_file_atomic(sc_path, sb.data ? sb.data : "", sb.len);
   char content_path[1280];
@@ -2719,6 +2785,7 @@ typedef struct {
   char *exc;
   tmt_line_range *lrs;
   int nlr;
+  wanted_rules rules;
 } cc_targets;
 
 static void targets_free(cc_targets *t) {
@@ -2748,6 +2815,11 @@ static int load_targets(cc_targets *t) {
       if ((sb->len && sb_appendf(sb, ":") != 0) || sb_appendf(sb, "%s", line + 2) != 0) rc = -1;
     } else if (line[0] == 'P' && line[1] == '\t') {
       av_push(&g_extra_parse_args, line + 2);
+    } else if ((line[0] == 'R' || line[0] == 'X') && line[1] == '\t') {
+      uint32_t rule = tmt_rule_from_name(line + 2);
+      if (!rule) { rc = -1; break; }
+      if (line[0] == 'R') t->rules.any_only = t->rules.only[rule] = true;
+      else t->rules.except[rule] = true;
     } else if (line[0] == 'L' && line[1] == '\t') {
       /* "<first>\t<last>\t<path>", the path taken as written (sscanf's "\t" would eat its
          leading blanks) */
@@ -3136,6 +3208,13 @@ int tmt_cc_main(int argc, char **argv, bool is_cxx, bool record_only) {
   bool compile_only = false;
   bool has_dep_gen = deps.generates;
   for (int i = 0; i < args.count; i++) g_emit_llvm |= strcmp(args.items[i], "-emit-llvm") == 0;
+  bool signed_wraps = false;
+  for (int i = 0; i < args.count; i++) {
+    /* -fno-strict-overflow is -fwrapv under another name. GCC and Clang read a mix with -fstrict-overflow
+       differently: taken to wrap */
+    if (strcmp(args.items[i], "-fwrapv") == 0 || strcmp(args.items[i], "-fno-strict-overflow") == 0) signed_wraps = true;
+    else if (strcmp(args.items[i], "-fno-wrapv") == 0) signed_wraps = false;
+  }
   const char *explicit_mf = deps.file[0] ? deps.file : NULL;
   const char *out_path = NULL;
   arg_vec c_inputs = {0};
@@ -3326,13 +3405,15 @@ int tmt_cc_main(int argc, char **argv, bool is_cxx, bool record_only) {
     char rel_src[512];
     if (realpath(c_inputs.items[0], abs_src) && named_source(c_inputs.items[0], input, orig_dir) &&
         path_in_scope(abs_src, proj_root, inc_env, exc_env, rel_src)) {
-      tmt_scan_opts sopts = { .project_root = proj_root, .profile = profile, .include_headers = false,
+      tmt_scan_opts sopts = { .project_root = proj_root, .profile = profile, .include_headers = false, .signed_wraps = signed_wraps,
                               .line_ranges = targets.lrs, .line_range_count = targets.nlr };
       tmt_site_list sites;
       int scan_rc = scan_source(workdir, build_id, abs_src, rel_src, input, &clang_parse_flags,
                                 &narrow_parse_flags, &sopts, &sites);
 
+      if (scan_rc == 0) drop_unwanted_probes(&sites, &targets.rules);
       if (scan_rc == 0 && sites.count > 0) {
+      without_switches:;
         size_t slen = 0;
         char *src = tmt_read_file(abs_src, &slen);
         uint32_t base_id = assign_site_ids(workdir, &sites);
@@ -3340,8 +3421,8 @@ int tmt_cc_main(int argc, char **argv, bool is_cxx, bool record_only) {
         char *inst_src = NULL;
         size_t inst_len = 0;
         char *by_path = NULL;
-        const bool checked = src && record_signal_source(workdir, build_id, &sites, rel_src, src, slen);
-        if (src && !checked) note_failure(rel_src, "signal-check-not-recorded");
+        const bool checked = base_id != UINT32_MAX && src && record_signal_source(workdir, build_id, &sites, rel_src, src, slen);
+        if (src && !checked) note_failure(rel_src, base_id == UINT32_MAX ? "site-reservation-failed" : "signal-check-not-recorded");
         if (checked && tmt_instrument_source(src, slen, &sites, base_id, build_id, &inst_src, &inst_len) == 0 &&
             (by_path = include_runtime_by_path(inst_src, &inst_len, rt_dir)) != NULL) {
           free(inst_src);
@@ -3431,8 +3512,12 @@ int tmt_cc_main(int argc, char **argv, bool is_cxx, bool record_only) {
             return 0;
           }
           if (dep_to_stdout) unlink(stdout_dep);
-          note_compile_failure(rel_src, first_err);
           free(inst_src);
+          if (unswitch_refused(&sites)) { /* once more with fewer probes, before the source is given up */
+            free(src);
+            goto without_switches;
+          }
+          note_compile_failure(rel_src, first_err);
         } else if (src && inst_src) {
           free(inst_src);
           note_failure(rel_src, "runtime-include-failed");
@@ -3483,7 +3568,7 @@ int tmt_cc_main(int argc, char **argv, bool is_cxx, bool record_only) {
       char rel_src[512];
       if (realpath(a, abs_src) && named_source(a, input, orig_dir) &&
           path_in_scope(abs_src, proj_root, inc_env, exc_env, rel_src)) {
-        tmt_scan_opts sopts = { .project_root = proj_root, .profile = profile, .include_headers = false,
+        tmt_scan_opts sopts = { .project_root = proj_root, .profile = profile, .include_headers = false, .signed_wraps = signed_wraps,
                                 .line_ranges = targets.lrs, .line_range_count = targets.nlr };
         tmt_site_list sites;
         arg_vec in_parse = {0}, in_narrow = {0};
@@ -3493,7 +3578,9 @@ int tmt_cc_main(int argc, char **argv, bool is_cxx, bool record_only) {
                                   &in_narrow, &sopts, &sites);
         av_free(&in_narrow);
 
+        if (scan_rc == 0) drop_unwanted_probes(&sites, &targets.rules);
         if (scan_rc == 0 && sites.count > 0) {
+        link_without_switches:;
           size_t slen = 0;
           char *src = tmt_read_file(abs_src, &slen);
           uint32_t base_id = assign_site_ids(workdir, &sites);
@@ -3501,8 +3588,8 @@ int tmt_cc_main(int argc, char **argv, bool is_cxx, bool record_only) {
           char *inst_src = NULL;
           size_t inst_len = 0;
           char *by_path = NULL;
-          const bool checked = src && record_signal_source(workdir, build_id, &sites, rel_src, src, slen);
-          if (src && !checked) note_failure(rel_src, "signal-check-not-recorded");
+          const bool checked = base_id != UINT32_MAX && src && record_signal_source(workdir, build_id, &sites, rel_src, src, slen);
+          if (src && !checked) note_failure(rel_src, base_id == UINT32_MAX ? "site-reservation-failed" : "signal-check-not-recorded");
           if (checked && tmt_instrument_source(src, slen, &sites, base_id, build_id, &inst_src, &inst_len) == 0 &&
               (by_path = include_runtime_by_path(inst_src, &inst_len, rt_dir)) != NULL) {
             free(inst_src);
@@ -3610,6 +3697,7 @@ int tmt_cc_main(int argc, char **argv, bool is_cxx, bool record_only) {
             }
             /* Never fall back to the plain source silently: its sites would vanish from the report */
             if (dep_to_stdout) unlink(dep_path);
+            if (unswitch_refused(&sites)) goto link_without_switches;
             note_compile_failure(rel_src, first_err);
           } else {
             if (src && inst_src) note_failure(rel_src, "runtime-include-failed");

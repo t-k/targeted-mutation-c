@@ -33,7 +33,9 @@ extern "C" {
 #endif
 
 #define TMT_RT_ABI_VERSION 1u
-#define TMT_RT_MAX_SITES   65536u
+#define TMT_RT_MAX_SITES   98304u
+/* Switched operators take slots below this only; the 65536 above it are left to comparisons, && and || */
+#define TMT_RT_SWITCH_SITES 32768u
 
 /* Fast inline gate sentinel values for tmt_rt_fast_active_site */
 #define TMT_RT_FAST_SLOWPATH 0xFFFFFFFFu
@@ -56,7 +58,7 @@ extern "C" {
 #define TMT_DOM_PTR 6u
 #define TMT_DOM_F32 7u
 
-/* Rule kinds (ABI v1: 1..17) */
+/* Rule kinds (1..TMT_RULE_LAST) */
 #define TMT_RULE_CMP_BOUNDARY    1u
 #define TMT_RULE_CMP_NEGATION    2u
 #define TMT_RULE_INT_THRESHOLD   3u
@@ -76,6 +78,13 @@ extern "C" {
 #define TMT_RULE_PR_REVERT       17u
 #define TMT_RULE_MEMCPY_LENGTH   18u
 #define TMT_RULE_MACRO_SWAP      19u
+#define TMT_RULE_GUARD_OUTCOME   20u
+#define TMT_RULE_LAST            20u
+
+/* Modes of the probe of a condition or of !x (tmt_rt_truth) */
+#define TMT_TRUTH_FLIP     1u
+#define TMT_TRUTH_DROP_NOT 3u
+#define TMT_TRUTH_SKIP     4u
 
 /* Runtime probe entry points called from instrumented C code */
 void tmt_rt_register_build(tmt_rt_u64 build_id, tmt_rt_u32 site_count);
@@ -87,6 +96,24 @@ int tmt_rt_cmp_f64(tmt_rt_u32 site_id, double lhs, double rhs, tmt_rt_u32 op);
 int tmt_rt_cmp_ptr(tmt_rt_u32 site_id, const void *lhs, const void *rhs, tmt_rt_u32 op);
 tmt_rt_u32 tmt_rt_logic_mode(tmt_rt_u32 site_id);
 void tmt_rt_mark_reached(tmt_rt_u32 site_id);
+int tmt_rt_truth(tmt_rt_u32 site_id, int v);
+void tmt_rt_mark_diverged(tmt_rt_u32 site_id);
+#ifndef C2PULSE
+int tmt_rt_arith_differs_i64(tmt_rt_u32 kind, tmt_rt_i64 l, tmt_rt_i64 r);
+int tmt_rt_arith_differs_u64(tmt_rt_u32 kind, tmt_rt_u64 mask, tmt_rt_u64 l, tmt_rt_u64 r);
+#endif
+
+/* The operands of a switched arithmetic operator, each evaluated once. C++ has no __auto_type */
+#ifdef __cplusplus
+#define TMT_RT_AUTO auto
+#else
+#define TMT_RT_AUTO __auto_type
+#endif
+/* Whether exchanging the operator changes the result in T, the type the operands meet in */
+#define TMT_RT_INT_DIFFERS(kind, T, l, r) \
+  ((T)-1 < (T)0 ? tmt_rt_arith_differs_i64((kind), (tmt_rt_i64)(T)(l), (tmt_rt_i64)(T)(r)) \
+                : tmt_rt_arith_differs_u64((kind), sizeof(T) == 8u ? ~(tmt_rt_u64)0 : (tmt_rt_u64)0xffffffffu, \
+                                           (tmt_rt_u64)(T)(l), (tmt_rt_u64)(T)(r)))
 
 #ifndef C2PULSE
 /*
@@ -197,6 +224,15 @@ static __inline__ tmt_rt_u32 tmt_rt_gate_logic_mode(tmt_rt_u32 site_id) {
   }
   return tmt_rt_logic_mode(site_id);
 }
+
+/* v is evaluated before the site counts as reached */
+static __inline__ int tmt_rt_gate_truth(tmt_rt_u32 site_id, int v) {
+  tmt_rt_u32 act = tmt_rt_load_fast_site();
+  if (__builtin_expect(act != TMT_RT_FAST_SLOWPATH && act != site_id && site_id < TMT_RT_MAX_SITES, 1)) {
+    return v;
+  }
+  return tmt_rt_truth(site_id, v);
+}
 #endif
 
 #ifdef __cplusplus
@@ -260,6 +296,7 @@ int tmt_rt_eval_cmp_i32_op(uint32_t op, int32_t lhs, int32_t rhs);
 int tmt_rt_eval_cmp_u32_op(uint32_t op, uint32_t lhs, uint32_t rhs);
 int tmt_rt_eval_cmp_i64_op(uint32_t op, int64_t lhs, int64_t rhs);
 int tmt_rt_eval_cmp_u64_op(uint32_t op, uint64_t lhs, uint64_t rhs);
+int tmt_rt_truth_next(uint32_t mode, int v);
 #endif
 
 /* Mutant spec parser (also exposed for unit tests) */

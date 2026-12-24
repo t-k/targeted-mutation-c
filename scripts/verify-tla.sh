@@ -63,6 +63,8 @@ trap 'rm -rf "$scratch"' EXIT
 cat > "$scratch/jobs" <<'EOF'
 CampaignState final-state-ok
 RuntimePublish final-state-ok
+SlotReserve final-state-ok
+SlotReserve_bug violates:WithinLimits
 RunnerLifecycle final-state-ok
 ForkTraceSoundness final-state-ok
 RunOutcome final-state-ok

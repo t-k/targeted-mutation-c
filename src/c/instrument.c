@@ -5,6 +5,7 @@
 #endif
 
 #include "tmt_internal.h"
+#include "tmt_gate_policy.h"
 
 #include <ctype.h>
 #include <inttypes.h>
@@ -21,6 +22,21 @@ typedef struct span_node_s {
   int next_sibling;
 } span_node;
 
+/* The operator a TMT_SRC_* code stands for */
+static const char *src_op_text(uint32_t kind) {
+  static const char *const names[] = { "", "+", "-", "*", "/", "%", "&", "|", "^", "<<", ">>" };
+  return kind < sizeof(names) / sizeof(names[0]) ? names[kind] : "";
+}
+
+_Static_assert(TMT_ARITH_ADD == TMT_SRC_ADD && TMT_ARITH_SUB == TMT_SRC_SUB && TMT_ARITH_MUL == TMT_SRC_MUL &&
+               TMT_ARITH_DIV == TMT_SRC_DIV && TMT_ARITH_REM == TMT_SRC_REM, "the codes the proved exchange is about");
+
+/* The code of the operator that takes the place of an arithmetic site's, by its op (TMT_ARITH_NONE: no mutant) */
+uint32_t tmt_site_arith_swap(uint32_t op) {
+  return tmt_arith_swap(op & TMT_SRC_OP_MASK, (op & TMT_SRC_RHS_PTR) != 0, (op & TMT_SRC_FLOAT) != 0,
+                        (op & TMT_SRC_RHS_ZERO) != 0, (op & TMT_SRC_RHS_UNIT) != 0);
+}
+
 static int cmp_span_node(const void *a, const void *b) {
   const span_node *sa = (const span_node *)a;
   const span_node *sb = (const span_node *)b;
@@ -31,7 +47,8 @@ static int cmp_span_node(const void *a, const void *b) {
   if (sa->site->end_off != sb->site->end_off) {
     return sa->site->end_off > sb->site->end_off ? -1 : 1;
   }
-  return 0;
+  /* On one span: the guard around the condition, and that around the operator the condition is */
+  return (int)tmt_same_span_depth(sa->site->rule) - (int)tmt_same_span_depth(sb->site->rule);
 }
 
 static void render_range_with_children(const char *src, uint32_t range_start, uint32_t range_end,
@@ -46,58 +63,87 @@ static void append_line_breaks(const char *src, uint32_t a, uint32_t b, tmt_strb
   }
 }
 
+/* What stands between the letter and the slot in the names of a probe's temporaries (tmt_rt_l_7_): more "_" in a
+   row than the source has anywhere, if it has names that begin as they do, and than such a name the scan met
+   (seen: one a macro of a header or a continued line makes). An operand then never names one */
+static char *g_name_gap;
+
+static int set_name_gap(const char *src, size_t len, uint32_t seen) {
+  size_t n = (size_t)seen + 1u;
+  if (strstr(src, "tmt_rt_")) {
+    const uint32_t written = tmt_longest_underscores((const uint8_t *)src, (uint32_t)len);
+    if (written > seen) n = (size_t)written + 1u;
+  }
+  free(g_name_gap);
+  g_name_gap = (char *)malloc(n + 1);
+  if (!g_name_gap) return -1;
+  memset(g_name_gap, '_', n);
+  g_name_gap[n] = '\0';
+  return 0;
+}
+
 static void render_probe_node(const char *src, const span_node *nodes, size_t n_nodes,
                               int idx, tmt_strbuf *out) {
   const tmt_site *s = nodes[idx].site;
   uint32_t sid = nodes[idx].assigned_id;
+  /* No exchange (x + 0): only the probes in the operands, each written once. The scan gives such a site no probe */
+  if (s->rule == TMT_RULE_ARITH_OP && tmt_site_arith_swap(s->op) == TMT_ARITH_NONE) {
+    render_range_with_children(src, s->start_off, s->end_off, nodes, n_nodes, idx, out);
+    return;
+  }
   /* The probe starts with a name (tmt_rt_gate_...): after a letter, digit or _ it would merge with
      it ("return(a) < b" as "returntmt_rt_gate_u32(...)") */
   if (s->start_off > 0 && (isalnum((unsigned char)src[s->start_off - 1]) || src[s->start_off - 1] == '_')) {
     sb_append(out, " ", 1);
   }
 
-  tmt_strbuf lhs, rhs;
+  /* ! and conditions have one operand */
+  bool one = s->rule == TMT_RULE_UNARY_OP || s->rule == TMT_RULE_COND_CONST || s->rule == TMT_RULE_GUARD_OUTCOME;
+  uint32_t rhs_start = one ? s->end_off : s->rhs_start_off, rhs_end = one ? s->end_off : s->rhs_end_off;
+  tmt_strbuf lhs, rhs, id; /* id ends the names of the temporaries: "_7_" */
+  sb_init(&id);
+  sb_appendf(&id, "%s%u_", g_name_gap, sid);
   sb_init(&lhs);
   sb_init(&rhs);
   append_line_breaks(src, s->start_off, s->lhs_start_off, &lhs);
   render_range_with_children(src, s->lhs_start_off, s->lhs_end_off, nodes, n_nodes, idx, &lhs);
-  append_line_breaks(src, s->lhs_end_off, s->rhs_start_off, &lhs);
-  render_range_with_children(src, s->rhs_start_off, s->rhs_end_off, nodes, n_nodes, idx, &rhs);
-  append_line_breaks(src, s->rhs_end_off, s->end_off, &rhs);
+  append_line_breaks(src, s->lhs_end_off, rhs_start, &lhs);
+  render_range_with_children(src, rhs_start, rhs_end, nodes, n_nodes, idx, &rhs);
+  append_line_breaks(src, rhs_end, s->end_off, &rhs);
 
   if (s->rule == TMT_RULE_CMP_BOUNDARY || s->rule == TMT_RULE_CMP_NEGATION) {
+    /* The entry points return an int: != 0 is a bool in C++, as the comparison is */
     switch (s->dom) {
       case TMT_DOM_I32:
-        sb_appendf(out, "tmt_rt_gate_i32(%uu, (tmt_rt_i32)(%s), (tmt_rt_i32)(%s), %uu)", sid, lhs.data ? lhs.data : "", rhs.data ? rhs.data : "", s->op);
+        sb_appendf(out, "(tmt_rt_gate_i32(%uu, (tmt_rt_i32)(%s), (tmt_rt_i32)(%s), %uu) != 0)", sid, lhs.data ? lhs.data : "", rhs.data ? rhs.data : "", s->op);
         break;
       case TMT_DOM_U32:
-        sb_appendf(out, "tmt_rt_gate_u32(%uu, (tmt_rt_u32)(%s), (tmt_rt_u32)(%s), %uu)", sid, lhs.data ? lhs.data : "", rhs.data ? rhs.data : "", s->op);
+        sb_appendf(out, "(tmt_rt_gate_u32(%uu, (tmt_rt_u32)(%s), (tmt_rt_u32)(%s), %uu) != 0)", sid, lhs.data ? lhs.data : "", rhs.data ? rhs.data : "", s->op);
         break;
       case TMT_DOM_I64:
-        sb_appendf(out, "tmt_rt_gate_i64(%uu, (tmt_rt_i64)(%s), (tmt_rt_i64)(%s), %uu)", sid, lhs.data ? lhs.data : "", rhs.data ? rhs.data : "", s->op);
+        sb_appendf(out, "(tmt_rt_gate_i64(%uu, (tmt_rt_i64)(%s), (tmt_rt_i64)(%s), %uu) != 0)", sid, lhs.data ? lhs.data : "", rhs.data ? rhs.data : "", s->op);
         break;
       case TMT_DOM_U64:
-        sb_appendf(out, "tmt_rt_gate_u64(%uu, (tmt_rt_u64)(%s), (tmt_rt_u64)(%s), %uu)", sid, lhs.data ? lhs.data : "", rhs.data ? rhs.data : "", s->op);
+        sb_appendf(out, "(tmt_rt_gate_u64(%uu, (tmt_rt_u64)(%s), (tmt_rt_u64)(%s), %uu) != 0)", sid, lhs.data ? lhs.data : "", rhs.data ? rhs.data : "", s->op);
         break;
       case TMT_DOM_F64:
-        sb_appendf(out, "tmt_rt_gate_f64(%uu, (double)(%s), (double)(%s), %uu)", sid, lhs.data ? lhs.data : "", rhs.data ? rhs.data : "", s->op);
+        sb_appendf(out, "(tmt_rt_gate_f64(%uu, (double)(%s), (double)(%s), %uu) != 0)", sid, lhs.data ? lhs.data : "", rhs.data ? rhs.data : "", s->op);
         break;
       case TMT_DOM_F32:
         /* Preserve IEEE binary32 rounding (e.g. float 16777216.0f == int 16777217) before widening */
-        sb_appendf(out, "tmt_rt_gate_f64(%uu, (double)(float)(%s), (double)(float)(%s), %uu)", sid, lhs.data ? lhs.data : "", rhs.data ? rhs.data : "", s->op);
+        sb_appendf(out, "(tmt_rt_gate_f64(%uu, (double)(float)(%s), (double)(float)(%s), %uu) != 0)", sid, lhs.data ? lhs.data : "", rhs.data ? rhs.data : "", s->op);
         break;
       case TMT_DOM_PTR:
         /* a cast that drops no qualifier (-Wcast-qual); __extension__ for function pointers (-Wpedantic) */
-        sb_appendf(out, "tmt_rt_gate_ptr(%uu, __extension__ (const volatile void *)(%s), __extension__ (const volatile void *)(%s), %uu)", sid, lhs.data ? lhs.data : "", rhs.data ? rhs.data : "", s->op);
+        sb_appendf(out, "(tmt_rt_gate_ptr(%uu, __extension__ (const volatile void *)(%s), __extension__ (const volatile void *)(%s), %uu) != 0)", sid, lhs.data ? lhs.data : "", rhs.data ? rhs.data : "", s->op);
         break;
       default:
         sb_append(out, src + s->start_off, s->end_off - s->start_off);
         break;
     }
   } else if (s->rule == TMT_RULE_LOGICAL_OP) {
-    const char *orig_op = (s->op == 1u) ? "&&" : "||";
-    const char *flip_op = (s->op == 1u) ? "||" : "&&";
-    /* Preserve exact short-circuit evaluation, evaluation count, 0/1 value, and avoid identifier shadowing.
+    /* The value is an int in C and a bool in C++, as that of the operator is: f(a && b) calls the same f.
+       Preserve exact short-circuit evaluation, evaluation count, 0/1 value, and avoid identifier shadowing.
        Each operand is written once: in a && b && c the left operand holds the inner probe, and writing
        it once per mode made the instrumented source grow as 3^(terms-1).
        Modes: 0 the original operator, 1 the flipped one, 2 !!lhs, 3 !!rhs, 4 constant 1, else 0.
@@ -105,30 +151,37 @@ static void render_probe_node(const char *src, const span_node *nodes, size_t n_
        identity (&&: 0, ||: 1), and the value is then lhs.
        Every if body is braced: the line breaks of the operands land inside them, and an unbraced body
        followed by a statement on the next line is what -Wmisleading-indentation (-Werror) reports */
-    int is_and = (s->op == 1u) ? 1 : 0;
-    (void)orig_op;
-    (void)flip_op;
     sb_appendf(out,
-      "(__extension__ ({ tmt_rt_u32 tmt_rt_m_%u_ = tmt_rt_gate_logic_mode(%uu); int tmt_rt_v_%u_ = 0; "
-      "int tmt_rt_r_%u_ = 1; "
-      "if (tmt_rt_m_%u_ <= 2u) { tmt_rt_v_%u_ = !!(%s); } "
-      "if (tmt_rt_m_%u_ >= 4u) { tmt_rt_r_%u_ = 0; tmt_rt_v_%u_ = tmt_rt_m_%u_ == 4u; } "
-      "else if (tmt_rt_m_%u_ == 2u) { tmt_rt_r_%u_ = 0; } "
-      "else if (tmt_rt_m_%u_ != 3u && tmt_rt_v_%u_ != ((tmt_rt_m_%u_ == 0u) == %d)) { tmt_rt_r_%u_ = 0; } "
-      "if (tmt_rt_r_%u_) { tmt_rt_v_%u_ = !!(%s); } "
-      "tmt_rt_v_%u_; }))",
-      sid, sid, sid,
-      sid,
-      sid, sid, lhs.data ? lhs.data : "",
-      sid, sid, sid, sid,
-      sid, sid,
-      sid, sid, sid, is_and, sid,
-      sid, sid, rhs.data ? rhs.data : "",
-      sid);
+      "(__extension__ ({ tmt_rt_u32 tmt_rt_m%1$s = tmt_rt_gate_logic_mode(%2$uu); int tmt_rt_v%1$s = 0; "
+      "int tmt_rt_r%1$s = 1; "
+      "if (tmt_rt_m%1$s <= 2u) { tmt_rt_v%1$s = (%3$s) ? 1 : 0; } "
+      "if (tmt_rt_m%1$s >= 4u) { tmt_rt_r%1$s = 0; tmt_rt_v%1$s = tmt_rt_m%1$s == 4u; } "
+      "else if (tmt_rt_m%1$s == 2u) { tmt_rt_r%1$s = 0; } "
+      "else if (tmt_rt_m%1$s != 3u && tmt_rt_v%1$s != ((tmt_rt_m%1$s == 0u) == %4$d)) { tmt_rt_r%1$s = 0; } "
+      "if (tmt_rt_r%1$s) { tmt_rt_v%1$s = (%5$s) ? 1 : 0; } "
+      "tmt_rt_v%1$s != 0; }))",
+      id.data, sid, lhs.data ? lhs.data : "", s->op == 1u ? 1 : 0, rhs.data ? rhs.data : "");
+  } else if (one) {
+    /* An int in C and a bool in C++, as !x is; the operand is evaluated once, before the site counts. A
+       condition is written (x) ? 1 : 0, not !!(x), which would call a C++ class's operator! */
+    bool drop = s->rule == TMT_RULE_UNARY_OP;
+    sb_appendf(out, "(tmt_rt_gate_truth(%uu, %s(%s)%s) != 0)", sid, drop ? "!" : "", lhs.data ? lhs.data : "", drop ? "" : " ? 1 : 0");
   } else {
-    sb_append(out, src + s->start_off, s->end_off - s->start_off);
+    /* An integer operator. Each operand is written and evaluated once, left before right. Unary plus promotes
+       them (a bit-field has no type of its own to declare), and the result has the type the operands meet in. A
+       change is noted before the exchanged operator runs, which may trap (x / 0) */
+    uint32_t kind = s->op & TMT_SRC_OP_MASK;
+    const char *was = src_op_text(kind), *now = src_op_text(tmt_site_arith_swap(s->op));
+    sb_appendf(out,
+      "(__extension__ ({ TMT_RT_AUTO tmt_rt_l%1$s = +(%3$s); TMT_RT_AUTO tmt_rt_q%1$s = +(%4$s); "
+      "__typeof__(tmt_rt_l%1$s %5$s tmt_rt_q%1$s) tmt_rt_v%1$s; "
+      "if (tmt_rt_gate_logic_mode(%2$uu) == 1u) { "
+      "if (TMT_RT_INT_DIFFERS(%6$uu, __typeof__(tmt_rt_v%1$s), tmt_rt_l%1$s, tmt_rt_q%1$s)) { tmt_rt_mark_diverged(%2$uu); } "
+      "tmt_rt_v%1$s = tmt_rt_l%1$s %7$s tmt_rt_q%1$s; } else { tmt_rt_v%1$s = tmt_rt_l%1$s %5$s tmt_rt_q%1$s; } tmt_rt_v%1$s; }))",
+      id.data, sid, lhs.data ? lhs.data : "", rhs.data ? rhs.data : "", was, kind, now);
   }
 
+  sb_free(&id);
   sb_free(&lhs);
   sb_free(&rhs);
 }
@@ -189,6 +242,7 @@ static void line_name(const char *rel, char out[PATH_MAX]) {
 int tmt_instrument_source(const char *src, size_t src_len,
                           const tmt_site_list *sites, uint32_t base_site_id,
                           uint64_t build_id, char **out_src, size_t *out_len) {
+  if (set_name_gap(src, src_len, sites->name_run) != 0) return -1;
   span_node *nodes = NULL;
   size_t n_nodes = 0;
   if (sites->count > 0) {
@@ -650,6 +704,30 @@ bool tmt_mutant_texts_whole(const tmt_mutant *m) {
   return strnlen(m->replacement, sizeof(m->replacement)) < sizeof(m->replacement) - 1;
 }
 
+/* Declares a variable with the type of its value, in C and in C++ (GCC has no __auto_type there). A header can be
+   compiled as both, so the text itself has to ask; clang takes __auto_type also before C++11. The lines after it keep
+   their numbers */
+#define SOURCE_AUTO "TMT_SOURCE_AUTO"
+static const char source_auto_definition[] =
+  "#if defined(__cplusplus) && !defined(__clang__)\n#define " SOURCE_AUTO " auto\n#else\n"
+  "#define " SOURCE_AUTO " __auto_type\n#endif\n#line 1\n";
+
+/* The text with that definition before it, behind a byte order mark, which only the start of a file may have.
+   Frees text (NULL: no memory) */
+static char *define_source_auto(char *text, size_t *len) {
+  const size_t bom = *len >= 3 && memcmp(text, "\xef\xbb\xbf", 3) == 0 ? 3 : 0, head = sizeof(source_auto_definition) - 1;
+  char *out = (char *)malloc(*len + head + 1);
+  if (out) {
+    memcpy(out, text, bom);
+    memcpy(out + bom, source_auto_definition, head);
+    memcpy(out + bom + head, text + bom, *len - bom);
+    *len += head;
+    out[*len] = '\0';
+  }
+  free(text);
+  return out;
+}
+
 int tmt_apply_single_source_mutant(const char *src, size_t src_len,
                                    const tmt_mutant *m, char **out_src, size_t *out_len) {
   uint32_t starts[1] = { m->start_off };
@@ -807,7 +885,8 @@ int tmt_apply_single_source_mutant(const char *src, size_t src_len,
   dst[written] = '\0';
   *out_src = (char *)dst;
   *out_len = written;
-  return 0;
+  if (m->rule == TMT_RULE_CMP_MARGIN && strstr(m->replacement, SOURCE_AUTO)) *out_src = define_source_auto(*out_src, out_len);
+  return *out_src ? 0 : -1;
 }
 
 static void push_mutant(tmt_mutant_list *out, const tmt_site *s, uint64_t build_id,
@@ -990,11 +1069,12 @@ int tmt_margin_source_form(const tmt_mutant *m, char *out, size_t cap) {
     /* Each translation unit can give the operands different types. Addition has the same
        usual arithmetic conversions as comparison, and typeof does not evaluate the sum. */
     /* Capture before checking the type so even __COUNTER__ expands only once.
-       Unary plus promotes bit-fields, which __auto_type cannot capture directly. */
+       Every variable has a value from the start, as constexpr functions need before C++20.
+       Unary plus promotes bit-fields, which have no type to capture directly. */
     if (strstr(orig, "__tm_")) return -1;
     int n = snprintf(out, cap,
-                     "__extension__ ({ __auto_type __tm_l=+(%.*s); __auto_type __tm_r=+(%.*s); "
-                     "__typeof__(__tm_l+__tm_r) __tm_b=__tm_r,__tm_v; __tm_l %s "
+                     "__extension__ ({ " SOURCE_AUTO " __tm_l=+(%.*s); " SOURCE_AUTO " __tm_r=+(%.*s); "
+                     "__typeof__(__tm_l+__tm_r) __tm_b=__tm_r,__tm_v=0; __tm_l %s "
                      "(__builtin_%s_overflow(__tm_b,1,&__tm_v)?__tm_b:__tm_v); })",
                      (int)lhs_len, orig, (int)rhs_len, repl + plen + mlen, op, minus ? "sub" : "add");
     return n > 0 && (size_t)n < cap && (size_t)n < sizeof(m->replacement) - 1 ? 0 : -1;
@@ -1031,38 +1111,27 @@ static bool binary_form(const tmt_site *s, const char *op, char *out, size_t cap
   return render_replacement(s, parts, 7, out, cap);
 }
 
-/* The operator a TMT_SRC_* code stands for */
-static const char *src_op_text(uint32_t kind) {
-  static const char *const names[] = { "", "+", "-", "*", "/", "%", "&", "|", "^", "<<", ">>" };
-  return kind < sizeof(names) / sizeof(names[0]) ? names[kind] : "";
-}
-
-/* The rules judged by rebuilding the source (none has a probe) */
-static void expand_source_rule(const tmt_site *s, uint64_t build_id, tmt_mutant_list *out) {
+/* The rules beside comparisons, && and ||. `probe` tells whether the site has one: it switches the exchange
+   of an arithmetic operator, ! dropped, a plain condition negated and a guard passed; the other mutants of
+   the site, and every one without a probe, are judged by rebuilding the source */
+static void expand_source_rule(const tmt_site *s, uint64_t build_id, bool narrow, bool probe, tmt_mutant_list *out) {
   char repl[256], desc[128];
   uint32_t kind = s->op & TMT_SRC_OP_MASK;
-  bool lptr = (s->op & TMT_SRC_LHS_PTR) != 0, rptr = (s->op & TMT_SRC_RHS_PTR) != 0, fl = (s->op & TMT_SRC_FLOAT) != 0;
+  bool fl = (s->op & TMT_SRC_FLOAT) != 0;
   if (s->rule == TMT_RULE_ARITH_OP) {
     /* + and - swap (a pointer on the right of + or of -, or two pointers, cannot), * and / swap,
-       % becomes *; + and - also lose the right operand (len + 1 -> len) */
-    const char *to = NULL;
-    const char *from = kind == TMT_SRC_ADD ? "+" : kind == TMT_SRC_SUB ? "-" :
-                       kind == TMT_SRC_MUL ? "*" : kind == TMT_SRC_DIV ? "/" : "%";
-    if (kind == TMT_SRC_ADD && !rptr) to = "-";
-    else if (kind == TMT_SRC_SUB && !rptr) to = "+";
-    else if (kind == TMT_SRC_MUL) to = "/";
-    else if (kind == TMT_SRC_DIV) to = "*";
-    else if (kind == TMT_SRC_REM && !fl) to = "*";
-    if (to && swap_op_in_place(s, to, repl, sizeof(repl))) {
+       % becomes *; + and - also lose the right operand (len + 1 -> len). tmt_arith_swap leaves out the
+       exchange in x + 0, x * 1 and the like; x in place of x + 0 may still differ, by its type */
+    const char *to = src_op_text(tmt_site_arith_swap(s->op)), *from = src_op_text(kind);
+    if (to[0] && swap_op_in_place(s, to, repl, sizeof(repl))) {
       snprintf(desc, sizeof(desc), "replace %s with %s", from, to);
-      push_mutant(out, s, build_id, TMT_RULE_ARITH_OP, 1u, 0, repl, desc, false);
+      push_mutant(out, s, build_id, TMT_RULE_ARITH_OP, 1u, 0, repl, desc, probe);
     }
-    if ((kind == TMT_SRC_ADD || kind == TMT_SRC_SUB) && !rptr &&
+    if (!narrow && (kind == TMT_SRC_ADD || kind == TMT_SRC_SUB) && !(s->op & TMT_SRC_RHS_PTR) &&
         wrap_part(s, "(", s->lhs_start_off, s->lhs_end_off, ")", repl, sizeof(repl))) {
       snprintf(desc, sizeof(desc), "drop the right operand of %s", from);
       push_mutant(out, s, build_id, TMT_RULE_ARITH_OP, 2u, 0, repl, desc, false);
     }
-    (void)lptr;
   } else if (s->rule == TMT_RULE_BITWISE_OP) {
     const char *to = kind == TMT_SRC_AND ? "|" : kind == TMT_SRC_OR ? "&" :
                      kind == TMT_SRC_XOR ? "|" : kind == TMT_SRC_SHL ? ">>" :
@@ -1076,11 +1145,13 @@ static void expand_source_rule(const tmt_site *s, uint64_t build_id, tmt_mutant_
       push_mutant(out, s, build_id, TMT_RULE_BITWISE_OP, 1u, 0, repl, desc, false);
     }
   } else if (s->rule == TMT_RULE_UNARY_OP) {
-    /* the operator goes: -x and ~x become x, !x becomes !!x (an int still) */
-    if (!wrap_part(s, s->op == 3u ? "(!!(" : "(", s->lhs_start_off, s->lhs_end_off, s->op == 3u ? "))" : ")", repl,
-                   sizeof(repl))) return;
-    snprintf(desc, sizeof(desc), "drop unary %s", s->op == 1u ? "-" : s->op == 2u ? "~" : "!");
-    push_mutant(out, s, build_id, TMT_RULE_UNARY_OP, s->op, 0, repl, desc, false);
+    /* Keep the truth conversion and the C++ bool result without invoking another operator. */
+    bool overloads = (s->op & TMT_SRC_OVERLOADS) != 0;
+    const char *open = overloads ? "((" : kind == 3u ? "(!!(" : "(";
+    const char *close = overloads ? ") ? true : false)" : kind == 3u ? "))" : ")";
+    if (!wrap_part(s, open, s->lhs_start_off, s->lhs_end_off, close, repl, sizeof(repl))) return;
+    snprintf(desc, sizeof(desc), "drop unary %s", kind == 1u ? "-" : kind == 2u ? "~" : "!");
+    push_mutant(out, s, build_id, TMT_RULE_UNARY_OP, kind, 0, repl, desc, probe);
   } else if (s->rule == TMT_RULE_MEMCPY_LENGTH) {
     if (strstr(s->expr_text, "__tmt_copy_len")) return;
     if (!wrap_part(s, "(__extension__ ({ __typeof__(sizeof(0)) __tmt_copy_len = (", s->start_off, s->end_off,
@@ -1111,15 +1182,21 @@ static void expand_source_rule(const tmt_site *s, uint64_t build_id, tmt_mutant_
     }
     /* op: 1 when the condition is a nonzero constant (while (1)), 2 when it is 0: no mutant writes
        the value it has */
-    if (s->op != 1u) {
+    if (kind != 1u && !narrow) {
       push_mutant(out, s, build_id, TMT_RULE_COND_CONST, 1u, 0, "1", "replace the condition with 1 (always true)", false);
     }
-    if (s->op != 2u) {
+    if (kind != 2u && !narrow) {
       push_mutant(out, s, build_id, TMT_RULE_COND_CONST, 2u, 0, "0", "replace the condition with 0 (always false)", false);
     }
-    if (wrap_part(s, "!(", s->start_off, s->end_off, ")", repl, sizeof(repl))) {
-      push_mutant(out, s, build_id, TMT_RULE_COND_NEGATE, 1u, 0, repl, "negate the condition", false);
+    bool overloads = (s->op & TMT_SRC_OVERLOADS) != 0; /* !(x) could call a class's operator! */
+    if (wrap_part(s, overloads ? "((" : "!(", s->start_off, s->end_off, overloads ? ") ? false : true)" : ")", repl, sizeof(repl))) {
+      push_mutant(out, s, build_id, TMT_RULE_COND_NEGATE, 1u, 0, repl, "negate the condition", probe);
     }
+  } else if (s->rule == TMT_RULE_GUARD_OUTCOME) {
+    bool overloads = (s->op & TMT_SRC_OVERLOADS) != 0; /* (x) && 0 could call a class's operator&& */
+    if (!wrap_part(s, overloads ? "(((" : "((", s->start_off, s->end_off, overloads ? ") ? true : false) && false)" : ") && 0)",
+                   repl, sizeof(repl))) return;
+    push_mutant(out, s, build_id, TMT_RULE_GUARD_OUTCOME, TMT_TRUTH_SKIP, 0, repl, "go on where the guard leaves", probe);
   } else if (s->rule == TMT_RULE_RETURN_VALUE) {
     /* 0 in place of the value (1 when it is already 0: 0U, (0), 0.0; a null pointer stays as it
        is). op: 1 a pointer, 2 the value is 0, 4 a stdbool.h true/false literal */
@@ -1147,6 +1224,11 @@ static void expand_source_rule(const tmt_site *s, uint64_t build_id, tmt_mutant_
 void tmt_expand_site_mutants(const tmt_site *s, uint64_t build_id, int profile,
                              bool source_only, bool source_margins, tmt_mutant_list *out) {
   bool probe = (s->probe_eligible != 0 && !source_only && profile != TMT_PROFILE_SOURCE_ONLY);
+  /* Without a probe where the compiler decides the comparison, or because tmt-cc took it away (no slot left, refused
+     by the compiler): its margins stay, judged by rebuilding. Under --source-only they are made on request */
+  const bool held_back = strcmp(s->skip_reason, "const-expr") == 0 || strcmp(s->skip_reason, "probe-slots") == 0 ||
+                         strcmp(s->skip_reason, "probe-not-compiled") == 0;
+  const bool unprobed = !s->probe_eligible && held_back && (!source_only || source_margins);
   char repl[256];
   char desc[256];
 
@@ -1197,7 +1279,7 @@ void tmt_expand_site_mutants(const tmt_site *s, uint64_t build_id, int profile,
       }
     } else if (!s->rhs_is_const && s->op >= TMT_OP_LT && s->op <= TMT_OP_GE &&
                s->dom >= TMT_DOM_I32 && s->dom <= TMT_DOM_U64 &&
-               (probe || (source_margins && !s->skip_reason[0]))) {
+               (probe || unprobed || (source_margins && !s->skip_reason[0]))) {
       /* Variable RHS margin: cast RHS to the exact common comparison type T so probe & source match */
       const char *cast_ty = (s->dom == TMT_DOM_I32) ? "int" :
                             (s->dom == TMT_DOM_U32) ? "unsigned int" :
@@ -1205,9 +1287,10 @@ void tmt_expand_site_mutants(const tmt_site *s, uint64_t build_id, int profile,
       const char *one_lit = (s->dom == TMT_DOM_I32) ? "1" :
                             (s->dom == TMT_DOM_U32) ? "1U" :
                             (s->dom == TMT_DOM_I64) ? "1LL" : "1ULL";
-      /* a long one has no overflow-free source form (tmt_margin_source_form): probes only */
+      /* a long one has no overflow-free source form (tmt_margin_source_form): probes only, and where the probe was
+         taken away the campaign says so */
       bool held = s->end_off - s->start_off < sizeof(s->expr_text);
-      if ((held || probe) && s->op_end_off > s->start_off && s->rhs_start_off >= s->op_end_off &&
+      if ((held || probe || unprobed) && s->op_end_off > s->start_off && s->rhs_start_off >= s->op_end_off &&
           s->rhs_end_off > s->rhs_start_off && s->rhs_end_off <= s->end_off) {
         char open[32], close[2][16];
         snprintf(open, sizeof(open), " ((%s)(", cast_ty);
@@ -1223,8 +1306,12 @@ void tmt_expand_site_mutants(const tmt_site *s, uint64_t build_id, int profile,
       }
     }
   } else if (s->rule == TMT_RULE_LOGICAL_OP) {
-    const char *flip = (s->op == 1u) ? "||" : "&&";
-    snprintf(desc, sizeof(desc), "replace %s with %s", s->op == 1u ? "&&" : "||", flip);
+    uint32_t kind = s->op & TMT_SRC_OP_MASK;
+    /* C++: && and || written on these operands, or !, could call a function of the program. ?: asks each for its
+       truth as the source does */
+    bool overloads = (s->op & TMT_SRC_OVERLOADS) != 0;
+    const char *flip = (kind == 1u) ? "||" : "&&";
+    snprintf(desc, sizeof(desc), "replace %s with %s", kind == 1u ? "&&" : "||", flip);
     /* Flipping an outer && leaves an inner && beside ||, rejected by -Werror=parentheses.
        Keep the spelling of simple flips, which is also part of the mutant ID. */
     size_t elen = strlen(s->expr_text), pre = s->op_start_off - s->start_off, post = s->op_end_off - s->start_off;
@@ -1232,11 +1319,12 @@ void tmt_expand_site_mutants(const tmt_site *s, uint64_t build_id, int profile,
     while (inner && (size_t)(inner - s->expr_text) < post && (size_t)(inner - s->expr_text) + 2 > pre) {
       inner = strstr(inner + 1, "&&"); /* the operator itself */
     }
-    bool wrap = s->op != 1u || inner || elen < s->end_off - s->start_off;
+    bool wrap = kind != 1u || overloads || inner || elen < s->end_off - s->start_off;
     bool operands = s->lhs_start_off >= s->start_off && s->lhs_end_off > s->lhs_start_off &&
                     s->op_start_off >= s->lhs_end_off && s->rhs_start_off >= s->op_end_off &&
                     s->rhs_end_off > s->rhs_start_off && s->rhs_end_off <= s->end_off;
     bool made;
+    const char *open = overloads ? "((" : "(", *close = overloads ? ") ? true : false)" : ")";
     if (wrap && operands) {
       /* The outer || of a || b || c written as "a || b && c" would read a || (b && c): both
          operands are parenthesized, (a || b) && (c), as the probe evaluates them. Always: a || may
@@ -1244,10 +1332,10 @@ void tmt_expand_site_mutants(const tmt_site *s, uint64_t build_id, int profile,
          in the text shows it.
          Group the entire flip inside a longer chain: an inner || needs it for precedence,
          an inner && for -Wlogical-op-parentheses. */
-      const repl_part parts[] = { LIT("("), SRC(s->start_off, s->lhs_start_off), LIT("("), SRC(s->lhs_start_off, s->lhs_end_off),
-                                  LIT(")"), SRC(s->lhs_end_off, s->op_start_off), LIT(flip),
-                                  SRC(s->op_end_off, s->rhs_start_off), LIT("("), SRC(s->rhs_start_off, s->rhs_end_off),
-                                  LIT(")"), SRC(s->rhs_end_off, s->end_off), LIT(")") };
+      const repl_part parts[] = { LIT("("), SRC(s->start_off, s->lhs_start_off), LIT(open), SRC(s->lhs_start_off, s->lhs_end_off),
+                                  LIT(close), SRC(s->lhs_end_off, s->op_start_off), LIT(flip),
+                                  SRC(s->op_end_off, s->rhs_start_off), LIT(open), SRC(s->rhs_start_off, s->rhs_end_off),
+                                  LIT(close), SRC(s->rhs_end_off, s->end_off), LIT(")") };
       made = render_replacement(s, parts, sizeof(parts) / sizeof(parts[0]), repl, sizeof(repl));
     } else {
       const repl_part parts[] = { LIT("("), SRC(s->start_off, s->op_start_off), LIT(flip), SRC(s->op_end_off, s->end_off), LIT(")") };
@@ -1255,11 +1343,12 @@ void tmt_expand_site_mutants(const tmt_site *s, uint64_t build_id, int profile,
     }
     if (made) push_mutant(out, s, build_id, TMT_RULE_LOGICAL_OP, 1u, 0, repl, desc, probe);
 
-    /* Logical operand drop: source & probe both use (!!(lhs)) / (!!(rhs)) so values match */
-    if (wrap_part(s, "(!!(", s->lhs_start_off, s->lhs_end_off, "))", repl, sizeof(repl))) {
+    /* Keep the truth value of one operand */
+    const char *truth = overloads ? "((" : "(!!(", *end = overloads ? ") ? true : false)" : "))";
+    if (wrap_part(s, truth, s->lhs_start_off, s->lhs_end_off, end, repl, sizeof(repl))) {
       push_mutant(out, s, build_id, TMT_RULE_LOGICAL_OPERAND, 2u, 0, repl, "replace logical expr with !!(lhs)", probe);
     }
-    if (wrap_part(s, "(!!(", s->rhs_start_off, s->rhs_end_off, "))", repl, sizeof(repl))) {
+    if (wrap_part(s, truth, s->rhs_start_off, s->rhs_end_off, end, repl, sizeof(repl))) {
       push_mutant(out, s, build_id, TMT_RULE_LOGICAL_OPERAND, 3u, 0, repl, "replace logical expr with !!(rhs)", probe);
     }
   } else if (s->rule == TMT_RULE_LOOP_CONTROL) {
@@ -1267,6 +1356,6 @@ void tmt_expand_site_mutants(const tmt_site *s, uint64_t build_id, int profile,
     push_mutant(out, s, build_id, TMT_RULE_LOOP_CONTROL, s->op, 0, flip,
                 s->op == 1u ? "replace break with continue" : "replace continue with break", false);
   } else {
-    expand_source_rule(s, build_id, out);
+    expand_source_rule(s, build_id, profile == TMT_PROFILE_TARGETED || profile == TMT_PROFILE_LOGIC, probe, out);
   }
 }

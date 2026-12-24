@@ -258,3 +258,89 @@ int tmt_rt_eval_cmp_u64_op(uint32_t op, uint64_t lhs, uint64_t rhs)
   if (op == TMT_OP_NE) return lhs != rhs ? 1 : 0;
   return 0;
 }
+
+/* ---- Switched operators ---- */
+
+/* The value of a condition or of !x under a mode of its probe: TMT_TRUTH_FLIP (a condition negated) and
+ * TMT_TRUTH_DROP_NOT (! dropped) turn it round, TMT_TRUTH_SKIP (a guard that lets the program go on) is 0 */
+int tmt_rt_truth_next(uint32_t mode, int v)
+  _ensures(return == ((mode == TMT_TRUTH_FLIP || mode == TMT_TRUTH_DROP_NOT) ? (v == 0 ? 1 : 0)
+                      : mode == TMT_TRUTH_SKIP ? 0 : (v == 0 ? 0 : 1)))
+{
+  if (mode == TMT_TRUTH_FLIP || mode == TMT_TRUTH_DROP_NOT) return v == 0 ? 1 : 0;
+  if (mode == TMT_TRUTH_SKIP) return 0;
+  return v == 0 ? 0 : 1;
+}
+
+_include_pulse(TmtArith,
+  (* The quotient and the remainder of C, which round toward zero *)
+  let mag (x: int) : nat = if x < 0 then 0 - x else x
+  let tquot (l r: int) : int =
+    if r = 0 then 0 else if (l < 0) = (r < 0) then mag l / mag r else 0 - (mag l / mag r)
+  let trem (l r: int) : int = l - r * tquot l r
+  let nat_quot (a: nat) (b: pos) : Lemma
+    (ensures (a / b <= a) /\ (b * (a / b) <= a) /\ ((a > 0 /\ b > 1) ==> a < a * b)) =
+    FStar.Math.Lemmas.euclidean_division_definition a b;
+    FStar.Math.Lemmas.lemma_mult_le_right (a / b) 1 b;
+    if b > 1 then FStar.Math.Lemmas.lemma_mult_le_left a 2 b
+  let mag_mul (l r: int) : Lemma
+    (ensures l * r = (if (l < 0) = (r < 0) then mag l * mag r else 0 - (mag l * mag r))) =
+    FStar.Math.Lemmas.neg_mul_left l r;
+    FStar.Math.Lemmas.neg_mul_right l r;
+    FStar.Math.Lemmas.neg_mul_right (0 - l) r
+  let mul_quot (l r: int) : Lemma
+    (requires r <> 0) (ensures (l * r = tquot l r) <==> (l = 0 \/ r = 1 \/ r = -1)) =
+    nat_quot (mag l) (mag r);
+    mag_mul l r
+  let mul_rem (l r: int) : Lemma
+    (requires r <> 0) (ensures (l * r = trem l r) <==> (l = 0)) =
+    nat_quot (mag l) (mag r);
+    mag_mul l r;
+    mag_mul r (tquot l r);
+    if mag r > 1 && l <> 0 then FStar.Math.Lemmas.lemma_mult_le_left (mag r) 0 (mag l / mag r)
+);
+
+/* Whether exchanging a signed operator (+ and -, * and /, % for *) changes the result, told by the operands alone:
+ * nothing is computed that could overflow or trap. The contract compares the two results as whole numbers. A zero
+ * divisor counts as a change: the program traps or is undefined on one side */
+int tmt_rt_arith_differs_i64(uint32_t kind, int64_t l, int64_t r)
+  _ensures(return == (((kind == 1u || kind == 2u) && (_specint)l + (_specint)r != (_specint)l - (_specint)r) ||
+                      ((kind == 3u || kind == 4u) &&
+                       (r == 0 || (_specint)l * (_specint)r != (_specint)_inline_pulse(TmtArith.tquot $((_specint)l) $((_specint)r)))) ||
+                      (kind == 5u &&
+                       (r == 0 || (_specint)l * (_specint)r != (_specint)_inline_pulse(TmtArith.trem $((_specint)l) $((_specint)r))))
+                      ? 1 : 0))
+{
+  if (kind == 1u || kind == 2u) return r != 0 ? 1 : 0;
+  if (kind == 3u || kind == 4u) {
+    if (r == 0) return 1;
+    _ghost_stmt(TmtArith.mul_quot (Int64.v $(l)) (Int64.v $(r)));
+    if (l == 0) return 0;
+    return (r != 1 && r != -1) ? 1 : 0;
+  }
+  if (kind == 5u) {
+    if (r == 0) return 1;
+    _ghost_stmt(TmtArith.mul_rem (Int64.v $(l)) (Int64.v $(r)));
+    return l != 0 ? 1 : 0;
+  }
+  return 0;
+}
+
+/* The same for an unsigned type whose values are those of mask: its sums and products wrap, so they are
+ * compared as they come out */
+int tmt_rt_arith_differs_u64(uint32_t kind, uint64_t mask, uint64_t l, uint64_t r)
+  _ensures(return == (((kind == 1u || kind == 2u) && ((l + r) & mask) != ((l - r) & mask)) ||
+                      ((kind == 3u || kind == 4u) && (r == 0ULL || ((l * r) & mask) != l / r)) ||
+                      (kind == 5u && (r == 0ULL || ((l * r) & mask) != l % r)) ? 1 : 0))
+{
+  if (kind == 1u || kind == 2u) return ((l + r) & mask) != ((l - r) & mask) ? 1 : 0;
+  if (kind == 3u || kind == 4u) {
+    if (r == 0ULL) return 1;
+    return ((l * r) & mask) != l / r ? 1 : 0;
+  }
+  if (kind == 5u) {
+    if (r == 0ULL) return 1;
+    return ((l * r) & mask) != l % r ? 1 : 0;
+  }
+  return 0;
+}

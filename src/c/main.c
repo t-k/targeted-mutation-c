@@ -1,6 +1,7 @@
 #define _POSIX_C_SOURCE 200809L
 
 #include "tmt_internal.h"
+#include "tmt_gate_policy.h"
 
 #include <libgen.h>
 #include <stdio.h>
@@ -43,8 +44,12 @@ static void print_help(void) {
     "  --sanitizer-test-cmd <CMD>    Test command for that build (default: --test-cmd; tmt.toml: sanitizer_test_cmd)\n"
     "  --sanitizer-scope <SCOPE>     Which survivors to re-run: oob-suspect (default) or all (tmt.toml: sanitizer_scope)\n"
     "  --source-only --rule comparison-margin  Rebuild guarded margins across all executables\n"
-    "  --mutators <PROFILE>          targeted | logic | full | conventional | source-only\n"
-    "  --rule <RULE>                 Only mutants of this rule (repeatable, max 16; --list-rules)\n"
+    "  --mutators <PROFILE>          targeted | logic | full | conventional | source-only. targeted (default):\n"
+    "                                comparisons, &&, ||, !, plain conditions, guards and arithmetic operators,\n"
+    "                                switched at run time where safe. Floating arithmetic is rebuilt\n"
+    "  --rule <RULE>                 Only mutants of this rule (repeatable, max 16; --list-rules shows the names\n"
+    "                                and the rules to give for comparisons only). Both rule options accept\n"
+    "                                'comparison-*' for the three names starting with comparison-\n"
     "  --exclude-rule <RULE>         Leave out mutants of this rule (repeatable, max 16)\n"
     "  --full / --source-only        Profile shorthands. --source-only skips probes and combines with --mutators\n"
     "                                (CC=tmt-source-cc). A skipped compile uses the one an earlier\n"
@@ -127,9 +132,15 @@ static void print_help(void) {
 }
 
 static void print_rules(void) {
-  for (uint32_t r = 1; r <= TMT_RULE_MACRO_SWAP; r++) {
-    printf("%2u  %-22s  %s\n", r, tmt_rule_name(r), r <= 4 ? "targeted" : "full");
+  for (uint32_t r = 1; r <= TMT_RULE_LAST; r++) {
+    bool whole = tmt_profile_has_rule(true, false, r, false), part = tmt_profile_has_rule(true, false, r, true);
+    const char *note = r == TMT_RULE_ARITH_OP ? " (operator exchanged, no pointer operand; the rest: full)" :
+                       r == TMT_RULE_UNARY_OP ? " (! only; - and ~: full)" :
+                       r == TMT_RULE_COND_NEGATE ? " (conditions without a comparison, &&, || or !; the rest: full)" : "";
+    printf("%2u  %-22s  %s%s\n", r, tmt_rule_name(r), part ? "targeted" : "full", part && !whole ? note : "");
   }
+  printf("\nComparisons only: --rule comparison-boundary --rule comparison-negation --rule integer-threshold "
+         "--rule comparison-margin\n");
 }
 
 /* The build and the tests may have linked two of the files to write into one since the run began: a report

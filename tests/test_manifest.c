@@ -82,6 +82,45 @@ static void apply_refused(const char *src, const char *expr_in_src, const char *
   assert(rc != 0);
 }
 
+/* A margin's own form names the type of its operands by a macro (C and C++ write it differently), defined at the
+   start of the file: behind a byte order mark, and with the lines after it numbered as before */
+static void test_margin_type_definition(void) {
+  static const char bom[] = "\xef\xbb\xbf", body[] = "int f(int a, int b) { return a < b; }\nint g(void) { return __LINE__; }\n";
+  for (int marked = 0; marked < 2; marked++) {
+    for (int replay = 0; replay < 2; replay++) {
+      char src[200], want[200];
+      snprintf(src, sizeof(src), "%s%s", marked ? bom : "", body);
+      tmt_mutant m;
+      memset(&m, 0, sizeof(m));
+      m.rule = TMT_RULE_CMP_MARGIN;
+      m.dom = TMT_DOM_I32;
+      m.orig_op = TMT_OP_LT;
+      m.mut_op_or_mode = 2;
+      m.uses_source_replay = (uint8_t)replay;
+      snprintf(m.original, sizeof(m.original), "a < b");
+      snprintf(m.replacement, sizeof(m.replacement), "a < ((int)(b) + 1)");
+      m.start_off = (uint32_t)(strstr(src, "a < b") - src);
+      m.end_off = m.start_off + 5;
+      char form[256];
+      assert(tmt_margin_source_form(&m, form, sizeof(form)) == 0);
+      /* the names of the types stand in the definition alone */
+      assert(strstr(form, "__auto_type") == NULL && (strstr(form, "TMT_SOURCE_AUTO") != NULL) == (replay == 1));
+      memcpy(m.replacement, form, sizeof(form));
+      char *out = NULL;
+      size_t len = 0;
+      assert(tmt_apply_single_source_mutant(src, strlen(src), &m, &out, &len) == 0 && len == strlen(out));
+      assert((strncmp(out, bom, 3) == 0) == (marked == 1));
+      const char *text = out + (marked ? 3 : 0);
+      const char *line = strstr(text, "#line 1\n");
+      assert((line != NULL) == (replay == 1) && (strncmp(text, "#if defined(__cplusplus)", 24) == 0) == (replay == 1));
+      if (line) text = line + 8;
+      snprintf(want, sizeof(want), "int f(int a, int b) { return ");
+      assert(strncmp(text, want, strlen(want)) == 0 && strcmp(strchr(text, '\n'), strchr(body, '\n')) == 0);
+      free(out);
+    }
+  }
+}
+
 static void test_multiline_source_mutant(void) {
   static const char src[] = "int f(int x) {\n  return x < // why\n         10;\n}\n";
   static const char expr[] = "x < // why\n         10";
@@ -998,6 +1037,7 @@ int main(int argc, char **argv) {
   assert(tmt_runner_exec(NULL, "exit 126", ".", NULL, 5, 1, false, &child) == 0);
   assert(!child.spawn_failed && child.exit_code == 126);
   test_replay_eta();
+  test_margin_type_definition();
   test_multiline_source_mutant();
   test_margin_source_form();
   assert(argc == 2);

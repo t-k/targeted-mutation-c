@@ -155,21 +155,27 @@ if ! translate "$scratch/wrong_operator.c" "$scratch/wrong" "$PAL_KERNELS" >"$sc
   exit 1
 fi
 
-# Broken copies of the policy, one function each: "<function>:<sed command>". The first misses a call after
-# a macro, the second lets the signal mutants run when they are all there is, the last closes a string after
-# three of its four quotes.
+# Broken copies, one function each: "<function>:<sed command>". The first misses a call after a macro, the
+# second lets the signal mutants run when they are all there is, tmt_toml_step closes a string after three of
+# its four quotes. Those named tmt_rt_ are kernels of the runtime, the others decisions of the policy header.
 while IFS=: read -r fn edit; do
-  sed -e "/ $fn(/,/^}/$edit" "$policy_file" > "$scratch/$fn.h"
-  if cmp -s "$policy_file" "$scratch/$fn.h"; then
+  case $fn in
+    tmt_rt_*) original=$source_file kernels=$PAL_KERNELS copy="$scratch/$fn.c" ;;
+    *) original=$policy_file kernels=$PAL_POLICY_KERNELS copy="$scratch/$fn.h" ;;
+  esac
+  sed -e "/ $fn(/,/^}/$edit" "$original" > "$copy"
+  if cmp -s "$original" "$copy"; then
     echo "[pal] ERROR: the broken copy for $fn equals the original: update its sed command" >&2
     exit 1
   fi
-  if ! translate "$scratch/$fn.h" "$scratch/broken_$fn" "$PAL_POLICY_KERNELS" >"$scratch/gate.log"; then
+  if ! translate "$copy" "$scratch/broken_$fn" "$kernels" >"$scratch/gate.log"; then
     echo "[pal] ERROR: the broken copy for $fn did not translate:" >&2
     cat "$scratch/gate.log" >&2
     exit 1
   fi
-  echo "$scratch/broken_$fn Func_$fn fail" >> "$scratch/broken_jobs"
+  module=Func_$fn
+  [ -f "$scratch/broken_$fn/$module.fst" ] || module=FuncImpl_$fn # one with a loop
+  echo "$scratch/broken_$fn $module fail" >> "$scratch/broken_jobs"
 done <<'EOF_BROKEN'
 tmt_signal_use:s/if (called) return true;/if (called) return !idle;/
 tmt_signal_plan:s/^  return TMT_SIGNAL_REFUSE_RUN;/  return TMT_SIGNAL_RUN_ALL;/
@@ -184,6 +190,20 @@ tmt_hex_next:s/if (c >= 'a' \&\& c <= 'f') return code \* 16u + ((uint32_t)c - 8
 tmt_is_scalar_value:s/return code > 57343u;/return code >= 57343u;/
 tmt_toml_state_next:s/if (state == TMT_TOML_ML_BASIC \&\& c == '"' \&\& run >= 3u)/if (state == TMT_TOML_ML_BASIC \&\& c == '"')/
 tmt_toml_step:s/if (run < 5u) return run;/if (run < 5u) return 3u;/
+tmt_profile_has_rule:s/if (rule == TMT_RULE_CMP_MARGIN) return !no_bounds;/if (rule == TMT_RULE_CMP_MARGIN) return true;/
+tmt_strong_mutant:s/if (pointer) return false;/if (pointer) return mode == 1u;/
+tmt_arith_swap:s/if (floating) return TMT_ARITH_SUB;/if (floating) return right_zero ? TMT_ARITH_NONE : TMT_ARITH_SUB;/
+tmt_switch_refusal:s/if (floating) return TMT_SWITCH_FLOATING;/if (floating) return TMT_SWITCH_OK;/
+tmt_switches_fit:s/if (used > limit) return false;/if (used > limit) return true;/
+tmt_probe_shows_change:s/if (rule == TMT_RULE_ARITH_OP) return true;/if (rule == TMT_RULE_ARITH_OP) return false;/
+tmt_rule_is_switched:s/if (rule == TMT_RULE_UNARY_OP) return true;/if (rule == TMT_RULE_BITWISE_OP) return true;/
+tmt_same_span_depth:s/return 1u;/return 2u;/
+tmt_inside_larger_span:s/(a < s || b > e)/(a < s \&\& b > e)/
+tmt_longest_underscores:s/else run = 0u;/else run = 1u;/
+tmt_probe_serves:s/if (site == TMT_RULE_COND_CONST) return made == TMT_RULE_COND_NEGATE;/if (site == TMT_RULE_COND_CONST) return made == TMT_RULE_COND_CONST;/
+tmt_rt_truth_next:s/if (mode == TMT_TRUTH_FLIP || mode == TMT_TRUTH_DROP_NOT)/if (mode == TMT_TRUTH_FLIP || mode == TMT_TRUTH_SKIP)/
+tmt_rt_arith_differs_i64:s/r != 1 \&\& r != -1/r != 1/
+tmt_rt_arith_differs_u64:s/return ((l + r) \& mask) != ((l - r) \& mask)/return l + r != l - r/
 EOF_BROKEN
 
 # Every generated module is proved, the struct layouts included: F* only loads what it is not
