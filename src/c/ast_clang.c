@@ -2572,7 +2572,7 @@ static enum CXChildVisitResult ast_visit_node(CXCursor cursor, CXCursor parent, 
 
   if (ctx->fn.name[0] != '\0' && ctx->fn.no_src_rules == 0) scan_source_rules(ctx, cursor, kind);
 
-  if (ctx->fn.name[0] != '\0' && asks_for_constant(cursor, kind)) {
+  if (ctx->fn.name[0] != '\0' && (asks_for_constant(cursor, kind) || (ctx->cxx && kind == CXCursor_DeclRefExpr))) {
     ctx->fn.no_probe_ctx++;
     g_lc.visitChildren(cursor, ast_visit, ctx);
     ctx->fn.no_probe_ctx--;
