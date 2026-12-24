@@ -7,6 +7,7 @@
 #endif
 
 #include "tmt_internal.h"
+#include "tmt_gate_policy.h"
 
 #include <ctype.h>
 
@@ -23,8 +24,6 @@
  */
 #define BASELINE_PREFIX "# targeted-mutation-c baseline"
 #define BASELINE_HEADER BASELINE_PREFIX " schema 2"
-
-static char *read_fd_all(int fd, size_t *out_len);
 
 /* Validate every line before suppressing any mutants or starting a merge. */
 static int read_baseline(const char *path, bool writing, bool replace, char **out, char *err, size_t cap) {
@@ -151,8 +150,13 @@ int tmt_baseline_write(const char *path, const tmt_mutant_list *mutants,
     snprintf(err, err_cap, "refusing to update baseline: run was incomplete or interrupted");
     return -1;
   }
-  if (stats->total_mutants == 0 || (stats->killed == 0 && stats->survived == 0 && stats->ignored == 0)) {
-    snprintf(err, err_cap, "refusing to overwrite baseline with empty/all-unreached run");
+  bool held = false;
+  for (size_t i = 0; i < mutants->count; i++) held |= tmt_mutant_held_for_signals(&mutants->items[i]);
+  if (!tmt_baseline_may_write(stats->total_mutants, stats->killed, stats->survived, stats->ignored, held,
+                              stats->diagnostic_complete)) {
+    snprintf(err, err_cap, "%s", stats->ignored > 0 || stats->diagnostic_complete
+                                   ? "refusing to update baseline: the run judged no mutant"
+                                   : "refusing to overwrite baseline with empty/all-unreached run");
     return -1;
   }
 
@@ -250,8 +254,7 @@ static bool lock_checkpoint(int fd) {
   }
 }
 
-/* The whole file through fd (NUL-terminated), or NULL */
-static char *read_fd_all(int fd, size_t *out_len) {
+char *read_fd_all(int fd, size_t *out_len) {
   struct stat st;
   if (fstat(fd, &st) != 0 || st.st_size < 0) return NULL;
   size_t cap = (size_t)st.st_size;

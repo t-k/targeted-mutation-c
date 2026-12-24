@@ -20,7 +20,7 @@ DEP_FLAGS = -MMD -MP
 # Test suites run at a time by `make test` (1: one after the other)
 TEST_JOBS ?= $(shell nproc 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || echo 4)
 
-.PHONY: all build test sanitize tsan fuzz-build fuzz-smoke verify-fstar verify-pal verify-tla verify-pict verify-tmc verify-all install uninstall clean
+.PHONY: all build test sanitize tsan fuzz-build fuzz-smoke verify-fstar verify-pal verify-tla verify-pict verify-tmc verify-cbmc check-proved-c verify-all install uninstall clean
 
 all: build
 
@@ -39,7 +39,7 @@ $(BUILD)/tmt_c_rt_core.o: src/runtime/tmt_c_rt_core.c src/runtime/tmt_c_rt.h
 	@mkdir -p $(BUILD)
 	$(CC) $(CFLAGS) $(DEP_FLAGS) -c src/runtime/tmt_c_rt_core.c -o $@
 
-$(BUILD)/%.o: src/c/%.c src/c/tmt_internal.h src/c/tmt_trace_policy.h src/c/tmt_merge_policy.h src/generated/Custard.h $(wildcard src/runtime/*.h)
+$(BUILD)/%.o: src/c/%.c src/c/tmt_internal.h src/c/tmt_trace_policy.h src/c/tmt_merge_policy.h src/c/tmt_gate_policy.h src/generated/Custard.h $(wildcard src/runtime/*.h)
 	@mkdir -p $(BUILD)
 	$(CC) $(CFLAGS) $(DEP_FLAGS) -c $< -o $@
 
@@ -93,11 +93,20 @@ verify-tla:
 verify-pict:
 	sh scripts/verify-pict.sh
 
-verify-all: verify-fstar verify-pal verify-tla verify-pict
+# Bounded checks of new C that PAL cannot hold (needs cbmc)
+verify-cbmc:
+	sh scripts/verify-cbmc.sh
+
+# New C functions need a proof or an entry in verification/unproved-c.tsv
+check-proved-c:
+	python3 tests/test_check_proved_c.py
+	python3 scripts/check-proved-c.py
+
+verify-all: check-proved-c verify-fstar verify-pal verify-cbmc verify-tla verify-pict
 
 # The C unit tests first, then the end-to-end suites side by side (tests/run_tests_parallel.py).
 # test_scan_diag works in a fresh directory under $(BUILD)
-test: build $(BUILD)/test_core $(BUILD)/test_scan_diag $(BUILD)/test_manifest $(BUILD)/test_proc_stop
+test: check-proved-c build $(BUILD)/test_core $(BUILD)/test_scan_diag $(BUILD)/test_manifest $(BUILD)/test_proc_stop
 	./$(BUILD)/test_core
 	./$(BUILD)/test_scan_diag "$$(mktemp -d $(BUILD)/scan-diag-XXXXXX)"
 	./$(BUILD)/test_manifest "$$(mktemp -d $(BUILD)/manifest-XXXXXX)"
@@ -162,7 +171,7 @@ FUZZ_LIB_SRCS = $(filter-out src/c/main.c src/c/campaign.c,$(HOST_SRCS)) src/run
 
 # fuzz_trace includes campaign.c itself to reach its static trace/manifest parsers
 FUZZ_DEPS = fuzz/fuzz_common.h $(HOST_SRCS) $(FUZZ_LIB_SRCS) src/c/tmt_internal.h \
-            src/c/tmt_trace_policy.h src/c/tmt_merge_policy.h src/generated/Custard.h $(wildcard src/runtime/*.h)
+            src/c/tmt_trace_policy.h src/c/tmt_merge_policy.h src/c/tmt_gate_policy.h src/generated/Custard.h $(wildcard src/runtime/*.h)
 build-fuzz/fuzz_trace: fuzz/fuzz_trace.c $(FUZZ_DEPS)
 	@mkdir -p build-fuzz
 	$(FUZZ_CC) $(FUZZ_CFLAGS) fuzz/fuzz_trace.c $(FUZZ_LIB_SRCS) $(LDFLAGS) -o $@

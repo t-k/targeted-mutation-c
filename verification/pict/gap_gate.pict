@@ -1,0 +1,8 @@
+# The exit code of a run by its gap gate and by what else happened
+Command: analyze, write_baseline, baseline
+Flags: none, fail, no_fail, fail_then_no, no_then_fail
+Outcome: clean, gaps, suppressed, low_score, incomplete, error
+Mode: probe, source_only
+
+# --baseline and the baseline command do not go together
+IF [Outcome] = "suppressed" THEN [Command] = "analyze";

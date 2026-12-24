@@ -89,6 +89,7 @@ jobs:
       - uses: actions/checkout@v4.4.0
         with:
           persist-credentials: false
+          fetch-depth: 0 # check-proved-c.py compares the list of unproved functions with main
 
       - name: Download and verify tla2tools.jar
         run: |
@@ -103,4 +104,6 @@ jobs:
         run: TLA2TOOLS_EXE="$RUNNER_TEMP/tla/tla2tools" make verify-tla
 
       - name: Verify toolchain.lock consistency
+        env:
+          UNPROVED_BASE: required
         run: sh scripts/check-toolchain-lock.sh

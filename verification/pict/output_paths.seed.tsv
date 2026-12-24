@@ -1,0 +1,10 @@
+First	Second	Path	Exists	Command
+baseline_out	--json-out	same	no	baseline
+baseline_out	--json-out	same	yes	baseline
+baseline_out	--checkpoint	dot	yes	baseline
+baseline_out	--emit-todos	symlink	yes	baseline
+baseline_out	--json-out	other	no	baseline
+--write-baseline	--baseline	same	yes	analyze
+--write-baseline	--json-out	same	yes	analyze
+--checkpoint	--json-out	same	yes	analyze
+--json-out	--sarif-out	other	no	analyze

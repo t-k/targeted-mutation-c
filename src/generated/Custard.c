@@ -413,6 +413,11 @@ TmtCInterval_obs_u64 TmtCInterval_merge_obs_u64(TmtCInterval_obs_u64 a, TmtCInte
     );
 }
 
+uint32_t TmtCTypes_gate_gaps(bool fail_on_gaps, uint32_t unsuppressed_gaps)
+{
+  return fail_on_gaps ? unsuppressed_gaps : 0U;
+}
+
 uint32_t
 TmtCTypes_compute_exit_code(
   uint32_t interrupted_code,

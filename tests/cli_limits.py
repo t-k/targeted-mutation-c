@@ -5,6 +5,7 @@ Usage: cli_limits.py <tmtc> <scratch dir>
 """
 import json
 import os
+import shutil
 import subprocess
 import sys
 
@@ -226,6 +227,77 @@ assert res.returncode == 0 and json.loads(res.stdout)["summary"]["mutants_total"
     f"clean analyze: rc={res.returncode} {res.stdout[:600]} {res.stderr[-600:]}"
 for name in ("main.c", "Makefile", "app", "x.o", "main.o"):
     os.remove(os.path.join(proj, name))
+# A pr-revert mutant that puts back a call that sends signals does not run: the current text has none.
+# kill is a stub of the test program, which writes down the mutants it ran with
+ran = os.path.join(scratch, "ran.log")
+with open(os.path.join(proj, "sig.c"), "w") as f:
+    f.write("int kill(int, int);\nint sends(int a) { if (a < 3) { (void)kill(0, 0); return 1; } return 0; }\n")
+with open(os.path.join(proj, "sig_test.c"), "w") as f:
+    f.write('#include <stdio.h>\n#include <stdlib.h>\nint sends(int);\nint kill(int a, int b) { (void)a; (void)b; return 0; }\n'
+            'int main(void) {\n  const char *file = getenv("TMT_MUTANT_FILE");\n'
+            '  if (file) { FILE *f = fopen(RAN, "a"); if (f) { fprintf(f, "%s\\n", file); fclose(f); } }\n'
+            '  return !(sends(2) == 1 && sends(4) == 0);\n}\n')
+subprocess.run(git + ["add", "--", "sig.c", "sig_test.c"], cwd=proj, check=True)
+subprocess.run(git + ["commit", "-qm", "sends a signal"], cwd=proj, check=True, capture_output=True)
+with open(os.path.join(proj, "sig.c"), "w") as f:
+    f.write("int sends(int a) { return a < 3; }\n")
+revert = [tmtc, "analyze", "--dir", proj, "--no-config", "--format", "json", "--quiet", "--since", "HEAD", "--undo-changes",
+          "--rule", "pr-revert", "--build-cmd", f"$CC '-DRAN=\"{ran}\"' sig.c sig_test.c -o sig", "--test-cmd", "./sig", "sig.c"]
+res = run(revert)
+assert res.returncode == 1 and "sig.c calls kill()" in res.stderr and not os.path.exists(ran), \
+    f"revert to a signal call: rc={res.returncode} {res.stdout[:600]} {res.stderr[-600:]}"
+# ... nor when git cannot tell what the text was as it is checked, but can when the mutant would run
+fake_bin = os.path.join(scratch, "fake-bin")
+os.makedirs(fake_bin)
+with open(os.path.join(fake_bin, "git"), "w") as f:
+    f.write(f"""#!/bin/sh
+for arg in "$@"; do
+  case $arg in
+    show) mkdir '{scratch}/show-failed' 2>/dev/null && exit 128 ;;
+  esac
+done
+exec '{shutil.which("git")}' "$@"
+""")
+os.chmod(os.path.join(fake_bin, "git"), 0o755)
+res = subprocess.run(revert, capture_output=True, text=True, timeout=600,
+                     env=dict(os.environ, PATH=fake_bin + os.pathsep + os.environ["PATH"]))
+assert os.path.isdir(os.path.join(scratch, "show-failed")), res.stderr[-600:]
+assert res.returncode == 1 and "sig.c cannot be read to check it" in res.stderr and not os.path.exists(ran), \
+    f"revert that cannot be checked: rc={res.returncode} {res.stdout[:600]} {res.stderr[-600:]}"
+res = run(revert + ["--allow-signal-code"])
+assert res.returncode == 2 and open(ran).read().split() == ["sig.c"], \
+    f"revert allowed: rc={res.returncode} {res.stdout[:600]} {res.stderr[-600:]}"
+subprocess.run(["git", "checkout", "-q", "--", "sig.c"], cwd=proj, check=True)
+# A file the change added has no old text to put back: no signal is suspected in it, whether it is the only one
+# or Git fails for another, and below a directory of the repository too
+os.makedirs(os.path.join(proj, "sub"))
+for name in ("new_one.c", os.path.join("sub", "new_two.c")):
+    with open(os.path.join(proj, name), "w") as f:
+        f.write("int fresh(int a) { return a < 3; }\n")
+subprocess.run(git + ["add", "--", "new_one.c", "sub"], cwd=proj, check=True)
+subprocess.run(git + ["commit", "-qm", "new files"], cwd=proj, check=True, capture_output=True)
+with open(os.path.join(proj, "fresh_test.c"), "w") as f:
+    f.write("int fresh(int); int main(void) { return !(fresh(2) == 1 && fresh(4) == 0); }\n")
+for where, source, test in ((proj, "new_one.c", "fresh_test.c"), (os.path.join(proj, "sub"), "new_two.c", "../fresh_test.c")):
+    for rule, codes in ((["--rule", "pr-revert"], (3,)), ([], (2,))):
+        res = run([tmtc, "analyze", "--dir", where, "--no-config", "--format", "json", "--quiet", "--since", "HEAD^", "--undo-changes", *rule,
+                   "--build-cmd", f"$CC {source} {os.path.abspath(os.path.join(where, test))} -o fresh", "--test-cmd", "./fresh", source])
+        found = json.loads(res.stdout)["findings"]
+        assert "signal" not in res.stderr and [m["verdict"] for m in found if m["rule"] == "pr-revert"] == ["non-viable"], \
+            f"added file {source} {rule}: rc={res.returncode} {res.stdout[:900]} {res.stderr[-600:]}"
+        assert rule or res.returncode in codes, f"added file {source}: rc={res.returncode} {res.stderr[-600:]}"
+# ... but when Git cannot list the old revision either, nothing is known of it
+with open(os.path.join(fake_bin, "git"), "w") as f:
+    f.write(f"""#!/bin/sh
+for arg in "$@"; do
+  case $arg in show|ls-tree) exit 128 ;; esac
+done
+exec '{shutil.which("git")}' "$@"
+""")
+res = subprocess.run([tmtc, "analyze", "--dir", proj, "--no-config", "--format", "json", "--quiet", "--since", "HEAD^", "--undo-changes",
+                      "--rule", "pr-revert", "--build-cmd", "$CC new_one.c fresh_test.c -o fresh", "--test-cmd", "./fresh", "new_one.c"],
+                     capture_output=True, text=True, timeout=600, env=dict(os.environ, PATH=fake_bin + os.pathsep + os.environ["PATH"]))
+assert res.returncode == 1 and "new_one.c cannot be read to check it" in res.stderr, f"git fails: rc={res.returncode} {res.stderr[-600:]}"
 big = os.path.join(scratch, "big")
 os.makedirs(big)
 with open(os.path.join(big, "y.c"), "w") as f:

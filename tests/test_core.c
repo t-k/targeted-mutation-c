@@ -47,6 +47,8 @@ static void test_types_and_exit_codes(void) {
   assert(TmtCTypes_compute_exit_code(0, false, 0, 1, false, false) == 2);
   assert(TmtCTypes_compute_exit_code(0, false, 0, 0, true, false) == 2);
   assert(TmtCTypes_compute_exit_code(0, false, 0, 0, false, false) == 0);
+  assert(TmtCTypes_gate_gaps(true, 7) == 7 && TmtCTypes_gate_gaps(true, 0) == 0);
+  assert(TmtCTypes_gate_gaps(false, 7) == 0 && TmtCTypes_gate_gaps(false, UINT32_MAX) == 0);
 }
 
 static void test_rank_and_parse(void) {

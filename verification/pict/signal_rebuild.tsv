@@ -1,0 +1,16 @@
+Text	Compiler	After	Unit	Allow
+same	wrapped	kept	itself	no
+harmless	wrapped	kept	itself	no
+call	wrapped	kept	itself	no
+call	wrapped	put_back	itself	no
+call	falls_back	put_back	itself	no
+call	direct	kept	itself	no
+call	wrapped	put_back	included	no
+call	wrapped	kept	itself	yes
+nul	wrapped	put_back	itself	no
+nul	direct	kept	itself	no
+same	direct	kept	included	yes
+harmless	falls_back	put_back	included	yes
+same	falls_back	put_back	included	no
+nul	falls_back	kept	included	yes
+harmless	direct	kept	included	yes

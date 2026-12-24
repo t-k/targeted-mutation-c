@@ -1,0 +1,11 @@
+Before	Call	LineEnd
+statement	call	lf
+endif	call	lf
+ifdef	call	lf
+if_number	call	lf
+statement	indirect	lf
+statement	spliced	lf
+separator	call	lf
+macro	call	lf
+same_name	pointer	lf
+define_continued	call	crlf

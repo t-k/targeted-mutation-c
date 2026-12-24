@@ -14,6 +14,7 @@ static void print_help(void) {
     "Targeted mutation testing for C with an F*/Pulse + C-with-PAL verified core.\n\n"
     "Usage:\n"
     "  targeted-mutation-c [analyze] --build-cmd <CMD> --test-cmd <CMD> [options] [paths...]\n"
+    "  targeted-mutation-c baseline --out <FILE> --build-cmd <CMD> --test-cmd <CMD> [options] [paths...]\n"
     "  targeted-mutation-c list [options] [files...]\n"
     "  targeted-mutation-c explain <ID|FILE:LINE|FILE> [--from <REPORT>]\n"
     "  targeted-mutation-c --list-rules | --version | --help (-h)\n\n"
@@ -63,12 +64,17 @@ static void print_help(void) {
     "  --allow-concurrent-runs       Run while another analyze runs in the same project (only when their\n"
     "                                builds write different outputs; a second run stops by default)\n"
     "  --baseline <FILE>             Suppress known gaps from baseline\n"
-    "  --write-baseline <FILE>       Write/merge baseline (refused on incomplete runs)\n"
+    "  --write-baseline <FILE>       Write/merge baseline (refused on incomplete runs). baseline --out <FILE> does\n"
+    "                                the same and exits 0 with gaps\n"
     "  --checkpoint <FILE>           Crash-recoverable JSONL checkpoint\n"
     "  --shard <K/N>                 Deterministic shard K of N\n"
     "  --format <FMT>                text | json | jsonl | sarif | markdown | html\n"
     "  --out <FILE> / --json-out <F> Write report to file\n"
     "  --emit-todos <FILE>           Emit markdown TODO checklist (no overwrite)\n"
+    "  --fail-on-gaps / --no-fail-on-gaps  Exit 2 when gaps are left (default) / 0 (errors still exit 1, an\n"
+    "                                incomplete run 3, a score below --min-score 2)\n"
+    "  --allow-signal-code           Also run mutants of files that send signals (kill, raise, ...), ignored by\n"
+    "                                default: one may end every process of this user. Only in a VM or container\n"
     "  --min-score <PCT>             Fail with exit 2 if score < PCT (0 to 100)\n"
     "  --progress / -q, --quiet      Periodic stderr progress including setup, even when redirected\n"
     "                                (5s vs default 15s; TMT_PROGRESS_INTERVAL_SEC=0 disables it) / quiet\n\n"
@@ -124,6 +130,18 @@ static void print_rules(void) {
   for (uint32_t r = 1; r <= TMT_RULE_MACRO_SWAP; r++) {
     printf("%2u  %-22s  %s\n", r, tmt_rule_name(r), r <= 4 ? "targeted" : "full");
   }
+}
+
+/* The build and the tests may have linked two of the files to write into one since the run began: a report
+   would then replace the checkpoint, the baseline or another report. Writes none of them, and the report to
+   standard output. False when that happened */
+static bool outputs_still_apart(tmt_config *cfg) {
+  char err[512];
+  if (tmt_config_check_outputs(cfg, err, sizeof(err)) == 0) return true;
+  fprintf(stderr, "targeted-mutation-c: error: since the run began, %s: no report is written to a file\n", err);
+  cfg->out_path[0] = cfg->json_out[0] = cfg->jsonl_out[0] = cfg->sarif_out[0] = '\0';
+  cfg->markdown_out[0] = cfg->html_out[0] = cfg->emit_todos_path[0] = '\0';
+  return false;
 }
 
 int main(int argc, char **argv) {
@@ -188,6 +206,11 @@ int main(int argc, char **argv) {
     fprintf(stderr, "targeted-mutation-c: %s\n", err);
     return 1;
   }
+  if (tmt_config_check_outputs(&base_cfg, err, sizeof(err)) != 0) {
+    /* Nothing is run or written, a report of the error neither */
+    fprintf(stderr, "targeted-mutation-c: %s\n", err);
+    return 1;
+  }
   tmt_candidates_free(&cfg); /* of the first pass */
   cfg = base_cfg;
   /* --candidate and --candidates-from choose for analyze alone */
@@ -235,6 +258,7 @@ int main(int argc, char **argv) {
     /* 128 + the signal, for SIGHUP and SIGQUIT too: the verified exit code kernel knows 130 and 143 */
     if (stats.interrupted && stats.interrupted_code > 128u) rc = (int)stats.interrupted_code;
     tmt_runner_unplace_private_tmpdirs();
+    if (!outputs_still_apart(&cfg) && !stats.interrupted) rc = 1;
     if (tmt_report_write_all(&cfg, &mutants, &stats) != 0 && rc == 0) rc = 1;
     tmt_tmp_snapshot_report(tmp_before, cfg.quiet ? NULL : stderr);
     char left[1100] = "";

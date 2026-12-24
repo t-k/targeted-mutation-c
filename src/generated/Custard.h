@@ -150,6 +150,8 @@ TmtCInterval_synthesize_u64(uint32_t op, uint64_t k, TmtCInterval_obs_u64 obs);
 TmtCInterval_obs_u64
 TmtCInterval_merge_obs_u64(TmtCInterval_obs_u64 a, TmtCInterval_obs_u64 b);
 
+uint32_t TmtCTypes_gate_gaps(bool fail_on_gaps, uint32_t unsuppressed_gaps);
+
 uint32_t
 TmtCTypes_compute_exit_code(
   uint32_t interrupted_code,

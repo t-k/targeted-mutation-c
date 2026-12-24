@@ -24,6 +24,51 @@ static void seed_mutants(tmt_mutant_list *list) {
   }
 }
 
+static bool same_call(const char *a, const char *b) {
+  return a && b ? strcmp(a, b) == 0 : a == b;
+}
+
+/* The signal call found in a source does not depend on where its lines are continued, nor on a directive
+   that ends before it */
+static void check_signal_call(const char *text, size_t at) {
+  static const char directive[] = "#endif\n";
+  const char *call = tmt_source_signal_call(text);
+  const size_t len = strlen(text), head = sizeof(directive) - 1;
+  char *other = malloc(head + len + 3);
+  if (!other) abort();
+  memcpy(other, directive, head);
+  memcpy(other + head, text, len + 1);
+  if (!same_call(call, tmt_source_signal_call(other))) abort();
+
+  at %= len + 1;
+  size_t before = at; /* past a backslash and blanks, or within \r\n, the new line would end another line */
+  while (before > 0 && strchr(" \t\v\f", text[before - 1])) before--;
+  if ((before == 0 || text[before - 1] != '\\') && !(at > 0 && text[at - 1] == '\r' && text[at] == '\n')) {
+    memcpy(other, text, at);
+    memcpy(other + at, "\\\n", 2);
+    memcpy(other + at + 2, text + at, len - at + 1);
+    if (!same_call(call, tmt_source_signal_call(other))) abort();
+  }
+  free(other);
+}
+
+/* Whatever stands in the record of the compiles: it says "no signal" of a site only by a line of its own that
+   covers it, and never when the text after a whole line is damaged */
+static void check_compile_record(const uint8_t *data, size_t size) {
+  static const char line[] = "00000000000000ab\t00000000\t00000001\t-\ta.c\n";
+  const size_t head = sizeof(line) - 1;
+  char *text = malloc(head + size + 1);
+  if (!text) abort();
+  memcpy(text, line, head);
+  if (size) memcpy(text + head, data, size);
+  text[head + size] = '\0';
+  const tmt_compile_checks with = { text, head + size, 0xab }, alone = { text + head, size, 0xab };
+  const bool damaged = size && (memchr(data, 0, size) || data[size - 1] != '\n');
+  if (damaged && (!tmt_compiled_signal_call(&with, "a.c", 0) || !tmt_compiled_signal_call(&alone, "a.c", 0))) abort();
+  if (!tmt_compiled_signal_call(&alone, "a.c", 0) && !strstr(text + head, "\t-\ta.c\n")) abort();
+  free(text);
+}
+
 int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
   const char *dir = fuzz_scratch_dir();
   char path[640], scan_dir[640], scan_path[700];
@@ -55,8 +100,9 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
     (void)tmt_candidate_matches(&cfg, "0123456789abcdef");
   }
   tmt_candidates_free(&cfg);
+  check_compile_record(data, size);
   char *text = fuzz_dup_cstr(data, size);
-  (void)tmt_source_signal_call(text);
+  check_signal_call(text, size > 1 ? (size_t)data[0] * 256 + data[size - 1] : 0);
   free(text);
 
   tmt_scan_summary sum;

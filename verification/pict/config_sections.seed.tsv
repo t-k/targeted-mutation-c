@@ -1,0 +1,17 @@
+Section	Tool	Top	Body	After
+none	rust	key	key	none
+own	rust	none	key	none
+own	rust	key	key	none
+foreign	rust	key	key	none
+foreign	go	none	unknown_key	own
+foreign	rust	none	header_in_array	own
+foreign	rust	none	header_in_string	own
+foreign	ts	none	unclosed	own
+unknown	rust	none	key	none
+own_nested	rust	none	key	none
+foreign	rust	none	four_quotes	own
+foreign	rust	none	five_quotes	own
+foreign_quoted	rust	key	key	own
+end_dot	rust	none	key	none
+two_dots	go	none	key	none
+two_words	python	none	key	none

@@ -341,6 +341,8 @@ typedef struct tmt_config_s {
   bool show_killed;
   bool show_non_viable;
   bool ignore_likely_equivalent;
+  bool fail_on_gaps;       /* a complete run with unsuppressed gaps exits 2 (the default) */
+  bool allow_signal_code;  /* also run the mutants of code that sends signals */
   bool fail_on_empty;
   bool fail_on_parse_error;
   bool require_reached;
@@ -621,10 +623,35 @@ int tmt_candidates_load(tmt_config *cfg, const char *path, char *err, size_t err
 void tmt_candidates_free(tmt_config *cfg);
 bool tmt_candidate_matches(const tmt_config *cfg, const char *id);
 void tmt_candidates_warn_unmatched(const tmt_config *cfg);
-/* The first function that sends a signal the C text calls, or NULL */
+/* The first function that sends a signal the C text calls or takes the address of, or NULL. What is unclear
+   counts. "": the text could not be checked (no memory), which counts too */
 const char *tmt_source_signal_call(const char *src);
-void tmt_warn_signal_targets(const char *abs_proj, const tmt_mutant_list *mutants);
+/* The same for a text read from a file; "" also for NULL and for a text with a NUL byte */
+const char *tmt_text_signal_call(const char *text, size_t len);
+/* Mark the mutants of every file that sends signals as ignored, so that none of them runs, and say so
+   on stderr (with --allow-signal-code, only warn). since_rev: what a pr-revert mutant reverts to.
+   compiled: what tmt-cc found in the sources as it compiled them (NULL: it compiled none).
+   Returns TMT_SIGNAL_* (tmt_gate_policy.h); for TMT_SIGNAL_REFUSE_RUN, err says why. */
+typedef struct tmt_compile_checks_s {
+  const char *text; /* of TMT_SIGNAL_SOURCES, NUL-terminated; NULL: it is not there, or cannot be read */
+  size_t len;
+  uint64_t build_id;
+} tmt_compile_checks;
+uint32_t tmt_refuse_signal_targets(const tmt_config *cfg, const char *abs_proj, const tmt_compile_checks *compiled,
+                                   tmt_mutant_list *mutants, char *err, size_t err_cap);
+/* What the text of the file called when tmt-cc compiled it, in any object of the build, or NULL. "" when the
+   records do not tell: they are damaged, or none speaks of the object that holds the site */
+const char *tmt_compiled_signal_call(const tmt_compile_checks *compiled, const char *file, uint32_t site_id);
+/* Whether the mutant was ignored by tmt_refuse_signal_targets, not by a tmt:ignore */
+bool tmt_mutant_held_for_signals(const tmt_mutant *m);
+/* In the work directory: a line for each source tmt-cc compiled with probes and each of its ranges of site IDs,
+   "build id, first ID, number of IDs, call, file", so that a check that left no record is not taken for one that
+   found nothing. The call: "-" for none, "?" for a text that could not be checked */
+#define TMT_SIGNAL_SOURCES "signal-sources.log"
+#define TMT_SIGNAL_RECORD_FMT "%016" PRIx64 "\t%08" PRIx32 "\t%08" PRIx32 "\t%s\t%s\n"
 int tmt_cli_parse(int argc, char **argv, tmt_config *cfg, char *err, size_t err_cap);
+/* Refuses (-1) a command line in which two options name one file to write, however the path is spelled */
+int tmt_config_check_outputs(const tmt_config *cfg, char *err, size_t err_cap);
 
 /* runner.c */
 typedef struct {
@@ -746,6 +773,8 @@ int tmt_runner_exec_build(tmt_setup_progress *phase, tmt_compile_list *list, con
                           double kill_grace_sec, bool network_none, tmt_proc_result *out);
 
 /* baseline.c */
+/* The whole of a regular file through fd (NUL-terminated), or NULL */
+char *read_fd_all(int fd, size_t *out_len);
 int tmt_baseline_validate_write_target(const char *path, bool replace, char *err, size_t err_cap);
 int tmt_baseline_apply(const char *path, tmt_mutant_list *mutants, char *err, size_t err_cap);
 int tmt_baseline_write(const char *path, const tmt_mutant_list *mutants,
@@ -757,6 +786,10 @@ int tmt_checkpoint_append(const char *path, const char *fp, const tmt_mutant *m)
 /* source_replay.c */
 int tmt_git_apply_since(tmt_config *cfg, const char *abs_proj,
                         tmt_mutant_list *undo_mutants, char *err, size_t err_cap);
+/* A project file as it was at a revision (git show), or NULL */
+char *tmt_git_file_at(const char *abs_proj, const char *rev, const char *rel_file, size_t *out_len);
+/* Whether Git tells that the revision holds no such file. False also when Git fails: that tells nothing */
+bool tmt_git_file_absent(const char *abs_proj, const char *rev, const char *rel_file);
 /* Call once the project's build outputs exist (after the baseline), before any source replay */
 void tmt_source_replay_outputs_built(void);
 /* Build and test the unmutated project in a build copy (clone_exclude applied). Source mutants are

@@ -1,0 +1,10 @@
+# What the build of a copy (--source-only) does to the mutated source after tmtc has checked it
+# Text: what it adds; Compiler: how it compiles; After: whether it puts the old text back when it has compiled
+Text: same, harmless, call, nul
+Compiler: wrapped, direct, falls_back
+After: kept, put_back
+Unit: itself, included
+Allow: no, yes
+
+# A compiler that is not run as $CC, and the old text back after it: nothing is left to see (README.md)
+IF [Compiler] = "direct" THEN [After] = "kept";

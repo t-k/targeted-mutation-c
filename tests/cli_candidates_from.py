@@ -276,13 +276,25 @@ class Candidates(unittest.TestCase):
                     self.assertEqual(got.stderr.count("PID namespace"), 1)
                 else:
                     self.assertNotIn("PID namespace", got.stderr)
-        # analyze says so too (signal 0 to itself), and only for a file that has a selected mutant
+        # analyze runs them when told to (signal 0 to itself), and names only a file that has a selected mutant
         (self.proj / "sig.c").write_text(
             "#define _POSIX_C_SOURCE 200809L\n#include <signal.h>\n#include <unistd.h>\nint f(int a) { return a < 3 ? kill(getpid(), 0) : 1; }\n")
         (self.proj / "sig_test.c").write_text("int f(int); int main(void) { return 0; }\n")
-        got = self.analyze("sig", "--format", "json", "--quiet")
+        got = self.analyze("sig", "--format", "json", "--quiet", "--allow-signal-code")
         self.assertTrue(self.judged(got))
         self.assertIn("sig.c calls kill()", got.stderr)
+        got = self.analyze("sig", "--format", "json", "--quiet")
+        self.assertEqual(got.returncode, 1, got)
+        self.assertEqual({m["verdict"] for m in json.loads(got.stdout)["findings"]}, {"ignored"})
+        # what this report ignored is judged by the run in a VM that takes it over, and by no other
+        report = self.write(got.stdout, "held.json")
+        held = {m["id"] for m in json.loads(got.stdout)["findings"]}
+        got = self.analyze("sig", "--format", "json", "--quiet", "--allow-signal-code", "--candidates-from", report)
+        self.assertEqual(set(self.judged(got)), held)
+        self.assertNotIn("ignored", self.judged(got).values())
+        got = self.analyze("sig", "--format", "json", "--quiet", "--candidates-from", report)
+        self.assertIn(f"{len(held)} ", got.stderr)
+        self.assertIn("--allow-signal-code", got.stderr)
         got = self.analyze("sig", "--format", "json", "--candidate", STALE)
         self.assertNotIn("PID namespace", got.stderr)
 

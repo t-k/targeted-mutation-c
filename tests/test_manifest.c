@@ -563,7 +563,434 @@ static void test_inconclusive_runs(void) {
   tmt_mutant_list_free(&list);
 }
 
+/* What counts as sending a signal in the text of a file. A miss lets a mutant loose on every process of
+   the user, so what is unclear counts */
+static void test_signal_calls(void) {
+  static const struct { const char *text, *call; } cases[] = {
+    { "void f(int p) { kill(p, 9); }", "kill" },
+    { "void f(int p) { killpg(p, 9); }", "killpg" },
+    { "void f(void) { raise(9); }", "raise" },
+    { "void f(void) { gsignal(9); }", "gsignal" },
+    { "void f(int t) { pthread_kill(t, 9); }", "pthread_kill" },
+    { "void f(int t) { tkill(t, 9); }", "tkill" },
+    { "void f(int t) { tgkill(1, t, 9); }", "tgkill" },
+    { "void f(int t) { pthread_sigqueue(t, 9, v); }", "pthread_sigqueue" },
+    { "void f(int t) { syscall(SYS_kill, t, 9); }", "kill" },
+    { "void f(int t) { syscall(__NR_tgkill, 1, t, 9); }", "tgkill" },
+    { "void f(int t) { syscall(SYS_rt_sigqueueinfo, t, 9, 0); }", "rt_sigqueueinfo" },
+    { "void f(int t) { syscall(SYS_rt_tgsigqueueinfo, 1, t, 9, 0); }", "rt_tgsigqueueinfo" },
+    { "void f(int t) { syscall(SYS_getpid); }", NULL },
+    { "void f(int t) { syscall(SYS_, t); }", NULL },
+    /* the address of the function */
+    { "int (*send)(int, int) = kill;", "kill" },
+    { "struct ops o = { .stop = kill };", "kill" },
+    { "struct ops o = { kill, 0 };", "kill" },
+    { "void f(void) { use(&kill); }", "kill" },
+    { "void f(void) { use(1, kill); }", "kill" },
+    { "void f(int a) { g = a ? kill : mock; }", "kill" },
+    { "void f(int a) { g = a ? mock : kill; }", "kill" },
+    { "send_fn f(void) { return kill; }", "kill" },
+    { "void f(void) { g = (send_fn)kill; }", "kill" },
+    { "void f(void) { g = kill + 0; }", "kill" },
+    { "void f(void) { g = *kill; }", "kill" },
+    { "void f(struct s *o) { o->kill = kill; }", "kill" },
+    { "#define SEND kill\n", "kill" },
+    { "#define SEND(p) kill(p, 9)\n", "kill" },
+    { "#define SEND kill", "kill" },
+    { "int (*send)(int, int) = kill", "kill" },
+    { "void f(void) { g = rt_tgsigqueueinfo; }", "rt_tgsigqueueinfo" },
+    { "void f(void) { (void)kill; }", NULL },
+    /* called through its address */
+    { "void f(int p) { (*kill)(p, 9); }", "kill" },
+    { "void f(int p) { (**kill)(p, 9); }", "kill" },
+    { "void f(int p) { (&kill)(p, 9); }", "kill" },
+    { "void f(int p) { (kill)(p, 9); }", "kill" },
+    { "void f(int p) { return (*kill)(p, 9); }", "kill" },
+    { "void f(int p) { (1 ? kill : 0)(p, 9); }", "kill" },
+    { "void f(int p) { _Generic(p, int: kill)(p, 9); }", "kill" },
+    /* after a preprocessor line */
+    { "void f(int p) {\n#ifdef LOG\n  log_it();\n#endif\n  kill(p, 9);\n}", "kill" },
+    { "void f(int p) {\n#ifdef HAVE_KILL\n  kill(p, 9);\n#endif\n}", "kill" },
+    { "void f(int p) {\n#ifndef NO_KILL\n  kill(p, 9);\n#endif\n}", "kill" },
+    { "void f(int p) {\n#if 1\n  kill(p, 9);\n#endif\n}", "kill" },
+    { "void f(int p) {\n#if defined X\n  kill(p, 9);\n#endif\n}", "kill" },
+    { "void f(int p) {\n#if X > \\\n  Y\n  kill(p, 9);\n#endif\n}", "kill" },
+    { "void f(int p) {\n#if X\n#elif Y\n  kill(p, 9);\n#endif\n}", "kill" },
+    { "void f(int p) {\n#if X\n#else\n  kill(p, 9);\n#endif\n}", "kill" },
+    { "void f(int p) {\n#undef X\n  kill(p, 9);\n}", "kill" },
+    { "void f(int p) {\n#pragma once\n  kill(p, 9);\n}", "kill" },
+    { "void f(int p) {\n#pragma pack(push) \\\n  int\n  kill(p, 9);\n}", "kill" },
+    { "void f(int p) {\n#include \"x.h\"\n  kill(p, 9);\n}", "kill" },
+    { "void f(int p) {\n#include <sys/x>\n  kill(p, 9);\n}", "kill" },
+    { "void f(int p) {\n#line 3\n  kill(p, 9);\n}", "kill" },
+    { "void f(int p) {\n#error don't\n  kill(p, 9);\n}", "kill" },
+    { "void f(int p) {\n#\n  kill(p, 9);\n}", "kill" },
+    { "void f(int p) {\n#endif /* X\n */\n  kill(p, 9);\n}", "kill" },
+    { "void f(int p) {\n#endif // int\n  kill(p, 9);\n}", "kill" },
+    { "void f(int p) {\n#define T int\n  kill(p, 9);\n}", "kill" },
+    { "void f(int p) {\n#define T\n  kill(p, 9);\n}", "kill" },
+    { "void f(int p) {\n  /* a */ # /* b */ ifdef X\n  kill(p, 9);\n}", "kill" },
+    { "void f(int p) {\n%:ifdef X\n  kill(p, 9);\n}", "kill" },
+    { "void f(int p) {\r\n#ifdef X\r\n  kill(p, 9);\r\n}", "kill" },
+    { "void f(int t) {\n#ifdef X\n  syscall(\n#endif\n  SYS_kill, t, 9);\n}", "kill" },
+    { "#endif\nkill(p, 9);", "kill" },
+    { "x = g ?\n#ifdef X\nkill : mock;", "kill" },
+    { "uint8_t kill\n#ifdef X\n(p, 9);", "kill" },
+    { "#pragma omp parallel if(kill(p, 9))\n", "kill" },
+    { "#pragma weak send = kill\n", "kill" },
+    { "#ifdef kill\n#endif\n#undef kill\n#include <sys/kill.h>\n#if defined(kill)\n#endif\n", NULL },
+    /* the body of a macro */
+    { "#define SEND \\\n  kill\n", "kill" },
+    { "#define SEND(p) do { \\\n  x(); \\\n  kill(p, 9); \\\n} while (0)\n", "kill" },
+    { "#define SEND ::kill\n", "kill" },
+    { "#define SEND WRAP kill\n", "kill" },
+    { "#define SEND wrap kill\n", "kill" },
+    { "#define SEND /*\n*/ kill\n", "kill" },
+    { "#define SEND (void)kill\n", "kill" },
+    { "%:define SEND kill\n", "kill" },
+    { "# define SEND kill\n", "kill" },
+    { "#define SEND(x) x##_y kill\n", "kill" },
+    { "#define kill(p, s) stub(p, s)\n", NULL },
+    { "#define kill stub\n", NULL },
+    { "#define STOP(p) (p)->kill(p)\n", NULL },
+    { "#define KILL_DECL int kill(int, int);\n", NULL },
+    { "#define SEND\nint kill(int, int);", NULL },
+    /* a line that goes on */
+    { "void f(int p) { ki\\\nll(p, 9); }", "kill" },
+    { "void f(int p) { ki\\\r\nll(p, 9); }", "kill" },
+    { "void f(int p) { ki\\ \t\nll(p, 9); }", "kill" },
+    { "void f(int p) { k\\\ni\\\nl\\\nl(p, 9); }", "kill" },
+    { "// a comment \\\nkill(1, 9);\n", NULL },
+    { "const char *s = \"a \\\n kill(1, 9)\";", NULL },
+    { "void f(int p) { // ends\\\\n\nkill(p, 9); }", "kill" },
+    { "void f(int p) { s = \"\\\\\"; kill(p, 9); }", "kill" },
+    { "void f(int p) { \"open\\\\\nkill(p, 9); }", NULL }, /* a line that goes on, inside the string */
+    { "void f(int p) { \"open\nkill(p, 9); }", "kill" },
+    /* digit separators and character constants */
+    { "void f(int p) { if (p > 1'000) kill(p, 9); }", "kill" },
+    { "void f(int p) { if (p > 0xff'ff'00) kill(p, 9); }", "kill" },
+    { "void f(int p) { if (p > 1.0'1 && x) kill(p, 9); }", "kill" },
+    { "void f(int p) { if (p > '\\'') kill(p, 9); }", "kill" },
+    { "void f(int p) { if (p > L'\"') kill(p, 9); }", "kill" },
+    { "void f(int p) { c = 1 'kill(p, 9)'; }", NULL },
+    /* a macro in front */
+    { "void f(int p) { IGNORE_RESULT kill(p, 9); }", "kill" },
+    { "void f(int p) { ignore_result kill(p, 9); }", "kill" },
+    { "void f(int p) { RETURN kill; }", "kill" },
+    { "pid_t kill(int, int);", "kill" }, /* pid_t may be a macro too */
+    /* C++ */
+    { "void f(int p) { ::kill(p, 9); }", "kill" },
+    { "int f(int p) { return ::kill(p, 9); }", "kill" },
+    { "void f(int p) { IGNORE ::kill(p, 9); }", "kill" },
+    { "void f(int p) { x = p ? 1 : ::kill(p, 9); }", "kill" },
+    { "void f() { std::raise(9); }", "raise" },
+    { "bool f(int p) { return p > 1 and kill(p, 9); }", "kill" },
+    { "bool f(int p) { return not kill(p, 9); }", "kill" },
+    { "bool f(int p) { return bool(kill(p, 0)); }", "kill" },
+    { "int f(int p) { return::kill(p, 0); }", "kill" },
+    { "void f(int p) { if (p) g(); else::kill(p, 0); }", "kill" },
+    { "void f(int p) { do::kill(p, 0); while (0); }", "kill" },
+    { "void f(int p) { switch (p) { case::kill(1, 0): ; } }", "kill" },
+    { "void f(int p) { IGNORE::kill(p, 9); }", "kill" },
+    { "namespace other { using ::kill; } void f(int p) { other::kill(p, 0); }", "kill" },
+    { "using::kill;", "kill" },
+    { "void f(int p) { other::kill(p, 0); }", "kill" }, /* the using may stand in a header */
+    { "void f(int p) { a::b::kill(p, 0); }", "kill" },
+    { "void f(int p) { x = (int)other::kill(p, 0); }", "kill" },
+    { "void f(void) { send = other::kill; }", "kill" },
+    { "void f(void) { send = &other::kill; }", "kill" },
+    { "#define SEND other::kill\n", "kill" },
+    { "void f(int p) { Foo::kill(p); }", "kill" }, /* a static member is not told apart */
+    { "void f() { std::raise (9); std::string s; }", "raise" },
+    { "void Process::kill() { done = true; }", NULL },
+    { "int Process::kill(int sig) { return sig; }", NULL },
+    { "struct Kill { static void kill(); }; void Kill::kill() {}", NULL },
+    { "void f(Process &p) { p.kill(); }", NULL },
+    { "void f(Process *p) { p->raise(); }", NULL },
+    { "void f(int p) { while (p-->kill(p, 9)); }", "kill" },
+    { "void f(int p) { g(p...kill(p, 9)); }", "kill" },
+    { "auto s = R\"(\n/*\n)\"; void f(int p) { kill(p, 9); }", "kill" },
+    { "auto s = u8R\"x(\n)\" \" /*\n)x\"; void f(int p) { kill(p, 9); }", "kill" },
+    { "auto s = R\"(kill(1, 9))\";", NULL },
+    { "#define R\nchar *s = R\"(\"; void f(int p) { kill(p, 9); } // )\"", "kill" }, /* C: R is a macro */
+    /* other things of that name */
+    { "int kill(int, int);", NULL },
+    { "extern int raise(int sig);", NULL },
+    { "static void kill(struct x *p) { p->done = 1; }", NULL },
+    { "struct x *kill(int);", NULL },
+    { "char *kill(int);", NULL },
+    { "int (kill)(int, int);", NULL },
+    { "struct ops { int (*kill)(int, int); void (*raise)(int); };", NULL },
+    { "struct ops { struct x *kill; uint8_t raise; enum e tkill; };", NULL },
+    { "struct kill { int a; }; struct kill *p;", NULL },
+    { "void f(void) { goto kill; kill: return; }", NULL },
+    { "struct s { int raise; }; int f(struct s *p) { return p->raise + 1; }", NULL },
+    { "int f(void) { return overkill(1) + kill_all(2) + SIGKILL; }", NULL },
+    { "/* kill(1, 9) */ // raise(9)\nconst char *s = \"kill(1, 9)\";", NULL },
+    { "", NULL },
+    { "\\", NULL },
+    { "#", NULL },
+    { "#define", NULL },
+    /* a variable or a constant of that name is not told apart from the function: another scope may use
+       the function */
+    { "bool kill; void f(void) { if (kill) g(kill); kill = false; }", "kill" },
+    { "void f(bool kill) { g(kill); }", "kill" },
+    { "enum act { spare, kill }; int f(int a) { return g(a, kill); }", "kill" },
+    { "struct o { int kill; }; int (*send)(int, int) = kill;", "kill" },
+    { "void f(int kill) {} void g(void) { send = kill; }", "kill" },
+    { "void f(void) { bool kill; } void g(void) { send = kill; }", "kill" },
+    { "enum act { kill_it, kill }; void f(int p) { kill(p, 9); }", "kill" },
+    { "bool raise; void f(int p) { kill(p, 9); }", "kill" },
+    { "void f(bool kill) { (kill)(1, 9); }", "kill" },
+    { "void f(bool kill) { syscall(SYS_kill, kill, 9); }", "kill" },
+    { "int f(int a, int *m) { return a ? m[1] : kill(1, 9); }", "kill" },
+    { "enum act a; struct ops o = { kill, 0 };", "kill" },
+  };
+  for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+    const char *got = tmt_source_signal_call(cases[i].text);
+    if (!got != !cases[i].call || (got && strcmp(got, cases[i].call) != 0)) {
+      fprintf(stderr, "'%s': %s, expected %s\n", cases[i].text, got ? got : "none", cases[i].call ? cases[i].call : "none");
+      assert(0);
+    }
+  }
+}
+
+/* What stands before a call on lines of its own does not hide it, wherever the call stands (the rows of
+   verification/pict/signal_text.tsv cross these with the forms of the call) */
+static void test_signal_text_table(void) {
+  static const struct { const char *name, *text; } before[] = {
+    { "statement", "x = 1;" }, { "ifdef", "#ifdef KILL" }, { "if_number", "#if 1" }, { "else", "#else" },
+    { "endif", "#endif" }, { "undef", "#undef X" }, { "pragma", "#pragma GCC int" }, { "include", "#include <a.h>" },
+    { "define", "#define X int" }, { "define_continued", "#define X \\\n  int" }, { "comment", "// it's" },
+    { "separator", "if (p > 1'000)" }, { "macro", "IGNORE_RESULT" }, { "same_name", "{ int kill; }" },
+  }, call[] = {
+    { "call", "kill(p, 9);" }, { "indirect", "(*kill)(p, 9);" }, { "parenthesized", "(kill)(p, 9);" },
+    { "spliced", "ki\\\nll(p, 9);" }, { "pointer", "send = kill;" }, { "number", "syscall(SYS_kill, p, 9);" },
+    { "global", "::kill(p, 9);" }, { "scoped", "other::kill(p, 9);" }, { "after_return", "return::kill(p, 9);" },
+    { "spaced", "kill /* a */\n (p, 9);" },
+  }, line_end[] = { { "lf", "\n" }, { "crlf", "\r\n" } };
+  FILE *table = fopen("verification/pict/signal_text.tsv", "r");
+  assert(table);
+  char row[200], names[3][40], text[600];
+  assert(fgets(row, sizeof(row), table));
+  int rows = 0;
+  while (fgets(row, sizeof(row), table)) {
+    assert(sscanf(row, "%39s %39s %39s", names[0], names[1], names[2]) == 3);
+    size_t b = 0, c = 0, e = 0;
+    while (b < sizeof(before) / sizeof(before[0]) && strcmp(before[b].name, names[0]) != 0) b++;
+    while (c < sizeof(call) / sizeof(call[0]) && strcmp(call[c].name, names[1]) != 0) c++;
+    while (e < 2 && strcmp(line_end[e].name, names[2]) != 0) e++;
+    assert(b < sizeof(before) / sizeof(before[0]) && c < sizeof(call) / sizeof(call[0]) && e < 2);
+    size_t n = 0;
+    const char *parts[] = { "void f(int p) {\n", before[b].text, "\n", call[c].text, "\n}\n" };
+    for (size_t i = 0; i < sizeof(parts) / sizeof(parts[0]); i++) {
+      for (const char *s = parts[i]; *s; s++) {
+        if (*s == '\n' && e == 1) text[n++] = '\r';
+        text[n++] = *s;
+        assert(n + 2 < sizeof(text));
+      }
+    }
+    text[n] = '\0';
+    const char *got = tmt_source_signal_call(text);
+    if (!got || strcmp(got, "kill") != 0) {
+      fprintf(stderr, "%s: nothing found in '%s'\n", row, text);
+      assert(0);
+    }
+    rows++;
+  }
+  fclose(table);
+  assert(rows > 100);
+}
+
+/* A file that cannot be read is refused like one that sends signals; what tmt:ignore covers does not count */
+static void test_signal_targets(const char *dir) {
+  static const struct { const char *name, *text; size_t len; const char *detail; } files[] = {
+    { "plain.c", "int f(int a) { return a < 3; }\n", 31, NULL }, /* first: the files after it are checked too */
+    { "gone.c", NULL, 0, "signal code: the file cannot be checked (--allow-signal-code)" },
+    { "nul.c", "int f;\0kill(1, 9);\n", 20, "signal code: the file cannot be checked (--allow-signal-code)" },
+    { "sends.c", "void f(int p) { raise(p); }\n", 28, "signal code: the file calls raise() (--allow-signal-code)" },
+  };
+  enum { FILES = sizeof(files) / sizeof(files[0]) };
+  char path[700], root[PATH_MAX], err[512] = "";
+  assert(realpath(dir, root));
+  for (int i = 0; i < FILES; i++) {
+    snprintf(path, sizeof(path), "%s/%s", dir, files[i].name);
+    if (files[i].text) assert(tmt_write_file_atomic(path, files[i].text, files[i].len) == 0);
+  }
+  static tmt_config cfg;
+  tmt_config_init_defaults(&cfg);
+  /* One mutant or two of a file, a relative or an absolute path, with and without a mutant that may run */
+  for (int row = 0; row < 16; row++) {
+    const bool allow = row & 1, with_plain = row & 2, absolute = row & 4;
+    const int each = row & 8 ? 2 : 1;
+    cfg.allow_signal_code = allow;
+    tmt_mutant items[2 * FILES];
+    memset(items, 0, sizeof(items));
+    for (int i = 0; i < each * FILES; i++) {
+      const char *name = files[i / each].name;
+      if (absolute) assert((size_t)snprintf(items[i].file, sizeof(items[i].file), "%s/%s", root, name) < sizeof(items[i].file));
+      else snprintf(items[i].file, sizeof(items[i].file), "%s", name);
+      if (!files[i / each].detail && !with_plain) items[i].verdict = TMT_V_IGNORED;
+    }
+    tmt_mutant_list list = { items, (size_t)(each * FILES), (size_t)(each * FILES) };
+    const uint32_t want = allow ? TMT_SIGNAL_RUN_ALL : with_plain ? TMT_SIGNAL_SKIP_SOME : TMT_SIGNAL_REFUSE_RUN;
+    /* list passes no buffer: it has nothing to refuse */
+    if (row < 8) assert(tmt_refuse_signal_targets(&cfg, absolute ? "/nowhere" : dir, NULL, &list, err, sizeof(err)) == want);
+    else assert(tmt_refuse_signal_targets(&cfg, absolute ? "/nowhere" : dir, NULL, &list, NULL, 0) == want);
+    for (int i = 0; i < each * FILES; i++) {
+      const char *detail = files[i / each].detail;
+      const bool refused = detail && !allow;
+      assert(items[i].verdict == (refused || (!detail && !with_plain) ? TMT_V_IGNORED : 0u));
+      assert(!items[i].suppressed == !refused);
+      assert(strcmp(items[i].detail, refused ? detail : "") == 0);
+      assert(strcmp(items[i].evidence, refused ? "static" : "") == 0);
+    }
+    if (row < 8 && want == TMT_SIGNAL_REFUSE_RUN) assert(strstr(err, "all 3 mutants") && strstr(err, "gone.c cannot be read"));
+    else assert(!err[0]);
+    err[0] = '\0';
+  }
+  /* A path too long to open */
+  char deep[PATH_MAX];
+  memset(deep, 'd', sizeof(deep));
+  deep[0] = '/';
+  deep[sizeof(deep) - 1] = '\0';
+  cfg.allow_signal_code = false;
+  tmt_mutant one;
+  memset(&one, 0, sizeof(one));
+  snprintf(one.file, sizeof(one.file), "plain.c");
+  tmt_mutant_list list = { &one, 1, 1 };
+  assert(tmt_refuse_signal_targets(&cfg, deep, NULL, &list, NULL, 0) == TMT_SIGNAL_REFUSE_RUN && one.verdict == TMT_V_IGNORED);
+}
+
+/* The record tmt-cc leaves of each compile. Whatever is wrong with it, it does not say "no signal" */
+static void test_compile_records(const char *dir) {
+#define REC(id, first, count, call, file) id "\t" first "\t" count "\t" call "\t" file "\n"
+#define ID "00000000000000ab"
+#define OTHER_ID "00000000000000ac"
+  static const char whole[] = REC(ID, "00000000", "00000003", "-", "a.c") REC(ID, "80000000", "00000002", "-", "a.c")
+                              REC(ID, "00000003", "00000001", "kill", "b.c");
+  static const char *const unknown = "";
+  static const struct { const char *text; const char *file; uint32_t site; const char *call; } cases[] = {
+    { whole, "a.c", 0, NULL }, { whole, "a.c", 2, NULL }, { whole, "a.c", 0x80000001u, NULL },
+    { whole, "a.c", 3, "" }, { whole, "a.c", 0x80000002u, "" }, { whole, "a.c", 0x7fffffffu, "" },
+    { whole, "b.c", 3, "kill" }, { whole, "b.c", 9, "kill" }, { whole, "c.c", 0, "" }, { whole, "a.", 0, "" },
+    { NULL, "a.c", 0, "" }, { "", "a.c", 0, "" }, { "\n", "a.c", 0, "" },
+    /* another build in the same work directory */
+    { REC(OTHER_ID, "00000000", "00000001", "kill", "a.c") REC(ID, "00000000", "00000001", "-", "a.c"), "a.c", 0, NULL },
+    { REC(OTHER_ID, "00000000", "00000001", "-", "a.c"), "a.c", 0, "" },
+    /* a second object of the file whose text was another one, and one whose record is gone */
+    { REC(ID, "00000000", "00000001", "-", "a.c") REC(ID, "00000001", "00000001", "raise", "a.c"), "a.c", 0, "raise" },
+    { REC(ID, "00000000", "00000001", "-", "a.c"), "a.c", 1, "" },
+    { REC(ID, "00000000", "00000001", "?", "a.c"), "a.c", 0, "" },
+    { REC(ID, "00000000", "00000000", "-", "a.c"), "a.c", 0, "" },
+    { REC(ID, "fffffffe", "00000002", "-", "a.c"), "a.c", 0xffffffffu, NULL },
+    { REC(ID, "fffffffe", "00000002", "-", "a.c"), "a.c", 0, "" },
+    { REC(ID, "00000000", "00000001", "-", "a dir/a.c"), "a dir/a.c", 0, NULL },
+    /* a damaged line, also one of another file: it may have been this one's */
+    { REC(ID, "00000000", "00000001", "-", "a.c") REC(ID, "00000001", "00000001", "stop", "b.c"), "a.c", 0, "" },
+    { REC(ID, "00000000", "00000001", "-", "a.c") REC(ID, "00000001", "00000001", "-", ""), "a.c", 0, "" },
+    { REC(ID, "00000000", "00000001", "-", "a.c") REC(ID, "1", "00000001", "-", "b.c"), "a.c", 0, "" },
+    { REC(ID, "00000000", "00000001", "-", "a.c") REC(ID, "0000000G", "00000001", "-", "b.c"), "a.c", 0, "" },
+    { REC(ID, "00000000", "00000001", "-", "a.c") "\n", "a.c", 0, "" },
+    { REC(ID, "00000000", "00000001", "-", "a.c") ID "\tkill\tb.c\n", "a.c", 0, "" }, /* the lines of an older tmtc */
+  };
+  for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+    const tmt_compile_checks checks = { cases[i].text, cases[i].text ? strlen(cases[i].text) : 0, 0xab };
+    const char *got = tmt_compiled_signal_call(&checks, cases[i].file, cases[i].site), *want = cases[i].call;
+    if (!got != !want || (got && strcmp(got, want) != 0)) {
+      fprintf(stderr, "record %zu, %s:%u: %s, expected %s\n", i, cases[i].file, cases[i].site, got ? got : "none", want ? want : "none");
+      assert(0);
+    }
+  }
+  /* Cut after every byte, and with a NUL at every place: never "no signal" where the whole record is not */
+  char text[sizeof(whole)];
+  const size_t len = sizeof(whole) - 1, first_line = strcspn(whole, "\n") + 1, second_line = first_line * 2;
+  for (size_t cut = 0; cut <= len; cut++) {
+    memcpy(text, whole, cut);
+    text[cut] = '\0';
+    const tmt_compile_checks checks = { text, cut, 0xab };
+    const bool lines = cut == first_line || cut == second_line || cut == len;
+    const char *got = tmt_compiled_signal_call(&checks, "a.c", 0);
+    assert(lines ? !got : got && !got[0]);
+    got = tmt_compiled_signal_call(&checks, "b.c", 3);
+    assert(got && strcmp(got, cut == len ? "kill" : unknown) == 0);
+    if (cut == len) break;
+    memcpy(text, whole, sizeof(whole));
+    text[cut] = '\0';
+    const tmt_compile_checks holed = { text, len, 0xab };
+    got = tmt_compiled_signal_call(&holed, "a.c", 0);
+    assert(got && !got[0]);
+  }
+  /* The targets: a source with no record is refused, one read by tmtc itself (a header, a pr-revert) needs none */
+  char path[700];
+  snprintf(path, sizeof(path), "%s/recorded.c", dir);
+  assert(tmt_write_file_atomic(path, "int f;\n", 7) == 0);
+  static tmt_config cfg;
+  tmt_config_init_defaults(&cfg);
+  static const char record[] = REC(ID, "00000000", "00000001", "-", "recorded.c");
+  const tmt_compile_checks good = { record, sizeof(record) - 1, 0xab }, gone = { NULL, 0, 0xab };
+  for (int row = 0; row < 8; row++) {
+    const bool lost = row & 1, direct = row & 2, copy = row & 4; /* copy: a second object without a record */
+    tmt_mutant items[3];
+    memset(items, 0, sizeof(items));
+    for (int i = 0; i < 3; i++) {
+      snprintf(items[i].file, sizeof(items[i].file), "recorded.c");
+      items[i].probe_eligible = !direct;
+      items[i].site_id = direct ? TMT_RT_MAX_SITES : copy && i == 2 ? 1 : 0;
+    }
+    tmt_mutant_list list = { items, 3, 3 };
+    const bool refused = !direct && (lost || copy);
+    assert(tmt_refuse_signal_targets(&cfg, dir, lost ? &gone : &good, &list, NULL, 0) ==
+           (refused ? TMT_SIGNAL_REFUSE_RUN : TMT_SIGNAL_RUN_ALL));
+    for (int i = 0; i < 3; i++) {
+      assert(tmt_mutant_held_for_signals(&items[i]) == refused);
+      assert(!refused || strstr(items[i].detail, "no whole record"));
+    }
+  }
+#undef REC
+#undef ID
+#undef OTHER_ID
+}
+
+/* When a run that judged nothing may write a baseline: only when a tmt:ignore covers every mutant */
+static void test_baseline_of_an_unjudged_run(const char *dir) {
+  char path[700], err[256];
+  snprintf(path, sizeof(path), "%s/kept.tsv", dir);
+  static const char kept[] = "# targeted-mutation-c baseline schema 2\nBLV2\t0123456789abcdef\ta.c\tf\tcmp-boundary\ta\tb\tbaseline\n";
+  static const uint32_t others[] = { TMT_V_KILLED, TMT_V_INPUT_GAP, TMT_V_IGNORED, TMT_V_UNREACHED, TMT_V_NON_VIABLE };
+  for (size_t other = 0; other < sizeof(others) / sizeof(others[0]); other++) {
+    for (int row = 0; row < 16; row++) {
+      const bool signal_code = row & 1, diagnostic = row & 2, replace = row & 4, none = row & 8;
+      assert(tmt_write_file_atomic(path, kept, sizeof(kept) - 1) == 0);
+      tmt_mutant items[2];
+      memset(items, 0, sizeof(items));
+      snprintf(items[0].id, sizeof(items[0].id), "0123456789abcdef");
+      snprintf(items[0].detail, sizeof(items[0].detail), "%s", signal_code ? "signal code: the file calls kill()" : "a reason");
+      items[0].verdict = TMT_V_IGNORED;
+      snprintf(items[1].id, sizeof(items[1].id), "fedcba9876543210");
+      items[1].verdict = others[other];
+      tmt_mutant_list list = { items, none ? 0 : 2, 2 };
+      tmt_stats stats;
+      memset(&stats, 0, sizeof(stats));
+      stats.diagnostic_complete = diagnostic;
+      compute_stats(&list, &stats);
+      const bool judged = others[other] == TMT_V_KILLED || others[other] == TMT_V_INPUT_GAP;
+      const bool writes = !none && (judged || (others[other] == TMT_V_IGNORED && !signal_code && !diagnostic));
+      assert((tmt_baseline_write(path, &list, replace, &stats, err, sizeof(err)) == 0) == writes);
+      size_t len = 0;
+      char *now = tmt_read_file(path, &len);
+      assert(now);
+      /* Without --replace-baseline the entry of a mutant that was not judged stays */
+      assert((strstr(now, "BLV2\t0123456789abcdef\t") != NULL) == (!writes || !replace));
+      assert(writes || (len == sizeof(kept) - 1 && memcmp(now, kept, len) == 0));
+      free(now);
+    }
+  }
+}
+
 int main(int argc, char **argv) {
+  test_signal_calls();
+  test_signal_text_table();
   test_slow_baseline_note_and_exit_filter();
   tmt_proc_result child;
   assert(tmt_runner_exec(NULL, "true", "/dev/null/missing", NULL, 5, 1, false, &child) != 0);
@@ -575,6 +1002,9 @@ int main(int argc, char **argv) {
   test_margin_source_form();
   assert(argc == 2);
   const char *dir = argv[1];
+  test_signal_targets(dir);
+  test_compile_records(dir);
+  test_baseline_of_an_unjudged_run(dir);
   test_source_mutant_key();
   test_sidecar_sites(dir);
   test_environment_fingerprint();

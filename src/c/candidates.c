@@ -5,15 +5,19 @@
 #endif
 
 #include "tmt_internal.h"
+#include "tmt_gate_policy.h"
 
 #include <ctype.h>
 #include <errno.h>
+#include <inttypes.h>
 #include <limits.h>
 #include <stdlib.h>
 #include <string.h>
 
 #define ID_MAX (sizeof(((tmt_candidate *)0)->prefix) - 1)
 #define REPORT_DEPTH_MAX 64
+/* How the detail of a mutant starts that is ignored because its file sends signals */
+#define SIGNAL_DETAIL "signal code: "
 
 static int add_candidate(tmt_config *cfg, const char *prefix, size_t len) {
   if (cfg->candidate_count == cfg->candidate_cap) {
@@ -88,6 +92,7 @@ typedef struct report_reader_s {
   const char *p; /* NUL-terminated */
   tmt_config *cfg;
   size_t findings, selected;
+  size_t held;     /* findings ignored as code that sends signals, and not selected */
   const char *end; /* of the last object at the root */
   bool summary;    /* the object at the root is a jsonl summary */
   bool has_total;  /* the summary says how many findings follow */
@@ -176,15 +181,21 @@ static uint32_t verdict_of(json_text name) {
   return 0;
 }
 
-static bool take_finding(report_reader *r, json_text id, json_text verdict_name) {
+static bool take_finding(report_reader *r, json_text id, json_text verdict_name, json_text detail) {
   r->findings++;
   const uint32_t verdict = verdict_of(verdict_name);
   if (!id.at || id.len != ID_MAX || !is_id_prefix(id.at, id.len) || !verdict) {
     r->why = "has a finding without an ID and a verdict of tmtc";
     return false;
   }
-  /* Another suite changes none of these; whatever else there is was left open */
-  if (verdict == TMT_V_KILLED || verdict == TMT_V_IGNORED || verdict == TMT_V_NON_VIABLE) return true;
+  /* Another suite changes none of these; whatever else there is was left open. What was ignored only
+     because it sends signals is open to a run that may judge it */
+  const size_t held = strlen(SIGNAL_DETAIL);
+  const bool signal_code = verdict == TMT_V_IGNORED && detail.at && detail.len >= held &&
+                           memcmp(detail.at, SIGNAL_DETAIL, held) == 0;
+  if (signal_code && !r->cfg->allow_signal_code) r->held++;
+  if (verdict == TMT_V_KILLED || verdict == TMT_V_NON_VIABLE) return true;
+  if (verdict == TMT_V_IGNORED && !(signal_code && r->cfg->allow_signal_code)) return true;
   if (add_candidate(r->cfg, id.at, id.len) != 0) {
     r->why = "does not fit in memory";
     return false;
@@ -207,7 +218,7 @@ static bool read_array(report_reader *r, report_place place, int depth) {
 }
 
 static bool read_object(report_reader *r, report_place place, int depth) {
-  json_text id = {0}, verdict = {0}, type = {0};
+  json_text id = {0}, verdict = {0}, type = {0}, detail = {0};
   bool has_id = false, has_verdict = false, has_type = false, has_findings = false, has_total = false;
   unsigned long long total = 0;
   r->p++;
@@ -240,7 +251,7 @@ static bool read_object(report_reader *r, report_place place, int depth) {
       total = has_total || !isdigit((unsigned char)*r->p) ? ULLONG_MAX : strtoull(r->p, &end, 10);
       has_total = true;
     }
-    json_text *into = is_id ? &id : is_verdict ? &verdict : is_type ? &type : NULL;
+    json_text *into = is_id ? &id : is_verdict ? &verdict : is_type ? &type : text_is(key, "detail") ? &detail : NULL;
     if (into && *r->p == '"') {
       if (!read_string(r, into)) return false;
       skip_ws(r);
@@ -262,7 +273,7 @@ static bool read_object(report_reader *r, report_place place, int depth) {
     r->total = total;
     return true;
   }
-  return take_finding(r, id, verdict);
+  return take_finding(r, id, verdict, detail);
 }
 
 /* One value and the space around it */
@@ -275,7 +286,7 @@ static bool read_value(report_reader *r, report_place place, int depth) {
   if (*r->p == '{') {
     ok = read_object(r, place, depth);
   } else if (place == PLACE_FINDING) {
-    ok = take_finding(r, (json_text){0}, (json_text){0});
+    ok = take_finding(r, (json_text){0}, (json_text){0}, (json_text){0});
   } else if (*r->p == '[') {
     ok = read_array(r, place, depth);
   } else {
@@ -312,6 +323,12 @@ static int load_report(tmt_config *cfg, const char *path, const char *buf, char 
   if (!cfg->quiet) {
     fprintf(stderr, "[tmtc] --candidates-from: selected %zu of %zu mutants, all but the killed, ignored and "
                     "non-viable ones\n", r.selected, r.findings);
+  }
+  if (r.held) {
+    /* With --quiet too, as when they were held back: this run does not judge them either */
+    fprintf(stderr, "targeted-mutation-c: warning: --candidates-from: %zu mutants the report ignores as code that sends "
+                    "signals are left out; --allow-signal-code selects them, only in a VM or container with its own PID "
+                    "namespace\n", r.held);
   }
   return 0;
 }
@@ -395,6 +412,10 @@ void tmt_candidates_warn_unmatched(const tmt_config *cfg) {
 
 /* ---- Targets that send signals ---- */
 
+/* What a text that cannot be checked is taken to call: it is refused like one that sends signals. UNRECORDED:
+   the text that was compiled, of which tmt-cc left no whole record */
+static const char UNREADABLE[] = "", UNRECORDED[] = "";
+
 typedef struct c_token_s {
   const char *at;
   size_t len; /* 0 at the end; a string or character literal is one token */
@@ -408,11 +429,52 @@ static bool token_is(c_token t, const char *want) {
   return t.len == strlen(want) && memcmp(t.at, want, t.len) == 0;
 }
 
-/* The next token from *p on, comments left out; moves *p past it */
-static c_token next_token(const char **p) {
+/* Whether the token is one of the words of a list that ends with NULL */
+static bool token_among(c_token t, const char *const *words) {
+  while (*words && !token_is(t, *words)) words++;
+  return *words != NULL;
+}
+
+/* The text as the compiler takes it apart: a line that ends with a backslash (GCC and Clang allow blanks
+   after it) goes on with the next one, and \r\n or a lone \r ends a line like \n. NULL without memory */
+static char *join_lines(const char *src) {
+  char *text = malloc(strlen(src) + 1);
+  if (!text) return NULL;
+  size_t n = 0;
+  for (const char *s = src; *s;) {
+    const char *end = s;
+    if (*s == '\\') end += 1 + strspn(s + 1, " \t\v\f");
+    if (*end != '\n' && *end != '\r') {
+      text[n++] = *s++;
+      continue;
+    }
+    if (end == s) text[n++] = '\n';
+    s = end + (end[0] == '\r' && end[1] == '\n' ? 2 : 1);
+  }
+  text[n] = '\0';
+  return text;
+}
+
+/* The end of a raw string of C++ from its quote on, R"mark( ... )mark"; NULL when it is none */
+static const char *raw_string_end(const char *quote) {
+  const char *mark = quote + 1;
+  const size_t len = strcspn(mark, "() \\\"\t\v\f\n");
+  if (len > 16 || mark[len] != '(') return NULL;
+  for (const char *s = strchr(mark, ')'); s; s = strchr(s + 1, ')')) {
+    if (strncmp(s + 1, mark, len) == 0 && s[1 + len] == '"') return s + len + 2;
+  }
+  return NULL;
+}
+
+/* The next token of a text of join_lines from *p on, comments left out; moves *p past it. *new_line is set
+   when a line ends before it (a line end in a comment ends no directive). raw: R"( starts a raw string */
+static c_token next_token(const char **p, bool raw, bool *new_line) {
+  static const char *const raw_prefixes[] = { "R", "LR", "uR", "UR", "u8R", NULL };
   const char *s = *p;
   for (;;) {
-    while (isspace((unsigned char)*s)) s++;
+    for (; isspace((unsigned char)*s); s++) {
+      if (*s == '\n') *new_line = true;
+    }
     if (s[0] == '/' && s[1] == '/') {
       s += strcspn(s, "\n");
     } else if (s[0] == '/' && s[1] == '*') {
@@ -425,11 +487,20 @@ static c_token next_token(const char **p) {
   const char *start = s;
   if (*s == '"' || *s == '\'') {
     s++;
-    while (*s && *s != *start && *s != '\n') s += s[0] == '\\' && s[1] ? 2 : 1;
-    if (*s) s++;
+    while (*s && *s != *start && *s != '\n') s += s[0] == '\\' && s[1] && s[1] != '\n' ? 2 : 1;
+    if (*s == *start) s++;
+  } else if (isdigit((unsigned char)*s)) {
+    /* 1'000 of C23 and C++14 */
+    while (is_word_char(*s) || (*s == '\'' && is_word_char(s[1]))) s++;
   } else if (is_word_char(*s)) {
     while (is_word_char(*s)) s++;
-  } else if (s[0] == '-' && s[1] == '>') {
+    const char *end = raw && *s == '"' && token_among((c_token){ start, (size_t)(s - start) }, raw_prefixes)
+                        ? raw_string_end(s) : NULL;
+    if (end) {
+      start = s;
+      s = end;
+    }
+  } else if (s[0] == '-' && (s[1] == '>' || s[1] == '-')) {
     s += 2;
   } else if (*s) {
     s++;
@@ -438,52 +509,292 @@ static c_token next_token(const char **p) {
   return (c_token){ start, (size_t)(s - start) };
 }
 
-/* `int kill(`: a word before the name makes it a declaration, but for the few that start an expression */
-static bool starts_declaration(c_token before) {
-  return before.len && is_word_char(*before.at) && !token_is(before, "return") && !token_is(before, "else") &&
-         !token_is(before, "do");
+static bool is_name(c_token t) {
+  return t.len && is_word_char(*t.at) && !isdigit((unsigned char)*t.at);
+}
+
+/* A name with a small letter in it that no expression follows, as a type has and a macro rarely has */
+static bool is_type_like(c_token t) {
+  static const char *const before_expression[] = { "return", "else", "do", "case", "and", "or", "not", "throw", "co_return",
+                                                   "co_yield", "co_await", "__extension__", NULL };
+  if (!is_name(t) || token_among(t, before_expression)) return false;
+  for (size_t i = 0; i < t.len; i++) {
+    if (islower((unsigned char)t.at[i])) return true;
+  }
+  return false;
+}
+
+/* A keyword that only a declaration has in front of a name (goto: a label) */
+static bool declares(c_token t) {
+  static const char *const words[] = {
+    "void", "bool", "_Bool", "char", "short", "int", "long", "signed", "unsigned", "float", "double", "const", "volatile",
+    "static", "extern", "inline", "__inline", "__inline__", "register", "typedef", "struct", "union", "enum", "goto", NULL,
+  };
+  return token_among(t, words);
+}
+
+static bool token_in(c_token t, const char *punctuation) {
+  return t.len == 1 && strchr(punctuation, *t.at) != NULL;
+}
+
+/* Whether the name between these tokens is one a declaration gives, whatever the names around it are:
+   int kill, struct x kill, int *kill, struct x *kill, int (kill), int (*kill), void Foo::kill. before: the
+   latest first */
+static bool is_declared(const c_token before[4], c_token after) {
+  static const char *const tags[] = { "struct", "union", "enum", NULL };
+  const bool pointer = token_in(before[0], "*&");
+  /* Without a blank: in `int x ::kill` as macros may leave it, the name is the global one */
+  const bool scoped = token_is(before[0], ":") && token_is(before[1], ":") && is_name(before[2]) &&
+                      before[2].at + before[2].len == before[1].at;
+  if (scoped) return declares(before[3]);
+  if (declares(before[0]) || (is_name(before[0]) && token_among(before[1], tags))) return true;
+  if (pointer && (declares(before[1]) || (is_name(before[1]) && token_among(before[2], tags)))) return true;
+  if (!token_is(after, ")")) return false; /* int(kill(p, 9)) of C++ converts what the call returns */
+  return token_is(before[0], "(") ? declares(before[1]) : pointer && token_is(before[1], "(") && declares(before[2]);
+}
+
+static const char *const signal_calls[] = {
+  "kill", "killpg", "tkill", "tgkill", "pthread_kill", "raise", "gsignal", "sigqueue", "pthread_sigqueue",
+  "pidfd_send_signal", "rt_sigqueueinfo", "rt_tgsigqueueinfo", NULL,
+};
+
+/* The function of signal_calls a word names, itself or by the number of its system call; NULL for none */
+static const char *signal_call_named(c_token word) {
+  static const char *const prefixes[] = { "SYS_", "__NR_" };
+  for (size_t i = 0; i < sizeof(prefixes) / sizeof(prefixes[0]); i++) {
+    const size_t len = strlen(prefixes[i]);
+    if (word.len <= len || memcmp(word.at, prefixes[i], len) != 0) continue;
+    word.at += len;
+    word.len -= len;
+    break;
+  }
+  size_t k = 0;
+  while (signal_calls[k] && !token_is(word, signal_calls[k])) k++;
+  return signal_calls[k];
+}
+
+/* Whether the name before `rest`, in code or in the body of a macro, can send a signal there: gathers what
+   tmt_signal_use judges */
+static bool name_sends_signal(const c_token before[4], const char *rest, bool raw, bool in_macro) {
+  bool new_line = false;
+  const c_token after = next_token(&rest, raw, &new_line);
+  /* a...kill is no member */
+  const bool member = token_is(before[0], "->") || (token_is(before[0], ".") && !token_is(before[1], "."));
+  /* What follows a directive between the name and its arguments is not looked for */
+  const bool called = token_is(after, "(") || (new_line && token_in(after, "#%"));
+  const bool label = token_in(before[0], ";{}") && token_is(after, ":");
+  const bool discarded = token_is(before[0], ")") && token_is(before[1], "void") && token_is(before[2], "(");
+  return tmt_signal_use(member, is_declared(before, after), in_macro, called,
+                        is_type_like(before[0]) || label || discarded);
+}
+
+/* Where a token stands. A directive lasts to the end of its line */
+typedef enum { IN_CODE, IN_MACRO, IN_DIRECTIVE } text_place;
+
+/* Reads the name of a directive after its #, and the name of the macro that it defines */
+static text_place read_directive(const char **p, bool raw) {
+  const char *ahead = *p;
+  bool new_line = false;
+  const c_token name = next_token(&ahead, raw, &new_line);
+  if (new_line || !name.len) return IN_DIRECTIVE;
+  *p = ahead;
+  if (token_is(name, "pragma")) return IN_CODE; /* its text may be code: omp parallel if(...) */
+  if (!token_is(name, "define")) return IN_DIRECTIVE;
+  if (next_token(&ahead, raw, &new_line).len && !new_line) *p = ahead;
+  return IN_MACRO;
+}
+
+/* tmt_source_signal_call for a text of join_lines */
+static const char *first_signal_call(const char *text, bool raw) {
+  text_place place = IN_CODE;
+  c_token before[4] = { { 0 } }; /* the last tokens of the code, or of the directive; the latest first */
+  bool new_line = true, directive = false;
+  for (const char *p = text;; new_line = false) {
+    const c_token word = next_token(&p, raw, &new_line);
+    if (!word.len) return NULL;
+    if (new_line) {
+      const bool hash = token_is(word, "#") || (token_is(word, "%") && *p == ':');
+      /* The tokens before a directive, and its own, say nothing about those after its line */
+      if (directive || hash) memset(before, 0, sizeof(before));
+      directive = hash;
+      place = IN_CODE;
+      if (hash) {
+        if (*word.at == '%') p++;
+        place = read_directive(&p, raw);
+        continue;
+      }
+    }
+    const char *call = place == IN_DIRECTIVE ? NULL : signal_call_named(word);
+    if (call && name_sends_signal(before, p, raw, place == IN_MACRO)) return call;
+    before[3] = before[2];
+    before[2] = before[1];
+    before[1] = before[0];
+    before[0] = word;
+  }
 }
 
 const char *tmt_source_signal_call(const char *src) {
-  static const char *const calls[] = { "kill", "killpg", "tgkill", "sigqueue", "pidfd_send_signal" };
-  c_token before = {0};
-  for (const char *p = src;;) {
-    const c_token word = next_token(&p);
-    if (!word.len) return NULL;
-    const char *name = NULL;
-    for (size_t i = 0; i < sizeof(calls) / sizeof(calls[0]); i++) {
-      if (token_is(word, calls[i])) name = calls[i];
-    }
-    if (name && !token_is(before, ".") && !token_is(before, "->") && !starts_declaration(before)) {
-      const char *ahead = p;
-      c_token after = next_token(&ahead);
-      if (token_is(before, "(") && token_is(after, ")")) after = next_token(&ahead); /* (kill)(pid, 9) */
-      if (token_is(after, "(")) return name;
-    }
-    before = word;
-  }
+  char *text = join_lines(src);
+  if (!text) return UNREADABLE;
+  const char *call = first_signal_call(text, false);
+  /* R"( starts a raw string in C++ and GNU C, and is a macro and a string in C: read both ways */
+  if (!call && strstr(text, "R\"")) call = first_signal_call(text, true);
+  free(text);
+  return call;
 }
 
-void tmt_warn_signal_targets(const char *abs_proj, const tmt_mutant_list *mutants) {
-  const char *last = "";
-  for (size_t i = 0; i < mutants->count; i++) {
-    const char *file = mutants->items[i].file;
-    if (strcmp(file, last) == 0) continue; /* the mutants of a file stand together */
-    last = file;
-    char path[PATH_MAX];
-    int n = file[0] == '/' ? snprintf(path, sizeof(path), "%s", file)
-                           : snprintf(path, sizeof(path), "%s/%s", abs_proj, file);
-    if (n < 0 || (size_t)n >= sizeof(path)) continue;
-    char *src = tmt_read_file(path, NULL);
-    if (!src) continue;
-    const char *call = tmt_source_signal_call(src);
-    free(src);
-    if (!call) continue;
-    char clean[600];
-    tmt_sanitize_terminal(file, clean, sizeof(clean));
-    /* With --quiet too: such a mutant has ended a login session */
-    fprintf(stderr,
-            "targeted-mutation-c: warning: %s calls %s(): a mutant of it may signal processes outside the test, up to "
-            "all of this user's; run analyze in a VM or container with its own PID namespace\n", clean, call);
+const char *tmt_text_signal_call(const char *text, size_t len) {
+  /* A NUL byte would end the search before the end of the text */
+  return text && strlen(text) == len ? tmt_source_signal_call(text) : UNREADABLE;
+}
+
+static const char *signal_call_in_file(const char *abs_proj, const char *file) {
+  char path[PATH_MAX];
+  int n = file[0] == '/' ? snprintf(path, sizeof(path), "%s", file) : snprintf(path, sizeof(path), "%s/%s", abs_proj, file);
+  if (n < 0 || (size_t)n >= sizeof(path)) return UNREADABLE;
+  size_t len = 0;
+  char *src = tmt_read_file(path, &len);
+  const char *call = tmt_text_signal_call(src, len);
+  free(src);
+  return call;
+}
+
+/* What the file a pr-revert mutant puts back calls: the change may have taken the call out. Git that
+   cannot show the old text now may show it when the mutant runs; a file the change added has none to put back */
+static const char *signal_call_before(const tmt_config *cfg, const char *abs_proj, const char *file) {
+  size_t len = 0;
+  char *src = tmt_git_file_at(abs_proj, cfg->since_rev, file, &len);
+  const char *call = !src && tmt_git_file_absent(abs_proj, cfg->since_rev, file) ? NULL : tmt_text_signal_call(src, len);
+  free(src);
+  return call;
+}
+
+/* One line of TMT_SIGNAL_SOURCES */
+typedef struct signal_record_s {
+  uint64_t build_id;
+  uint32_t first, count; /* the site IDs it speaks of */
+  const char *call;      /* NULL: none */
+  const char *file;
+  size_t file_len;
+} signal_record;
+
+/* Eight hex digits, all of a number as the record writes it, or half of it; moves *p past them */
+static bool read_record_hex(const char **p, uint32_t *value) {
+  *value = 0;
+  for (int i = 0; i < 8; i++, (*p)++) {
+    if (!isxdigit((unsigned char)**p)) return false;
+    *value = tmt_hex_next(*value, (uint8_t)**p);
   }
+  return true;
+}
+
+/* False unless the line is one that tmt-cc writes; end: its \n */
+static bool read_signal_record(const char *line, const char *end, signal_record *r) {
+  uint32_t high, low;
+  if (!read_record_hex(&line, &high) || !read_record_hex(&line, &low) || *line++ != '\t' ||
+      !read_record_hex(&line, &r->first) || *line++ != '\t' || !read_record_hex(&line, &r->count) || *line++ != '\t') return false;
+  r->build_id = (uint64_t)high << 32 | low;
+  const c_token call = { line, strcspn(line, "\t\n") };
+  r->file = line + call.len + 1;
+  if (call.at[call.len] != '\t' || r->file >= end) return false;
+  r->file_len = (size_t)(end - r->file);
+  r->call = token_is(call, "?") ? UNREADABLE : signal_call_named(call);
+  return r->call || token_is(call, "-");
+}
+
+const char *tmt_compiled_signal_call(const tmt_compile_checks *compiled, const char *file, uint32_t site_id) {
+  if (!compiled->text || strlen(compiled->text) != compiled->len) return UNRECORDED;
+  const char *call = NULL;
+  bool recorded = false;
+  for (const char *line = compiled->text; *line;) {
+    const char *end = strchr(line, '\n');
+    signal_record r;
+    /* A damaged line may have been the one that names the call */
+    if (!end || !read_signal_record(line, end, &r)) return UNRECORDED;
+    line = end + 1;
+    if (r.build_id != compiled->build_id || r.file_len != strlen(file) || memcmp(r.file, file, r.file_len) != 0) continue;
+    if (r.call) call = r.call;
+    recorded |= tmt_site_recorded(r.first, r.count, site_id);
+  }
+  return call ? call : recorded ? NULL : UNRECORDED;
+}
+
+/* What the file of the mutants from i on calls: its text now, and as each object of it was compiled (the build
+   may have changed it since) */
+static const char *signal_call_of_target(const char *abs_proj, const tmt_compile_checks *compiled,
+                                         const tmt_mutant_list *mutants, size_t i) {
+  const char *file = mutants->items[i].file;
+  const char *call = signal_call_in_file(abs_proj, file);
+  const tmt_mutant *last = NULL;
+  for (; !call && compiled && i < mutants->count && strcmp(mutants->items[i].file, file) == 0; i++) {
+    const tmt_mutant *m = &mutants->items[i];
+    /* Read from the source by tmtc itself: no object holds it */
+    if (m->rule == TMT_RULE_PR_REVERT || (m->site_id == TMT_RT_MAX_SITES && !m->probe_eligible)) continue;
+    if (last && last->site_id == m->site_id) continue;
+    last = m;
+    call = tmt_compiled_signal_call(compiled, file, m->site_id);
+  }
+  return call;
+}
+
+bool tmt_mutant_held_for_signals(const tmt_mutant *m) {
+  return m->verdict == TMT_V_IGNORED && strncmp(m->detail, SIGNAL_DETAIL, strlen(SIGNAL_DETAIL)) == 0;
+}
+
+uint32_t tmt_refuse_signal_targets(const tmt_config *cfg, const char *abs_proj, const tmt_compile_checks *compiled,
+                                   tmt_mutant_list *mutants, char *err, size_t err_cap) {
+  const char *last = "", *call = NULL;
+  char first[700] = "";
+  bool said = false;
+  uint32_t open = 0, refused = 0;
+  for (size_t i = 0; i < mutants->count; i++) {
+    tmt_mutant *m = &mutants->items[i];
+    if (m->verdict != 0) continue; /* a tmt:ignore covers it: it does not run anyway */
+    open++;
+    if (strcmp(m->file, last) != 0) { /* the mutants of a file stand together */
+      last = m->file;
+      call = signal_call_of_target(abs_proj, compiled, mutants, i);
+      said = false;
+    }
+    const char *why = call;
+    if (!why && m->rule == TMT_RULE_PR_REVERT) why = signal_call_before(cfg, abs_proj, m->file);
+    if (!why) continue;
+    refused++;
+    char clean[600], reason[700];
+    tmt_sanitize_terminal(m->file, clean, sizeof(clean));
+    if (why == UNRECORDED) {
+      snprintf(reason, sizeof(reason), "%s was compiled without a record of what it called then (%s in the work "
+                                       "directory is missing or damaged)", clean, TMT_SIGNAL_SOURCES);
+    } else if (!why[0]) snprintf(reason, sizeof(reason), "%s cannot be read to check it for calls that send signals", clean);
+    else snprintf(reason, sizeof(reason), "%s calls %s()", clean, why);
+    if (!first[0]) snprintf(first, sizeof(first), "%s", reason);
+    if (!said) {
+      /* With --quiet too: such a mutant has ended a login session */
+      said = true;
+      fprintf(stderr, "targeted-mutation-c: warning: %s: a mutant of it may signal processes outside the test, up to "
+                      "all of this user's; ", reason);
+      if (cfg->allow_signal_code) {
+        fprintf(stderr, "with --allow-signal-code its mutants run, so run analyze in a VM or container with its own "
+                        "PID namespace\n");
+      } else {
+        fprintf(stderr, "its mutants are ignored. Pass --allow-signal-code to run them, only in a VM or container with "
+                        "its own PID namespace. Mutants of other files, which may pass it a PID, are not held back\n");
+      }
+    }
+    if (cfg->allow_signal_code) continue;
+    m->verdict = TMT_V_IGNORED;
+    m->suppressed = 1;
+    snprintf(m->evidence, sizeof(m->evidence), "static");
+    if (why == UNRECORDED) {
+      snprintf(m->detail, sizeof(m->detail), SIGNAL_DETAIL "no whole record of what the file called when it was compiled "
+                                             "(--allow-signal-code)");
+    } else if (!why[0]) snprintf(m->detail, sizeof(m->detail), SIGNAL_DETAIL "the file cannot be checked (--allow-signal-code)");
+    else snprintf(m->detail, sizeof(m->detail), SIGNAL_DETAIL "the file calls %s() (--allow-signal-code)", why);
+  }
+  const uint32_t plan = tmt_signal_plan(cfg->allow_signal_code, open, refused);
+  if (plan == TMT_SIGNAL_REFUSE_RUN && err) {
+    snprintf(err, err_cap, "all %u mutants to judge are in code that sends signals (first: %.200s), and are not run without "
+                           "--allow-signal-code; leave such files out with --exclude", refused, first);
+  }
+  return plan;
 }

@@ -1,0 +1,7 @@
+#ifdef A
+#define SEND(p) \
+  ::kill(p, 9)
+#endif
+kill(p, 9); // t'
+int n = 1'000; IGNORE_RESULT (*kill)(p, 9);
+send = kill; o.kill = R"x(kill(1))x";

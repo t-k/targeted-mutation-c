@@ -326,6 +326,31 @@ static bool since_file_selected(const tmt_config *cfg, const char *abs_proj, con
   return false;
 }
 
+char *tmt_git_file_at(const char *abs_proj, const char *rev, const char *rel_file, size_t *out_len) {
+  char spec[768];
+  snprintf(spec, sizeof(spec), "%s:./%s", rev, rel_file);
+  char *show_argv[] = { "git", "-C", (char *)abs_proj, "show", spec, NULL };
+  int ec = 0;
+  char *text = exec_capture_argv(show_argv, out_len, &ec);
+  if (ec == 0) return text;
+  free(text);
+  return NULL;
+}
+
+bool tmt_git_file_absent(const char *abs_proj, const char *rev, const char *rel_file) {
+  char path[768];
+  const int n = snprintf(path, sizeof(path), "./%s", rel_file);
+  if (n < 0 || (size_t)n >= sizeof(path)) return false;
+  /* `git show` and `git cat-file -e` end alike for a file that is not there and for a failure */
+  char *tree_argv[] = { "git", "-C", (char *)abs_proj, "ls-tree", "-z", "--name-only", (char *)rev, "--", path, NULL };
+  int ec = 0;
+  size_t len = 0;
+  char *names = exec_capture_argv(tree_argv, &len, &ec);
+  const bool absent = names && ec == 0 && len == 0;
+  free(names);
+  return absent;
+}
+
 int tmt_git_apply_since(tmt_config *cfg, const char *abs_proj,
                         tmt_mutant_list *undo_mutants, char *err, size_t err_cap) {
   if (!cfg->since_rev[0]) return 0;
@@ -574,6 +599,24 @@ static void touch_sources_in_copy(const char *iso_dir) {
   }
 }
 
+/* What a source that calls this ("": it cannot be checked) is refused with */
+static void signal_refusal(const char *call, char out_detail[256]) {
+  if (call[0]) {
+    snprintf(out_detail, 256, "signal code: the source to rebuild calls %s(), and did not when the run began "
+                              "(--allow-signal-code)", call);
+  } else {
+    snprintf(out_detail, 256, "signal code: the source to rebuild cannot be checked (--allow-signal-code)");
+  }
+}
+
+/* Whether the source a mutant is made of may run: the copy may hold another text than the one the run
+   checked before its baseline (a test or a build wrote it since, Git shows another one) */
+static bool source_may_run(const tmt_config *cfg, const char *text, size_t len, char out_detail[256]) {
+  const char *call = cfg->allow_signal_code ? NULL : tmt_text_signal_call(text, len);
+  if (call) signal_refusal(call, out_detail);
+  return !call;
+}
+
 /* Write the mutated source into the copy. On failure sets the verdict (NON_VIABLE when the patch
    cannot be applied, ERROR when the target is unsafe) and returns -1. */
 static int apply_mutant_in_copy(const tmt_config *cfg, const char *abs_proj, const char *iso_dir,
@@ -602,15 +645,13 @@ static int apply_mutant_in_copy(const tmt_config *cfg, const char *abs_proj, con
 
   wait_past_outputs_built_second();
   int patch_rc = -1;
+  bool refused = false;
   if (m->rule == TMT_RULE_PR_REVERT) {
-    char spec[768];
-    snprintf(spec, sizeof(spec), "%s:./%s", cfg->since_rev, m->file);
-    char *show_argv[] = { "git", "-C", (char *)abs_proj, "show", spec, NULL };
     size_t old_len = 0;
-    int ec = 0;
-    char *old_src = exec_capture_argv(show_argv, &old_len, &ec);
-    if (old_src && ec == 0) {
-      patch_rc = tmt_write_file_atomic(abs_target, old_src, old_len);
+    char *old_src = tmt_git_file_at(abs_proj, cfg->since_rev, m->file, &old_len);
+    if (old_src) {
+      refused = !source_may_run(cfg, old_src, old_len, out_detail);
+      if (!refused) patch_rc = tmt_write_file_atomic(abs_target, old_src, old_len);
     }
     free(old_src);
   } else {
@@ -619,7 +660,8 @@ static int apply_mutant_in_copy(const tmt_config *cfg, const char *abs_proj, con
     if (src) {
       char *mut_src = NULL;
       size_t mut_len = 0;
-      if (tmt_apply_single_source_mutant(src, slen, m, &mut_src, &mut_len) == 0) {
+      refused = !source_may_run(cfg, src, slen, out_detail);
+      if (!refused && tmt_apply_single_source_mutant(src, slen, m, &mut_src, &mut_len) == 0) {
         patch_rc = tmt_write_file_atomic(abs_target, mut_src, mut_len);
         free(mut_src);
       }
@@ -627,6 +669,11 @@ static int apply_mutant_in_copy(const tmt_config *cfg, const char *abs_proj, con
     }
   }
 
+  if (refused) {
+    *out_verdict = TMT_V_ERROR;
+    snprintf(out_evidence, 32, "source-replay");
+    return -1;
+  }
   if (patch_rc != 0) {
     *out_verdict = TMT_V_NON_VIABLE;
     snprintf(out_evidence, 32, "source-replay");
@@ -901,6 +948,8 @@ typedef struct {
   bool copy_compiled;   /* it compiled some source of the copy */
   bool target_compiled; /* the mutated one among them */
   char foreign_out[200]; /* the first output refused, outside the copy ("" for none) */
+  bool signals;          /* it refused the mutated source, which the build had changed */
+  char signal_call[32];  /* what that calls ("": it could not be checked) */
 } build_record;
 
 static bool path_in(const char *path, const char *dir) {
@@ -945,6 +994,9 @@ static build_record read_build_record(const replay_copy *c, const char *abs_proj
     if (strcmp(line, "FOREIGN_OUT") == 0) {
       r.entries++;
       if (tab && !r.foreign_out[0]) snprintf(r.foreign_out, sizeof(r.foreign_out), "%s", tab + 1);
+    } else if (strcmp(line, "SIGNAL") == 0) {
+      r.signals = true;
+      snprintf(r.signal_call, sizeof(r.signal_call), "%s", tab ? tab + 1 : "");
     } else if (strcmp(line, "DEP") == 0) {
       if (tab && !m) note_source_uses(tab + 1, abs_proj, real_copy);
     } else if (line[0]) {
@@ -1263,6 +1315,9 @@ static int replay_in_copy(const tmt_config *cfg, const char *abs_proj, const cha
   if (m) resolved_below(abs_proj, m->file, orig_target);
   snprintf(env_target, sizeof(env_target), "TMT_REPLAY_TARGET=%s", orig_target);
   snprintf(env_rec, sizeof(env_rec), "TMT_REPLAY_RECORD_FILE=%s", copy->record);
+  char copy_target[PATH_MAX] = "", env_signal[PATH_MAX + 32];
+  if (m && !cfg->allow_signal_code) resolved_below(real_iso, m->file, copy_target);
+  snprintf(env_signal, sizeof(env_signal), "TMT_REPLAY_SIGNAL_TARGET=%s", copy_target);
   /* Messages in English, the rest of the locale as it was: whether a process of the build was
      stopped by a signal is read from what make and the compiler drivers print. LC_ALL would
      override LC_MESSAGES: it is emptied (an empty value counts as unset) and its value given to
@@ -1281,6 +1336,7 @@ static int replay_in_copy(const tmt_config *cfg, const char *abs_proj, const cha
   benv[nb++] = env_out_root;
   benv[nb++] = env_target;
   benv[nb++] = env_rec;
+  benv[nb++] = env_signal;
   if (!m && !g_check_sanitizer && !g_break_file) benv[nb++] = "TMT_REPLAY_LIST_DEPS=1";
   benv[nb++] = "LC_MESSAGES=C";
   const char *lc_all = getenv("LC_ALL");
@@ -1308,7 +1364,9 @@ static int replay_in_copy(const tmt_config *cfg, const char *abs_proj, const cha
   build_record rec = read_build_record(copy, abs_proj, real_iso, m);
   bool built = bres.exit_code == 0 && !bres.timed_out && bres.term_sig == 0;
   char unbuilt[256];
-  if (rec.foreign_out[0]) {
+  if (rec.signals) {
+    signal_refusal(rec.signal_call, unbuilt);
+  } else if (rec.foreign_out[0]) {
     snprintf(unbuilt, sizeof(unbuilt), "the isolated build writes outside its copy (%.150s): name outputs relative to "
              "the project", rec.foreign_out);
   } else if (rec.original_target) {
@@ -1407,6 +1465,19 @@ static int replay_in_copy(const tmt_config *cfg, const char *abs_proj, const cha
     snprintf(out_detail, 256, "source mutant did not compile (exit=%d)%s%s",
              bres.exit_code, line[0] ? ": " : "", line);
     return 0;
+  }
+
+  if (copy_target[0]) {
+    /* A compiler that is not run as $CC, or a step after it, saw what the wrapper did not */
+    size_t len = 0;
+    char *text = tmt_read_file(copy_target, &len);
+    const bool may_run = source_may_run(cfg, text, len, out_detail);
+    free(text);
+    if (!may_run) {
+      *out_verdict = TMT_V_ERROR;
+      snprintf(out_evidence, 32, "source-replay");
+      return 0;
+    }
   }
 
   tmt_proc_result tres;

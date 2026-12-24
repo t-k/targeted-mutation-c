@@ -7,6 +7,7 @@
 #endif
 
 #include "tmt_internal.h"
+#include "tmt_gate_policy.h"
 #include "tmt_merge_policy.h"
 #include "tmt_trace_policy.h"
 
@@ -1993,7 +1994,8 @@ int tmt_run_list(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_stats *
   }
   mutants->count = kept;
   stats->total_mutants = (uint32_t)mutants->count;
-  tmt_warn_signal_targets(abs_proj, mutants);
+  (void)tmt_refuse_signal_targets(cfg, abs_proj, NULL, mutants, NULL, 0);
+  for (size_t i = 0; i < mutants->count; i++) stats->ignored += mutants->items[i].verdict == TMT_V_IGNORED;
   /* Zero mutants because the source did not parse is a failure, not an empty result */
   if (scanned_mutants == 0 && stats->scan.parse_error_files > 0) {
     stats->baseline_failed = true;
@@ -3881,7 +3883,9 @@ static bool mutant_list_has_build_copies(const tmt_mutant_list *mutants) {
   if (!order) return true; /* cannot tell: assume the stricter requirements apply */
   bool found = false;
   for (size_t i = 1; i < mutants->count && !found; i++) {
-    found = cmp_source_mutant_key(&mutants->items[order[i - 1]], &mutants->items[order[i]]) == 0;
+    /* An ignored source is not judged, however many objects hold it */
+    found = mutants->items[order[i]].verdict != TMT_V_IGNORED &&
+            cmp_source_mutant_key(&mutants->items[order[i - 1]], &mutants->items[order[i]]) == 0;
   }
   free(order);
   return found;
@@ -5111,7 +5115,11 @@ static int run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_s
   char link_warning[1280];
   snprintf(link_warning, sizeof(link_warning), "%s/link-args-limit", workdir);
   unlink(link_warning);
-  /* A reused --work-dir must not carry an earlier build's instrumentation failures into this one */
+  /* A reused --work-dir must not carry an earlier build's instrumentation failures into this one, nor a record
+     of its sources that was cut short */
+  char signal_path[1280];
+  snprintf(signal_path, sizeof(signal_path), "%s/" TMT_SIGNAL_SOURCES, workdir);
+  unlink(signal_path);
   {
     char stale_failures[1280];
     snprintf(stale_failures, sizeof(stale_failures), "%s/inst-failures.log", workdir);
@@ -5516,22 +5524,51 @@ static int run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_s
     if (temp_workdir) rm_rf_dir(workdir);
     return 1;
   }
+  size_t chosen = 0;
   for (size_t i = 0; i < all_mutants.count; i++) {
     tmt_mutant *m = &all_mutants.items[i];
     const bool selected = tmt_candidate_matches(cfg, m->id); /* first: it marks what it matches */
     if (rule_filtered(cfg, m->rule)) { stats->scan.filtered_by_rule++; continue; }
-    size_t shard_key = source_ordinal[i];
-    if (!selected ||
-        (cfg->shard_count > 0 && ((int)(shard_key % (size_t)cfg->shard_count) + 1) != cfg->shard_index)) {
+    if (!selected) { stats->scan.filtered_by_selection++; continue; }
+    if (chosen != i) all_mutants.items[chosen] = *m;
+    source_ordinal[chosen++] = source_ordinal[i];
+  }
+  all_mutants.count = chosen;
+  tmt_candidates_warn_unmatched(cfg);
+  /* Before anything can run a mutant, and before the shards part: whether the run is refused is the same in
+     each of them. --report-only runs no mutant, but its checkpoint is that of a run that does */
+  tmt_compile_checks compiled = { .build_id = build_id };
+  char *signal_sources = NULL;
+  /* The build can put anything there: a FIFO would block the open, outside every timeout */
+  const int signal_fd = is_source_only ? -1 : open(signal_path, O_RDONLY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC);
+  if (signal_fd >= 0) {
+    struct stat signal_st;
+    if (fstat(signal_fd, &signal_st) == 0 && S_ISREG(signal_st.st_mode)) signal_sources = read_fd_all(signal_fd, &compiled.len);
+    close(signal_fd);
+  }
+  compiled.text = signal_sources; /* none: every source that was compiled with probes is refused */
+  char refusal[sizeof(stats->baseline_error)] = "";
+  const uint32_t signal_plan = tmt_refuse_signal_targets(cfg, abs_proj, is_source_only ? NULL : &compiled, &all_mutants,
+                                                         refusal, sizeof(refusal));
+  free(signal_sources);
+  for (size_t i = 0; i < all_mutants.count; i++) {
+    if (cfg->shard_count > 0 && ((int)(source_ordinal[i] % (size_t)cfg->shard_count) + 1) != cfg->shard_index) {
       stats->scan.filtered_by_selection++;
       continue;
     }
-    tmt_mutant_list_push(mutants, m);
+    tmt_mutant_list_push(mutants, &all_mutants.items[i]);
   }
   free(source_ordinal);
   tmt_mutant_list_free(&all_mutants);
-  tmt_candidates_warn_unmatched(cfg);
-  tmt_warn_signal_targets(abs_proj, mutants);
+  if (!cfg->report_only && signal_plan == TMT_SIGNAL_REFUSE_RUN) {
+    stats->baseline_failed = true;
+    snprintf(stats->baseline_error, sizeof(stats->baseline_error), "%s", refusal);
+    (void)collapse_build_copies(mutants, NULL, false, false, is_source_only, true, stats);
+    compute_stats(mutants, stats);
+    if (temp_workdir) rm_rf_dir(workdir);
+    tmt_site_list_free(&sites);
+    return 1;
+  }
 
   /* Detect instrumentation failures logged by tmt-cc (only relevant when tmt-cc was used) */
   bool has_inst_failures = false;
@@ -5558,12 +5595,14 @@ static int run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_s
       stats->incomplete = 1;
     } else {
       for (size_t i = 0; i < mutants->count; i++) {
+        if (mutants->items[i].verdict == TMT_V_IGNORED) continue;
         mutants->items[i].verdict = TMT_V_ERROR;
         snprintf(mutants->items[i].detail, sizeof(mutants->items[i].detail),
                  "%s", obj_mismatch ? "linked object SHA-256 mismatch with sidecar" : "instrumentation failed for target source");
       }
       (void)collapse_build_copies(mutants, NULL, false, false, is_source_only, true, stats);
       compute_stats(mutants, stats);
+      if (stats->incomplete == 0) stats->incomplete = 1; /* all ignored: the run is incomplete all the same */
     }
     if (temp_workdir) rm_rf_dir(workdir);
     tmt_site_list_free(&sites);
@@ -6049,6 +6088,18 @@ static int run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_s
   }
   const char *sanitizer_limit_source = cfg->sanitizer_baseline_timeout_source;
   double sanitizer_baseline_limit = sanitizer_limit_source ? cfg->sanitizer_baseline_timeout_sec : cfg->baseline_timeout_sec;
+  /* The build and the tests may have linked two of the files to write into one */
+  char oerr[sizeof(stats->baseline_error)];
+  if (tmt_config_check_outputs(cfg, oerr, sizeof(oerr)) != 0) {
+    stats->baseline_failed = true;
+    snprintf(stats->baseline_error, sizeof(stats->baseline_error), "since the build: %s", oerr);
+    trace_summary_free(&base_ts);
+    sb_free(&formatted_tf_cmd);
+    free(tf_cov);
+    tmt_site_list_free(&sites);
+    if (temp_workdir) rm_rf_dir(workdir);
+    return 1;
+  }
   if (cfg->checkpoint_path[0]) {
     char proj_digest[65];
     compute_project_content_digest(cfg, abs_proj, workdir, build_id, proj_digest);
@@ -6588,8 +6639,9 @@ static int run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_s
   if (cfg->write_baseline_path[0] && tmt_runner_interrupted(&late_sig)) {
     fprintf(stderr, "targeted-mutation-c: the baseline is not written: the run was interrupted\n");
   } else if (!stats->baseline_failed && !io_error && cfg->write_baseline_path[0] && !(cfg->fail_on_parse_error && stats->scan.parse_errors)) {
-    char berr[256];
-    if (tmt_baseline_write(cfg->write_baseline_path, mutants, cfg->replace_baseline, stats, berr, sizeof(berr)) != 0) {
+    char berr[sizeof(stats->baseline_error)];
+    if (tmt_config_check_outputs(cfg, berr, sizeof(berr)) != 0 ||
+        tmt_baseline_write(cfg->write_baseline_path, mutants, cfg->replace_baseline, stats, berr, sizeof(berr)) != 0) {
       fprintf(stderr, "targeted-mutation-c: %s\n", berr);
       io_error = true;
     }
@@ -6616,7 +6668,7 @@ static int run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_s
     stats->interrupted ? stats->interrupted_code : 0u,
     stats->baseline_failed || io_error,
     stats->incomplete,
-    cfg->report_only ? 0 : stats->reported_gaps,
+    TmtCTypes_gate_gaps(cfg->fail_on_gaps && !cfg->report_only, stats->reported_gaps),
     below_min,
     empty_or_gate);
 }

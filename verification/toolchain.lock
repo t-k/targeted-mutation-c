@@ -7,11 +7,17 @@ LLVM_VERSION="22.1.8"
 ABI_VERSION="1"
 
 # SHA-256 of the generated core (written by scripts/verify-fstar.sh --update)
-CUSTARD_C_SHA256="3152b302d91004894778578259337648a9d93545d226b363fa50f0bd2797095b"
-CUSTARD_H_SHA256="a31898e79ba3aab775eef3e7aec9613fcc35e8a3a6acc1fae1207de45a309619"
+CUSTARD_C_SHA256="d0e8fa585bd6505d91947ad7455a59bd460445bb99c9919e5417e7c071b29097"
+CUSTARD_H_SHA256="38eaa5848f146c35fa46e8447788934fdfbb963013006e3685b5df75617f0138"
 
 # KaRaMeL extraction entry points (used by scripts/verify-fstar.sh)
-FSTAR_ENTRIES="TmtCTypes.flip_cmp_op TmtCTypes.negate_cmp_op TmtCTypes.compute_exit_code TmtCInterval.obs_wf_check_u64 TmtCInterval.merge_obs_u64 TmtCInterval.synthesize_u64 TmtCInterval.synthesize_i64 TmtCInterval.synthesize_u32 TmtCInterval.synthesize_i32 TmtCInterval.eval_order_mask_agrees TmtCInterval.is_equiv_threshold_to_boundary_u64 TmtCPatch.validate_and_measure_spans TmtCPatch.apply_spans TmtCCore.core_abi_version"
+FSTAR_ENTRIES="TmtCTypes.flip_cmp_op TmtCTypes.negate_cmp_op TmtCTypes.compute_exit_code TmtCTypes.gate_gaps TmtCInterval.obs_wf_check_u64 TmtCInterval.merge_obs_u64 TmtCInterval.synthesize_u64 TmtCInterval.synthesize_i64 TmtCInterval.synthesize_u32 TmtCInterval.synthesize_i32 TmtCInterval.eval_order_mask_agrees TmtCInterval.is_equiv_threshold_to_boundary_u64 TmtCPatch.validate_and_measure_spans TmtCPatch.apply_spans TmtCCore.core_abi_version"
 
 # C-with-PAL verified kernel functions (used by scripts/verify-pal.sh)
 PAL_KERNELS="tmt_rt_rank_i64 tmt_rt_unrank_i64 tmt_rt_parse_hex_u64 tmt_rt_slot_record_u64 tmt_rt_merge_count tmt_rt_merge_flag tmt_rt_merge_max_below tmt_rt_merge_min_above tmt_rt_merge_rhs_const tmt_rt_merge_last_rhs tmt_rt_slot_merge tmt_rt_eval_cmp_i32_op tmt_rt_eval_cmp_u32_op tmt_rt_eval_cmp_i64_op tmt_rt_eval_cmp_u64_op"
+
+# C-with-PAL decisions of the host tool in src/c/tmt_gate_policy.h (used by scripts/verify-pal.sh)
+PAL_POLICY_KERNELS="tmt_signal_use tmt_signal_plan tmt_site_recorded tmt_baseline_may_write tmt_path_value tmt_name_is_c tmt_name_is_ts tmt_name_is_go tmt_name_is_rust tmt_name_is_swift tmt_name_is_fstar tmt_name_is_kotlin tmt_name_is_python tmt_section_class tmt_key_escape tmt_key_plain tmt_key_quoted tmt_key_next tmt_hex_next tmt_is_scalar_value tmt_toml_state_next tmt_toml_step tmt_toml_depth_next"
+
+# SHA-256 of the names in verification/unproved-c-legacy.txt (written by scripts/check-proved-c.py --prune)
+UNPROVED_LEGACY_SHA256="4813bce97ffd129e71019aa8cc6a9b1b01934c6f03145553824c3ddaf366240f"

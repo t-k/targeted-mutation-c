@@ -59,6 +59,7 @@ PYTHON_SUITES = [
     ("cli_header_unit", "{tmp} {pict}/header_unit.tsv"),
     ("cli_long_option_equals", "{tmp} src/c/config.c {pict}/long_option_equals.tsv"),
     ("cli_gates", ""),
+    ("cli_gate_flags", "{pict}"),
     ("cli_source_context", "{tmp} {pict}/source_context.tsv"),
     ("cli_sanitizer_timeouts", "{tmp} {pict}/sanitizer_timeouts.tsv"),
     ("cli_source_margin", ""),

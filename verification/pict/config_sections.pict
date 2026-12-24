@@ -1,0 +1,6 @@
+# What a section header of tmt.toml does to the keys below it
+Section: none, own, own_spaced, own_nested, own_array, foreign, foreign_nested, foreign_array, foreign_quoted, unknown, malformed, end_dot, two_dots, two_words
+Tool: rust, go, kotlin, swift, python, ts, fstar
+Top: none, key
+Body: key, unknown_key, bad_value, header_in_array, header_in_string, four_quotes, five_quotes, unclosed
+After: none, own, unknown, foreign

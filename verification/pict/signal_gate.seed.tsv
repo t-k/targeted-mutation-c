@@ -1,0 +1,13 @@
+Call	Form	Where	Before	Allow	Files	Command
+kill	call	elsewhere	plain	no	only	analyze
+kill	call	elsewhere	plain	no	only	source_only
+kill	call	elsewhere	plain	no	mixed	analyze
+kill	call	elsewhere	plain	no	mixed	source_only
+kill	call	condition	plain	no	mixed	analyze
+kill	call	elsewhere	plain	yes	only	analyze
+kill	call	elsewhere	plain	yes	only	source_only
+kill	call	elsewhere	plain	no	only	list
+kill	call	elsewhere	endif	no	only	analyze
+kill	call	elsewhere	endif	no	only	source_only
+kill	call	elsewhere	spliced	no	mixed	analyze
+kill	call	elsewhere	macro_word	no	mixed	analyze

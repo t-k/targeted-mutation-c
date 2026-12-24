@@ -104,3 +104,37 @@ let exit_code_precedence_incomplete (inc: U32.t) (gaps: U32.t) (low: bool)
   : Lemma (requires U32.v inc > 0)
           (ensures compute_exit_code 0ul false inc gaps low false == 3ul)
   = ()
+
+// The gaps that count toward the exit code: none with --no-fail-on-gaps
+let gate_gaps (fail_on_gaps: bool) (unsuppressed_gaps: U32.t) : U32.t =
+  if fail_on_gaps then unsuppressed_gaps else 0ul
+
+// --fail-on-gaps (the default) changes nothing: a complete run with a gap exits 2
+let gate_gaps_on (gaps: U32.t) (low: bool)
+  : Lemma (requires U32.v gaps > 0)
+          (ensures compute_exit_code 0ul false 0ul (gate_gaps true gaps) low false == 2ul)
+  = ()
+
+// --no-fail-on-gaps: whatever the gaps, the run exits as one without any
+let gate_gaps_off (sig: U32.t) (err: bool) (inc: U32.t) (gaps: U32.t) (low: bool) (gate: bool)
+  : Lemma (ensures compute_exit_code sig err inc (gate_gaps false gaps) low gate ==
+                   compute_exit_code sig err inc 0ul low gate)
+  = ()
+
+// ... which is 0 when nothing else is wrong, and still 1, 3 or 2 (--min-score) when something is
+let gate_gaps_off_clean (gaps: U32.t)
+  : Lemma (ensures compute_exit_code 0ul false 0ul (gate_gaps false gaps) false false == 0ul)
+  = ()
+
+let gate_gaps_keeps_error (on: bool) (inc: U32.t) (gaps: U32.t) (low: bool) (gate: bool)
+  : Lemma (ensures compute_exit_code 0ul true inc (gate_gaps on gaps) low gate == 1ul)
+  = ()
+
+let gate_gaps_keeps_incomplete (on: bool) (inc: U32.t) (gaps: U32.t) (low: bool)
+  : Lemma (requires U32.v inc > 0)
+          (ensures compute_exit_code 0ul false inc (gate_gaps on gaps) low false == 3ul)
+  = ()
+
+let gate_gaps_keeps_min_score (on: bool) (gaps: U32.t)
+  : Lemma (ensures compute_exit_code 0ul false 0ul (gate_gaps on gaps) true false == 2ul)
+  = ()

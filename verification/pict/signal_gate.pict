@@ -1,0 +1,12 @@
+# Which mutants run when a target sends signals
+Call: kill, killpg, raise, pthread_kill, tkill, tgkill, sigqueue, pidfd_send_signal
+Form: call, pointer, macro, syscall
+Where: condition, elsewhere
+Before: plain, endif, macro_word, spliced
+Allow: no, yes
+Files: only, mixed
+Command: list, analyze, source_only
+
+IF [Form] = "syscall" THEN [Call] IN {"kill", "tkill", "tgkill", "pidfd_send_signal"};
+IF [Where] = "condition" THEN [Before] = "plain";
+IF [Form] <> "call" THEN [Before] IN {"plain", "endif"};

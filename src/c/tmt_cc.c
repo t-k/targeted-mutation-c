@@ -1423,6 +1423,37 @@ static void record_inst_failure(const char *workdir, const char *src_path, const
   close(fd);
 }
 
+/* Keeps what the text about to be compiled with probes calls that sends signals, or that it calls nothing:
+   tmtc checks the file after the build, which may have changed it by then. False when that cannot be written down */
+static bool record_signal_source(const char *workdir, uint64_t build_id, const tmt_site_list *sites, const char *rel_src,
+                                 const char *src, size_t len) {
+  const char *call = tmt_text_signal_call(src, len);
+  call = !call ? "-" : call[0] ? call : "?";
+  /* assign_site_ids gives two ranges of IDs, one of them maybe empty */
+  uint32_t first[2] = { UINT32_MAX, UINT32_MAX }, count[2] = { 0, 0 };
+  for (size_t i = 0; i < sites->count; i++) {
+    const uint32_t id = sites->items[i].site_id;
+    const int k = id >= TMT_SOURCE_SITE_BASE;
+    if (id < first[k]) first[k] = id;
+    count[k]++;
+  }
+  char path[1280], line[1400];
+  size_t n = 0;
+  for (int k = 0; k < 2; k++) {
+    if (!count[k]) continue;
+    const int part = snprintf(line + n, sizeof(line) - n, TMT_SIGNAL_RECORD_FMT, build_id, first[k], count[k], call, rel_src);
+    if (part < 0 || (size_t)part >= sizeof(line) - n) return false;
+    n += (size_t)part;
+  }
+  snprintf(path, sizeof(path), "%s/" TMT_SIGNAL_SOURCES, workdir);
+  int fd = open(path, O_CREAT | O_WRONLY | O_APPEND, 0644);
+  if (fd < 0) return false;
+  lock_fd(fd, true);
+  bool ok = write(fd, line, n) == (ssize_t)n;
+  lock_fd(fd, false);
+  return close(fd) == 0 && ok;
+}
+
 /* Where the sidecar of the object with these bytes is kept, whatever name the build gives it later
    (cc -o b.tmp.o && mv b.tmp.o b.o) and whatever the next compile writes at its first path */
 static void content_sidecar_path(const char *workdir, const char *obj_sha, char out[1280]) {
@@ -2888,10 +2919,29 @@ static void append_replay_record(const char *file, const tmt_strbuf *lines) {
   if (fd >= 0) close(fd); /* and unlocks */
 }
 
+/* The mutated source as this command finds it: the build may have written it since tmtc checked it. Whatever
+   the command compiles may include it. False, with the line that tells tmtc, when it sends signals or cannot be
+   checked. TMT_REPLAY_SIGNAL_TARGET is empty when it may (--allow-signal-code), or nothing is mutated */
+static bool replay_target_may_run(tmt_strbuf *lines) {
+  const char *target = getenv("TMT_REPLAY_SIGNAL_TARGET");
+  struct stat st;
+  /* Not there: this command cannot read it either. tmtc looks once more after the build */
+  if (!target || !target[0] || (lstat(target, &st) != 0 && errno == ENOENT)) return true;
+  size_t len = 0;
+  char *src = tmt_read_file(target, &len);
+  const char *call = tmt_text_signal_call(src, len);
+  free(src);
+  if (!call) return true;
+  fprintf(stderr, "tmt-cc: refused: the mutated source %s%s%s, and did not when the run began (--allow-signal-code)\n",
+          call[0] ? "calls " : "cannot be checked for calls that send signals", call, call[0] ? "()" : "");
+  sb_appendf(lines, "SIGNAL\t%s\n", call);
+  return false;
+}
+
 /* A command of a build replayed in a copy of the project. The sources it compiles are added to file,
    "<real path>\t<argument>" each, the proof that the mutated copy took part in the build. False when
    the command is to be refused: it compiles the mutated source of the original project, not of the copy,
-   so it would test unmutated code, or writes outside the copy */
+   so it would test unmutated code, writes outside the copy, or compiles a source that now sends signals */
 static bool record_replay_compile(int argc, char **argv, const char *file) {
   static replay_roots r;
   replay_root("TMT_REPLAY_ORIG_ROOT", r.orig);
@@ -2908,6 +2958,7 @@ static bool record_replay_compile(int argc, char **argv, const char *file) {
   tmt_strbuf lines;
   sb_init(&lines);
   bool allowed = !r.orig[0] || replay_outputs_allowed(&args, &deps, compiles && srcs.count > 0, &r, &lines);
+  allowed &= replay_target_may_run(&lines);
   for (int i = 0; i < srcs.count; i++) {
     char abs_src[PATH_MAX], clean[PATH_MAX];
     if (!realpath(srcs.items[i], abs_src)) continue; /* the compiler says so */
@@ -3289,7 +3340,9 @@ int tmt_cc_main(int argc, char **argv, bool is_cxx, bool record_only) {
         char *inst_src = NULL;
         size_t inst_len = 0;
         char *by_path = NULL;
-        if (src && tmt_instrument_source(src, slen, &sites, base_id, build_id, &inst_src, &inst_len) == 0 &&
+        const bool checked = src && record_signal_source(workdir, build_id, &sites, rel_src, src, slen);
+        if (src && !checked) note_failure(rel_src, "signal-check-not-recorded");
+        if (checked && tmt_instrument_source(src, slen, &sites, base_id, build_id, &inst_src, &inst_len) == 0 &&
             (by_path = include_runtime_by_path(inst_src, &inst_len, rt_dir)) != NULL) {
           free(inst_src);
           inst_src = by_path;
@@ -3448,7 +3501,9 @@ int tmt_cc_main(int argc, char **argv, bool is_cxx, bool record_only) {
           char *inst_src = NULL;
           size_t inst_len = 0;
           char *by_path = NULL;
-          if (src && tmt_instrument_source(src, slen, &sites, base_id, build_id, &inst_src, &inst_len) == 0 &&
+          const bool checked = src && record_signal_source(workdir, build_id, &sites, rel_src, src, slen);
+          if (src && !checked) note_failure(rel_src, "signal-check-not-recorded");
+          if (checked && tmt_instrument_source(src, slen, &sites, base_id, build_id, &inst_src, &inst_len) == 0 &&
               (by_path = include_runtime_by_path(inst_src, &inst_len, rt_dir)) != NULL) {
             free(inst_src);
             inst_src = by_path;

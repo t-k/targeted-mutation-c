@@ -4,6 +4,7 @@
 #endif
 
 #include "tmt_internal.h"
+#include "tmt_gate_policy.h"
 
 #include <ctype.h>
 #include <errno.h>
@@ -30,6 +31,7 @@ void tmt_config_init_defaults(tmt_config *cfg) {
   cfg->kill_grace_sec = 2.0;
   cfg->min_score = -1.0;
   cfg->timeout_recheck_serial = true;
+  cfg->fail_on_gaps = true;
 }
 
 /* Whether a target ends in :N or :N-M after a name (no * or ?): the digits in first and
@@ -294,7 +296,8 @@ static const char *known_flags[] = {
   "--format", "--out", "--json-out", "--jsonl-out", "--sarif-out",
   "--markdown-out", "--html-out", "--markdown-summary", "--emit-todos",
   "--from", "--trial-stderr", "--show-unreached", "--show-killed", "--show-non-viable",
-  "--ignore-likely-equivalent", "--min-score", "--fail-on-empty", "--fail-on-parse-error", "--no-test-files",
+  "--ignore-likely-equivalent", "--min-score", "--fail-on-gaps", "--no-fail-on-gaps", "--allow-signal-code",
+  "--fail-on-empty", "--fail-on-parse-error", "--no-test-files",
   "--require-reached", "--quiet", "-q", "--verbose", "-v", "--progress",
   "--list", "--list-rules", "--version", "--help", "-h",
   NULL
@@ -485,7 +488,86 @@ static int copy_cmd_value(char *dst, size_t dst_cap, const char *val,
   return 0;
 }
 
-/* Load flat key=value from tmt.toml / .tmt.toml with strict key validation */
+/* The path an option names */
+static int take_path(char *dst, size_t cap, const char *option, const char *value, char *err, size_t err_cap) {
+  const size_t len = value ? strlen(value) : 0;
+  const uint32_t kind = tmt_path_value(len ? (uint8_t)value[0] : 0, len, cap);
+  if (kind == TMT_PATH_MISSING) {
+    snprintf(err, err_cap, "%s requires a path, and got none", option);
+    return -1;
+  }
+  if (kind == TMT_PATH_OPTION) {
+    snprintf(err, err_cap, "%s requires a path, and got '%.100s' (put ./ before the name of a file that starts with -)",
+             option, value);
+    return -1;
+  }
+  if (kind == TMT_PATH_LONG) {
+    snprintf(err, err_cap, "%s: the path exceeds the maximum length (%zu bytes; got %zu)", option, cap - 1, len);
+    return -1;
+  }
+  memcpy(dst, value, len + 1);
+  return 0;
+}
+
+/* The class of a section header, a trimmed line that starts with [ (TMT_SECTION_*, tmt_gate_policy.h) */
+static uint32_t read_section(const char *line) {
+  size_t len = strlen(line);
+  const bool array = len >= 4 && line[1] == '['; /* [[name]] */
+  const size_t brackets = array ? 2 : 1;
+  if (len < 2 * brackets + 1 || line[len - 1] != ']' || (array && line[len - 2] != ']')) return TMT_SECTION_UNKNOWN;
+  const char *name = line + brackets;
+  const char *end = line + len - brackets;
+  while (name < end && (*name == ' ' || *name == '\t')) name++;
+  uint8_t first[TMT_SECTION_NAME_MAX + 1]; /* the part before any dot, ["c"] like [c]; cut past every name there is */
+  uint32_t state = TMT_KEY_START, len_first = 0, code = 0;
+  bool dotted = false;
+  for (const char *p = name; p < end; p++) {
+    const uint32_t from = state;
+    const uint8_t c = (uint8_t)*p;
+    state = tmt_key_next(from, c);
+    if (state == TMT_KEY_BAD) return TMT_SECTION_UNKNOWN;
+    if (state == TMT_KEY_START) dotted = true; /* the blanks before the first part are gone */
+    const bool digit = from > TMT_KEY_HEX;
+    code = digit ? tmt_hex_next(code, c) : 0;
+    if (digit && state == TMT_KEY_BASIC && !tmt_is_scalar_value(code)) return TMT_SECTION_UNKNOWN;
+    const bool text = state == TMT_KEY_BARE || (state == from && state != TMT_KEY_START && state != TMT_KEY_AFTER);
+    /* The other escapes stand for characters that no name has */
+    const bool escaped = state == TMT_KEY_BASIC && (from == TMT_KEY_ESCAPE || digit);
+    if ((text || escaped) && !dotted && len_first < sizeof(first)) {
+      first[len_first++] = text ? c : code < 128 ? (uint8_t)code : 0;
+    }
+  }
+  if (state != TMT_KEY_BARE && state != TMT_KEY_AFTER) return TMT_SECTION_UNKNOWN;
+  return tmt_section_class(first, len_first, array || dotted);
+}
+
+/* Where the text of another tool's section stands after the lines read so far */
+typedef struct {
+  uint32_t state; /* TMT_TOML_* */
+  uint32_t depth; /* open arrays and inline tables */
+} toml_scan;
+
+/* Take one line of another tool's section: its keys are not looked at, only where its values end */
+static void skip_foreign_line(toml_scan *scan, const char *line) {
+  for (const char *p = line; *p;) {
+    if (scan->state == TMT_TOML_PLAIN && *p == '#') break;
+    if (*p == '\\' && p[1] && (scan->state == TMT_TOML_BASIC || scan->state == TMT_TOML_ML_BASIC)) {
+      p += 2;
+      continue;
+    }
+    uint32_t run = 1; /* of the same character; more than 5 quotes end no string */
+    while (run < 5 && p[run] == *p) run++;
+    const uint32_t next = tmt_toml_state_next(scan->state, (uint8_t)*p, run);
+    scan->depth = tmt_toml_depth_next(scan->state, (uint8_t)*p, scan->depth);
+    p += tmt_toml_step(scan->state, next, run);
+    scan->state = next;
+  }
+  /* A string in single quotes ends with its line at the latest */
+  if (scan->state == TMT_TOML_BASIC || scan->state == TMT_TOML_LITERAL) scan->state = TMT_TOML_PLAIN;
+}
+
+/* Load key = value lines of the top level and of [c] from tmt.toml / .tmt.toml, with strict key
+   validation. The sections of the other TMT tools are skipped; any other section is an error. */
 int tmt_config_load_file(tmt_config *cfg, const char *path, char *err, size_t err_cap) {
   struct stat st;
   if (lstat(path, &st) != 0) {
@@ -512,12 +594,31 @@ int tmt_config_load_file(tmt_config *cfg, const char *path, char *err, size_t er
 
   char *line = buf;
   int lineno = 0;
+  bool foreign = false; /* in a section of another TMT tool */
+  int foreign_at = 0;   /* the line of its header */
+  toml_scan scan = { TMT_TOML_PLAIN, 0 };
   while (line && *line) {
     lineno++;
     char *nl = strchr(line, '\n');
     if (nl) *nl = '\0';
+    if (foreign && (scan.state != TMT_TOML_PLAIN || scan.depth > 0 || line[strspn(line, " \t\r")] != '[')) {
+      skip_foreign_line(&scan, line);
+      line = nl ? nl + 1 : NULL;
+      continue;
+    }
     strip_toml_comment(line);
     trim_ws(line);
+    if (line[0] == '[') {
+      const uint32_t section = read_section(line);
+      if (section == TMT_SECTION_UNKNOWN) {
+        snprintf(err, err_cap, "%.300s:%d: unknown section '%.64s': tmtc reads the keys at the top level and in [c], and "
+                               "skips [rust], [go], [kotlin], [swift], [python], [ts] and [fstar]", path, lineno, line);
+        free(buf);
+        return -1;
+      }
+      foreign = section == TMT_SECTION_FOREIGN;
+      foreign_at = lineno;
+    }
     if (!*line || line[0] == '[') {
       line = nl ? nl + 1 : NULL;
       continue;
@@ -682,6 +783,11 @@ int tmt_config_load_file(tmt_config *cfg, const char *path, char *err, size_t er
     line = nl ? nl + 1 : NULL;
   }
   free(buf);
+  if (foreign && (scan.state != TMT_TOML_PLAIN || scan.depth > 0)) {
+    /* What follows, a [c] among it, was skipped as part of that value */
+    snprintf(err, err_cap, "%.300s:%d: a string or an array in this section is not closed", path, foreign_at);
+    return -1;
+  }
   return 0;
 }
 
@@ -805,9 +911,106 @@ int tmt_cli_parse(int argc, char **argv, tmt_config *cfg, char *err, size_t err_
   return rc;
 }
 
+/* The path a file has once written, symbolic links followed; what does not exist yet is taken as it is
+   spelled (the build may make the directory). False when it does not fit or its links go round */
+static bool resolve_output(const char *path, char out[PATH_MAX]) {
+  char rest[PATH_MAX], next[PATH_MAX], target[PATH_MAX];
+  int links = 0;
+  if (strlen(path) >= sizeof(rest)) return false;
+  memcpy(rest, path, strlen(path) + 1);
+  out[0] = '\0';
+  if (path[0] != '/' && !realpath(".", out)) return false;
+  while (rest[0]) {
+    const char *part = rest + strspn(rest, "/");
+    const size_t len = strcspn(part, "/");
+    const size_t at = strlen(out) == 1 ? 0 : strlen(out); /* "/" ends no name */
+    char *slash = strrchr(out, '/');
+    bool followed = false;
+    if (len == 2 && memcmp(part, "..", 2) == 0) {
+      if (slash) *slash = '\0';
+    } else if (len > 0 && !(len == 1 && part[0] == '.')) {
+      if (at + 1 + len >= PATH_MAX) return false;
+      out[at] = '/';
+      memcpy(out + at + 1, part, len);
+      out[at + 1 + len] = '\0';
+      const ssize_t n = readlink(out, target, sizeof(target) - 1);
+      if (n > 0) {
+        if (++links > 40) return false;
+        target[n] = '\0';
+        out[target[0] == '/' ? 0 : at] = '\0';
+        followed = true;
+      }
+    }
+    const int n = snprintf(next, sizeof(next), "%s%s", followed ? target : "", part + len);
+    if (n < 0 || (size_t)n >= sizeof(next)) return false;
+    memcpy(rest, next, (size_t)n + 1);
+  }
+  return true;
+}
+
+/* Whether writing one path writes the other. What cannot be told apart counts; a device or a pipe
+   (/dev/null) does not */
+static bool same_output(const char *a, const char *b) {
+  struct stat sa, sb;
+  const bool have_a = stat(a, &sa) == 0, have_b = stat(b, &sb) == 0;
+  if ((have_a && !S_ISREG(sa.st_mode)) || (have_b && !S_ISREG(sb.st_mode))) return false;
+  if (have_a && have_b) return sa.st_dev == sb.st_dev && sa.st_ino == sb.st_ino; /* hard links too */
+  char ra[PATH_MAX], rb[PATH_MAX];
+  if (!resolve_output(a, ra) || !resolve_output(b, rb)) return true;
+#ifdef __APPLE__
+  return strcasecmp(ra, rb) == 0; /* most volumes of macOS take A.tsv for a.tsv */
+#else
+  return strcmp(ra, rb) == 0;
+#endif
+}
+
+/* Every file a run writes, and the baseline it reads, is a file of its own: the one written last would
+   replace the others, a baseline among them */
+int tmt_config_check_outputs(const tmt_config *cfg, char *err, size_t err_cap) {
+  const bool baseline = strcmp(cfg->subcommand, "baseline") == 0;
+  const struct { const char *option, *path; } files[] = {
+    { "--baseline", cfg->baseline_path }, { baseline ? "baseline --out" : "--write-baseline", cfg->write_baseline_path },
+    { "--checkpoint", cfg->checkpoint_path }, { "--out", cfg->out_path }, { "--json-out", cfg->json_out },
+    { "--jsonl-out", cfg->jsonl_out }, { "--sarif-out", cfg->sarif_out }, { "--markdown-out", cfg->markdown_out },
+    { "--html-out", cfg->html_out }, { "--emit-todos", cfg->emit_todos_path },
+  };
+  for (size_t i = 0; i < sizeof(files) / sizeof(files[0]); i++) {
+    for (size_t k = i + 1; k < sizeof(files) / sizeof(files[0]) && files[i].path[0]; k++) {
+      if (i == 0 && k == 1) continue; /* --baseline f --write-baseline f brings one file up to date */
+      if (!files[k].path[0] || !same_output(files[i].path, files[k].path)) continue;
+      char clean[300];
+      tmt_sanitize_terminal(files[k].path, clean, sizeof(clean));
+      snprintf(err, err_cap, "%s and %s name the same file '%s'", files[i].option, files[k].option, clean);
+      return -1;
+    }
+  }
+  return 0;
+}
+
+/* The baseline subcommand: an analyze run whose --out names the baseline to write, and which recording
+   the gaps does not fail */
+static int use_baseline_command(tmt_config *cfg, bool gap_gate_given, char *err, size_t err_cap) {
+  if (!cfg->out_path[0]) {
+    snprintf(err, err_cap, "baseline requires --out <FILE>, the baseline to write");
+    return -1;
+  }
+  const char *with = cfg->write_baseline_path[0] ? "--write-baseline (--out names the file)"
+                     : cfg->baseline_path[0]     ? "--baseline (it records every gap)"
+                     : cfg->report_only          ? "--report-only (which judges no mutant)"
+                                                 : NULL;
+  if (with) {
+    snprintf(err, err_cap, "baseline cannot be combined with %s", with);
+    return -1;
+  }
+  memcpy(cfg->write_baseline_path, cfg->out_path, sizeof(cfg->write_baseline_path));
+  cfg->out_path[0] = '\0';
+  if (!gap_gate_given) cfg->fail_on_gaps = false;
+  return 0;
+}
+
 static int parse_split_args(int argc, char **argv, tmt_config *cfg, char *err, size_t err_cap) {
   int i = 1;
-  bool cli_has_include = false, cli_has_killed_exit = false, cli_has_error_exit = false;
+  bool cli_has_include = false, cli_has_killed_exit = false, cli_has_error_exit = false, cli_has_gap_gate = false;
   if (i < argc && argv[i][0] != '-') {
     if (strcmp(argv[i], "analyze") == 0 || strcmp(argv[i], "list") == 0 ||
         strcmp(argv[i], "explain") == 0 || strcmp(argv[i], "baseline") == 0 ||
@@ -829,6 +1032,10 @@ static int parse_split_args(int argc, char **argv, tmt_config *cfg, char *err, s
       snprintf(cfg->subcommand, sizeof(cfg->subcommand), "list-rules");
       return 0;
     } else if (strcmp(a, "--list") == 0) {
+      if (strcmp(cfg->subcommand, "baseline") == 0 || strcmp(cfg->subcommand, "explain") == 0) {
+        snprintf(err, err_cap, "--list cannot be combined with the %s command", cfg->subcommand);
+        return -1;
+      }
       snprintf(cfg->subcommand, sizeof(cfg->subcommand), "list");
     } else if (strcmp(a, "--dir") == 0 && i + 1 < argc) {
       snprintf(cfg->project_dir, sizeof(cfg->project_dir), "%s", argv[++i]);
@@ -1089,16 +1296,16 @@ static int parse_split_args(int argc, char **argv, tmt_config *cfg, char *err, s
         snprintf(err, err_cap, "invalid --shard (expected INDEX/COUNT)");
         return -1;
       }
-    } else if (strcmp(a, "--checkpoint") == 0 && i + 1 < argc) {
-      snprintf(cfg->checkpoint_path, sizeof(cfg->checkpoint_path), "%s", argv[++i]);
+    } else if (strcmp(a, "--checkpoint") == 0) {
+      if (take_path(cfg->checkpoint_path, sizeof(cfg->checkpoint_path), a, i + 1 < argc ? argv[++i] : NULL, err, err_cap) != 0) return -1;
     } else if (strcmp(a, "--checkpoint-reset-on-mismatch") == 0) {
       cfg->checkpoint_reset_on_mismatch = true;
     } else if (strcmp(a, "--report-only") == 0) {
       cfg->report_only = true;
-    } else if (strcmp(a, "--baseline") == 0 && i + 1 < argc) {
-      snprintf(cfg->baseline_path, sizeof(cfg->baseline_path), "%s", argv[++i]);
-    } else if (strcmp(a, "--write-baseline") == 0 && i + 1 < argc) {
-      snprintf(cfg->write_baseline_path, sizeof(cfg->write_baseline_path), "%s", argv[++i]);
+    } else if (strcmp(a, "--baseline") == 0) {
+      if (take_path(cfg->baseline_path, sizeof(cfg->baseline_path), a, i + 1 < argc ? argv[++i] : NULL, err, err_cap) != 0) return -1;
+    } else if (strcmp(a, "--write-baseline") == 0) {
+      if (take_path(cfg->write_baseline_path, sizeof(cfg->write_baseline_path), a, i + 1 < argc ? argv[++i] : NULL, err, err_cap) != 0) return -1;
     } else if (strcmp(a, "--replace-baseline") == 0) {
       cfg->replace_baseline = true;
     } else if (strcmp(a, "--skip-killed-from") == 0 && i + 1 < argc) {
@@ -1111,22 +1318,22 @@ static int parse_split_args(int argc, char **argv, tmt_config *cfg, char *err, s
       int f = parse_format(argv[++i]);
       if (f < 0) { snprintf(err, err_cap, "unknown --format '%s'", argv[i]); return -1; }
       cfg->format = f;
-    } else if (strcmp(a, "--out") == 0 && i + 1 < argc) {
-      snprintf(cfg->out_path, sizeof(cfg->out_path), "%s", argv[++i]);
-    } else if (strcmp(a, "--json-out") == 0 && i + 1 < argc) {
-      snprintf(cfg->json_out, sizeof(cfg->json_out), "%s", argv[++i]);
-    } else if (strcmp(a, "--jsonl-out") == 0 && i + 1 < argc) {
-      snprintf(cfg->jsonl_out, sizeof(cfg->jsonl_out), "%s", argv[++i]);
-    } else if (strcmp(a, "--sarif-out") == 0 && i + 1 < argc) {
-      snprintf(cfg->sarif_out, sizeof(cfg->sarif_out), "%s", argv[++i]);
-    } else if (strcmp(a, "--markdown-out") == 0 && i + 1 < argc) {
-      snprintf(cfg->markdown_out, sizeof(cfg->markdown_out), "%s", argv[++i]);
-    } else if (strcmp(a, "--html-out") == 0 && i + 1 < argc) {
-      snprintf(cfg->html_out, sizeof(cfg->html_out), "%s", argv[++i]);
+    } else if (strcmp(a, "--out") == 0) {
+      if (take_path(cfg->out_path, sizeof(cfg->out_path), a, i + 1 < argc ? argv[++i] : NULL, err, err_cap) != 0) return -1;
+    } else if (strcmp(a, "--json-out") == 0) {
+      if (take_path(cfg->json_out, sizeof(cfg->json_out), a, i + 1 < argc ? argv[++i] : NULL, err, err_cap) != 0) return -1;
+    } else if (strcmp(a, "--jsonl-out") == 0) {
+      if (take_path(cfg->jsonl_out, sizeof(cfg->jsonl_out), a, i + 1 < argc ? argv[++i] : NULL, err, err_cap) != 0) return -1;
+    } else if (strcmp(a, "--sarif-out") == 0) {
+      if (take_path(cfg->sarif_out, sizeof(cfg->sarif_out), a, i + 1 < argc ? argv[++i] : NULL, err, err_cap) != 0) return -1;
+    } else if (strcmp(a, "--markdown-out") == 0) {
+      if (take_path(cfg->markdown_out, sizeof(cfg->markdown_out), a, i + 1 < argc ? argv[++i] : NULL, err, err_cap) != 0) return -1;
+    } else if (strcmp(a, "--html-out") == 0) {
+      if (take_path(cfg->html_out, sizeof(cfg->html_out), a, i + 1 < argc ? argv[++i] : NULL, err, err_cap) != 0) return -1;
     } else if (strcmp(a, "--markdown-summary") == 0) {
       cfg->markdown_summary = true;
-    } else if (strcmp(a, "--emit-todos") == 0 && i + 1 < argc) {
-      snprintf(cfg->emit_todos_path, sizeof(cfg->emit_todos_path), "%s", argv[++i]);
+    } else if (strcmp(a, "--emit-todos") == 0) {
+      if (take_path(cfg->emit_todos_path, sizeof(cfg->emit_todos_path), a, i + 1 < argc ? argv[++i] : NULL, err, err_cap) != 0) return -1;
     } else if (strcmp(a, "--from") == 0 && i + 1 < argc) {
       snprintf(cfg->explain_from, sizeof(cfg->explain_from), "%s", argv[++i]);
     } else if (strcmp(a, "--show-unreached") == 0) {
@@ -1142,6 +1349,11 @@ static int parse_split_args(int argc, char **argv, tmt_config *cfg, char *err, s
       cfg->ignore_likely_equivalent = true;
     } else if (strcmp(a, "--min-score") == 0 && i + 1 < argc) {
       if (set_min_score(cfg, argv[++i], a, err, err_cap) != 0) return -1;
+    } else if (strcmp(a, "--fail-on-gaps") == 0 || strcmp(a, "--no-fail-on-gaps") == 0) {
+      cfg->fail_on_gaps = strcmp(a, "--fail-on-gaps") == 0; /* the last one counts */
+      cli_has_gap_gate = true;
+    } else if (strcmp(a, "--allow-signal-code") == 0) {
+      cfg->allow_signal_code = true;
     } else if (strcmp(a, "--fail-on-empty") == 0) {
       cfg->fail_on_empty = true;
     } else if (strcmp(a, "--require-reached") == 0) {
@@ -1204,6 +1416,7 @@ static int parse_split_args(int argc, char **argv, tmt_config *cfg, char *err, s
     return -1;
   }
 
+  if (strcmp(cfg->subcommand, "baseline") == 0 && use_baseline_command(cfg, cli_has_gap_gate, err, err_cap) != 0) return -1;
   if (cfg->source_only && !cfg->profile_explicit) {
     cfg->profile = TMT_PROFILE_FULL;
   }

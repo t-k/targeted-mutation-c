@@ -1,0 +1,11 @@
+jobs = 2
+[rust]
+packages = ["a", "b]", '[c]'] # [c]
+text = """
+[c]
+"""
+raw = '''it's'''
+[[ts.projects]]
+name = "x"
+[c]
+test_cmd = "./t"

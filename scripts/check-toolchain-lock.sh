@@ -5,7 +5,8 @@ cd "$(dirname "$0")/.."
 . ./verification/toolchain.lock
 
 for var in FSTAR_VERSION KARAMEL_COMMIT Z3_VERSION LLVM_VERSION ABI_VERSION \
-           CUSTARD_C_SHA256 CUSTARD_H_SHA256 FSTAR_ENTRIES PAL_KERNELS; do
+           CUSTARD_C_SHA256 CUSTARD_H_SHA256 FSTAR_ENTRIES PAL_KERNELS PAL_POLICY_KERNELS \
+           UNPROVED_LEGACY_SHA256; do
   eval "value=\${$var:-}"
   if [ -z "$value" ]; then
     echo "ERROR: verification/toolchain.lock does not set $var" >&2
@@ -65,4 +66,14 @@ for fn in $PAL_KERNELS; do
   fi
 done
 
-echo "toolchain.lock verified: ABI=$ABI_VERSION, generated files match their recorded SHA-256, all FSTAR_ENTRIES and PAL_KERNELS match source/generated files."
+for fn in $PAL_POLICY_KERNELS; do
+  if ! grep -Eq "(^|[^A-Za-z0-9_])${fn}\(" src/c/tmt_gate_policy.h; then
+    echo "ERROR: PAL_POLICY_KERNELS function $fn not found in src/c/tmt_gate_policy.h" >&2
+    exit 1
+  fi
+done
+
+# Each kernel is defined where its proof looks for it, and no other new C function goes without one
+python3 scripts/check-proved-c.py
+
+echo "toolchain.lock verified: ABI=$ABI_VERSION, generated files match their recorded SHA-256, all FSTAR_ENTRIES, PAL_KERNELS and PAL_POLICY_KERNELS match source/generated files."

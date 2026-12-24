@@ -1,5 +1,29 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- `--allow-signal-code` runs the mutants of files that send signals (see Security).
+- `--fail-on-gaps` (the default) and `--no-fail-on-gaps`, which exits `0` when a complete run leaves gaps. Errors (`1`), incomplete runs (`3`) and `--min-score` (`2`) are unchanged.
+- `make verify-cbmc`, and `scripts/check-proved-c.py` in `make test` and `scripts/check-toolchain-lock.sh`, which refuses a new C function with neither a proof nor an entry in `verification/unproved-c.tsv`.
+
+### Changed
+
+- `tmt.toml` sections are no longer skipped as if they were not there. Keys at the top level and in `[c]` apply; `[rust]`, `[go]`, `[kotlin]`, `[swift]`, `[python]`, `[ts]` and `[fstar]` are skipped with their subsections; any other section stops the run with exit `1`. A file with a section of its own, whose keys tmtc used to read, must move them to the top level or to `[c]`. A header TOML does not allow (`[rust.]`, `[go..build]`) is an error too; a quoted name (`["c"]`) is the section of that name.
+- Two options that name one output file, or an output and the file `--baseline` reads, stop the run with exit `1` before anything is built or written. Before, the later report replaced the earlier one. `--baseline f --write-baseline f` still works. The files are compared again before they are written, as a build can link one to another.
+- An output or baseline path that is missing, empty, longer than 511 bytes, or starts with `-` (`--out --format=json`, `--out -j2`) is an error. It was cut short, or the next option was taken for it. Write `./-name` for a file whose name starts with `-`.
+- `--list` with `baseline` or `explain` is an error.
+
+### Security
+
+- `analyze` no longer runs the mutants of a file that sends signals (`kill`, `killpg`, `raise`, `pthread_kill`, `tkill`, `tgkill`, `sigqueue` and the like, by call, by address, in a macro or by system call number). It reports them as `ignored` with the reason, and exits `1` when no other mutant is left to judge. Before, it only warned, and one such mutant ended every process of a logged-in user. The text is checked again as it is compiled, and before, during and after a rebuild. A missing or damaged record of the compile, and an old text Git cannot deliver, count as code that sends signals; a file the change added has no old text. A run that judged no mutant for that reason, or because of `--report-only`, does not write a baseline, also with `--replace-baseline`; nor does one in which `tmt:ignore` covers some mutants and no test reaches the others. A record of the compile that is no regular file (a FIFO, a symbolic link) counts as missing.
+- `--candidates-from` with `--allow-signal-code` also takes the mutants a report ignored for that reason; without it, stderr tells how many there are.
+
+### Fixed
+
+- The `baseline` subcommand ran a plain `analyze` and wrote its report to `--out`. `baseline --out <FILE>` now writes a baseline, exits `0` with gaps, and without `--out` is an error.
+
 ## 0.24.0 (2026-12-23)
 
 ### Added

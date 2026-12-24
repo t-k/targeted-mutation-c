@@ -1,0 +1,4 @@
+# A line before a call that sends a signal must not hide the call (test_signal_text_table of tests/test_manifest.c)
+Before: statement, ifdef, if_number, else, endif, undef, pragma, include, define, define_continued, comment, separator, macro, same_name
+Call: call, indirect, parenthesized, spliced, pointer, number, global, scoped, after_return, spaced
+LineEnd: lf, crlf

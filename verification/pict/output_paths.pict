@@ -1,0 +1,11 @@
+# Two options that name a file tmtc writes (or, --baseline, reads) with the same or another path
+First: baseline_out, --write-baseline, --checkpoint, --out, --json-out, --jsonl-out, --sarif-out, --markdown-out, --html-out, --emit-todos
+Second: --baseline, --write-baseline, --checkpoint, --out, --json-out, --jsonl-out, --sarif-out, --markdown-out, --html-out, --emit-todos
+Path: same, dot, dotdot, absolute, symlink, symlink_directory, hardlink, letter_case, other
+Exists: no, yes
+Command: analyze, source_only, list, baseline
+
+IF [First] = "baseline_out" THEN [Command] = "baseline" ELSE [Command] <> "baseline";
+IF [Command] = "baseline" THEN [Second] NOT IN {"--baseline", "--write-baseline", "--out"};
+IF [First] <> "baseline_out" THEN [First] <> [Second];
+IF [Path] = "hardlink" THEN [Exists] = "yes";
