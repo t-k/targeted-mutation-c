@@ -6,6 +6,7 @@
 
 #include "tmt_internal.h"
 #include "pal.h"
+#include "tmt_gate_policy.h"
 
 #include <ctype.h>
 #include <errno.h>
@@ -607,6 +608,48 @@ void tmt_resolve_parse_arg(const char *abs_proj, const char *prev_arg, const cha
     return;
   }
   snprintf(out, out_cap, "%s", arg);
+}
+
+int tmt_clone_include_normalize(const char *in, char *out, size_t out_cap, int *out_up_depth,
+                                char *err, size_t err_cap) {
+  const char *why = !*in ? "must not be empty" : *in == '/' ? "must be relative" : NULL;
+  size_t used = 0;
+  int depth = 0;
+  bool body = false;
+  for (const char *p = in; !why && *p;) {
+    if (*p == '/') { p++; continue; }
+    size_t n = strcspn(p, "/");
+    const char *part = p;
+    p += n;
+    if (n == 1 && part[0] == '.') continue;
+    bool parent = n == 2 && memcmp(part, "..", 2) == 0;
+    if (!tmt_clone_include_segment_ok(parent, body)) {
+      why = "allows '..' only in leading segments";
+      break;
+    }
+    for (size_t i = 0; i < n; i++) {
+      if ((unsigned char)part[i] < 32 || part[i] == 127) why = "contains a control character";
+    }
+    if (why) break;
+    if (used >= out_cap || n >= out_cap - used - (used != 0) || (parent && depth == INT_MAX)) {
+      why = "is too long";
+      break;
+    }
+    if (parent) depth++;
+    else body = true;
+    if (used) out[used++] = '/';
+    memcpy(out + used, part, n);
+    used += n;
+  }
+  if (!why && !depth) why = "must point outside the project root, starting with ../";
+  if (!why && !body) why = "must name a specific path, not an ancestor directory alone";
+  if (why) {
+    snprintf(err, err_cap, "clone_include %s", why);
+    return -1;
+  }
+  out[used] = 0;
+  if (out_up_depth) *out_up_depth = depth;
+  return 0;
 }
 
 int tmt_clone_exclude_normalize(const char *in, char *out, size_t out_cap, char *err, size_t err_cap) {

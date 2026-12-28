@@ -5,6 +5,7 @@
 #endif
 
 #include "tmt_internal.h"
+#include "tmt_gate_policy.h"
 
 #include <dirent.h>
 #include <errno.h>
@@ -193,7 +194,7 @@ static int build_clone_excludes(const tmt_config *cfg, const char *abs_proj, con
     set->work_idx = set->count;
     memcpy(set->items[set->count++], norm, strlen(norm) + 1);
   }
-  for (int i = 0; i < cfg->clone_exclude_count; i++) {
+  for (int i = 0; cfg && i < cfg->clone_exclude_count; i++) {
     snprintf(set->items[set->count++], TMT_CLONE_EXCLUDE_LEN, "%s", cfg->clone_excludes[i]);
   }
   return 0;
@@ -832,13 +833,38 @@ static void drop_marked_binaries(const tmt_config *cfg, const char *abs_proj, co
 static char g_snapshot_root[1280];
 static char g_snapshot[1280];
 
-static bool make_copy_dir(const char *workdir, const char *kind, const char *abs_proj, char root[1280], char dir[1280]) {
-  const char *slash = strrchr(abs_proj, '/');
-  const char *name = slash && slash[1] ? slash + 1 : "project";
+/* The suffix starts just after the separator above the deepest requested parent. */
+static bool make_copy_dir(const tmt_config *cfg, const char *workdir, const char *kind, const char *abs_proj,
+                          char root[1280], char dir[1280], char detail[256]) {
+  uint32_t max_up = 0;
+  for (int i = 0; i < cfg->clone_include_count; i++) {
+    uint32_t up = 0;
+    for (const char *p = cfg->clone_includes[i]; !strncmp(p, "../", 3); p += 3) up++;
+    if (up > max_up) max_up = up;
+  }
+  const char *name = abs_proj + strlen(abs_proj);
+  for (uint32_t left = tmt_clone_include_layout_depth(max_up); left; left--) {
+    if (name > abs_proj && name[-1] == '/') name--;
+    if (name == abs_proj) {
+      if (!max_up) { name = "project"; break; }
+      snprintf(detail, 256, "clone_include depth exceeds project path depth");
+      return false;
+    }
+    while (name > abs_proj && name[-1] != '/') name--;
+  }
+  snprintf(detail, 256, "failed to create isolated temp dir");
   int n = snprintf(root, 1280, "%s/%s-XXXXXX", workdir, kind);
   if (n <= 0 || n >= 1280 || !mkdtemp(root)) return false;
-  n = snprintf(dir, 1280, "%s/%s", root, name);
-  if (n > 0 && n < 1280 && mkdir(dir, 0700) == 0) return true;
+  if (join_path(dir, 1280, root, name)) {
+    for (char *p = dir + strlen(root) + 1; ; p++) {
+      if (*p && *p != '/') continue;
+      char end = *p;
+      *p = 0;
+      if (mkdir(dir, 0700)) break;
+      if (!end) { detail[0] = 0; return true; }
+      *p = end;
+    }
+  }
   (void)tmt_runner_rm_rf_safe(root);
   return false;
 }
@@ -848,14 +874,194 @@ static int clone_project(const char *src, const char *dst, const clone_exclude_s
   return fd < 0 ? -1 : clone_dir_filtered(fd, src, dst, "", excludes);
 }
 
+static bool path_at_or_below(const char *path, const char *base, bool fold_case) {
+  size_t n = strlen(base);
+  int cmp = fold_case ? strncasecmp(path, base, n) : strncmp(path, base, n);
+  return !cmp && (!path[n] || path[n] == '/' || n == 1);
+}
+
+/* Walk the normalized tail relative to the trusted ancestor. Keep the final descriptor for copying. */
+static int open_include(char *path, size_t ancestor, struct stat *fst, const char **why) {
+  *why = "cannot be inspected";
+  char *part = path + ancestor + 1;
+  path[ancestor] = 0;
+  int fd = open(ancestor ? path : "/", O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+  path[ancestor] = '/';
+  if (fd < 0) return -1;
+  for (;;) {
+    char *slash = strchr(part, '/');
+    if (slash) *slash = 0;
+    struct stat st;
+    int next = -1;
+    if (fstatat(fd, part, &st, AT_SYMLINK_NOFOLLOW)) {
+      if (errno == ENOENT) *why = "does not exist";
+    } else if (S_ISLNK(st.st_mode)) {
+      *why = "contains a symlink";
+    } else if (!S_ISDIR(st.st_mode) && (slash || !S_ISREG(st.st_mode))) {
+      *why = slash ? "has a non-directory component" : "is not a regular file or directory";
+    } else {
+      next = openat(fd, part, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | (slash ? O_DIRECTORY : O_NONBLOCK));
+      if (next >= 0 && (fstat(next, fst) || fst->st_dev != st.st_dev || fst->st_ino != st.st_ino ||
+                        !(S_ISDIR(st.st_mode) ? S_ISDIR(fst->st_mode) : S_ISREG(fst->st_mode)))) {
+        close(next);
+        next = -1;
+        *why = "changed while opening";
+      }
+    }
+    close(fd);
+    if (slash) *slash = '/';
+    if (next < 0 || !slash) return next;
+    fd = next;
+    part = slash + 1;
+  }
+}
+
+static int copy_include_file(int fd, const char *dst, const struct stat *st) {
+  int out = open(dst, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, st->st_mode & 0777);
+  if (out < 0) return -1;
+  char buf[8192];
+  int rc = -1;
+  while (!tmt_runner_interrupted(NULL)) {
+    ssize_t n = read(fd, buf, sizeof(buf));
+    if (n < 0 && errno == EINTR) continue;
+    if (n <= 0) { rc = n == 0 ? 0 : -1; break; }
+    for (ssize_t off = 0; off < n;) {
+      ssize_t written = write(out, buf + off, (size_t)(n - off));
+      if (written < 0 && errno == EINTR) continue;
+      if (written <= 0) goto done;
+      off += written;
+    }
+  }
+  if (!rc) {
+#ifdef __APPLE__
+    struct timespec times[2] = {st->st_atimespec, st->st_mtimespec};
+#else
+    struct timespec times[2] = {st->st_atim, st->st_mtim};
+#endif
+    if (fchmod(out, st->st_mode & 07777) || futimens(out, times)) rc = -1;
+  }
+done:
+  return close(out) ? -1 : rc;
+}
+
+/* A NULL root validates the original tree before the baseline without creating a copy. */
+static int clone_includes(const tmt_config *cfg, const char *src_project, const char *workdir,
+                          const char *root, const char *dir, bool snapshot_source, char detail[256]) {
+  int count = cfg->clone_include_count;
+  if (!count) return 0;
+  char (*src)[PATH_MAX] = calloc(count, sizeof(*src));
+  char (*dst)[PATH_MAX] = calloc(count, sizeof(*dst));
+  int fds[TMT_CLONE_INCLUDE_MAX], order[TMT_CLONE_INCLUDE_MAX];
+  struct stat fst[TMT_CLONE_INCLUDE_MAX];
+  for (int k = 0; k < count; k++) fds[k] = -1;
+  char work[PATH_MAX];
+  bool src_fold_case = false, dst_fold_case = false;
+#ifdef _PC_CASE_SENSITIVE
+  src_fold_case = pathconf(src_project, _PC_CASE_SENSITIVE) == 0;
+  dst_fold_case = pathconf(root ? root : workdir, _PC_CASE_SENSITIVE) == 0;
+#endif
+  int i = 0;
+  const char *why = "out of memory";
+  if (!src || !dst) goto fail;
+  if (!snapshot_source && !realpath(workdir, work)) { why = "cannot resolve work directory"; goto fail; }
+  for (i = 0; i < count; i++) {
+    const char *tail = cfg->clone_includes[i];
+    size_t a = strlen(src_project), b = strlen(dir);
+    while (!strncmp(tail, "../", 3)) {
+      while (a && src_project[a-1] != '/') a--;
+      while (b && dir[b-1] != '/') b--;
+      if (!a || !b || (root && b <= strlen(root)) || (a == 1 && !src_project[1])) {
+        why = "depth exceeds project path depth";
+        goto fail;
+      }
+      a--;
+      b--;
+      tail += 3;
+    }
+    if ((size_t)snprintf(src[i], PATH_MAX, "%.*s/%s", (int)a, src_project, tail) >= PATH_MAX ||
+        (size_t)snprintf(dst[i], PATH_MAX, "%.*s/%s", (int)b, dir, tail) >= PATH_MAX) {
+      why = "path too long";
+      goto fail;
+    }
+    fds[i] = open_include(src[i], a, &fst[i], &why);
+    if (fds[i] < 0) goto fail;
+    char real[PATH_MAX];
+    if (!realpath(src[i], real)) { why = "cannot be resolved"; goto fail; }
+    if (path_at_or_below(dir, dst[i], dst_fold_case) || path_at_or_below(dst[i], dir, dst_fold_case) ||
+        path_at_or_below(real, src_project, src_fold_case) || path_at_or_below(src_project, real, src_fold_case)) {
+      why = "overlaps the project";
+      goto fail;
+    }
+    if (!snapshot_source && path_at_or_below(real, work, dst_fold_case)) {
+      why = "lies in the work directory";
+      goto fail;
+    }
+    /* Parents must be created before explicitly requested children excluded by default. */
+    int k = i;
+    while (k && strlen(dst[order[k-1]]) > strlen(dst[i])) { order[k] = order[k-1]; k--; }
+    order[k] = i;
+  }
+  bool copied[TMT_CLONE_INCLUDE_MAX] = {false};
+  for (int k = 0; root && k < count; k++) {
+    i = order[k];
+    why = "cannot be copied";
+    bool covered = false;
+    clone_exclude_set set;
+    for (int h = 0; h < k; h++) {
+      int j = order[h];
+      if (!copied[j] || !path_at_or_below(dst[i], dst[j], dst_fold_case) ||
+          !path_at_or_below(src[i], src[j], src_fold_case)) continue;
+      const char *suffix = dst[i] + strlen(dst[j]);
+      if (!*suffix || !S_ISDIR(fst[j].st_mode)) continue;
+      if (build_clone_excludes(NULL, src[j], workdir, &set)) goto fail;
+      if (exclude_relation(&set, suffix + 1) != TMT_CLONE_SKIP) { covered = true; break; }
+    }
+    if (covered) continue;
+    for (char *p = dst[i] + strlen(root) + 1; (p = strchr(p, '/')); p++) {
+      *p = 0;
+      struct stat st;
+      if (mkdir(dst[i], 0700) && (errno != EEXIST || lstat(dst[i], &st) || !S_ISDIR(st.st_mode))) goto fail;
+      *p = '/';
+    }
+    struct stat existing;
+    if (!lstat(dst[i], &existing)) { why = "collides with an existing path in the copy"; goto fail; }
+    if (errno != ENOENT) goto fail;
+    if (S_ISDIR(fst[i].st_mode)) {
+      if (build_clone_excludes(NULL, src[i], workdir, &set) || mkdir(dst[i], 0700)) goto fail;
+      int fd = fds[i];
+      fds[i] = -1; /* clone_dir_filtered consumes fd */
+      if (clone_dir_filtered(fd, src[i], dst[i], "", &set)) goto fail;
+      copy_dir_attributes(dst[i], &fst[i]);
+    } else if (copy_include_file(fds[i], dst[i], &fst[i])) goto fail;
+    copied[i] = true;
+  }
+  why = NULL;
+fail:
+  if (why) snprintf(detail, 256, "clone_include '%.190s' %s", cfg->clone_includes[i], why);
+  for (int k = 0; k < count; k++) if (fds[k] >= 0) close(fds[k]);
+  free(src);
+  free(dst);
+  return why ? -1 : 0;
+}
+
+int tmt_source_replay_validate_includes(const tmt_config *cfg, const char *abs_proj, const char *workdir,
+                                        char *err, size_t err_cap) {
+  char detail[256];
+  if (!clone_includes(cfg, abs_proj, workdir, NULL, abs_proj, false, detail)) return 0;
+  snprintf(err, err_cap, "%s", detail);
+  return -1;
+}
+
 int tmt_source_replay_take_snapshot(const tmt_config *cfg, const char *abs_proj, const char *workdir) {
   clone_exclude_set excludes;
+  char detail[256];
   if (build_clone_excludes(cfg, abs_proj, workdir, &excludes) != 0 ||
-      !make_copy_dir(workdir, "pristine", abs_proj, g_snapshot_root, g_snapshot)) {
+      !make_copy_dir(cfg, workdir, "pristine", abs_proj, g_snapshot_root, g_snapshot, detail)) {
     g_snapshot_root[0] = g_snapshot[0] = '\0';
     return -1;
   }
-  if (clone_project(abs_proj, g_snapshot, &excludes) != 0) {
+  if (clone_project(abs_proj, g_snapshot, &excludes) != 0 ||
+      clone_includes(cfg, abs_proj, workdir, g_snapshot_root, g_snapshot, false, detail)) {
     tmt_source_replay_drop_snapshot();
     return -1;
   }
@@ -913,8 +1119,7 @@ static int prepare_copy(const tmt_config *cfg, const char *abs_proj, const char 
   clone_exclude_set excludes;
   *out_verdict = TMT_V_ERROR;
   snprintf(out_evidence, 32, "source-replay");
-  if (!make_copy_dir(workdir, "iso", abs_proj, c->root, c->dir)) {
-    snprintf(out_detail, 256, "failed to create isolated temp dir");
+  if (!make_copy_dir(cfg, workdir, "iso", abs_proj, c->root, c->dir, out_detail)) {
     return -1;
   }
   snprintf(c->record, sizeof(c->record), "%s.rec", c->root);
@@ -924,6 +1129,10 @@ static int prepare_copy(const tmt_config *cfg, const char *abs_proj, const char 
     why = "mutated source lies in a path left out of the build copy (clone_exclude)";
   } else if (clone_project(g_snapshot[0] ? g_snapshot : abs_proj, c->dir, &excludes) != 0) {
     why = "failed to clone isolated workspace";
+  } else if (clone_includes(cfg, g_snapshot[0] ? g_snapshot : abs_proj, workdir, c->root, c->dir,
+                            g_snapshot[0] != 0, out_detail)) {
+    remove_copy(c);
+    return -1;
   } else if (!m && g_break_file && !break_source(c->dir, g_break_file)) {
     why = "cannot change a source of the build copy";
   }
@@ -1044,9 +1253,11 @@ static void copy_advice(const tmt_config *cfg, const char *abs_proj, char *out, 
                        "leave it out with --clone-exclude %s", clean, clean);
   } else if (cfg->clone_exclude_count > 0) {
     snprintf(out, cap, "a path left out with clone_exclude is likely needed by the build or the tests");
+  } else if (cfg->clone_include_count) {
+    snprintf(out, cap, "check that clone_include covers the dependencies outside the project");
   } else {
     snprintf(out, cap, "the copy holds the project directory alone, without .git: a file beside it (../), .git or an "
-                       "absolute path is likely needed");
+                       "absolute path is likely needed. Use --clone-include (clone_include) for paths beside the project");
   }
 }
 
@@ -1178,6 +1389,10 @@ int tmt_source_replay_check_copy(const tmt_config *cfg, const char *abs_proj, co
   g_touch_count = 0;
   g_check_sanitizer = false;
   if (passed) return 0;
+  if (!strncmp(detail, "clone_include ", 14)) {
+    snprintf(err, err_cap, "%s", detail);
+    return -1;
+  }
   if (verdict == TMT_V_TIMEOUT) {
     const char *flag = timeout_flag ? timeout_flag
                      : (sanitizer ? "--sanitizer-baseline-timeout" : "--timeout");
@@ -1193,7 +1408,9 @@ int tmt_source_replay_check_copy(const tmt_config *cfg, const char *abs_proj, co
   if (sanitizer) {
     snprintf(err, err_cap,
              "the unmutated project does not build and pass its tests with sanitizer_build_cmd (%s); fix "
-             "what the sanitizer reports, or the sanitizer build, before survivors can be re-run in it", what);
+             "what the sanitizer reports, or the sanitizer build, before survivors can be re-run in it%s", what,
+             verdict != TMT_V_TIMEOUT && !cfg->clone_include_count
+                 ? ". Use --clone-include (clone_include) for files beside the project" : "");
   } else {
     char advice[400];
     copy_advice(cfg, abs_proj, advice, sizeof(advice));

@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.26.0 (2026-12-28)
+
+### Added
+
+- `--clone-include <PATH>` (`clone_include` in `tmt.toml`): explicitly bundle directories or regular files outside the project root (relative to `--dir`, starting with `../`, repeatable up to 16 distinct normalized paths of up to 255 bytes each) into source replay, sanitizer replay, and `--proof-cmd` build copies while preserving their relative layout (including deeper ancestor paths such as `../../shared`). Paths are validated before the baseline build and tests run; symlinks at the target or along the relative path, paths overlapping the project or lying inside the work directory, and non-existent paths are rejected with exit `1`. Included directories apply default exclusions (`.git`, `.tmt-c-work`, `.worktree`, `.claude/worktrees`, and `workdir`), single-file includes preserve permissions and timestamps, and included paths are recorded in checkpoint fingerprints.
+- Before running the unmutated build copy check for source replay or sanitizer replay, `stderr` now prints the sanitized `test_cmd` (or `sanitizer_test_cmd`) and the copy scope (project, `clone_include`, and `clone_exclude` paths) unless `--quiet` is set.
+
 ## 0.25.0 (2026-12-24)
 
 ### Added

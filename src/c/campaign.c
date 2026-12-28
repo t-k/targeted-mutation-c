@@ -5054,6 +5054,23 @@ static void note_machine_load(const tmt_config *cfg) {
           load, ncpu, limit);
 }
 
+static void print_copy_check(const tmt_config *cfg, const char *phase) {
+  if (cfg->quiet) return;
+  char clean[TMT_CMD_MAX];
+  tmt_sanitize_terminal(cfg->test_cmd, clean, sizeof(clean));
+  fprintf(stderr, "[tmtc] checking build copy before %s replay: test_cmd='%s' (copy: project", phase, clean);
+  if (!cfg->clone_include_count && !cfg->clone_exclude_count) fputs(" only", stderr);
+  for (int i = 0; i < cfg->clone_include_count; i++) {
+    tmt_sanitize_terminal(cfg->clone_includes[i], clean, sizeof(clean));
+    fprintf(stderr, "%s%s", i ? ", " : "; includes: ", clean);
+  }
+  for (int i = 0; i < cfg->clone_exclude_count; i++) {
+    tmt_sanitize_terminal(cfg->clone_excludes[i], clean, sizeof(clean));
+    fprintf(stderr, "%s%s", i ? ", " : "; excludes: ", clean);
+  }
+  fputs(")\n", stderr);
+}
+
 static int run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_stats *stats, bool owns_tree_lock) {
   /* Large (the target lists): kept off the stack; one run at a time */
   static tmt_config eff_cfg;
@@ -5170,6 +5187,15 @@ static int run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_s
       return 1;
     }
     temp_workdir = true;
+  }
+
+  if (cfg->clone_include_count > 0 && !cfg->report_only &&
+      tmt_source_replay_validate_includes(cfg, abs_proj, workdir, stats->baseline_error,
+                                          sizeof(stats->baseline_error))) {
+    stats->baseline_failed = true;
+    if (temp_workdir) rm_rf_dir(workdir);
+    tmt_mutant_list_free(&undo_mutants);
+    return 1;
   }
 
   char link_warning[1280];
@@ -6196,7 +6222,10 @@ static int run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_s
       sb_appendf(&fp_in, "|TEE:%016" PRIx64 ":%016" PRIx64,
                  cfg->test_error_exit_mask[0], cfg->test_error_exit_mask[1]);
     }
-    /* What a rebuilt source mutant's copy leaves out can decide whether it builds */
+    /* The files in a source replay copy can decide whether it builds */
+    for (int ci = 0; ci < cfg->clone_include_count; ci++) {
+      sb_appendf(&fp_in, "|CI%zu:%s", strlen(cfg->clone_includes[ci]), cfg->clone_includes[ci]);
+    }
     for (int ci = 0; ci < cfg->clone_exclude_count; ci++) {
       /* Length-prefixed: an exclusion may itself contain "|CX:" */
       sb_appendf(&fp_in, "|CX%zu:%s", strlen(cfg->clone_excludes[ci]), cfg->clone_excludes[ci]);
@@ -6323,6 +6352,7 @@ static int run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_s
       size_t log_len = 0;
       char *log = cfg->outputs_log[0] ? tmt_read_file(cfg->outputs_log, &log_len) : NULL;
       size_t standing = count_standing_outputs(log, NULL);
+      print_copy_check(cfg, "source");
       copy_rc = tmt_source_replay_check_copy(cfg, abs_proj, workdir, copy_limit, copy_flag,
                                              ncopy > 0 ? copy_touch : NULL, ncopy,
                                              false, &copy_test_sec, stats->baseline_error, sizeof(stats->baseline_error));
@@ -6350,6 +6380,7 @@ static int run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_s
                 sanitizer_baseline_limit == 0 ? " (unlimited)" : "");
       }
       double test_sec = 0;
+      print_copy_check(sanitizer_cfg, "sanitizer");
       copy_rc = tmt_source_replay_check_copy(sanitizer_cfg, abs_proj, workdir, sanitizer_baseline_limit,
                                              "--sanitizer-baseline-timeout", san_touch, nsan, true,
                                              &test_sec, stats->baseline_error, sizeof(stats->baseline_error));
@@ -6363,6 +6394,7 @@ static int run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_s
       }
     }
     if (copy_rc != 0 && check_copy && !check_sanitizer && !touch_oom && cfg->clone_exclude_count == 0 &&
+        cfg->clone_include_count == 0 &&
         !tmt_runner_interrupted(NULL)) {
       /* The probes do not depend on copies: they are judged, and the run ends incomplete */
       copies_fail = true;

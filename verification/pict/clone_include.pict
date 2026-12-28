@@ -1,0 +1,6 @@
+# External paths bundled into source and sanitizer build copies (tests/cli_clone_include.py)
+Source: cli, toml, both
+Depth: one, two
+Shape: dir, nested_dir, file, dotted
+ReplayMode: source_replay, sanitizer_replay
+Notice: default, quiet

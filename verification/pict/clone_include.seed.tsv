@@ -1,0 +1,6 @@
+Source	Depth	Shape	ReplayMode	Notice
+cli	one	nested_dir	source_replay	default
+toml	one	nested_dir	sanitizer_replay	default
+both	two	dotted	source_replay	quiet
+cli	two	file	sanitizer_replay	quiet
+toml	one	dir	source_replay	default

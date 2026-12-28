@@ -12,6 +12,20 @@
  * scripts/verify-pal.sh (PAL_POLICY_KERNELS in verification/toolchain.lock); the callers in
  * baseline.c, candidates.c and config.c only gather the arguments. */
 
+/* A copy always has a project directory, even without external dependencies. */
+static inline uint32_t tmt_clone_include_layout_depth(uint32_t max_up_depth)
+  _ensures((max_up_depth <= 1u && return == 1u) || (max_up_depth > 1u && return == max_up_depth))
+{
+  if (max_up_depth > 1u) return max_up_depth;
+  return 1u;
+}
+
+static inline bool tmt_clone_include_segment_ok(bool parent, bool body_seen)
+  _ensures(return == (!parent || !body_seen))
+{
+  return !parent || !body_seen;
+}
+
 /* ---- Code that sends signals ---- */
 
 /* Whether one occurrence of a name such as `kill` in C text can send a signal. It can, unless it is a

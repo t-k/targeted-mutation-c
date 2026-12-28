@@ -37,6 +37,7 @@ PYTHON_SUITES = [
     ("cli_context_reuse", "{tmp} {pict}/context_reuse.tsv"),
     ("cli_proof_mode", ""),
     ("cli_clone_exclude", "{tmp} {pict}/clone_exclude.tsv"),
+    ("cli_clone_include", "{tmp} {pict}/clone_include.tsv"),
     ("cli_sanitizer_scope_progress", "{tmp} {pict}/sanitizer_scope_progress.tsv"),
     ("cli_full_rules", "{tmp} {pict}/full_rules.tsv"),
     ("cli_broad_targeted", "{tmp} {pict}/broad_targeted.tsv"),

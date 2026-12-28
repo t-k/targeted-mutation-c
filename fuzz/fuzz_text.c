@@ -74,6 +74,12 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
   /* Clone exclusions: a normalized path is a fixed point, stays relative and inside the project,
      and excludes itself */
   char norm[TMT_CLONE_EXCLUDE_LEN], again[TMT_CLONE_EXCLUDE_LEN], why[512];
+  int depth, next_depth;
+  if (tmt_clone_include_normalize(all, norm, sizeof(norm), &depth, why, sizeof(why)) == 0) {
+    if (depth < 1 || strncmp(norm, "../", 3) ||
+        tmt_clone_include_normalize(norm, again, sizeof(again), &next_depth, why, sizeof(why)) ||
+        depth != next_depth || strcmp(norm, again)) abort();
+  }
   if (tmt_clone_exclude_normalize(all, norm, sizeof(norm), why, sizeof(why)) == 0) {
     if (!norm[0] || norm[0] == '/' || strlen(norm) >= sizeof(norm)) abort();
     if (tmt_clone_exclude_normalize(norm, again, sizeof(again), why, sizeof(why)) != 0 ||

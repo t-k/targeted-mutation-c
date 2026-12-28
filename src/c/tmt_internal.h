@@ -11,7 +11,7 @@
 #include "Custard.h"
 #include "tmt_c_rt.h"
 
-#define TMT_VERSION "0.25.0"
+#define TMT_VERSION "0.26.0"
 
 /* A struct stat's modification time as a struct timespec */
 #ifdef __APPLE__
@@ -235,9 +235,11 @@ typedef struct tmt_line_range_s {
 #define TMT_PARSE_ARG_MAX 256
 #define TMT_PARSE_ARG_LEN 256
 
-/* --clone-exclude / clone_exclude: project paths left out of the copy a source mutant is built in */
+/* Build copies omit project-relative exclusions and bundle parent-relative inclusions. */
 #define TMT_CLONE_EXCLUDE_MAX 16
+#define TMT_CLONE_INCLUDE_MAX 16
 #define TMT_CLONE_EXCLUDE_LEN 256
+#define TMT_CLONE_INCLUDE_LEN 256
 
 /* Buffer capacity including trailing NUL (max command length: 8191 bytes) */
 #define TMT_CMD_MAX 8192
@@ -305,7 +307,9 @@ typedef struct tmt_config_s {
   char parse_args[TMT_PARSE_ARG_MAX][TMT_PARSE_ARG_LEN]; /* extra libclang-only arguments */
   int parse_arg_count;
   char clone_excludes[TMT_CLONE_EXCLUDE_MAX][TMT_CLONE_EXCLUDE_LEN]; /* normalized, relative */
+  char clone_includes[TMT_CLONE_INCLUDE_MAX][TMT_CLONE_INCLUDE_LEN]; /* normalized, relative */
   int clone_exclude_count;
+  int clone_include_count;
   int profile;               /* TMT_PROFILE_* */
   bool source_only;          /* rebuild/test source copies only (composable with --mutators) */
   bool profile_explicit;     /* profile was explicitly set by config or CLI */
@@ -473,6 +477,7 @@ void tmt_resolve_parse_arg(const char *abs_proj, const char *prev_arg, const cha
 int tmt_edit_distance(const char *a, const char *b);
 /* Clone exclusions: a normalized project-relative path ("a/b", no ".", "..", empty or leading "/") */
 int tmt_clone_exclude_normalize(const char *in, char *out, size_t out_cap, char *err, size_t err_cap);
+int tmt_clone_include_normalize(const char *in, char *out, size_t out_cap, int *out_up_depth, char *err, size_t err_cap);
 #define TMT_CLONE_KEEP    0 /* clone the entry as a whole */
 #define TMT_CLONE_DESCEND 1 /* an exclusion lies below this directory: copy it entry by entry */
 #define TMT_CLONE_SKIP    2 /* the entry is excluded or lies inside an exclusion */
@@ -807,6 +812,8 @@ void tmt_source_replay_outputs_built(void);
    judged in such copies, so a copy that fails on its own would count every one as killed. touch_files
    (project-relative) get a new modification time in the copy so an incremental build recompiles
    them, as it will for a mutant. sanitizer only selects the error message. */
+int tmt_source_replay_validate_includes(const tmt_config *cfg, const char *abs_proj, const char *workdir,
+                                        char *err, size_t err_cap);
 int tmt_source_replay_check_copy(const tmt_config *cfg, const char *abs_proj, const char *workdir,
                                  double timeout_sec, const char *timeout_flag,
                                  const char *const *touch_files, size_t touch_count,

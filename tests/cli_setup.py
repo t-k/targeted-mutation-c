@@ -17,7 +17,7 @@ for mode, files, extra in rows:
         (root / "other.c").write_text("int other;\n")
         (root / "a.suite").touch()
         (root / "b.suite").touch()
-        pause = "echo HIDDEN_VALUE; sleep .25; "
+        pause = "printf '%s%s\\n' HIDDEN _VALUE; sleep .25; "
         # A distinct path before the common one must neither match nor stop the search.
         build = pause + "set -e; echo cc -c unique-$$.c; "
         if extra == "yes":

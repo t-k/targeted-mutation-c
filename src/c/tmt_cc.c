@@ -2873,6 +2873,7 @@ static bool command_compiles(const dep_args *d) {
    paths; empty when not given */
 typedef struct {
   char orig[PATH_MAX];   /* the project the copy was made of */
+  char copy[PATH_MAX];   /* the project inside the copy */
   char out[PATH_MAX];    /* the directory made for this copy, which holds it: ../out lies in it as well */
   char tmp[PATH_MAX];    /* the TMPDIR of the build */
   char target[PATH_MAX]; /* the mutated source, in the project (none in the check of the copy) */
@@ -2915,8 +2916,18 @@ static void make_directory_beside_copy(const char *path, const replay_roots *r) 
     snprintf(at, sizeof(at), "%.*s", kept ? (int)kept : 1, kept ? parent : ".");
   } while (kept > 1 && access(at, F_OK) != 0);
   if (!realpath(at, real_at) || !path_under(real_at, r->out)) return;
-  const char *slash = strrchr(r->orig, '/');
-  int n = snprintf(beside, sizeof(beside), "%.*s%s/%s", (int)(slash - r->orig), r->orig, real_at + strlen(r->out),
+  size_t depth = 0;
+  if (r->copy[0] && path_under(r->copy, r->out)) {
+    for (const char *p = r->copy + strlen(r->out); *p; p++)
+      if (*p == '/') depth++;
+  }
+  if (!depth) depth = 1;
+  size_t orig_len = strlen(r->orig);
+  for (size_t i = 0; i < depth && orig_len; i++) {
+    while (orig_len && r->orig[orig_len - 1] != '/') orig_len--;
+    if (orig_len) orig_len--;
+  }
+  int n = snprintf(beside, sizeof(beside), "%.*s%s/%s", (int)orig_len, r->orig, real_at + strlen(r->out),
                    parent + (kept ? kept : 0));
   struct stat st;
   if (n > 0 && (size_t)n < sizeof(beside) && stat(beside, &st) == 0 && S_ISDIR(st.st_mode)) (void)tmt_mkdir_p(parent);
@@ -3018,7 +3029,8 @@ static bool record_replay_compile(int argc, char **argv, const char *file) {
   static replay_roots r;
   replay_root("TMT_REPLAY_ORIG_ROOT", r.orig);
   replay_root("TMT_REPLAY_OUT_ROOT", r.out);
-  if (!r.out[0]) replay_root("TMT_REPLAY_COPY_ROOT", r.out);
+  replay_root("TMT_REPLAY_COPY_ROOT", r.copy);
+  if (!r.out[0]) strcpy(r.out, r.copy);
   replay_root("TMPDIR", r.tmp);
   replay_root("TMT_REPLAY_TARGET", r.target);
   arg_vec args = {0}, srcs = {0};

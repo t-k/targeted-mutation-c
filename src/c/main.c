@@ -34,6 +34,8 @@ static void print_help(void) {
     "  --parse-arg <ARG>             Extra argument for the libclang parser only, e.g. -Iinclude (repeatable, max 256;\n"
     "                                tmt.toml: parse_arg). list and header scans otherwise know only the file's\n"
     "                                directory and the project root\n"
+    "  --clone-include <PATH>        Bundle an external file or directory, e.g. ../tools/runner-node\n"
+    "                                (repeatable, max 16; tmt.toml: clone_include).\n"
     "  --clone-exclude <PATH>        Leave a project path out of the copy a source mutant is rebuilt in, e.g.\n"
     "                                build/fuzz (repeatable, max 16; tmt.toml: clone_exclude). .git, .worktree,\n"
     "                                .claude/worktrees and the work directory are always left out\n"
