@@ -5,6 +5,7 @@
 #include <stdint.h>
 
 #include "pal.h"
+#include "tmt_verdict.h"
 #include "tmt_c_rt.h" /* rule numbers */
 
 /* Pure decisions behind the gates of a run: which mutants may run (code that sends signals), what may be
@@ -68,6 +69,58 @@ static inline bool tmt_site_recorded(uint32_t first, uint32_t count, uint32_t si
 }
 
 /* ---- What a run writes ---- */
+
+/* Reserve UINT32_MAX (itself an unknown verdict) for malformed and overflowing fields.
+ * Once rejected, no further digit can turn the field back into a verdict. */
+static inline uint32_t tmt_checkpoint_digit(uint32_t v, uint32_t c)
+  _ensures(return == ((c >= 48u && c <= 57u && (_specint)v * 10 + ((_specint)c - 48) <= 4294967295)
+                      ? (_specint)v * 10 + ((_specint)c - 48) : 4294967295u))
+{
+  if (c < 48u || c > 57u || v > 429496729u) return 4294967295u;
+  if (v == 429496729u && c > 53u) return 4294967295u;
+  return v * 10u + (c - 48u);
+}
+
+/* Timeouts are handled before test exit classification. */
+static inline bool tmt_test_execution_error(bool resource, bool sigkill, bool exited, uint32_t code)
+  _ensures(return == (resource || sigkill || (exited && (code == 126u || code == 127u || code == 137u))))
+{
+  if (resource || sigkill) return true;
+  return exited && (code == 126u || code == 127u || code == 137u);
+}
+
+/* An ar body occupies an even number of bytes, including its padding. */
+static inline bool tmt_ar_body_fits(uint64_t remaining, uint64_t size)
+  _ensures(return == ((_specint)size + (_specint)(size % 2u) <= (_specint)remaining))
+{
+  if (size > remaining) return false;
+  return size % 2u <= remaining - size;
+}
+
+/* These verdicts normally stay outside the score. An explicit --candidate asks for a judgment. */
+static inline bool tmt_unscored_candidate(uint32_t v)
+  _ensures(return == ((v >= TMT_V_UNREACHED && v <= TMT_V_NON_VIABLE) || v == TMT_V_IGNORED))
+{
+  return v == TMT_V_UNREACHED || v == TMT_V_NON_VIABLE || v == TMT_V_IGNORED;
+}
+
+/* CMake creates a cache in the build root, and a private directory beside generated scripts in subprojects. */
+static inline bool tmt_cmake_metadata(bool cache, bool private_dir, bool script, bool internal, bool control)
+  _ensures(return == ((cache || (private_dir && script)) && (internal || control)))
+{
+  if (!cache && !(private_dir && script)) return false;
+  return internal || control;
+}
+
+/* Operational failures and unknown verdicts need a fresh trial on resume. */
+static inline bool tmt_checkpoint_reusable(uint32_t v)
+  _ensures(return == ((v >= TMT_V_KILLED && v <= TMT_V_NON_VIABLE) ||
+                       v == TMT_V_IGNORED || v == TMT_V_PROBED_SURVIVOR))
+{
+  return v == TMT_V_KILLED || v == TMT_V_INPUT_GAP || v == TMT_V_ASSERTION_GAP ||
+         v == TMT_V_SOURCE_SURVIVOR || v == TMT_V_UNTESTED_CHANGE || v == TMT_V_WEAKENED_TEST ||
+         v == TMT_V_UNREACHED || v == TMT_V_NON_VIABLE || v == TMT_V_IGNORED || v == TMT_V_PROBED_SURVIVOR;
+}
 
 /* Whether a run of `total` mutants may write its baseline. One that judged none (neither killed nor survived)
  * would empty the file: it may only when there are mutants and a tmt:ignore covers every one, not when one is

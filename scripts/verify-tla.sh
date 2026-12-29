@@ -73,6 +73,8 @@ HeaderBuildContext final-state-ok
 SharedTmpdir final-state-ok
 ReplayEta final-state-ok
 CheckpointMode deadlock-checked
+CheckpointMode_bug_metadata violates:Sound
+CheckpointMode_bug_settings violates:Sound
 ProbeProgress deadlock-checked
 EmptyGate deadlock-checked
 SanConfirm deadlock-checked
@@ -87,6 +89,10 @@ OutputRestore final-state-ok
 ProcessStop final-state-ok
 CopyBaseline final-state-ok
 ReplayEnv final-state-ok
+CheckpointAudit final-state-ok
+CheckpointAudit_bug violates:RetryDisagreement
+CheckpointAudit_bug_append violates:RetryDisagreement
+CheckpointAudit_bug_concurrent violates:RetryDisagreement
 CheckpointKillTrust final-state-ok
 SignalGate final-state-ok
 BaselineLogPublish final-state-ok
@@ -97,6 +103,8 @@ EmptyGate_bug violates:Safe
 ForkTraceSoundness_bug violates:NoShortcutWhenActiveOrAliveFork
 ForkTraceSoundness_bug_kill_on_pass violates:NoFalseKilled
 CheckpointKillTrust_bug violates:NoFalseKillSaved
+CheckpointKillTrust_bug_oom violates:NoFalseKillSaved
+CheckpointKillTrust_bug_resume violates:RetryTransient
 CheckpointKillTrust_bug_trust_pool violates:NoFalseKillSaved
 SignalGate_bug_no_recheck violates:NoSignalWithoutLeave
 SignalGate_bug_no_compile_check violates:NoSignalWithoutLeave

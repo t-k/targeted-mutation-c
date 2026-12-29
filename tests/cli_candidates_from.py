@@ -64,7 +64,7 @@ class Candidates(unittest.TestCase):
                    *options, f"{name}.c", **kwargs)
 
     def judged(self, result):
-        self.assertIn(result.returncode, (3,) if "--candidates-from selects were not judged" in result.stderr else (0, 2), (result.stderr[-1500:], result.stdout[:500]))
+        self.assertIn(result.returncode, (3,) if "were not judged" in result.stderr else (0, 2), (result.stderr[-1500:], result.stdout[:500]))
         return {m["id"]: m["verdict"] for m in json.loads(result.stdout)["findings"]}
 
     def refused(self, *options, says):
@@ -117,12 +117,49 @@ class Candidates(unittest.TestCase):
                     options[options.index("--candidates-from") + 1] = "/dev/stdin"
                     kwargs["input"] = text
                 result = self.analyze("few", "--format", "json", *options, test="./few all", **kwargs)
+                self.assertEqual(result.returncode, 3 if stale else 0, result.stderr)
+                self.assertEqual(json.loads(result.stdout)["summary"]["score"], None if stale else 100)
                 found = self.judged(result)
                 self.assertEqual(set(found), want)
                 self.assertEqual(set(found.values()), {"killed"})
                 warning = f"1 of {named} candidates matched no mutant in this run (first: {STALE})"
                 self.assertEqual(warning in result.stderr, stale and row["Quiet"] == "no", result.stderr)
                 self.assertEqual("matched no mutant" in result.stderr, stale and row["Quiet"] == "no", result.stderr)
+
+    def test_listed_candidates_must_all_be_judged(self):
+        listed = run(self.root, "--list", "--dir", "proj", "--no-config", "--format", "json", "few.c")
+        self.assertEqual(listed.returncode, 0, listed.stderr)
+        rows = json.loads(listed.stdout)["findings"]
+        ids = [m["id"] for line, n in [(1, 3), (3, 2)] for m in [r for r in rows if r["line"] == line][:n]]
+        self.assertEqual(len(set(ids)), 5)
+        args = ["--quiet", "--format=json", "--no-fail-on-gaps", *["--candidate=" + i for i in ids]]
+        complete = self.analyze("few", *args, test="./few all")
+        self.assertEqual(complete.returncode, 0, complete.stderr)
+        self.assertEqual(self.judged(complete), dict.fromkeys(ids, "killed"))
+        for scope in [(), ("--lines", "few.c:1")]:
+            with self.subTest(scope=scope):
+                got = self.analyze("few", *args, *scope)
+                summary = json.loads(got.stdout)["summary"]
+                self.assertEqual(got.returncode, 3, (summary, got.stderr))
+                self.assertIn("were not judged", got.stderr)
+                self.assertEqual(summary["killed"], 3)
+                self.assertEqual(summary["incomplete"], 2)
+                self.assertIsNone(summary["score"])
+                self.assertEqual(summary["unreached"], 0 if scope else 2)
+
+    def test_header_candidate_does_not_compile(self):
+        header = self.proj / "check.h"
+        header.write_text("int hit(int a) { return a < 3; }\nint other(int a) { return a < 7; }\n")
+        args = ["--dir", "proj", "--no-config", "--source-only", "--format=json", "--rule", "comparison-boundary", "check.h"]
+        listed = run(self.root, "--list", *args)
+        self.assertEqual(listed.returncode, 0, listed.stderr)
+        ids = [m["id"] for m in json.loads(listed.stdout)["findings"]]
+        self.assertEqual(len(ids), 2)
+        got = run(self.root, "analyze", *args, *["--candidate=" + i for i in ids],
+                  "--build-cmd", "! grep -q 'other.*<=' check.h", "--test-cmd", "! grep -q 'hit.*<=' check.h")
+        self.assertEqual(got.returncode, 3, got)
+        self.assertEqual(self.judged(got), dict(zip(ids, ["killed", "non-viable"])))
+        self.assertIsNone(json.loads(got.stdout)["summary"]["score"])
 
     def test_more_than_256_different(self):
         first = self.analyze("many", "--deterministic", "--format", "json")

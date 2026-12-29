@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.28.0 (2026-12-29)
+
+### Changed
+
+- **Soundness of SIGKILL / OOM & candidate selection**: Child `SIGKILL`, exit `137`, and runner-reported `Killed` / `Cannot allocate memory` failures are now classified as retryable `error` rather than `killed` (while preserving timeout priority). When `--candidate` filters out unmatched, unreached, non-viable, or ignored candidates, the run is marked incomplete (exit `3`, score omitted) instead of reporting 100% / exit `0`.
+- **Checkpoint fingerprinting & concurrency safety**:
+  - Upgraded checkpoint fingerprint generation to hash `--clone-include` file modes (`07777`), empty directories, and symlink targets accurately, re-resolve output paths after build, and disable checkpoint reuse/append when scanning is incomplete (including when `--work-dir` is the project root or an ancestor, or when external directory symlinks escape scanned roots).
+  - Excluded CMake/CTest build management artifacts (`CMakeFiles/`, `Testing/`, `CTestTestfile.cmake`, etc.) from input fingerprints while preserving `CMakeLists.txt` change detection so CMake projects resume reliably.
+  - Added per-checkpoint file locking and pre-audit invalidation (`UNEVALUATED` + `fsync`) so concurrent runs or interrupted audits cannot resurrect stale verdicts; indexed checkpoint lookups for faster resume (10k files: 10.46s → 1.68s).
+- **Output path protection**: Output options (`--out`, `--json-out`, etc.) now reject collisions with analyzed source files and loaded config files (`tmt.toml`), including through symlinks and hardlinks.
+
+### Verification
+
+- Added PAL-proved policy kernels (62 total), TLA+ models (`CheckpointAudit`, `CheckpointKillTrust`, `CheckpointMode`, 29 positive + 22 negative), and PICT combinatorial suites (`checkpoint_inputs`, `output_inputs`, 63 tables total).
+
 ## 0.27.0 (2026-12-29)
 
 ### Added

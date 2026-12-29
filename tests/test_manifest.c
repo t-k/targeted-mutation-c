@@ -1,7 +1,29 @@
 /* Link manifests written by tmt-cc: the SITE2 records of 0.4.0 carry the rules a tmt:ignore
    covers, and SITE records from an older tmt-cc (a persistent --work-dir) still load.
    Includes campaign.c to reach its static reader. */
+/* Inject a single allocation failure in the campaign, never in the compiler or the runner. */
+#define _POSIX_C_SOURCE 200809L
+#define _XOPEN_SOURCE 700
+#ifdef __APPLE__
+#define _DARWIN_C_SOURCE
+#else
+#define _DEFAULT_SOURCE
+#endif
+#include <stdlib.h>
+#include "../src/c/tmt_internal.h"
+static bool fail_source_marker, fail_project_entry;
+#define sb_appendf(buf, fmt, ...) ((fail_project_entry && !strcmp(__func__, "compute_project_content_digest")) \
+                                  ? (fail_project_entry = false, -1) : sb_appendf(buf, fmt, __VA_ARGS__))
+#define sb_append_str(buf, str) ((fail_source_marker && !strcmp((str), "|SO1")) \
+                                 ? (fail_source_marker = false, -1) : sb_append_str(buf, str))
+static const char *fail_calloc_in;
+static size_t fail_width;
+#define calloc(n, width) ((fail_calloc_in && !strcmp(__func__, fail_calloc_in) && (width) == fail_width) \
+                          ? (fail_calloc_in = NULL, (void *)NULL) : calloc(n, width))
 #include "../src/c/campaign.c"
+#undef calloc
+#undef sb_append_str
+#undef sb_appendf
 
 #include <assert.h>
 #include <signal.h>
@@ -434,25 +456,33 @@ static void test_slow_baseline_note_and_exit_filter(void) {
   assert(strstr(buf, "explicit --timeout") && strstr(buf, "unlimited (--baseline-timeout)"));
 
   tmt_config_init_defaults(&cfg);
-  assert(tmt_classify_test_exit(&cfg, 0, 0) == TMT_TEST_EXIT_PASS);
-  assert(tmt_classify_test_exit(&cfg, 1, 0) == TMT_TEST_EXIT_KILLED);
-  assert(tmt_classify_test_exit(&cfg, 126, 0) == TMT_TEST_EXIT_KILLED);
-  assert(tmt_classify_test_exit(&cfg, 127, 0) == TMT_TEST_EXIT_KILLED);
-  assert(tmt_classify_test_exit(&cfg, 0, SIGSEGV) == TMT_TEST_EXIT_KILLED);
+  assert(tmt_ar_body_fits(0, 0) && tmt_ar_body_fits(2, 1) && tmt_ar_body_fits(2, 2));
+  assert(!tmt_ar_body_fits(1, 1) && !tmt_ar_body_fits(UINT64_MAX, UINT64_MAX));
+  assert(tmt_classify_test_exit(&cfg, 2, 0, "] Killed") == TMT_TEST_EXIT_ERROR);
+  assert(tmt_classify_test_exit(&cfg, 0, 0, "Cannot allocate memory") == TMT_TEST_EXIT_PASS);
+  assert(tmt_classify_test_exit(&cfg, 0, 0, NULL) == TMT_TEST_EXIT_PASS);
+  assert(tmt_classify_test_exit(&cfg, 1, 0, NULL) == TMT_TEST_EXIT_KILLED);
+  assert(tmt_classify_test_exit(&cfg, 126, 0, NULL) == TMT_TEST_EXIT_ERROR);
+  assert(tmt_classify_test_exit(&cfg, 127, 0, NULL) == TMT_TEST_EXIT_ERROR);
+  assert(tmt_classify_test_exit(&cfg, 0, SIGSEGV, NULL) == TMT_TEST_EXIT_KILLED);
+  assert(tmt_classify_test_exit(&cfg, 0, SIGKILL, NULL) == TMT_TEST_EXIT_ERROR);
+  assert(tmt_classify_test_exit(&cfg, 137, 0, NULL) == TMT_TEST_EXIT_ERROR);
 
   cfg.has_test_killed_exit = true;
   cfg.test_killed_exit_mask[0] = (1ULL << 19);
-  assert(tmt_classify_test_exit(&cfg, 19, 0) == TMT_TEST_EXIT_KILLED);
-  assert(tmt_classify_test_exit(&cfg, 1, 0) == TMT_TEST_EXIT_ERROR);
-  assert(tmt_classify_test_exit(&cfg, 127, 0) == TMT_TEST_EXIT_ERROR);
-  assert(tmt_classify_test_exit(&cfg, 0, SIGTERM) == TMT_TEST_EXIT_ERROR);
+  assert(tmt_classify_test_exit(&cfg, 19, 0, NULL) == TMT_TEST_EXIT_KILLED);
+  assert(tmt_classify_test_exit(&cfg, 1, 0, NULL) == TMT_TEST_EXIT_ERROR);
+  assert(tmt_classify_test_exit(&cfg, 127, 0, NULL) == TMT_TEST_EXIT_ERROR);
+  assert(tmt_classify_test_exit(&cfg, 0, SIGTERM, NULL) == TMT_TEST_EXIT_ERROR);
 
   tmt_config_init_defaults(&cfg);
   cfg.has_test_error_exit = true;
   cfg.test_error_exit_mask[0] = (1ULL << 2);
-  assert(tmt_classify_test_exit(&cfg, 2, 0) == TMT_TEST_EXIT_ERROR);
-  assert(tmt_classify_test_exit(&cfg, 1, 0) == TMT_TEST_EXIT_KILLED);
-  assert(tmt_classify_test_exit(&cfg, 0, SIGABRT) == TMT_TEST_EXIT_KILLED);
+  assert(tmt_classify_test_exit(&cfg, 2, 0, NULL) == TMT_TEST_EXIT_ERROR);
+  assert(tmt_classify_test_exit(&cfg, 1, 0, NULL) == TMT_TEST_EXIT_KILLED);
+  assert(tmt_classify_test_exit(&cfg, 0, SIGABRT, NULL) == TMT_TEST_EXIT_KILLED);
+  assert(tmt_classify_test_exit(&cfg, 0, SIGKILL, NULL) == TMT_TEST_EXIT_ERROR);
+  assert(tmt_classify_test_exit(&cfg, 137, 0, NULL) == TMT_TEST_EXIT_ERROR);
 }
 
 /* Two mutants whose texts were cut to the same prefix differ in their parameter */
@@ -1044,6 +1074,25 @@ int main(int argc, char **argv) {
   const char *dir = argv[1];
   test_signal_targets(dir);
   test_compile_records(dir);
+  {
+    char path[1024];
+    char failed[PATH_MAX];
+    tmt_strbuf fp = {0};
+    tmt_mutant_list empty = {0};
+    assert(append_external_includes_fingerprint(dir, 42, dir, &empty, true, NULL, failed, &fp));
+    snprintf(path, sizeof(path), "%s/header-contexts", dir);
+    assert(tmt_write_file_atomic(path, "not a directory", 15) == 0);
+    assert(!append_external_includes_fingerprint(dir, 42, dir, &empty, true, NULL, failed, &fp));
+    assert(unlink(path) == 0 && mkdir(path, 0700) == 0);
+    tmt_header_context_record(dir, 42, "/removed.c", "/", "/removed.c", NULL, 0);
+    assert(append_external_includes_fingerprint(dir, 42, dir, &empty, true, NULL, failed, &fp));
+    snprintf(path, sizeof(path), "%s/header-contexts/000000000000002a-%064d", dir, 1);
+    assert(tmt_write_file_atomic(path, "broken", 6) == 0);
+    assert(!append_external_includes_fingerprint(dir, 42, dir, &empty, true, NULL, failed, &fp));
+    assert(unlink(path) == 0 && mkdir(path, 0700) == 0);
+    assert(!append_external_includes_fingerprint(dir, 42, dir, &empty, true, NULL, failed, &fp));
+    sb_free(&fp);
+  }
   test_baseline_of_an_unjudged_run(dir);
   test_source_mutant_key();
   test_sidecar_sites(dir);
@@ -1051,6 +1100,64 @@ int main(int argc, char **argv) {
   test_inconclusive_runs();
   test_recheck_sample();
   test_kills_to_confirm(dir);
+  {
+    static tmt_config cfg;
+    tmt_config_init_defaults(&cfg);
+    cfg.quiet = cfg.source_only = true;
+    cfg.jobs = 2;
+    cfg.only_rule_count = cfg.include_count = 1;
+    strcpy(cfg.only_rules[0], "comparison-boundary");
+    strcpy(cfg.include_globs[0], "oom.c");
+    strcpy(cfg.build_cmd, "true");
+    strcpy(cfg.test_cmd, "grep -q 'x < 3' oom.c && grep -q 'y < 4' oom.c");
+    snprintf(cfg.project_dir, sizeof(cfg.project_dir), "%s/oom", dir);
+    assert(mkdir(cfg.project_dir, 0700) == 0);
+    char path[600];
+    snprintf(path, sizeof(path), "%s/oom.c", cfg.project_dir);
+    FILE *src = fopen(path, "w");
+    assert(src);
+    fputs("int f(int x) { return x < 3; }\nint g(int y) { return y < 4; }\n", src);
+    assert(fclose(src) == 0);
+    for (int recheck = 0; recheck < 2; recheck++) {
+      tmt_mutant_list list = {0};
+      tmt_stats stats;
+      fail_calloc_in = recheck ? "recheck_parallel_kills" : "run_analyze";
+      fail_width = recheck ? sizeof(bool) : sizeof(uint32_t);
+      int rc = tmt_run_analyze(&cfg, &list, &stats);
+      assert(!fail_calloc_in && list.count == 2);
+      if (recheck) {
+        assert(rc == 0 && stats.killed == 2 && stats.source_replays == 4);
+      } else {
+        assert(rc == 1 && stats.baseline_failed && strstr(stats.baseline_error, "out of memory"));
+        assert(!stats.killed && !stats.source_replays);
+      }
+      tmt_mutant_list_free(&list);
+    }
+    /* A failed append must neither consume nor create a partial checkpoint. */
+    cfg.jobs = 1;
+    cfg.checkpoint_reset_on_mismatch = true;
+    snprintf(cfg.checkpoint_path, sizeof(cfg.checkpoint_path), "%s/oom.ck", dir);
+    for (int pass = 0; pass < 4; pass++) {
+      tmt_mutant_list list = {0};
+      tmt_stats stats;
+      fail_source_marker = pass == 0 || pass == 2;
+      fail_project_entry = pass == 3;
+      size_t len = 0;
+      char *before = tmt_read_file(cfg.checkpoint_path, &len);
+      assert(tmt_run_analyze(&cfg, &list, &stats) == 0);
+      assert(!fail_source_marker && !fail_project_entry && stats.source_replays == 2 && stats.killed == 2);
+      if (pass == 0) assert(file_size(cfg.checkpoint_path) == -1);
+      if (pass == 1) assert(file_size(cfg.checkpoint_path) > 0);
+      if (pass >= 2) {
+        size_t after_len = 0;
+        char *after = tmt_read_file(cfg.checkpoint_path, &after_len);
+        assert(before && after && len == after_len && !memcmp(before, after, len));
+        free(after);
+      }
+      free(before);
+      tmt_mutant_list_free(&list);
+    }
+  }
   /* SITE2: the site's tmt:ignore directives as a spec ("<entries>\x1e<reason>", joined by \x1f) */
   expect_site(dir, "SITE2\t" FIELDS "\t-", 0, "", "");
   expect_site(dir, "SITE2\t" FIELDS "\t*\x1e" "equivalent", 1, "*\x1e" "equivalent", "equivalent");
@@ -1321,6 +1428,16 @@ int main(int argc, char **argv) {
     unlink(link_path);
     unlink(user_file);
   }
+  /* A malformed final number must not wrap to a kill or leave a previous kill in force. */
+  const char *invalid[] = {"+1", "-4294967295", " 1", "4294967297", "18446744073709551617", "1x", ""};
+  for (size_t i = 0; i < sizeof(invalid) / sizeof(*invalid); i++) {
+    cf = fopen(fresh, "w");
+    assert(cf);
+    fprintf(cf, "FP2\tfp2\nRES\tabc\t1\treplayed\t-\t-\t.\nRES\tabc\t%s\treplayed\t-\t-\t.\n", invalid[i]);
+    assert(fclose(cf) == 0);
+    ml.items[0].verdict = 0;
+    assert(tmt_checkpoint_load(fresh, "fp2", &ml, false) == 0 && ml.items[0].verdict == 0);
+  }
   /* The same header again (rewritten after a cut) is no mismatch */
   cf = fopen(fresh, "w");
   assert(cf);
@@ -1329,6 +1446,36 @@ int main(int argc, char **argv) {
   ml.items[0].verdict = 0;
   assert(tmt_checkpoint_load(fresh, "fp2", &ml, false) == 0 && ml.items[0].verdict == TMT_V_KILLED);
   tmt_mutant_list_free(&ml);
+  /* Reverse record order, many hash collisions, unknown IDs, transient and unknown codes. */
+  enum { count = 2048 };
+  tmt_mutant_list many = {.items = calloc(count, sizeof(tmt_mutant)), .count = count};
+  assert(many.items);
+  cf = fopen(ck, "w");
+  assert(cf);
+  fputs("FP2\tfp1\nRES\tmissing\t1\tobserved\t-\t-\t.\n", cf);
+  for (unsigned j = count; j > 0; j--) {
+    tmt_mutant *m = &many.items[j-1];
+    snprintf(m->id, sizeof(m->id), "%016x", j);
+    fprintf(cf, "RES\t%s\t%u\tobserved\t-\t-\t.\n", m->id, j % 18);
+  }
+  assert(fclose(cf) == 0);
+  assert(tmt_checkpoint_load(ck, "fp1", &many, false) == 0);
+  for (unsigned j = 1; j <= count; j++) {
+    unsigned v = j % 18;
+    bool stable = (v >= 1 && v <= 8) || v == TMT_V_IGNORED || v == TMT_V_PROBED_SURVIVOR;
+    assert(many.items[j-1].verdict == (stable ? v : 0));
+    assert((many.items[j-1].evidence[0] != 0) == stable);
+  }
+  tmt_mutant_list_free(&many);
+  /* A pending signal stops a hash before another read, leaving the descriptor to the caller. */
+  int fd = open(ck, O_RDONLY);
+  assert(fd >= 0);
+  char hash[65];
+  tmt_runner_install_signal_handlers();
+  assert(raise(SIGINT) == 0);
+  assert(tmt_sha256_file_hex(ck, hash, tmt_runner_interrupted) == -1);
+  assert(tmt_sha256_fd_hex(fd, hash, tmt_runner_interrupted) == -1);
+  assert(lseek(fd, 0, SEEK_CUR) == 0 && close(fd) == 0);
   printf("test_manifest: ALL PASSED\n");
   return 0;
 }

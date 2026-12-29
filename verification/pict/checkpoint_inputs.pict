@@ -1,0 +1,6 @@
+Shape: dir, file
+Depth: one, two
+Change: none, content, execute, rename, excluded, empty_add, empty_remove, empty_rename, dir_mode, root_mode, link_content, outputs, dir_link_content, dir_link_internal, dir_link_excluded, readonly, setgid, link_project_artifact, link_project_source, link_output, project_empty, project_mode
+Mode: source, probe
+IF [Shape] = "file" THEN [Change] IN {"none", "content", "execute", "readonly", "setgid"};
+IF [Change] IN {"outputs", "dir_link_content", "dir_link_excluded"} THEN [Mode] = "source";

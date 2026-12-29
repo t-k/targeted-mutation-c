@@ -3,7 +3,7 @@
 
 - Mutants of code that sends signals do not run without --allow-signal-code (signal_gate.tsv, signal_rebuild.tsv)
 - --fail-on-gaps / --no-fail-on-gaps and `baseline --out` (gap_gate.tsv)
-- Two options that name one file are refused before anything is written (output_paths.tsv)
+- Two options that name one file are refused before anything is written (output_paths.tsv, output_inputs.tsv)
 - The sections of tmt.toml (config_sections.tsv)
 
 No signal is ever sent: the functions the targets call are stubs of the test program. A pr-revert
@@ -422,6 +422,38 @@ class OutputPaths(Case):
 
     def test_table(self):
         self.each_row(table("output_paths"), self.check)
+
+    def test_input_paths(self):
+        def check(i, row):
+            proj = self.project(f"input{i}", {"a.c": SMALL, "tmt.toml": "[c]\n", "other.toml": "[c]\n"})
+            kind = row["Input"]
+            original = proj / {"auto": "tmt.toml", "explicit": "other.toml"}.get(kind, "a.c")
+            before = original.read_bytes()
+            output = proj / "alias"
+            if row["Path"] == "direct":
+                output = original
+            elif row["Path"] == "symlink":
+                output.symlink_to(original)
+            else:
+                os.link(original, output)
+            target = {"lines": ["--lines", "a.c:1"], "directory": ["."], "glob": ["*.c"],
+                      "explicit": ["--config", original, "a.c"]}.get(kind, ["a.c"])
+            res = self.run_tmtc(self.root, row["Command"], "--dir", proj, "--quiet", "--build-cmd", "touch built",
+                                "--test-cmd", "true", row["Output"], output, *target)
+            self.assertEqual(original.read_bytes(), before, res.stderr)
+            self.assertFalse((proj / "built").exists(), res.stderr)
+            self.assertEqual(res.returncode, 1, res.stderr)
+            self.assertIn("same file", res.stderr)
+            self.assertIn(row["Output"], res.stderr)
+        self.each_row(table("output_inputs"), check)
+
+    def test_report_redirected_to_source_by_build(self):
+        proj = self.project("late", {"a.c": SMALL, "t.c": GapGate.WEAK})
+        res = self.run_tmtc(proj, "analyze", "--json-out", "report", "--build-cmd",
+                            "$CC a.c t.c -o t && ln -s a.c report", "--test-cmd", "./t", "a.c")
+        self.assertEqual((proj / "a.c").read_text(), SMALL)
+        self.assertEqual(res.returncode, 1, res.stderr)
+        self.assertIn("same file", res.stderr)
 
     def check(self, i, row):
         proj = self.project(f"p{i}", {"a.c": SMALL, "t.c": GapGate.WEAK})

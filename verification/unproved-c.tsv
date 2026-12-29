@@ -102,7 +102,7 @@ src/runtime/tmt_c_rt.c:tmt_rt_truth	reads the selected mutant from the runtime's
 src/runtime/tmt_c_rt.h:tmt_rt_gate_truth	reads the selected slot, an atomic of the runtime	tests/cli_broad_targeted.py (verification/pict/broad_targeted.tsv): baseline values and killed rows
 src/c/runner.c:capture_chunk	uses fwrite on a scratch stream and updates its error and truncation flags; tmt_log_append_chunk proves the bound	tests/cli_sanitizer_baseline_log.py: binary stdout and stderr, truncation and tail diagnostics
 src/c/source_replay.c:save_baseline_log	uses exclusive temporary creation, FILE streams, close and atomic rename; tmt_sanitizer_baseline_log_should_write proves the gate	tests/cli_sanitizer_baseline_log.py: build, test, timeout, permissions, hard links and late collision; BaselineLogPublish
-src/c/campaign.c:path_matches_output_cfg	compares filesystem paths and output identities	tests/cli_sanitizer_baseline_log.py: test_resume
+src/c/campaign.c:path_matches_output_cfg	compares paths borrowed from the run configuration against absolute file names	tests/cli_sanitizer_baseline_log.py: test_resume, tests/cli_clone_include.py: output exclusions
 src/c/report.c:emit_html	escapes strings and writes HTML to FILE	tests/cli_sanitizer_baseline_log.py: HTML output
 src/c/report.c:emit_markdown	escapes strings and writes Markdown to FILE	tests/cli_sanitizer_baseline_log.py: Markdown output
 src/c/runner.c:runner_exec	fork, pipe, poll and process supervision	tests/cli_sanitizer_baseline_log.py: interruption, timeout and stream limits
@@ -111,3 +111,8 @@ src/c/runner.c:scan_build_stdout	feeds thread-local compiler records and signal 
 src/c/runner.c:drain_log_stdout	nonblocking read and close, tmt_log_append_chunk proves the capture bound	tests/cli_sanitizer_baseline_log.py: exact and over-limit stdout
 src/c/source_replay.c:baseline_log_target	lstat and output alias checks	tests/cli_sanitizer_baseline_log.py: FIFO, symlink and output collisions
 src/c/source_replay.c:tmt_source_replay_check_copy	runs child processes and reports log publication through stderr	tests/cli_sanitizer_baseline_log.py: failure, success and interruption
+src/c/campaign.c:append_clone_inputs	allocates and sorts pointers into a variable-length record buffer with qsort, then formats the fingerprint	tests/cli_clone_include.py (checkpoint_inputs.tsv): unchanged, changed, renamed and excluded inputs
+src/c/source_replay.c:fingerprint_include	traverses directories with fdopendir, openat, fstatat and readlinkat, applies the copy exclusions and records file digests	tests/cli_clone_include.py (checkpoint_inputs.tsv): directory and file roots, nested files, mode, directory links and excluded trees
+src/c/util.c:tmt_sha256_fd_hex	streams read(2) into the platform SHA-256 context, checks cancellation between reads	tests/test_manifest.c: interrupted hash, tests/cli_clone_include.py: binary files, edited scripts and unchanged checkpoints
+src/c/campaign.c:resolve_replay_outputs	PAL skips the pointer to an array of paths, uses realpath, dirname and lstat on build outputs	tests/cli_clone_include.py: symlink outputs, redirected reports and post-build retargeting
+src/c/campaign.c:tmt_output_is_target	PAL cannot infer a subexpression type in the stat/realpath and dynamically allocated target list traversal	OutputPaths of tests/cli_gate_flags.py over verification/pict/output_inputs.tsv and test_report_redirected_to_source_by_build

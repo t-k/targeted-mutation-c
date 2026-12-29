@@ -379,6 +379,21 @@ int tmt_checkpoint_load(const char *path, const char *expected_fp,
     if (reset_on_mismatch && reset_checkpoint(path, expected_fp)) return 0;
     return -1;
   }
+  /* One-based chains, built backwards so a duplicate ID still selects its first mutant.
+     An unavailable index is a cache miss, before any record has been applied. */
+  size_t count = mutants->count;
+  struct checkpoint_slot { size_t head, next; bool restored; };
+  struct checkpoint_slot *slots = count ? calloc(count, sizeof(*slots)) : NULL;
+  if (!slots) {
+    free(buf);
+    return 0;
+  }
+  for (size_t n = count; n > 0; n--) {
+    const char *id = mutants->items[n - 1].id;
+    size_t bucket = tmt_fnv1a64(id, strlen(id)) % count;
+    slots[n - 1].next = slots[bucket].head;
+    slots[bucket].head = n;
+  }
   char *line = strchr(buf, '\n') + 1;
   while (line && *line) {
     char *nl = strchr(line, '\n');
@@ -390,30 +405,40 @@ int tmt_checkpoint_load(const char *path, const char *expected_fp,
       if (whole) line[ll - 2] = '\0';
       char id[32] = {0}, ev[32] = {0}, wit[128] = {0}, to_ev[16] = {0};
       char reason[256] = {0};
-      unsigned v = 0;
-      int nf = whole ? sscanf(line + 4, "%31[^\t]\t%u\t%31[^\t]\t%127[^\t\n]\t%15[^\t\n]\t%255[^\t\n]", id, &v, ev, wit, to_ev, reason) : 0;
-      /* An error (a rebuild out of time on a loaded machine, a broken trace) is no verdict: the
-         resumed run tries the mutant again rather than keeping the run incomplete */
-      if (nf >= 5 && v != TMT_V_ERROR && v != TMT_V_UNEVALUATED) {
-        for (size_t i = 0; i < mutants->count; i++) {
-          if (strcmp(mutants->items[i].id, id) == 0) {
-            mutants->items[i].verdict = (uint32_t)v;
-            snprintf(mutants->items[i].evidence, sizeof(mutants->items[i].evidence), "%s", ev);
-            /* A later record replaces an earlier one whole (a sanitizer kill after its survivor) */
-            snprintf(mutants->items[i].sanitizer_detail, sizeof(mutants->items[i].sanitizer_detail),
-                     "%s", strcmp(ev, "sanitizer") == 0 ? reason : "");
-            bool has_wit = strcmp(wit, "-") != 0;
-            bool has_to = strcmp(to_ev, "-") != 0;
-            snprintf(mutants->items[i].witness, sizeof(mutants->items[i].witness), "%s", has_wit ? wit : "");
-            snprintf(mutants->items[i].timeout_evidence, sizeof(mutants->items[i].timeout_evidence), "%s",
-                     has_to ? to_ev : "");
+      const char *sep = whole ? strchr(line + 4, '\t') : NULL;
+      const char *end = sep ? strchr(sep + 1, '\t') : NULL;
+      if (end && sep > line + 4 && (size_t)(sep - (line + 4)) < sizeof(id) &&
+          sscanf(end + 1, "%31[^\t]\t%127[^\t\n]\t%15[^\t\n]\t%255[^\t\n]", ev, wit, to_ev, reason) >= 3) {
+        memcpy(id, line + 4, (size_t)(sep - (line + 4)));
+        uint32_t v = 0;
+        for (const char *digit = sep + 1; digit < end; digit++) {
+          v = tmt_checkpoint_digit(v, (unsigned char)*digit);
+        }
+        size_t bucket = tmt_fnv1a64(id, strlen(id)) % count;
+        for (size_t n = slots[bucket].head; n; n = slots[n - 1].next) {
+          tmt_mutant *m = &mutants->items[n - 1];
+          if (strcmp(m->id, id)) continue;
+          /* Only the last complete record counts, even when it asks for a fresh trial. */
+          if (!tmt_checkpoint_reusable(v)) {
+            if (slots[n - 1].restored) {
+              m->verdict = 0;
+              m->evidence[0] = m->sanitizer_detail[0] = m->witness[0] = m->timeout_evidence[0] = '\0';
+            }
             break;
           }
+          slots[n - 1].restored = true;
+          m->verdict = v;
+          snprintf(m->evidence, sizeof(m->evidence), "%s", ev);
+          snprintf(m->sanitizer_detail, sizeof(m->sanitizer_detail), "%s", strcmp(ev, "sanitizer") == 0 ? reason : "");
+          snprintf(m->witness, sizeof(m->witness), "%s", strcmp(wit, "-") ? wit : "");
+          snprintf(m->timeout_evidence, sizeof(m->timeout_evidence), "%s", strcmp(to_ev, "-") ? to_ev : "");
+          break;
         }
       }
     }
     line = nl ? nl + 1 : NULL;
   }
+  free(slots);
   free(buf);
   return 0;
 }
@@ -462,6 +487,7 @@ int tmt_checkpoint_append(const char *path, const char *fp, const tmt_mutant *m)
   if (ok) {
     ssize_t w = write(fd, sb.data, sb.len);
     ok = w >= 0 && (size_t)w == sb.len;
+    if (ok && m->verdict == TMT_V_UNEVALUATED) ok = fsync(fd) == 0;
   }
   sb_free(&sb);
   if (close(fd) != 0) ok = false;

@@ -39,7 +39,7 @@ $(BUILD)/tmt_c_rt_core.o: src/runtime/tmt_c_rt_core.c src/runtime/tmt_c_rt.h
 	@mkdir -p $(BUILD)
 	$(CC) $(CFLAGS) $(DEP_FLAGS) -c src/runtime/tmt_c_rt_core.c -o $@
 
-$(BUILD)/%.o: src/c/%.c src/c/tmt_internal.h src/c/tmt_trace_policy.h src/c/tmt_merge_policy.h src/c/tmt_gate_policy.h src/generated/Custard.h $(wildcard src/runtime/*.h)
+$(BUILD)/%.o: src/c/%.c src/c/tmt_internal.h src/c/tmt_trace_policy.h src/c/tmt_merge_policy.h src/c/tmt_gate_policy.h src/c/tmt_verdict.h src/generated/Custard.h $(wildcard src/runtime/*.h)
 	@mkdir -p $(BUILD)
 	$(CC) $(CFLAGS) $(DEP_FLAGS) -c $< -o $@
 
@@ -174,7 +174,7 @@ FUZZ_LIB_SRCS = $(filter-out src/c/main.c src/c/campaign.c,$(HOST_SRCS)) src/run
 
 # fuzz_trace includes campaign.c itself to reach its static trace/manifest parsers
 FUZZ_DEPS = fuzz/fuzz_common.h $(HOST_SRCS) $(FUZZ_LIB_SRCS) src/c/tmt_internal.h \
-            src/c/tmt_trace_policy.h src/c/tmt_merge_policy.h src/c/tmt_gate_policy.h src/generated/Custard.h $(wildcard src/runtime/*.h)
+            src/c/tmt_trace_policy.h src/c/tmt_merge_policy.h src/c/tmt_gate_policy.h src/c/tmt_verdict.h src/generated/Custard.h $(wildcard src/runtime/*.h)
 build-fuzz/fuzz_trace: fuzz/fuzz_trace.c $(FUZZ_DEPS)
 	@mkdir -p build-fuzz
 	$(FUZZ_CC) $(FUZZ_CFLAGS) fuzz/fuzz_trace.c $(FUZZ_LIB_SRCS) $(LDFLAGS) -o $@

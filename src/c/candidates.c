@@ -44,6 +44,7 @@ int tmt_candidate_add(tmt_config *cfg, const char *prefix, char *err, size_t err
     snprintf(err, err_cap, "out of memory");
     return -1;
   }
+  cfg->candidates[cfg->candidate_count - 1].direct = true;
   return 0;
 }
 
@@ -383,12 +384,16 @@ int tmt_candidates_load(tmt_config *cfg, const char *path, char *err, size_t err
   return rc;
 }
 
-bool tmt_candidate_matches(const tmt_config *cfg, const char *id) {
+bool tmt_candidate_matches(const tmt_config *cfg, tmt_mutant *m, bool filtered) {
   bool any = !cfg->candidates_selected;
+  m->explicit_candidate = false;
   for (size_t i = 0; i < cfg->candidate_count; i++) {
     tmt_candidate *c = &cfg->candidates[i];
-    if (strncmp(id, c->prefix, strlen(c->prefix)) != 0) continue;
+    /* A report can be narrowed by rule. A directly requested ID needs an eligible match. */
+    if (filtered && c->direct) continue;
+    if (strncmp(m->id, c->prefix, strlen(c->prefix)) != 0) continue;
     c->matched = true;
+    if (c->direct) m->explicit_candidate = true;
     any = true;
   }
   return any;

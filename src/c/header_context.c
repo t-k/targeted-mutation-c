@@ -7,6 +7,7 @@
 #include "tmt_internal.h"
 
 #include <dirent.h>
+#include <errno.h>
 #include <inttypes.h>
 #include <limits.h>
 #include <stdlib.h>
@@ -96,21 +97,39 @@ static int compare_context(const void *a, const void *b) {
   return (x->record_len > y->record_len) - (x->record_len < y->record_len);
 }
 
-tmt_header_context *tmt_header_contexts_load(const char *workdir, uint64_t build_id, size_t *count) {
+tmt_header_context *tmt_header_contexts_load(const char *workdir, uint64_t build_id, size_t *count, char *failed) {
   char dir[1024], prefix[18];
   header_record_prefix(workdir, build_id, dir, prefix);
   *count = 0;
+  if (strlen(workdir) + sizeof("/header-contexts") > sizeof(dir)) {
+    if (failed) snprintf(failed, PATH_MAX, "%s", dir);
+    return NULL;
+  }
   DIR *d = opendir(dir);
-  if (!d) return NULL;
+  if (!d) {
+    /* A build without compiler invocations creates no context directory. */
+    struct stat st;
+    if (failed && (errno != ENOENT || !lstat(dir, &st) || errno != ENOENT)) snprintf(failed, PATH_MAX, "%s", dir);
+    return NULL;
+  }
   tmt_header_context *contexts = NULL;
   size_t cap = 0;
-  struct dirent *entry;
-  while ((entry = readdir(d)) != NULL) {
-    if (strlen(entry->d_name) != 81 || strncmp(entry->d_name, prefix, 17) != 0) continue;
+  for (;;) {
+    errno = 0;
+    struct dirent *entry = readdir(d);
+    if (!entry) {
+      if (errno && failed) snprintf(failed, PATH_MAX, "%s", dir);
+      break;
+    }
+    if (strncmp(entry->d_name, prefix, 17) != 0) continue;
+    if (strlen(entry->d_name) != 81) {
+      if (failed) { snprintf(failed, PATH_MAX, "%s/%s", dir, entry->d_name); break; }
+      continue;
+    }
     if (*count == cap) {
       size_t next = cap ? cap * 2 : 32;
       tmt_header_context *grown = realloc(contexts, next * sizeof(*grown));
-      if (!grown) break;
+      if (!grown) { if (failed) snprintf(failed, PATH_MAX, "%s", dir); break; }
       contexts = grown;
       cap = next;
     }
@@ -118,9 +137,15 @@ tmt_header_context *tmt_header_contexts_load(const char *workdir, uint64_t build
     snprintf(path, sizeof(path), "%s/%.81s", dir, entry->d_name);
     size_t len = 0;
     char *record = read_record(path, &len);
+    if (record && failed) {
+      char hash[65];
+      tmt_sha256_hex((const uint8_t *)record, len, hash);
+      if (strcmp(entry->d_name + 17, hash)) { snprintf(failed, PATH_MAX, "%s", path); free(record); break; }
+    }
     if (parse_context(record, len, &contexts[*count])) (*count)++;
+    else if (failed) { snprintf(failed, PATH_MAX, "%s", path); break; }
   }
-  closedir(d);
+  if (closedir(d) && failed && !failed[0]) snprintf(failed, PATH_MAX, "%s", dir);
   if (*count > 1) qsort(contexts, *count, sizeof(*contexts), compare_context);
   return contexts;
 }
@@ -134,9 +159,10 @@ static bool compile_records_dir(const char *abs_proj, bool create, char dir[PATH
   for (int i = 0; i < 2; i++) {
     struct stat st;
     int n = snprintf(dir, PATH_MAX, "%s/%s", abs_proj, names[i]);
-    if (n < 0 || n >= PATH_MAX) return false;
+    if (n < 0 || n >= PATH_MAX) { errno = ENAMETOOLONG; return false; }
     if (create) (void)mkdir(dir, 0700);
-    if (lstat(dir, &st) != 0 || !S_ISDIR(st.st_mode)) return false;
+    if (lstat(dir, &st) != 0) return false;
+    if (!S_ISDIR(st.st_mode)) { errno = ENOTDIR; return false; }
     if (create && i == 0) {
       char ignore[PATH_MAX];
       n = snprintf(ignore, sizeof(ignore), "%s/.gitignore", dir);
@@ -191,14 +217,15 @@ void tmt_compile_record_save(const char *source, const char *directory, const ch
 
 /* The compile a stored record describes, if key is the one it was made with and its output is still
    the file that compile wrote. A record that fails is left where it is: another run may be replacing it */
-static char *live_compile(const char *path, const char *key, size_t *len) {
+static char *live_compile(const char *path, const char *key, size_t *len, bool *complete) {
   char *record = read_record(path, len);
-  if (!record) return NULL;
+  if (!record) { if (complete) *complete = false; return NULL; }
   const char *fields[3];
   size_t off = 0;
   for (int i = 0; i < 3; i++) {
     const char *end = off < *len ? memchr(record + off, '\0', *len - off) : NULL;
     if (!end) {
+      if (complete) *complete = false;
       free(record);
       return NULL;
     }
@@ -221,17 +248,31 @@ static bool names_its_source(const tmt_header_context *ctx) {
 }
 
 tmt_header_context *tmt_compile_records_merge(const char *abs_proj, const char *key, tmt_header_context *contexts,
-                                              size_t *count) {
+                                              size_t *count, char *failed) {
   char dir[PATH_MAX];
-  DIR *d = compile_records_dir(abs_proj, false, dir) ? opendir(dir) : NULL;
-  if (!d) return contexts;
-  struct dirent *entry;
-  while ((entry = readdir(d)) != NULL) {
+  if (!compile_records_dir(abs_proj, false, dir)) {
+    if (failed && errno != ENOENT) snprintf(failed, PATH_MAX, "%s", dir);
+    return contexts;
+  }
+  DIR *d = opendir(dir);
+  if (!d) {
+    if (failed) snprintf(failed, PATH_MAX, "%s", dir);
+    return contexts;
+  }
+  for (;;) {
+    errno = 0;
+    struct dirent *entry = readdir(d);
+    if (!entry) {
+      if (errno && failed) snprintf(failed, PATH_MAX, "%s", dir);
+      break;
+    }
     if (strlen(entry->d_name) != 64 || strspn(entry->d_name, "0123456789abcdef") != 64) continue;
     char path[PATH_MAX + 80];
     snprintf(path, sizeof(path), "%s/%.64s", dir, entry->d_name);
     size_t len = 0;
-    char *record = live_compile(path, key, &len);
+    bool valid = true;
+    char *record = live_compile(path, key, &len, &valid);
+    if (!valid && failed) { snprintf(failed, PATH_MAX, "%s", path); break; }
     bool known = false; /* this build's own records are stored as well, and one compile per output */
     for (size_t i = 0; record && i < *count && !known; i++) {
       known = contexts[i].record_len == len && memcmp(contexts[i].record, record, len) == 0;
@@ -242,11 +283,15 @@ tmt_header_context *tmt_compile_records_merge(const char *abs_proj, const char *
     }
     tmt_header_context *grown = realloc(contexts, (*count + 1) * sizeof(*grown));
     if (!grown) {
+      if (failed) snprintf(failed, PATH_MAX, "%s", path);
       free(record);
       break;
     }
     contexts = grown;
-    if (!parse_context(record, len, &contexts[*count])) continue;
+    if (!parse_context(record, len, &contexts[*count])) {
+      if (failed) { snprintf(failed, PATH_MAX, "%s", path); break; }
+      continue;
+    }
     if (!names_its_source(&contexts[*count])) { /* a link that names another source by now */
       free(contexts[*count].args);
       free(contexts[*count].record);
@@ -254,7 +299,7 @@ tmt_header_context *tmt_compile_records_merge(const char *abs_proj, const char *
     }
     contexts[(*count)++].reused = true;
   }
-  closedir(d);
+  if (closedir(d) && failed && !failed[0]) snprintf(failed, PATH_MAX, "%s", dir);
   if (*count > 1) qsort(contexts, *count, sizeof(*contexts), compare_context);
   return contexts;
 }

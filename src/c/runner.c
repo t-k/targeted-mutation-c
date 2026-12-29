@@ -729,10 +729,11 @@ static bool says_stopped_by_signal(const char *text) {
 static void scan_build_messages(const char *buf, size_t n, char *carry, size_t *carry_len, tmt_proc_result *out) {
   enum { KEEP = 63, STEP = 512 };
   static const char *const failures[] = {
+    "] Killed", "Killed: 9", "Error 137", "Killed signal", "execute command: Killed",
     "Too many open files", "Resource temporarily unavailable", "Cannot allocate memory",
     "No space left on device", "Rename failed: No such file or directory"
   };
-  if (out->saw_signal_msg) return;
+  if (out->saw_signal_msg && out->resource_error) return;
   char joined[KEEP + STEP + 1];
   for (size_t off = 0; off < n; off += STEP) {
     size_t c = n - off < STEP ? n - off : STEP;
@@ -746,10 +747,7 @@ static void scan_build_messages(const char *buf, size_t n, char *carry, size_t *
     for (size_t i = 0; !out->resource_error && i < sizeof(failures) / sizeof(failures[0]); i++) {
       if (strstr(joined, failures[i])) out->resource_error = failures[i];
     }
-    if (says_stopped_by_signal(joined)) {
-      out->saw_signal_msg = true;
-      return;
-    }
+    if (!out->saw_signal_msg && says_stopped_by_signal(joined)) out->saw_signal_msg = true;
     size_t keep = jl < KEEP ? jl : KEEP;
     memmove(carry, joined + jl - keep, keep);
     *carry_len = keep;

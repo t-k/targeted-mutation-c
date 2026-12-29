@@ -10,8 +10,9 @@
 
 #include "Custard.h"
 #include "tmt_c_rt.h"
+#include "tmt_verdict.h"
 
-#define TMT_VERSION "0.27.0"
+#define TMT_VERSION "0.28.0"
 
 /* A struct stat's modification time as a struct timespec */
 #ifdef __APPLE__
@@ -19,24 +20,6 @@
 #else
 #define TMT_STAT_MTIME(st) ((st).st_mtim)
 #endif
-
-/* Verdict codes (mirror TmtCTypes.fst) */
-#define TMT_V_KILLED             1u
-#define TMT_V_INPUT_GAP          2u
-#define TMT_V_ASSERTION_GAP      3u
-#define TMT_V_SOURCE_SURVIVOR    4u
-#define TMT_V_UNTESTED_CHANGE    5u
-#define TMT_V_WEAKENED_TEST      6u
-#define TMT_V_UNREACHED          7u
-#define TMT_V_NON_VIABLE         8u
-#define TMT_V_TIMEOUT            9u
-#define TMT_V_UNSTABLE           10u
-#define TMT_V_BUILD_ERROR        11u
-#define TMT_V_ERROR              12u
-#define TMT_V_AUDIT_DISAGREEMENT 13u
-#define TMT_V_IGNORED            14u
-#define TMT_V_PROBED_SURVIVOR    15u
-#define TMT_V_UNEVALUATED        16u
 
 /* Profile modes */
 #define TMT_PROFILE_TARGETED     0
@@ -203,6 +186,7 @@ typedef struct tmt_mutant_s {
   char killed_by[256];       /* test file or command that killed it */
   char detail[256];
   bool proof_without_reach;
+  bool explicit_candidate;   /* selected by --candidate, possibly also by a report */
   char sanitizer_detail[256];
   double duration_sec;
   uint32_t build_copies;     /* number of compiled copies of this source mutant (0/1 = single) */
@@ -238,6 +222,7 @@ typedef struct tmt_line_range_s {
 /* Build copies omit project-relative exclusions and bundle parent-relative inclusions. */
 #define TMT_CLONE_EXCLUDE_MAX 16
 #define TMT_CLONE_INCLUDE_MAX 16
+#define TMT_OUTPUT_MAX 24 /* twelve outputs, each with a possible symlink name */
 #define TMT_CLONE_EXCLUDE_LEN 256
 #define TMT_CLONE_INCLUDE_LEN 256
 
@@ -247,7 +232,8 @@ typedef struct tmt_line_range_s {
 /* A mutant ID or the start of one (--candidate, --candidates-from) */
 typedef struct tmt_candidate_s {
   char prefix[17];
-  bool matched; /* a mutant of this run has it, whatever the rule and shard filters say */
+  bool direct;  /* --candidate, as opposed to --candidates-from */
+  bool matched; /* checked before sharding */
 } tmt_candidate;
 
 typedef struct tmt_config_s {
@@ -349,6 +335,8 @@ typedef struct tmt_config_s {
   bool keep_instrumented_outputs; /* leave the build outputs tmt-cc wrote in the project */
   bool allow_concurrent_runs;     /* take no lock on the project (take_tree_lock in campaign.c) */
   char source_cc[1100]; /* same CC name for the source-only baseline and its incremental replays */
+  const char *resolved_outputs[TMT_OUTPUT_MAX]; /* borrowed from run_analyze for the walk and copies */
+  size_t resolved_output_count;
   char outputs_log[1100]; /* set by tmt_run_analyze: where tmt-cc records its outputs (TMT_OUTPUTS_LOG) */
   bool markdown_summary;
   bool show_unreached;
@@ -402,6 +390,7 @@ typedef struct tmt_stats_s {
   uint32_t non_viable;
   uint32_t ignored;
   uint32_t incomplete;
+  bool incomplete_selection;
   uint32_t timed_out;
   uint32_t grace_exited;
   uint32_t forced_kills;
@@ -469,7 +458,8 @@ bool tmt_file_is_object(const char *path);
 bool tmt_file_is_archive(const char *path);
 void tmt_sha256(const uint8_t *data, size_t len, uint8_t out[32]);
 void tmt_sha256_hex(const uint8_t *data, size_t len, char out[65]);
-int tmt_sha256_file_hex(const char *path, char out[65]);
+int tmt_sha256_fd_hex(int fd, char out[65], bool (*cancel)(uint32_t *)); /* reads to EOF, caller closes */
+int tmt_sha256_file_hex(const char *path, char out[65], bool (*cancel)(uint32_t *));
 uint64_t tmt_fnv1a64(const void *data, size_t len);
 void tmt_sanitize_terminal(const char *in, char *out, size_t out_cap);
 /* --parse-arg with its relative path (if any) made absolute against the project root */
@@ -576,12 +566,13 @@ typedef struct tmt_header_context_s {
    file, unwritten since. */
 void tmt_compile_record_save(const char *source, const char *directory, const char *input_path,
                              const char *const *args, int argc, const char *output);
+/* For checkpoint scans, failed points to an initially empty PATH_MAX buffer for the first bad record. */
 tmt_header_context *tmt_compile_records_merge(const char *abs_proj, const char *key, tmt_header_context *contexts,
-                                              size_t *count);
+                                              size_t *count, char *failed);
 
 void tmt_header_context_record(const char *workdir, uint64_t build_id, const char *source,
                                const char *directory, const char *input_path, const char *const *args, int argc);
-tmt_header_context *tmt_header_contexts_load(const char *workdir, uint64_t build_id, size_t *count);
+tmt_header_context *tmt_header_contexts_load(const char *workdir, uint64_t build_id, size_t *count, char *failed);
 const tmt_header_context *tmt_header_context_find(tmt_header_context *contexts, size_t count,
                                                   const char *header);
 const tmt_header_context *tmt_source_context_find(tmt_header_context *contexts, size_t count, const char *source);
@@ -625,7 +616,7 @@ int tmt_cc_main(int argc, char **argv, bool is_cxx, bool record_only);
 #define TMT_TEST_EXIT_PASS   0
 #define TMT_TEST_EXIT_KILLED 1
 #define TMT_TEST_EXIT_ERROR  2
-int tmt_classify_test_exit(const tmt_config *cfg, int exit_code, int term_sig);
+int tmt_classify_test_exit(const tmt_config *cfg, int exit_code, int term_sig, const char *resource_error);
 void tmt_format_slow_baseline_note(const tmt_config *cfg, double baseline_sec, double mutant_timeout,
                                    char *out, size_t cap);
 
@@ -639,7 +630,7 @@ int tmt_candidate_add(tmt_config *cfg, const char *prefix, char *err, size_t err
 /* Select the IDs a file lists, or the mutants a JSON or JSONL report leaves open */
 int tmt_candidates_load(tmt_config *cfg, const char *path, char *err, size_t err_cap);
 void tmt_candidates_free(tmt_config *cfg);
-bool tmt_candidate_matches(const tmt_config *cfg, const char *id);
+bool tmt_candidate_matches(const tmt_config *cfg, tmt_mutant *m, bool filtered);
 void tmt_candidates_warn_unmatched(const tmt_config *cfg);
 /* The first function that sends a signal the C text calls or takes the address of, or NULL. What is unclear
    counts. "": the text could not be checked (no memory), which counts too */
@@ -670,6 +661,7 @@ bool tmt_mutant_held_for_signals(const tmt_mutant *m);
 int tmt_cli_parse(int argc, char **argv, tmt_config *cfg, char *err, size_t err_cap);
 /* Refuses (-1) a command line in which two options name one file to write, however the path is spelled */
 int tmt_config_check_outputs(const tmt_config *cfg, char *err, size_t err_cap);
+int tmt_output_is_target(const tmt_config *cfg, const char *path);
 
 /* runner.c */
 typedef struct {
@@ -826,12 +818,13 @@ char *tmt_git_file_at(const char *abs_proj, const char *rev, const char *rel_fil
 bool tmt_git_file_absent(const char *abs_proj, const char *rev, const char *rel_file);
 /* Call once the project's build outputs exist (after the baseline), before any source replay */
 void tmt_source_replay_outputs_built(void);
+/* With entries, also collect NUL-separated records for the checkpoint, using the copy exclusions. */
+int tmt_source_replay_validate_includes(const tmt_config *cfg, const char *abs_proj, const char *workdir,
+                                        tmt_strbuf *entries, char *err, size_t err_cap);
 /* Build and test the unmutated project in a build copy (clone_exclude applied). Source mutants are
    judged in such copies, so a copy that fails on its own would count every one as killed. touch_files
    (project-relative) get a new modification time in the copy so an incremental build recompiles
    them, as it will for a mutant. sanitizer only selects the error message. */
-int tmt_source_replay_validate_includes(const tmt_config *cfg, const char *abs_proj, const char *workdir,
-                                        char *err, size_t err_cap);
 int tmt_source_replay_check_copy(const tmt_config *cfg, const char *abs_proj, const char *workdir,
                                  double timeout_sec, const char *timeout_flag,
                                  const char *const *touch_files, size_t touch_count,
@@ -858,6 +851,8 @@ int tmt_source_replay_mutant(const tmt_config *cfg, const char *abs_proj, const 
                              tmt_compile_list *list);
 
 /* campaign.c */
+bool resolve_output(const char *path, char *out);
+bool path_matches_output_cfg(const tmt_config *cfg, const char *abs_file);
 int tmt_run_analyze(const tmt_config *cfg, tmt_mutant_list *mutants, tmt_stats *stats);
 int tmt_run_list(const tmt_config *cfg, tmt_mutant_list *mutants, tmt_stats *stats);
 

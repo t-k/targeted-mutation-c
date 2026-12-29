@@ -209,7 +209,7 @@ static void emit_text(const tmt_config *cfg, const tmt_mutant_list *mutants,
     fprintf(fp, "\n");
   }
 
-  uint32_t denom = stats->killed + stats->survived;
+  uint32_t denom = stats->incomplete_selection ? 0 : stats->killed + stats->survived;
   if (denom > 0) {
     double score = 100.0 * (double)stats->killed / (double)denom;
     fprintf(fp,
@@ -358,7 +358,7 @@ static void append_evaluation(tmt_strbuf *sb, const tmt_config *cfg, const tmt_s
 static void emit_json(const tmt_config *cfg, const tmt_mutant_list *mutants, const tmt_stats *stats, FILE *fp) {
   tmt_strbuf sb;
   sb_init(&sb);
-  uint32_t denom = stats->killed + stats->survived;
+  uint32_t denom = stats->incomplete_selection ? 0 : stats->killed + stats->survived;
   sb_appendf(&sb, "{\"schema\":1,\"tool\":\"targeted-mutation-c\",\"version\":\"%s\",", TMT_VERSION);
   append_evaluation(&sb, cfg, stats);
   if (stats->link_args_limit) sb_append_str(&sb, "\"link_args_limit\":true,");
@@ -496,7 +496,7 @@ static void emit_markdown(const tmt_config *cfg, const tmt_mutant_list *mutants,
     emit_scan_markdown(stats, fp);
     return;
   }
-  uint32_t denom = stats->killed + stats->survived;
+  uint32_t denom = stats->incomplete_selection ? 0 : stats->killed + stats->survived;
   fprintf(fp, "## targeted-mutation-c Report\n\n");
   char stopped[128];
   interrupted_line(stats, stopped, sizeof(stopped));
@@ -593,7 +593,7 @@ static void emit_html(const tmt_mutant_list *mutants, const tmt_stats *stats, FI
     fputs("</body></html>\n", fp);
     return;
   }
-  uint32_t denom = stats->killed + stats->survived;
+  uint32_t denom = stats->incomplete_selection ? 0 : stats->killed + stats->survived;
   fprintf(fp, "<!doctype html><html><head><meta charset=\"utf-8\"><title>targeted-mutation-c</title>"
               "<style>body{font-family:system-ui,sans-serif;margin:2rem}table{border-collapse:collapse;width:100%%}"
               "th,td{border:1px solid #ddd;padding:6px 10px;text-align:left}th{background:#f5f5f5}</style></head><body>"

@@ -408,16 +408,22 @@ void tmt_sha256_hex(const uint8_t *data, size_t len, char out[65]) {
   out[64] = '\0';
 }
 
-int tmt_sha256_file_hex(const char *path, char out[65]) {
-  static const char hex[] = "0123456789abcdef";
+int tmt_sha256_file_hex(const char *path, char out[65], bool (*cancel)(uint32_t *)) {
   int fd = open(path, O_RDONLY);
   if (fd < 0) return -1;
+  int rc = tmt_sha256_fd_hex(fd, out, cancel);
+  return close(fd) ? -1 : rc;
+}
+
+int tmt_sha256_fd_hex(int fd, char out[65], bool (*cancel)(uint32_t *)) {
+  static const char hex[] = "0123456789abcdef";
   uint8_t buf[65536];
   uint8_t digest[32];
 #ifdef __APPLE__
   CC_SHA256_CTX ctx;
   CC_SHA256_Init(&ctx);
   for (;;) {
+    if (cancel && cancel(NULL)) return -1;
     ssize_t n = read(fd, buf, sizeof(buf));
     if (n > 0) {
       CC_SHA256_Update(&ctx, buf, (CC_LONG)n);
@@ -426,11 +432,9 @@ int tmt_sha256_file_hex(const char *path, char out[65]) {
     } else if (errno == EINTR) {
       continue;
     } else {
-      close(fd);
       return -1;
     }
   }
-  close(fd);
   CC_SHA256_Final(digest, &ctx);
 #else
   uint32_t st[8] = {
@@ -441,6 +445,7 @@ int tmt_sha256_file_hex(const char *path, char out[65]) {
   size_t tail_len = 0;
   uint64_t total = 0;
   for (;;) {
+    if (cancel && cancel(NULL)) return -1;
     ssize_t n = read(fd, buf, sizeof(buf));
     if (n > 0) {
       size_t off = 0, un = (size_t)n;
@@ -469,11 +474,9 @@ int tmt_sha256_file_hex(const char *path, char out[65]) {
     } else if (errno == EINTR) {
       continue;
     } else {
-      close(fd);
       return -1;
     }
   }
-  close(fd);
   uint8_t pad[128];
   memset(pad, 0, sizeof(pad));
   if (tail_len > 0) memcpy(pad, tail, tail_len);

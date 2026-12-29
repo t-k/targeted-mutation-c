@@ -1,0 +1,4 @@
+Output: --out, --json-out, --jsonl-out, --sarif-out, --markdown-out, --html-out, --checkpoint, --emit-todos, --write-baseline, --sanitizer-baseline-log
+Input: literal, glob, directory, lines, auto, explicit
+Path: direct, symlink, hardlink
+Command: list, analyze

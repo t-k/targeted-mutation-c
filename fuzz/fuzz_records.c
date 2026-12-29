@@ -97,7 +97,8 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
       const char *id = cfg.candidates[i].prefix;
       if (!id[0] || strspn(id, "0123456789abcdef") != strlen(id)) abort();
     }
-    (void)tmt_candidate_matches(&cfg, "0123456789abcdef");
+    tmt_mutant sample = {.id = "0123456789abcdef"};
+    (void)tmt_candidate_matches(&cfg, &sample, false);
   }
   tmt_candidates_free(&cfg);
   check_compile_record(data, size);

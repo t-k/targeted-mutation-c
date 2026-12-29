@@ -1642,10 +1642,10 @@ static int ensure_runtime_archive(const char *real_cc, const char *workdir,
   snprintf(rt_src, sizeof(rt_src), "%s/tmt_c_rt.c", rt_dir);
 
   char hdr_sha[65] = {0}, pal_sha[65] = {0}, core_sha[65] = {0}, rt_sha[65] = {0};
-  bool hashes_ok = (tmt_sha256_file_hex(hdr_src, hdr_sha) == 0 &&
-                    tmt_sha256_file_hex(pal_src, pal_sha) == 0 &&
-                    tmt_sha256_file_hex(core_src, core_sha) == 0 &&
-                    tmt_sha256_file_hex(rt_src, rt_sha) == 0);
+  bool hashes_ok = (tmt_sha256_file_hex(hdr_src, hdr_sha, NULL) == 0 &&
+                    tmt_sha256_file_hex(pal_src, pal_sha, NULL) == 0 &&
+                    tmt_sha256_file_hex(core_src, core_sha, NULL) == 0 &&
+                    tmt_sha256_file_hex(rt_src, rt_sha, NULL) == 0);
 
   char cc_ident[PATH_MAX + 64];
   identify_compiler_binary(real_cc, cc_ident);
@@ -2389,7 +2389,7 @@ static bool has_only_old_registration(const char *path, uint64_t build_id) {
 static char *linked_object_sidecar(const char *workdir, const char *obj, const char *build_record, char sc_path[1280],
                                    size_t *len, bool *same) {
   char obj_sha[65], key_sha[65];
-  bool hashed = tmt_sha256_file_hex(obj, obj_sha) == 0;
+  bool hashed = tmt_sha256_file_hex(obj, obj_sha, NULL) == 0;
   if (hashed) {
     content_sidecar_path(workdir, obj_sha, sc_path);
     char *sc = tmt_read_file(sc_path, len);

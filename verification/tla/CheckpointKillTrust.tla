@@ -7,7 +7,7 @@ EXTENDS Naturals, FiniteSets
   - trials of a pool of workers disturb each other (a port, a lock);
   - a trial can leave something behind that fails every trial and control after it, until the user
     cleans up between two runs (dirty).
-  A resumed run takes every saved verdict as final, so a kill may be saved only once a check that
+  A resumed run takes saved kills as final, so a kill may be saved only once a check that
   covers its cause has passed, wherever the run is interrupted.
 
   Abstraction: every kill of the pool is judged again. The program judges a sample first, and the rest
@@ -17,6 +17,8 @@ CONSTANTS
   Mutants,
   MaxRuns,
   SaveAtOnce,     \* broken: a kill is saved when its trial ends
+  SkipOnOOM,      \* broken: failure to allocate the sample skips serial confirmation
+  KeepUnstable,   \* broken: transient failures become final on resume
   TrustPoolKills  \* broken: a control during the recheck confirms kills of the pool as well
 
 VARIABLES
@@ -53,7 +55,7 @@ Trial(m, beside) ==
 
 Judge(m) == phase = "judge" /\ verdict[m] = "none" /\ Trial(m, pool)
 
-Rejudge(m) == phase = "recheck" /\ held[m] = "pool" /\ Trial(m, FALSE)
+Rejudge(m) == phase \in {"recheck", "serialAll"} /\ held[m] = "pool" /\ Trial(m, FALSE)
 
 Confirm(S) ==
   /\ held' = [m \in Mutants |-> IF m \in S THEN "no" ELSE held[m]]
@@ -61,7 +63,7 @@ Confirm(S) ==
 
 (* A control some trials need, run while no other trial runs. A failing one confirms nothing *)
 ControlBetween ==
-  /\ phase = "recheck" \/ (phase = "judge" /\ ~pool)
+  /\ phase \in {"recheck", "serialAll"} \/ (phase = "judge" /\ ~pool)
   /\ ~dirty
   /\ Confirm({m \in Mutants : held[m] = "serial" \/ (TrustPoolKills /\ held[m] = "pool")})
   /\ UNCHANGED <<truth, verdict, phase, pool, dirty, runs>>
@@ -69,11 +71,11 @@ ControlBetween ==
 EndJudge ==
   /\ phase = "judge"
   /\ \A m \in Mutants : verdict[m] # "none"
-  /\ phase' = IF pool THEN "recheck" ELSE "control"
+  /\ phase' \in IF pool THEN {"recheck", IF SkipOnOOM THEN "control" ELSE "serialAll"} ELSE {"control"}
   /\ UNCHANGED <<truth, verdict, held, saved, pool, dirty, runs>>
 
 EndRecheck ==
-  /\ phase = "recheck"
+  /\ phase \in {"recheck", "serialAll"}
   /\ \A m \in Mutants : held[m] # "pool"
   /\ phase' = "control"
   /\ UNCHANGED <<truth, verdict, held, saved, pool, dirty, runs>>
@@ -90,7 +92,7 @@ LastControl ==
   /\ UNCHANGED <<truth, pool, dirty, runs>>
 
 Interrupt ==
-  /\ phase \in {"judge", "recheck", "control"}
+  /\ phase \in {"judge", "recheck", "serialAll", "control"}
   /\ phase' = "stopped"
   /\ UNCHANGED <<truth, verdict, held, saved, pool, dirty, runs>>
 
@@ -102,7 +104,7 @@ Resume ==
   /\ phase' = "judge"
   /\ pool' \in BOOLEAN
   /\ dirty' = FALSE
-  /\ verdict' = saved
+  /\ verdict' = [m \in Mutants |-> IF saved[m] = "unstable" /\ ~KeepUnstable THEN "none" ELSE saved[m]]
   /\ held' = [m \in Mutants |-> "no"]
   /\ UNCHANGED <<truth, saved>>
 
@@ -121,8 +123,10 @@ TypeOK ==
   /\ verdict \in [Mutants -> Verdicts]
   /\ saved \in [Mutants -> Verdicts]
   /\ held \in [Mutants -> {"no", "pool", "serial"}]
-  /\ phase \in {"judge", "recheck", "control", "done", "stopped"}
+  /\ phase \in {"judge", "recheck", "serialAll", "control", "done", "stopped"}
   /\ pool \in BOOLEAN /\ dirty \in BOOLEAN /\ runs \in 1..MaxRuns
+
+RetryTransient == phase = "judge" => \A m \in Mutants : verdict[m] # "unstable"
 
 \* A kill that is still to be confirmed is not in the checkpoint
 UnconfirmedNotSaved == \A m \in Mutants : held[m] # "no" => saved[m] # "killed"

@@ -1,0 +1,5 @@
+Output	Input	Path	Command
+--out	literal	direct	list
+--json-out	auto	direct	analyze
+--out	glob	hardlink	analyze
+--json-out	explicit	symlink	list

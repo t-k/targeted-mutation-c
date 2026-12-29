@@ -118,10 +118,7 @@ int main(void) {
         if out == "pass":
             assert rep["summary"]["killed"] == 0 and rep["summary"]["survived"] > 0, (idx, row, rep["summary"])
         elif out == "exit_127":
-            if ef != "none" or so != "off":
-                assert rep["summary"]["incomplete"] > 0 and rep["summary"]["killed"] == 0, (idx, row, rep["summary"])
-            else:
-                assert rep["summary"]["incomplete"] > 0 or rep["summary"]["killed"] > 0, (idx, row, rep["summary"])
+            assert res.returncode == 3 and rep["summary"]["incomplete"] > 0 and rep["summary"]["killed"] == 0, (idx, row, rep["summary"])
         elif ef == "killed_19":
             if out == "exit_19":
                 assert rep["summary"]["killed"] > 0 and rep["summary"]["incomplete"] == 0, (idx, row, rep["summary"])

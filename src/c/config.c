@@ -9,6 +9,7 @@
 #include <ctype.h>
 #include <errno.h>
 #include <math.h>
+#include <signal.h>
 #include <fcntl.h>
 #include <limits.h>
 #include <stdlib.h>
@@ -126,10 +127,10 @@ static int add_exit_code_list(uint64_t mask[2], bool *has, const char *value, co
   return 0;
 }
 
-int tmt_classify_test_exit(const tmt_config *cfg, int exit_code, int term_sig) {
+int tmt_classify_test_exit(const tmt_config *cfg, int exit_code, int term_sig, const char *resource_error) {
   if (term_sig == 0 && exit_code == 0) return TMT_TEST_EXIT_PASS;
+  if (tmt_test_execution_error(resource_error != NULL, term_sig == SIGKILL, term_sig == 0, (uint32_t)exit_code)) return TMT_TEST_EXIT_ERROR;
   if (!cfg->has_test_killed_exit && !cfg->has_test_error_exit) return TMT_TEST_EXIT_KILLED;
-  if (term_sig == 0 && (exit_code == 126 || exit_code == 127)) return TMT_TEST_EXIT_ERROR;
   if (cfg->has_test_killed_exit) {
     if (term_sig != 0) return TMT_TEST_EXIT_ERROR;
     if (exit_code >= 1 && exit_code <= 125 &&
@@ -849,7 +850,8 @@ int tmt_config_autodiscover(tmt_config *cfg, char *err, size_t err_cap) {
     return -1;
   }
   if (count == 1) {
-    return tmt_config_load_file(cfg, found, err, err_cap);
+    memcpy(cfg->config_path, found, sizeof(found));
+    return tmt_config_load_file(cfg, cfg->config_path, err, err_cap);
   }
   return 0;
 }
@@ -949,7 +951,7 @@ int tmt_cli_parse(int argc, char **argv, tmt_config *cfg, char *err, size_t err_
 
 /* The path a file has once written, symbolic links followed; what does not exist yet is taken as it is
    spelled (the build may make the directory). False when it does not fit or its links go round */
-static bool resolve_output(const char *path, char out[PATH_MAX]) {
+bool resolve_output(const char *path, char *out) {
   char rest[PATH_MAX], next[PATH_MAX], target[PATH_MAX];
   int links = 0;
   if (strlen(path) >= sizeof(rest)) return false;
@@ -1018,6 +1020,20 @@ int tmt_config_check_outputs(const tmt_config *cfg, char *err, size_t err_cap) {
       char clean[300];
       tmt_sanitize_terminal(files[k].path, clean, sizeof(clean));
       snprintf(err, err_cap, "%s and %s name the same file '%s'", files[i].option, files[k].option, clean);
+      return -1;
+    }
+    if (i == 0 || !files[i].path[0]) continue; /* --baseline is read-only */
+    bool config = !cfg->no_config && cfg->config_path[0] && same_output(files[i].path, cfg->config_path);
+    int target = config ? 0 : tmt_output_is_target(cfg, files[i].path);
+    if (target < 0) {
+      snprintf(err, err_cap, "cannot check %s against target files", files[i].option);
+      return -1;
+    }
+    if (config || target) {
+      char clean[300];
+      tmt_sanitize_terminal(files[i].path, clean, sizeof(clean));
+      snprintf(err, err_cap, "%s and %s name the same file '%s'", files[i].option,
+               config ? "the loaded configuration" : "a target source", clean);
       return -1;
     }
   }

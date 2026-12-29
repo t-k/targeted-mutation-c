@@ -462,6 +462,39 @@ def m11_long_operands_do_not_merge(root):
 
 
 @case
+def cmake_checkpoint(root):
+    p = Project(root, a_c=SMALL, t_c=TEST)
+    p.write("id.c", "int main(void) { return 0; }\n")
+    settings = p.write("CMakeLists.txt", "project(test C)\n")
+    # The first configure and each subsequent build/test write different bookkeeping.
+    build = ("if ! test -e out/CMakeCache.txt; then probe=out/CMakeFiles/CMakeScratch/TryCompile-abc; "
+             "mkdir -p $probe && (cd $probe && $CC -c ../../../../t.c -o abi.o && rm abi.o) && rmdir $probe || exit 1; fi; "
+             "id=out/CMakeFiles/4.1/CompilerIdC; if ! test -d $id; then mkdir -p $id && "
+             "cp id.c $id/CMakeCCompilerId.c && (cd $id && $CC CMakeCCompilerId.c) || exit 1; fi; "
+             "mkdir -p out/CMakeFiles/t.dir out/sub/CMakeFiles; "
+             "for f in CMakeCache.txt CTestTestfile.cmake cmake_install.cmake CMakeFiles/t.dir/compiler_depend.make "
+             "sub/CTestTestfile.cmake sub/CMakeFiles/progress.marks; do echo $$ >> out/$f; done; " + BUILD)
+    test = "mkdir -p out/Testing/Temporary; echo $$ >> out/Testing/Temporary/LastTest.log; ./t"
+    def trial():
+        return p.analyze("--checkpoint", "ck", "--rule", "comparison-boundary", build=build, test=test)
+    trial().expect(0, killed=1)
+    trial().expect(0, killed=1, probe_replays=0)
+    for path in [settings, p.root / "out/config.h", p.root / "Testing/input", p.root / "CMakeFiles/input",
+                 p.root / "lib/CTestTestfile.cmake"]:
+        old = path.read_bytes() if path.exists() else None
+        path.parent.mkdir(exist_ok=True)
+        path.write_bytes(b"changed\n")
+        assert "fingerprint mismatch" in trial().expect(1).err, path
+        if old is None:
+            path.unlink()
+            if path.parent.name != "out":
+                path.parent.rmdir()
+        else:
+            path.write_bytes(old)
+    trial().expect(0, killed=1, probe_replays=0)
+
+
+@case
 def m11_candidates_that_are_not_judged(root):
     p = Project(root, a_c=SMALL, t_c=TEST)
     ids = [f["id"] for f in p.analyze().findings]

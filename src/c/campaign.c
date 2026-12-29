@@ -20,6 +20,7 @@
 #include <limits.h>
 #include <math.h>
 #include <pthread.h>
+#include <signal.h>
 #include <stdatomic.h>
 #include <stdlib.h>
 #include <string.h>
@@ -681,7 +682,7 @@ static void find_self_dirs(char bin_dir[1024], char rt_dir[1024]) {
    would redo the mutants it lost. */
 static void record_checkpoint(const char *path, const char *fp, const tmt_mutant *m) {
   static atomic_bool warned = false;
-  if (tmt_checkpoint_append(path, fp, m) != 0 && !atomic_exchange(&warned, true)) {
+  if (fp && fp[0] && tmt_checkpoint_append(path, fp, m) != 0 && !atomic_exchange(&warned, true)) {
     fprintf(stderr,
             "targeted-mutation-c: warning: could not write to the checkpoint '%s'; a resumed run will re-run "
             "the mutants it misses\n",
@@ -1596,6 +1597,27 @@ static int collect_target_files(const tmt_config *cfg, const char *abs_proj,
   return 0;
 }
 
+/* Compare against the same source set as list, including directory, glob and --lines targets.
+   An ordinary report has no other name and cannot be a target unless its real name is a source. */
+int tmt_output_is_target(const tmt_config *cfg, const char *path) {
+  struct stat output;
+  if (stat(path, &output) || !S_ISREG(output.st_mode)) return 0;
+  char resolved[PATH_MAX], root[PATH_MAX];
+  if (!realpath(path, resolved)) return -1;
+  if (output.st_nlink == 1 && !is_c_or_header_ext(resolved, COLLECT_ALL_C_AND_H)) return 0;
+  if (!realpath(cfg->project_dir, root)) return -1;
+  target_file_list files;
+  if (collect_target_files(cfg, root, COLLECT_ALL_C_AND_H, &files, NULL)) return -1;
+  int match = 0;
+  for (size_t i = 0; !match && i < files.count; i++) {
+    struct stat input;
+    if (stat(files.items[i].abs_path, &input)) match = -1;
+    else match = output.st_dev == input.st_dev && output.st_ino == input.st_ino;
+  }
+  tfl_free(&files);
+  return match;
+}
+
 /* A clean scan without any sites still produces a record. Check only
    literal C targets, never infer a missing scan from an empty finding set. */
 static void check_explicit_scans(const tmt_config *cfg, const char *root, const tmt_strbuf *paths,
@@ -2217,26 +2239,28 @@ static bool is_archive_file(const char *abs_path) {
 }
 
 /* The members of an archive (ar) in buf that this run did not build, into the digest */
-static void digest_ar_members(const char *buf, size_t len, const char *label, tmt_strbuf *sb) {
+static void digest_ar_members(const char *buf, size_t len, const char *label, tmt_strbuf *sb, bool *complete) {
   size_t off = 8, k = 0;
-  while (off + 60 <= len) {
+  while (len - off >= 60) {
     const char *hdr = buf + off;
+    if (memcmp(hdr + 58, "`\n", 2) || tmt_runner_interrupted(NULL)) break;
     char size_txt[11];
     memcpy(size_txt, hdr + 48, 10);
     size_txt[10] = '\0';
     char *end = NULL;
     unsigned long long size = strtoull(size_txt, &end, 10);
-    if (end == size_txt || size > len - off - 60) {
-      sb_appendf(sb, "A:%s:cut\n", label);
-      return;
-    }
+    char first = size_txt[strspn(size_txt, " ")];
+    if (end == size_txt || first < '0' || first > '9' ||
+        end + strspn(end, " ") != size_txt + 10 || !tmt_ar_body_fits(len - off - 60, size)) break;
     const char *data = hdr + 60;
     size_t clen = (size_t)size;
     bool index = memcmp(hdr, "/ ", 2) == 0 || memcmp(hdr, "// ", 3) == 0 || memcmp(hdr, "/SYM64/", 7) == 0 ||
                  memcmp(hdr, "__.SYMDEF", 9) == 0;
     if (memcmp(hdr, "#1/", 3) == 0) {
-      unsigned long nl = strtoul(hdr + 3, NULL, 10);
-      if (nl > clen) break;
+      char field[14] = {0};
+      memcpy(field, hdr + 3, 13);
+      unsigned long nl = strtoul(field, &end, 10);
+      if (field[0] < '0' || field[0] > '9' || end + strspn(end, " ") != field + 13 || !nl || nl > clen) break;
       index = nl >= 9 && memcmp(data, "__.SYMDEF", 9) == 0;
       data += nl;
       clen -= nl;
@@ -2244,37 +2268,38 @@ static void digest_ar_members(const char *buf, size_t len, const char *label, tm
     if (!index && !built_member(data, clen)) {
       char mhex[65];
       tmt_sha256_hex((const uint8_t *)data, clen, mhex);
-      sb_appendf(sb, "A:%s#%zu=%s\n", label, k, mhex);
+      if (sb_appendf(sb, "A:%s#%zu=%s\n", label, k, mhex)) *complete = false;
       k++;
     }
     off += 60 + (size_t)size + ((size_t)size & 1u);
   }
+  if (off != len) *complete = false;
 }
 
-static void append_thin_archive_members(const char *abs_path, tmt_strbuf *sb);
+static void append_thin_archive_members(const char *abs_path, tmt_strbuf *sb, bool *complete);
 
 /* An archive's part of the digest: the members this run did not build (one it built adds nothing,
    so that its build id does not change the digest); false when abs_path is no archive */
-static bool digest_archive(const char *abs_path, const char *label, tmt_strbuf *sb) {
+static bool digest_archive(const char *abs_path, const char *label, tmt_strbuf *sb, bool *complete) {
   if (!is_archive_file(abs_path)) return false;
   size_t len = 0;
   char *buf = tmt_read_file(abs_path, &len);
   if (!buf) {
-    sb_appendf(sb, "A:%s=unreadable\n", label);
+    *complete = false;
     return true;
   }
   size_t offs[16], sizes[16], count = 0;
   if (len >= 8 && memcmp(buf, "!<arch>\n", 8) == 0) {
-    digest_ar_members(buf, len, label, sb);
+    digest_ar_members(buf, len, label, sb, complete);
   } else if (len >= 8 && memcmp(buf, "!<thin>\n", 8) == 0) {
-    append_thin_archive_members(abs_path, sb);
+    append_thin_archive_members(abs_path, sb, complete);
   } else if (fat_archive_slices(buf, len, offs, sizes, &count)) {
     for (size_t i = 0; i < count; i++) {
       char sl[PATH_MAX + 16];
       snprintf(sl, sizeof(sl), "%s@%zu", label, i);
-      digest_ar_members(buf + offs[i], sizes[i], sl, sb);
+      digest_ar_members(buf + offs[i], sizes[i], sl, sb, complete);
     }
-  }
+  } else *complete = false;
   free(buf);
   return true;
 }
@@ -2340,58 +2365,67 @@ static bool is_build_artifact_file(const tmt_config *cfg, const char *abs_path) 
 
 static bool path_matches_resolved_target(const char *abs_file, const char *target) {
   size_t tlen = strlen(target);
-  if (strcmp(abs_file, target) == 0) return true;
+  if (strcmp(abs_file, target) == 0 || !strcmp(target, "/")) return true;
   if (tlen > 0 && strncmp(abs_file, target, tlen) == 0 && abs_file[tlen] == '/') return true;
   return false;
 }
 
-static bool path_matches_output_cfg(const tmt_config *cfg,
-                                    const char *workdir, const char *abs_file) {
-  char cwd[PATH_MAX];
-  bool have_cwd = (getcwd(cwd, sizeof(cwd)) != NULL);
-  const char *outs[] = {
-    cfg->checkpoint_path, cfg->out_path, cfg->json_out, cfg->jsonl_out,
-    cfg->sarif_out, cfg->markdown_out, cfg->html_out, cfg->write_baseline_path,
-    cfg->emit_todos_path, workdir
+/* A build may replace an output link. Refresh both its own directory entry
+   and its destination before fingerprinting and making any replay copies. */
+static bool resolve_replay_outputs(tmt_config *cfg, const char *workdir, char resolved[][PATH_MAX]) {
+  const char *outputs[] = {
+    cfg->checkpoint_path, cfg->out_path, cfg->json_out, cfg->jsonl_out, cfg->sarif_out,
+    cfg->markdown_out, cfg->html_out, cfg->write_baseline_path, cfg->emit_todos_path,
+    cfg->outputs_log, workdir, cfg->sanitizer_baseline_log
   };
-  if (cfg->sanitizer_baseline_log[0]) {
+  _Static_assert(2 * sizeof(outputs) / sizeof(*outputs) == TMT_OUTPUT_MAX, "output path capacity");
+  cfg->resolved_output_count = 0;
+  for (size_t i = 0; i < sizeof(outputs) / sizeof(*outputs); i++) {
+    const char *path = outputs[i];
+    if (!path[0]) continue;
     struct stat st;
-    char res[PATH_MAX];
-    if (lstat(cfg->sanitizer_baseline_log, &st) == 0 && S_ISREG(st.st_mode) &&
-        realpath(cfg->sanitizer_baseline_log, res) && strcmp(abs_file, res) == 0) return true;
-  }
-  for (size_t i = 0; i < sizeof(outs) / sizeof(outs[0]); i++) {
-    const char *p = outs[i];
-    if (!p || !p[0]) continue;
-    char res[PATH_MAX];
-    if (realpath(p, res) && path_matches_resolved_target(abs_file, res)) return true;
-    char cand[PATH_MAX];
-    if (p[0] == '/') {
-      snprintf(cand, sizeof(cand), "%s", p);
-      if (path_matches_resolved_target(abs_file, cand)) return true;
-    } else if (have_cwd) {
-      snprintf(cand, sizeof(cand), "%s/%s", cwd, strip_dot_slash(p));
-      if (realpath(cand, res) ? path_matches_resolved_target(abs_file, res)
-                              : path_matches_resolved_target(abs_file, cand)) return true;
+    bool exists = !lstat(path, &st);
+    if (path == cfg->sanitizer_baseline_log && exists && !S_ISREG(st.st_mode)) continue;
+    char *target = resolved[cfg->resolved_output_count];
+    if (!realpath(path, target) && !resolve_output(path, target)) return false;
+    cfg->resolved_outputs[cfg->resolved_output_count++] = target;
+    if (exists && S_ISLNK(st.st_mode)) {
+      char copy[PATH_MAX], parent[PATH_MAX];
+      if (strlen(path) >= sizeof(copy)) return false;
+      strcpy(copy, path);
+      if (!realpath(dirname(copy), parent)) return false;
+      const char *leaf = strrchr(path, '/');
+      char *entry = resolved[cfg->resolved_output_count];
+      int n = snprintf(entry, PATH_MAX, "%s/%s", !strcmp(parent, "/") ? "" : parent, leaf ? leaf + 1 : path);
+      if (n < 0 || n >= PATH_MAX) return false;
+      cfg->resolved_outputs[cfg->resolved_output_count++] = entry;
     }
+  }
+  return true;
+}
+
+bool path_matches_output_cfg(const tmt_config *cfg, const char *abs_file) {
+  for (size_t i = 0; i < cfg->resolved_output_count; i++) {
+    if (path_matches_resolved_target(abs_file, cfg->resolved_outputs[i])) return true;
   }
   return false;
 }
 
 typedef struct visited_dirs_s {
+  char *failed;
   char (*dirs)[PATH_MAX];
   size_t count;
   size_t cap;
 } visited_dirs;
 
-static bool vd_seen_or_add(visited_dirs *vd, const char *real_dir) {
+static int vd_seen_or_add(visited_dirs *vd, const char *real_dir) {
   for (size_t i = 0; i < vd->count; i++) {
     if (strcmp(vd->dirs[i], real_dir) == 0) return true;
   }
   if (vd->count >= vd->cap) {
     size_t ncap = vd->cap ? vd->cap * 2 : 16;
     char (*p)[PATH_MAX] = (char (*)[PATH_MAX])realloc(vd->dirs, ncap * sizeof(*p));
-    if (!p) return true;
+    if (!p) return -1;
     vd->dirs = p;
     vd->cap = ncap;
   }
@@ -2399,61 +2433,78 @@ static bool vd_seen_or_add(visited_dirs *vd, const char *real_dir) {
   return false;
 }
 
-static int walk_checkpoint_inputs(const tmt_config *cfg, const char *workdir,
-                                  const char *cur_dir, const char *rel_prefix,
+static int walk_checkpoint_inputs(const tmt_config *cfg, const char *cur_dir, const char *rel_prefix,
                                   int depth, visited_dirs *vd, target_file_list *out) {
-  if (depth > 32) return 0;
   char real_cur[PATH_MAX];
-  if (realpath(cur_dir, real_cur)) {
-    if (vd_seen_or_add(vd, real_cur)) return 0;
-  }
-  DIR *d = opendir(cur_dir);
-  if (!d) return 0;
-  struct dirent *de;
+  snprintf(vd->failed, PATH_MAX, "%s", cur_dir);
+  if (!realpath(cur_dir, real_cur)) return -1;
+  if (path_matches_output_cfg(cfg, real_cur)) return depth == 0 ? -1 : 0;
+  int seen = vd_seen_or_add(vd, real_cur);
+  if (seen) return seen < 0 ? -1 : 0;
+  if (depth > 32 || (!depth && tfl_push_raw(out, real_cur, rel_prefix))) return -1;
+  DIR *d = opendir(real_cur);
+  if (!d) return -1;
+  /* Only skip bookkeeping beside CMake's build markers. A source tree can have its own Testing directory. */
+  struct stat marker;
+  bool cache = !fstatat(dirfd(d), "CMakeCache.txt", &marker, AT_SYMLINK_NOFOLLOW) && S_ISREG(marker.st_mode);
+  bool private_dir = !fstatat(dirfd(d), "CMakeFiles", &marker, AT_SYMLINK_NOFOLLOW) && S_ISDIR(marker.st_mode);
+  bool script = private_dir && ((!fstatat(dirfd(d), "cmake_install.cmake", &marker, AT_SYMLINK_NOFOLLOW) && S_ISREG(marker.st_mode)) ||
+                                (!fstatat(dirfd(d), "CTestTestfile.cmake", &marker, AT_SYMLINK_NOFOLLOW) && S_ISREG(marker.st_mode)));
   int rc = 0;
-  while (rc == 0 && (de = readdir(d)) != NULL) {
+  while (!rc) {
+    if (tmt_runner_interrupted(NULL)) { rc = -1; break; }
+    errno = 0;
+    struct dirent *de = readdir(d);
+    if (!de) { if (errno) { snprintf(vd->failed, PATH_MAX, "%s", cur_dir); rc = -1; } break; }
     const char *name = de->d_name;
     if (strcmp(name, ".") == 0 || strcmp(name, "..") == 0) continue;
     if (depth == 0 && (strcmp(name, ".git") == 0 || strcmp(name, ".worktree") == 0 ||
                        strcmp(name, ".tmt-c-work") == 0)) continue;
     if (has_suffix(name, ".dSYM")) continue;
     char full[PATH_MAX];
-    int fn = snprintf(full, sizeof(full), "%s/%s", cur_dir, name);
-    if (fn <= 0 || (size_t)fn >= sizeof(full)) continue;
+    int fn = snprintf(full, sizeof(full), "%s/%s", real_cur, name);
+    snprintf(vd->failed, PATH_MAX, "%s", full);
+    if (fn <= 0 || (size_t)fn >= sizeof(full)) { rc = -1; break; }
+    if (path_matches_output_cfg(cfg, full)) continue;
     char rel[512];
     int rn = rel_prefix[0] ? snprintf(rel, sizeof(rel), "%s/%s", rel_prefix, name)
                            : snprintf(rel, sizeof(rel), "%s", name);
-    if (rn <= 0 || (size_t)rn >= sizeof(rel)) continue;
+    if (rn <= 0 || (size_t)rn >= sizeof(rel)) { rc = -1; break; }
     struct stat st;
-    if (lstat(full, &st) != 0) continue;
+    if (lstat(full, &st) != 0) { rc = -1; break; }
+    bool internal = S_ISDIR(st.st_mode) && (!strcmp(name, "CMakeFiles") || !strcmp(name, "Testing"));
+    bool control = S_ISREG(st.st_mode) && (!strcmp(name, "CMakeCache.txt") || !strcmp(name, "CTestTestfile.cmake") ||
+                   !strcmp(name, "cmake_install.cmake") || !strcmp(name, "DartConfiguration.tcl") ||
+                   !strcmp(name, ".ninja_deps") || !strcmp(name, ".ninja_log") || !strcmp(name, "install_manifest.txt"));
+    if (tmt_cmake_metadata(cache, private_dir, script, internal, control)) continue;
     if (S_ISDIR(st.st_mode)) {
-      if (path_matches_output_cfg(cfg, workdir, full)) continue;
-      rc = walk_checkpoint_inputs(cfg, workdir, full, rel, depth + 1, vd, out);
+      rc = tfl_push_raw(out, full, rel);
+      if (!rc) rc = walk_checkpoint_inputs(cfg, full, rel, depth + 1, vd, out);
     } else if (S_ISLNK(st.st_mode)) {
-      if (path_matches_output_cfg(cfg, workdir, full)) continue;
       rc = tfl_push_raw(out, full, rel);
       struct stat tst;
       if (rc == 0 && stat(full, &tst) == 0 && S_ISDIR(tst.st_mode)) {
-        rc = walk_checkpoint_inputs(cfg, workdir, full, rel, depth + 1, vd, out);
+        rc = walk_checkpoint_inputs(cfg, full, rel, depth + 1, vd, out);
       }
     } else if (S_ISREG(st.st_mode)) {
-      char resolved[PATH_MAX];
-      const char *eff = realpath(full, resolved) ? resolved : full;
-      if (path_matches_output_cfg(cfg, workdir, eff)) continue;
-      if (is_build_artifact_file(cfg, eff)) continue;
-      rc = tfl_push_raw(out, eff, rel);
+      if (is_build_artifact_file(cfg, full)) continue;
+      rc = tfl_push_raw(out, full, rel);
     }
   }
-  closedir(d);
+  if (closedir(d) && !rc) {
+    snprintf(vd->failed, PATH_MAX, "%s", cur_dir);
+    return -1;
+  }
   return rc;
 }
 
 /* A thin archive (ar T) holds only the names of its members: their contents are the input. The
    members of a prebuilt one are added to the digest (one this run built is not hashed at all) */
-static void append_thin_archive_members(const char *abs_path, tmt_strbuf *sb) {
+static void append_thin_archive_members(const char *abs_path, tmt_strbuf *sb, bool *complete) {
   size_t len = 0;
   char *ar = tmt_read_file(abs_path, &len);
   if (!ar || len < 8 || memcmp(ar, "!<thin>\n", 8) != 0) {
+    *complete = false;
     free(ar);
     return;
   }
@@ -2466,14 +2517,17 @@ static void append_thin_archive_members(const char *abs_path, tmt_strbuf *sb) {
   const char *names = NULL;
   size_t names_len = 0;
   size_t off = 8;
-  while (off + 60 <= len) {
+  while (len - off >= 60) {
     const char *hdr = ar + off;
+    if (memcmp(hdr + 58, "`\n", 2) || tmt_runner_interrupted(NULL)) break;
     char size_txt[11];
     memcpy(size_txt, hdr + 48, 10);
     size_txt[10] = '\0';
     char *end = NULL;
     unsigned long long size = strtoull(size_txt, &end, 10);
-    if (end == size_txt) break;
+    char first = size_txt[strspn(size_txt, " ")];
+    if (end == size_txt || first < '0' || first > '9' ||
+        end + strspn(end, " ") != size_txt + 10) break;
     char name[PATH_MAX] = "";
     bool inline_data = false;
     if (memcmp(hdr, "// ", 3) == 0) {
@@ -2485,20 +2539,22 @@ static void append_thin_archive_members(const char *abs_path, tmt_strbuf *sb) {
     } else if (memcmp(hdr, "/ ", 2) == 0 || memcmp(hdr, "/SYM64/", 7) == 0) {
       inline_data = true;
     } else if (hdr[0] == '/' && hdr[1] >= '0' && hdr[1] <= '9') {
-      unsigned long at = strtoul(hdr + 1, NULL, 10);
-      if (names && at < names_len) {
-        size_t k = at;
-        while (k < names_len && names[k] != '\n') k++;
-        size_t nl = k - at;
-        if (nl > 0 && names[at + nl - 1] == '/') nl--;
-        if (nl < sizeof(name)) {
-          memcpy(name, names + at, nl);
-          name[nl] = '\0';
-        }
-      }
+      char field[16] = {0};
+      memcpy(field, hdr + 1, 15);
+      unsigned long at = strtoul(field, &end, 10);
+      if (end + strspn(end, " ") != field + 15 || !names || at >= names_len ||
+          (at && names[at - 1] != '\n')) break;
+      const char *stop = memchr(names + at, '\n', names_len - at);
+      if (!stop) break;
+      size_t nl = (size_t)(stop - (names + at));
+      if (nl && names[at + nl - 1] == '/') nl--;
+      if (!nl || nl >= sizeof(name) || memchr(names + at, 0, nl)) break;
+      memcpy(name, names + at, nl);
+      name[nl] = '\0';
     } else {
       size_t nl = 0;
       while (nl < 16 && hdr[nl] != '/' && hdr[nl] != ' ') nl++;
+      if (!nl || memchr(hdr, 0, nl)) break;
       memcpy(name, hdr, nl);
       name[nl] = '\0';
     }
@@ -2510,16 +2566,17 @@ static void append_thin_archive_members(const char *abs_path, tmt_strbuf *sb) {
       size_t mlen = 0;
       char *mdata = mn > 0 && (size_t)mn < sizeof(member) ? tmt_read_file(member, &mlen) : NULL;
       if (mdata) tmt_sha256_hex((const uint8_t *)mdata, mlen, mhex);
-      if (!mdata || !built_member_of(mdata, mlen, false)) sb_appendf(sb, "T:%s=%s\n", name, mhex);
+      if (!mdata || (!built_member_of(mdata, mlen, false) && sb_appendf(sb, "T:%s=%s\n", name, mhex))) *complete = false;
       free(mdata);
     }
     if (!inline_data) {
       off += 60; /* a thin archive keeps no member data */
     } else {
-      if (size > len - off - 60) break;
+      if (!tmt_ar_body_fits(len - off - 60, size)) break;
       off += 60 + (size_t)size + ((size_t)size & 1u);
     }
   }
+  if (off != len) *complete = false;
   free(ar);
 }
 
@@ -2587,15 +2644,44 @@ typedef struct {
   size_t proj_len;
   const char *base_dir;
   bool incomplete;
+  char *failed;
 } ext_inc_list;
 
 static int cmp_cstr_ptr(const void *a, const void *b) {
   return strcmp(*(const char *const *)a, *(const char *const *)b);
 }
 
+/* Directory iteration order must not affect reuse. Each entry contains its root and
+   a relative name, which can itself contain a newline or a field delimiter. */
+static bool append_clone_inputs(const tmt_config *cfg, const char *project, const char *workdir, tmt_strbuf *fp, char *failed) {
+  if (!cfg->clone_include_count) return true;
+  tmt_strbuf entries = {0};
+  char err[256] = {0};
+  bool ok = !tmt_source_replay_validate_includes(cfg, project, workdir, &entries, err, sizeof(err));
+  if (ok && entries.len) {
+    size_t count = 0;
+    for (size_t i = 0; i < entries.len; i += strlen(entries.data + i) + 1) count++;
+    const char **records = calloc(count, sizeof(*records));
+    if (!records) ok = false;
+    if (ok) {
+      size_t k = 0;
+      for (size_t i = 0; i < entries.len; i += strlen(entries.data + i) + 1) records[k++] = entries.data + i;
+      qsort(records, count, sizeof(*records), cmp_cstr_ptr);
+      for (size_t j = 0; ok && j < count; j++) {
+        ok = !sb_appendf(fp, "|CI%zu:%s", strlen(records[j]), records[j]);
+      }
+    }
+    free(records);
+  }
+  sb_free(&entries);
+  if (!ok) snprintf(failed, PATH_MAX, "%s", err[0] ? err : "out of memory");
+  return ok;
+}
+
 static void collect_ext_include_cb(const char *path, void *data) {
   ext_inc_list *l = (ext_inc_list *)data;
-  if (!path || !path[0]) return;
+  if (!path || !path[0] || l->incomplete) return;
+  snprintf(l->failed, PATH_MAX, "%s", path);
   char rel[PATH_MAX], resolved[PATH_MAX];
   const char *p = path;
   if (p[0] != '/') {
@@ -2624,9 +2710,9 @@ static void collect_ext_include_cb(const char *path, void *data) {
 static void write_baseline_tus_file(const char *workdir, uint64_t build_id, const char *abs_proj,
                                     const char *compile_key) {
   size_t ctx_count = 0;
-  tmt_header_context *contexts = tmt_header_contexts_load(workdir, build_id, &ctx_count);
+  tmt_header_context *contexts = tmt_header_contexts_load(workdir, build_id, &ctx_count, NULL);
   if (compile_key && compile_key[0]) {
-    contexts = tmt_compile_records_merge(abs_proj, compile_key, contexts, &ctx_count);
+    contexts = tmt_compile_records_merge(abs_proj, compile_key, contexts, &ctx_count, NULL);
   }
   if (contexts && ctx_count > 0) {
     tmt_strbuf sb;
@@ -2655,18 +2741,21 @@ static int cmp_ctx_by_source(const void *a, const void *b) {
   return (x->argc > y->argc) - (x->argc < y->argc);
 }
 
-static void append_external_includes_fingerprint(const char *workdir, uint64_t build_id,
+static bool append_external_includes_fingerprint(const char *workdir, uint64_t build_id,
                                                  const char *abs_proj, const tmt_mutant_list *mutants,
                                                  bool is_source_only, const char *compile_key,
-                                                 bool quiet, tmt_strbuf *sb) {
+                                                 char *failed, tmt_strbuf *sb) {
+  bool complete = true;
+  failed[0] = 0;
   size_t ctx_count = 0;
-  tmt_header_context *contexts = tmt_header_contexts_load(workdir, build_id, &ctx_count);
-  if (compile_key && compile_key[0]) {
-    contexts = tmt_compile_records_merge(abs_proj, compile_key, contexts, &ctx_count);
+  tmt_header_context *contexts = tmt_header_contexts_load(workdir, build_id, &ctx_count, failed);
+  if (!failed[0] && compile_key && compile_key[0]) {
+    contexts = tmt_compile_records_merge(abs_proj, compile_key, contexts, &ctx_count, failed);
   }
-  if (!contexts || ctx_count == 0) {
+  complete = !failed[0];
+  if (!complete || !ctx_count) {
     tmt_header_contexts_free(contexts, ctx_count);
-    return;
+    return complete;
   }
 
   /* With compile records merged across incremental builds, all build TUs (a test's too, whose header
@@ -2689,22 +2778,34 @@ static void append_external_includes_fingerprint(const char *workdir, uint64_t b
         if (nt >= cap_t) {
           size_t ncap = cap_t ? cap_t * 2 : 16;
           char **np = (char **)realloc(target_reals, ncap * sizeof(*np));
-          if (!np) break;
+          if (!np) { complete = false; break; }
           target_reals = np;
           cap_t = ncap;
         }
         char *s = strdup(resolved);
-        if (s) target_reals[nt++] = s;
+        if (!s) { complete = false; break; }
+        target_reals[nt++] = s;
       }
     }
   }
 
   const tmt_header_context **selected = (const tmt_header_context **)malloc(ctx_count * sizeof(*selected));
+  if (!selected) complete = false;
   size_t nsel = 0;
   for (size_t ci = 0; selected && ci < ctx_count; ci++) {
     tmt_header_context *ctx = &contexts[ci];
+    /* CMake runs these checks only while configuring. The ABI source can live outside the project
+       long after the temporary working directory in its compile arguments has disappeared. */
+    if (strstr(ctx->directory, "/CMakeFiles/CMakeScratch/TryCompile-") ||
+        has_suffix(ctx->directory, "/CMakeFiles/CMakeTmp") ||
+        (strstr(ctx->directory, "/CMakeFiles/") &&
+         ((has_suffix(ctx->directory, "/CompilerIdC") && has_suffix(ctx->source, "/CMakeCCompilerId.c")) ||
+          (has_suffix(ctx->directory, "/CompilerIdCXX") && has_suffix(ctx->source, "/CMakeCXXCompilerId.cpp"))))) continue;
     /* A source the build made, compiled and removed (a configure probe) is no input of its own */
-    if (access(ctx->source, F_OK) != 0) continue;
+    if (access(ctx->source, F_OK) != 0) {
+      if (errno != ENOENT && errno != ENOTDIR) complete = false;
+      continue;
+    }
     bool relevant = every_unit;
     if (!relevant) {
       for (size_t k = 0; k < nt && !relevant; k++) {
@@ -2718,18 +2819,19 @@ static void append_external_includes_fingerprint(const char *workdir, uint64_t b
   }
   if (nsel > 1) qsort(selected, nsel, sizeof(*selected), cmp_ctx_by_source);
 
-  ext_inc_list ext = { .abs_proj = abs_proj, .proj_len = strlen(abs_proj) };
-  for (size_t si = 0; si < nsel; si++) {
+  ext_inc_list ext = { .abs_proj = abs_proj, .proj_len = strlen(abs_proj), .failed = failed };
+  for (size_t si = 0; !ext.incomplete && si < nsel; si++) {
     const tmt_header_context *ctx = selected[si];
     if (si > 0 && cmp_ctx_by_source(&selected[si - 1], &selected[si]) == 0) continue;
-    sb_appendf(sb, "|TU:%zu:%s", strlen(ctx->source), ctx->source);
+    if (sb_appendf(sb, "|TU:%zu:%s", strlen(ctx->source), ctx->source)) complete = false;
     for (int a = 0; a < ctx->argc; a++) {
-      sb_appendf(sb, "|A%zu:%s", strlen(ctx->args[a]), ctx->args[a]);
+      if (sb_appendf(sb, "|A%zu:%s", strlen(ctx->args[a]), ctx->args[a])) complete = false;
     }
     ext.base_dir = ctx->directory;
     tmt_scan_opts sopts = { .visit_include = collect_ext_include_cb, .include_data = &ext };
     tmt_site_list dummy;
     if (tmt_ast_scan_file(ctx->input_path, ctx->source, ctx->args, ctx->argc, &sopts, &dummy) != 0) {
+      if (!ext.incomplete) snprintf(failed, PATH_MAX, "%s", ctx->input_path);
       ext.incomplete = true;
     }
     tmt_site_list_free(&dummy);
@@ -2737,26 +2839,24 @@ static void append_external_includes_fingerprint(const char *workdir, uint64_t b
   free(selected);
 
   if (ext.count > 1) qsort(ext.items, ext.count, sizeof(ext.items[0]), cmp_cstr_ptr);
-  for (size_t i = 0; i < ext.count; i++) {
+  for (size_t i = 0; !ext.incomplete && i < ext.count; i++) {
     if (i > 0 && strcmp(ext.items[i], ext.items[i - 1]) == 0) continue;
     char fhex[65];
-    if (tmt_sha256_file_hex(ext.items[i], fhex) == 0) {
-      sb_appendf(sb, "|XH%zu:%s=%s", strlen(ext.items[i]), ext.items[i], fhex);
+    if (tmt_sha256_file_hex(ext.items[i], fhex, tmt_runner_interrupted) == 0) {
+      if (sb_appendf(sb, "|XH%zu:%s=%s", strlen(ext.items[i]), ext.items[i], fhex)) complete = false;
     } else {
+      snprintf(failed, PATH_MAX, "%s", ext.items[i]);
       ext.incomplete = true;
     }
   }
-  if (ext.incomplete) {
-    if (!quiet) {
-      fprintf(stderr, "[tmtc] note: external include graph was incomplete; checkpoint reuse disabled for this run\n");
-    }
-    sb_appendf(sb, "|XH_INCOMPLETE:%ld:%" PRIu64, (long)getpid(), build_id);
-  }
+  if (ext.incomplete) complete = false;
+  if (complete) failed[0] = 0;
   for (size_t i = 0; i < ext.count; i++) free(ext.items[i]);
   free(ext.items);
   for (size_t k = 0; k < nt; k++) free(target_reals[k]);
   free(target_reals);
   tmt_header_contexts_free(contexts, ctx_count);
+  return complete;
 }
 
 static bool workdir_has_build_sidecar_sites(const char *workdir, uint64_t build_id) {
@@ -2785,15 +2885,15 @@ static bool workdir_has_build_sidecar_sites(const char *workdir, uint64_t build_
   return found;
 }
 
-static void compute_project_content_digest(const tmt_config *cfg, const char *abs_proj,
-                                           const char *workdir, uint64_t build_id, char out_hex[65]) {
+static bool compute_project_content_digest(const tmt_config *cfg, const char *abs_proj,
+                                           const char *workdir, uint64_t build_id, char out_hex[65], char *failed) {
   target_file_list files = {0};
-  visited_dirs vd = {0};
+  visited_dirs vd = {.failed = failed};
   free(g_digest_built_shas);
   g_digest_built_shas = load_built_object_shas(workdir, build_id);
   sb_free(&g_digest_loose_shas);
   sb_init(&g_digest_loose_shas);
-  walk_checkpoint_inputs(cfg, workdir, abs_proj, "", 0, &vd, &files);
+  bool complete = walk_checkpoint_inputs(cfg, abs_proj, "", 0, &vd, &files) == 0;
   free(vd.dirs);
   if (files.count > 1) {
     qsort(files.items, files.count, sizeof(target_file), cmp_target_file);
@@ -2803,7 +2903,7 @@ static void compute_project_content_digest(const tmt_config *cfg, const char *ab
   bool have_log = cfg->outputs_log[0] && stat(cfg->outputs_log, &log_st) == 0;
   /* The objects reached through links are noted before any archive is read (the order of names
      must not decide whether an archive member is one of them) */
-  for (size_t i = 0; i < files.count; i++) {
+  for (size_t i = 0; complete && i < files.count; i++) {
     struct stat lst, tst;
     char real_target[PATH_MAX];
     if (lstat(files.items[i].abs_path, &lst) == 0 && S_ISLNK(lst.st_mode) && stat(files.items[i].abs_path, &tst) == 0 &&
@@ -2813,48 +2913,64 @@ static void compute_project_content_digest(const tmt_config *cfg, const char *ab
   }
   tmt_strbuf sb;
   sb_init(&sb);
-  for (size_t i = 0; i < files.count; i++) {
+  for (size_t i = 0; complete && i < files.count; i++) {
+    if (tmt_runner_interrupted(NULL)) { complete = false; break; }
+    snprintf(failed, PATH_MAX, "%s", files.items[i].abs_path);
     struct stat lst, fst;
-    if (have_log && stat(files.items[i].abs_path, &fst) == 0 && fst.st_dev == log_st.st_dev &&
+    if (lstat(files.items[i].abs_path, &lst)) { complete = false; break; }
+    bool exists = stat(files.items[i].abs_path, &fst) == 0;
+    if (!exists && (!S_ISLNK(lst.st_mode) || (errno != ENOENT && errno != ENOTDIR && errno != ELOOP))) {
+      complete = false;
+      break;
+    }
+    if (have_log && exists && fst.st_dev == log_st.st_dev &&
         fst.st_ino == log_st.st_ino) {
       continue;
     }
-    /* A script may be selected by test -x even when its contents did not change. */
-    if (stat(files.items[i].abs_path, &fst) == 0 && S_ISREG(fst.st_mode)) {
-      sb_appendf(&sb, "X:%s=%o\n", files.items[i].rel_path, (unsigned)(fst.st_mode & (S_IXUSR | S_IXGRP | S_IXOTH)));
+    if (S_ISDIR(lst.st_mode)) {
+      if (sb_appendf(&sb, "D:%zu:%s=%o\n", strlen(files.items[i].rel_path), files.items[i].rel_path,
+                     (unsigned)(lst.st_mode & 07777))) complete = false;
+      continue;
     }
-    if (lstat(files.items[i].abs_path, &lst) == 0 && S_ISLNK(lst.st_mode)) {
+    char real_target[PATH_MAX];
+    bool output = false;
+    if (S_ISLNK(lst.st_mode) && exists) {
+      if (!realpath(files.items[i].abs_path, real_target)) { complete = false; break; }
+      output = path_matches_output_cfg(cfg, real_target);
+    }
+    if (exists && !output && (S_ISREG(fst.st_mode) || S_ISDIR(fst.st_mode))) {
+      if (sb_appendf(&sb, "X:%s=%o\n", files.items[i].rel_path, (unsigned)(fst.st_mode & 07777))) complete = false;
+    }
+    if (S_ISLNK(lst.st_mode)) {
       char link_target[PATH_MAX];
-      ssize_t ln = readlink(files.items[i].abs_path, link_target, sizeof(link_target) - 1);
-      if (ln < 0) ln = 0;
+      ssize_t ln = readlink(files.items[i].abs_path, link_target, sizeof(link_target));
+      if (ln < 0 || (size_t)ln >= sizeof(link_target)) { complete = false; break; }
       link_target[ln] = '\0';
-      struct stat tst;
       char fhex[65] = "dangling";
-      if (stat(files.items[i].abs_path, &tst) == 0) {
-        char real_target[PATH_MAX];
-        if (S_ISREG(tst.st_mode) && realpath(files.items[i].abs_path, real_target) &&
-            is_build_artifact_file(cfg, real_target)) {
+      if (exists && !output) {
+        if (S_ISREG(fst.st_mode) && is_build_artifact_file(cfg, real_target)) {
           snprintf(fhex, sizeof(fhex), "built"); /* a link to this run's output: its name is what counts */
-        } else if (S_ISREG(tst.st_mode) && digest_archive(files.items[i].abs_path, files.items[i].rel_path, &sb)) {
+        } else if (S_ISREG(fst.st_mode) && digest_archive(files.items[i].abs_path, files.items[i].rel_path, &sb, &complete)) {
           snprintf(fhex, sizeof(fhex), "archive"); /* its members are above */
-        } else if (S_ISREG(tst.st_mode)) {
-          if (tmt_sha256_file_hex(files.items[i].abs_path, fhex) != 0) {
-            snprintf(fhex, sizeof(fhex), "unreadable");
+        } else if (S_ISREG(fst.st_mode)) {
+          if (tmt_sha256_file_hex(files.items[i].abs_path, fhex, tmt_runner_interrupted) != 0) {
+            complete = false;
+            break;
           }
-        } else if (S_ISDIR(tst.st_mode)) {
+        } else if (S_ISDIR(fst.st_mode)) {
           snprintf(fhex, sizeof(fhex), "dir");
         } else {
           snprintf(fhex, sizeof(fhex), "other");
         }
       }
-      sb_appendf(&sb, "L:%s->%s=%s\n", files.items[i].rel_path, link_target, fhex);
+      if (sb_appendf(&sb, "L:%s->%s=%s\n", files.items[i].rel_path, link_target, fhex)) complete = false;
     } else {
       char fhex[65];
-      if (digest_archive(files.items[i].abs_path, files.items[i].rel_path, &sb)) {
+      if (digest_archive(files.items[i].abs_path, files.items[i].rel_path, &sb, &complete)) {
         /* its members, without the ones this run built */
-      } else if (tmt_sha256_file_hex(files.items[i].abs_path, fhex) == 0) {
-        sb_appendf(&sb, "F:%s=%s\n", files.items[i].rel_path, fhex);
-      }
+      } else if (tmt_sha256_file_hex(files.items[i].abs_path, fhex, tmt_runner_interrupted) == 0) {
+        if (sb_appendf(&sb, "F:%s=%s\n", files.items[i].rel_path, fhex)) complete = false;
+      } else complete = false;
     }
   }
   tmt_sha256_hex((const uint8_t *)(sb.data ? sb.data : ""), sb.len, out_hex);
@@ -2862,6 +2978,9 @@ static void compute_project_content_digest(const tmt_config *cfg, const char *ab
   tfl_free(&files);
   free(g_digest_built_shas);
   g_digest_built_shas = NULL;
+  sb_free(&g_digest_loose_shas);
+  if (complete) failed[0] = 0;
+  return complete;
 }
 
 enum { REPLAY_WINDOW = 8 };
@@ -3438,11 +3557,15 @@ static void *eval_worker_fn(void *arg) {
         }
         finalized = true;
       } else if (r.term_sig != 0 || r.exit_code != 0) {
-        int cls = tmt_classify_test_exit(wp->cfg, r.exit_code, r.term_sig);
+        int cls = tmt_classify_test_exit(wp->cfg, r.exit_code, r.term_sig, r.resource_error);
         if (cls == TMT_TEST_EXIT_ERROR) {
           m->verdict = TMT_V_ERROR;
           snprintf(m->evidence, sizeof(m->evidence), "replayed");
-          if (r.term_sig != 0) {
+          if (r.resource_error) {
+            snprintf(m->detail, sizeof(m->detail), "test resource failure (exit=%d): %s", r.exit_code, r.resource_error);
+          } else if (r.term_sig == SIGKILL || (!r.term_sig && r.exit_code == 137)) {
+            snprintf(m->detail, sizeof(m->detail), "test stopped by SIGKILL or exit 137 (possible resource limit)");
+          } else if (r.term_sig != 0) {
             snprintf(m->detail, sizeof(m->detail), "test stopped by signal=%d (not in --test-killed-exit)", r.term_sig);
           } else if (r.exit_code == 126 || r.exit_code == 127) {
             snprintf(m->detail, sizeof(m->detail), "test command failed to execute (exit=%d)", r.exit_code);
@@ -3516,11 +3639,15 @@ static void *eval_worker_fn(void *arg) {
               snprintf(m->evidence, sizeof(m->evidence), "replayed");
             }
           } else if (ctrl_r.exit_code == 0 && !ctrl_r.timed_out && (mut_r2.term_sig != 0 || mut_r2.exit_code != 0) && r2_reached) {
-            int cls2 = tmt_classify_test_exit(wp->cfg, mut_r2.exit_code, mut_r2.term_sig);
+            int cls2 = tmt_classify_test_exit(wp->cfg, mut_r2.exit_code, mut_r2.term_sig, mut_r2.resource_error);
             if (cls2 == TMT_TEST_EXIT_ERROR) {
               m->verdict = TMT_V_ERROR;
               snprintf(m->evidence, sizeof(m->evidence), "replayed");
-              if (mut_r2.term_sig != 0) {
+              if (mut_r2.resource_error) {
+                snprintf(m->detail, sizeof(m->detail), "test resource failure (exit=%d): %s", mut_r2.exit_code, mut_r2.resource_error);
+              } else if (mut_r2.term_sig == SIGKILL || (!mut_r2.term_sig && mut_r2.exit_code == 137)) {
+                snprintf(m->detail, sizeof(m->detail), "test stopped by SIGKILL or exit 137 (possible resource limit)");
+              } else if (mut_r2.term_sig != 0) {
                 snprintf(m->detail, sizeof(m->detail), "test stopped by signal=%d (not in --test-killed-exit)", mut_r2.term_sig);
               } else if (mut_r2.exit_code == 126 || mut_r2.exit_code == 127) {
                 snprintf(m->detail, sizeof(m->detail), "test command failed to execute (exit=%d)", mut_r2.exit_code);
@@ -3672,7 +3799,7 @@ static size_t pick_kills(worker_pool *wp, bool in_copy, bool confirmed_too, size
   for (size_t j = 0; j < wp->mutants->count; j++) {
     if (!killed_in_pool(wp, j, in_copy, confirmed_too) || seen++ % step != 0) continue;
     tmt_mutant *m = &wp->mutants->items[j];
-    picked[j] = true;
+    if (picked) picked[j] = true;
     n++;
     wp->killers[j] = 0;
     m->verdict = 0;
@@ -3710,8 +3837,15 @@ static void recheck_parallel_kills(worker_pool *wp, int njobs, bool tests_write)
     copies += killed_in_pool(wp, j, true, true);
   }
   size_t kills = probes + copies;
-  bool *picked = kills ? (bool *)calloc(wp->mutants->count, sizeof(bool)) : NULL;
-  if (!picked) return;
+  if (!kills) return;
+  bool *picked = calloc(wp->mutants->count, sizeof(*picked));
+  if (!picked) {
+    /* Without a bitmap we cannot tell whether the sample held. Recheck the entire pool. */
+    pick_kills(wp, false, true, 1, NULL);
+    pick_kills(wp, true, true, 1, NULL);
+    run_serial_pass(wp, "recheck-progress");
+    return;
+  }
   size_t again = pick_kills(wp, false, tests_write, tests_write ? 1 : recheck_step(probes, njobs), picked) +
                  pick_kills(wp, true, true, recheck_step(copies, njobs), picked);
   if (!wp->cfg->quiet) {
@@ -4005,7 +4139,7 @@ static void require_source_copy(tmt_mutant *m) {
 static void check_included_sources(tmt_mutant_list *mutants, const char *abs_proj,
                                    const char *workdir, uint64_t build_id, bool quiet) {
   size_t count = 0;
-  tmt_header_context *contexts = tmt_header_contexts_load(workdir, build_id, &count);
+  tmt_header_context *contexts = tmt_header_contexts_load(workdir, build_id, &count, NULL);
   const char *previous = NULL;
   bool included = false;
   for (size_t i = 0; i < mutants->count; i++) {
@@ -4223,7 +4357,7 @@ static uint32_t count_unique_sites(const tmt_site_list *sites) {
   return unique;
 }
 
-static int run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_stats *stats, bool owns_tree_lock);
+static int run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_stats *stats, bool owns_tree_lock, int *checkpoint_lock);
 static int run_analyze_locked(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_stats *stats, bool owns_tree_lock);
 
 typedef struct {
@@ -4836,17 +4970,18 @@ static size_t settle_instrumented_outputs(const tmt_config *cfg, const char *log
    that and gets the lock afterwards finds the path no longer names its file and opens it again,
    so two runs never both hold "the" lock. Returns the descriptor for release_tree_lock, -1 when
    another run holds it (*holder: its pid, 0 when unknown), or -2 when no lock could be made (the
-   run goes on). */
-static char g_tree_lock_path[128];
+   project run goes on). A NULL holder selects a separate checkpoint lock, which is mandatory. */
+static char g_tree_lock_path[128], g_checkpoint_lock_path[128];
 
-static int take_tree_lock(const char *project_dir, long *holder) {
-  *holder = 0;
+static int take_tree_lock(const char *name, long *holder, char held_path[128]) {
+  bool checkpoint = holder == NULL;
+  if (holder) *holder = 0;
   char real[PATH_MAX];
-  if (!realpath(project_dir, real)) return -2;
+  if (!realpath(name, real) && (!checkpoint || !resolve_output(name, real))) return -2;
   char hex[65];
   tmt_sha256_hex((const uint8_t *)real, strlen(real), hex);
   char path[128];
-  snprintf(path, sizeof(path), "/tmp/tmt-c-lock-%lu-%.16s", (unsigned long)getuid(), hex);
+  snprintf(path, sizeof(path), "/tmp/tmt-c-lock-%s%lu-%.16s", checkpoint ? "checkpoint-" : "", (unsigned long)getuid(), hex);
   for (int attempt = 0; attempt < 8; attempt++) {
     /* Close-on-exec: a build's daemon that outlives the run must not keep holding it */
     int fd = open(path, O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0600);
@@ -4862,7 +4997,7 @@ static int take_tree_lock(const char *project_dir, long *holder) {
       ssize_t n = pread(fd, buf, sizeof(buf) - 1, 0);
       if (n > 0) {
         buf[n] = '\0';
-        *holder = strtol(buf, NULL, 10);
+        if (holder) *holder = strtol(buf, NULL, 10);
       }
       close(fd);
       return err == EWOULDBLOCK || err == EAGAIN ? -1 : -2;
@@ -4876,21 +5011,21 @@ static int take_tree_lock(const char *project_dir, long *holder) {
     char pid[32];
     int pl = snprintf(pid, sizeof(pid), "%ld\n", (long)getpid());
     if (ftruncate(fd, 0) == 0 && pl > 0) (void)!pwrite(fd, pid, (size_t)pl, 0);
-    snprintf(g_tree_lock_path, sizeof(g_tree_lock_path), "%s", path);
+    snprintf(held_path, 128, "%s", path);
     return fd;
   }
   return -2;
 }
 
 /* Removes the lock file (only if the path still names it) while holding it, then lets it go */
-static void release_tree_lock(int fd) {
+static void release_tree_lock(int fd, char held_path[128]) {
   if (fd < 0) return;
   struct stat held, now;
-  if (g_tree_lock_path[0] && fstat(fd, &held) == 0 && lstat(g_tree_lock_path, &now) == 0 &&
+  if (held_path[0] && fstat(fd, &held) == 0 && lstat(held_path, &now) == 0 &&
       held.st_dev == now.st_dev && held.st_ino == now.st_ino) {
-    (void)unlink(g_tree_lock_path);
+    (void)unlink(held_path);
   }
-  g_tree_lock_path[0] = '\0';
+  held_path[0] = '\0';
   close(fd);
 }
 
@@ -4899,7 +5034,7 @@ int tmt_run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_stat
   /* --report-only too: it builds and tests in the tree as well */
   if (!cfg_in->allow_concurrent_runs) {
     long holder = 0;
-    lock_fd = take_tree_lock(cfg_in->project_dir, &holder);
+    lock_fd = take_tree_lock(cfg_in->project_dir, &holder, g_tree_lock_path);
     if (lock_fd == -1) {
       memset(stats, 0, sizeof(*stats));
       char clean[600];
@@ -4925,7 +5060,7 @@ int tmt_run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_stat
     }
   }
   int rc = run_analyze_locked(cfg_in, mutants, stats, lock_fd >= 0);
-  release_tree_lock(lock_fd);
+  release_tree_lock(lock_fd, g_tree_lock_path);
   return rc;
 }
 
@@ -4958,7 +5093,9 @@ static int run_analyze_locked(const tmt_config *cfg_in, tmt_mutant_list *mutants
     }
   }
   double started = tmt_now_sec();
-  int rc = run_analyze(&run_cfg, mutants, stats, owns_tree_lock);
+  int checkpoint_lock = -1;
+  int rc = run_analyze(&run_cfg, mutants, stats, owns_tree_lock, &checkpoint_lock);
+  release_tree_lock(checkpoint_lock, g_checkpoint_lock_path);
   if (stats->total_sec == 0) {
     /* a run that stopped early (a failed or timed-out baseline): all of it before the mutants */
     stats->total_sec = tmt_now_sec() - started;
@@ -5013,10 +5150,18 @@ static void note_inconclusive(const tmt_config *cfg, const tmt_mutant_list *muta
              first ? first->file : "?", first ? first->line : 0, first && first->detail[0] ? first->detail : "no reason recorded");
   }
   size_t missing = 0;
-  for (size_t i = 0; cfg->candidates_from && i < cfg->candidate_count; i++) missing += !cfg->candidates[i].matched;
-  if (missing > 0) {
-    snprintf(why, sizeof(why), "%zu of the %zu candidates --candidates-from selects were not judged: this run has no such "
-             "mutant (give the targets, --lines and profile of the run that named them)", missing, cfg->candidate_count);
+  for (size_t i = 0; i < cfg->candidate_count; i++) missing += !cfg->candidates[i].matched;
+  uint32_t unscored = 0;
+  for (size_t i = 0; cfg->candidates_selected && i < mutants->count; i++) {
+    const tmt_mutant *m = &mutants->items[i];
+    if (m->explicit_candidate && tmt_unscored_candidate(m->verdict)) unscored++;
+  }
+  if (missing || unscored) {
+    snprintf(why, sizeof(why), "selected candidates were not judged: %zu unmatched ID(s) or prefix(es) "
+             "(check targets, --lines, rules and profile), %u --candidate mutant(s) unreached, non-viable or ignored",
+             missing, unscored);
+    stats->incomplete += unscored;
+    stats->incomplete = missing > UINT32_MAX - stats->incomplete ? UINT32_MAX : stats->incomplete + (uint32_t)missing;
     char clean[600];
     tmt_sanitize_terminal(why, clean, sizeof(clean));
     fprintf(stderr, "targeted-mutation-c: error: %s\n", clean);
@@ -5077,7 +5222,7 @@ static void print_copy_check(const tmt_config *cfg, const char *phase) {
   fputs(")\n", stderr);
 }
 
-static int run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_stats *stats, bool owns_tree_lock) {
+static int run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_stats *stats, bool owns_tree_lock, int *checkpoint_lock) {
   /* Large (the target lists): kept off the stack; one run at a time */
   static tmt_config eff_cfg;
   eff_cfg = *cfg_in;
@@ -5195,8 +5340,17 @@ static int run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_s
     temp_workdir = true;
   }
 
+  char resolved[TMT_OUTPUT_MAX][PATH_MAX];
+  if (cfg->clone_include_count && !resolve_replay_outputs(&eff_cfg, workdir, resolved)) {
+    stats->baseline_failed = true;
+    snprintf(stats->baseline_error, sizeof(stats->baseline_error), "cannot resolve output path for replay");
+    if (temp_workdir) rm_rf_dir(workdir);
+    tmt_mutant_list_free(&undo_mutants);
+    return 1;
+  }
+
   if (cfg->clone_include_count > 0 && !cfg->report_only &&
-      tmt_source_replay_validate_includes(cfg, abs_proj, workdir, stats->baseline_error,
+      tmt_source_replay_validate_includes(cfg, abs_proj, workdir, NULL, stats->baseline_error,
                                           sizeof(stats->baseline_error))) {
     stats->baseline_failed = true;
     if (temp_workdir) rm_rf_dir(workdir);
@@ -5461,8 +5615,8 @@ static int run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_s
         return 1;
       }
       size_t context_count = 0;
-      tmt_header_context *contexts = tmt_header_contexts_load(workdir, build_id, &context_count);
-      if (compile_key[0]) contexts = tmt_compile_records_merge(abs_proj, compile_key, contexts, &context_count);
+      tmt_header_context *contexts = tmt_header_contexts_load(workdir, build_id, &context_count, NULL);
+      if (compile_key[0]) contexts = tmt_compile_records_merge(abs_proj, compile_key, contexts, &context_count, NULL);
       for (size_t i = 0; i < tfiles.count; i++) {
         tmt_site_list fsites;
         const char *path = tfiles.items[i].abs_path;
@@ -5548,7 +5702,7 @@ static int run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_s
         return 1;
       }
       size_t context_count = 0;
-      tmt_header_context *contexts = hfiles.count ? tmt_header_contexts_load(workdir, build_id, &context_count) : NULL;
+      tmt_header_context *contexts = hfiles.count ? tmt_header_contexts_load(workdir, build_id, &context_count, NULL) : NULL;
       for (size_t i = 0; i < hfiles.count; i++) {
         tmt_site_list hsites;
         const tmt_header_context *context = tmt_header_context_find(contexts, context_count, hfiles.items[i].abs_path);
@@ -5625,8 +5779,9 @@ static int run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_s
   size_t chosen = 0;
   for (size_t i = 0; i < all_mutants.count; i++) {
     tmt_mutant *m = &all_mutants.items[i];
-    const bool selected = tmt_candidate_matches(cfg, m->id); /* first: it marks what it matches */
-    if (rule_filtered(cfg, m->rule)) { stats->scan.filtered_by_rule++; continue; }
+    const bool filtered = rule_filtered(cfg, m->rule);
+    const bool selected = tmt_candidate_matches(cfg, m, filtered);
+    if (filtered) { stats->scan.filtered_by_rule++; continue; }
     if (!selected) { stats->scan.filtered_by_selection++; continue; }
     if (chosen != i) all_mutants.items[chosen] = *m;
     source_ordinal[chosen++] = source_ordinal[i];
@@ -6190,8 +6345,9 @@ static int run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_s
   const char *sanitizer_limit_source = cfg->sanitizer_baseline_timeout_source;
   double sanitizer_baseline_limit = sanitizer_limit_source ? cfg->sanitizer_baseline_timeout_sec : cfg->baseline_timeout_sec;
   /* The build and the tests may have linked two of the files to write into one */
-  char oerr[sizeof(stats->baseline_error)];
-  if (tmt_config_check_outputs(cfg, oerr, sizeof(oerr)) != 0) {
+  char oerr[sizeof(stats->baseline_error)] = "cannot resolve output path for replay";
+  if (tmt_config_check_outputs(cfg, oerr, sizeof(oerr)) != 0 ||
+      ((cfg->checkpoint_path[0] || cfg->clone_include_count) && !resolve_replay_outputs(&eff_cfg, workdir, resolved))) {
     stats->baseline_failed = true;
     snprintf(stats->baseline_error, sizeof(stats->baseline_error), "since the build: %s", oerr);
     trace_summary_free(&base_ts);
@@ -6203,63 +6359,80 @@ static int run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_s
   }
   if (cfg->checkpoint_path[0]) {
     char proj_digest[65];
-    compute_project_content_digest(cfg, abs_proj, workdir, build_id, proj_digest);
+    char failed[PATH_MAX] = "";
+    bool complete = compute_project_content_digest(cfg, abs_proj, workdir, build_id, proj_digest, failed);
+    const char *reason = complete ? "incomplete fingerprint" :
+        (path_matches_output_cfg(cfg, abs_proj) ? "output or work directory covers project" : "incomplete project scan");
     tmt_strbuf fp_in;
     sb_init(&fp_in);
-    sb_appendf(&fp_in, "v=%s|abi=%u|proj=%s|%s|%s|%s|%s|%d|%d|%d|%d|%d|%d|%d|%d|to=%.6g|bto=%.6g|blto=%.6g|kg=%.6g|%s",
+    if (sb_appendf(&fp_in, "inputs=3|v=%s|abi=%u|proj=%s|%zu:%s|%zu:%s|%zu:%s|%zu:%s|%d|%d|%d|%d|%d|%d|%d|%d|to=%.6g|bto=%.6g|blto=%.6g|kg=%.6g|%s",
                TMT_VERSION, TMT_RT_ABI_VERSION, proj_digest,
-               cfg->build_cmd, cfg->test_cmd, cfg->test_file_cmd, cfg->test_files_glob,
+               strlen(cfg->build_cmd), cfg->build_cmd, strlen(cfg->test_cmd), cfg->test_cmd,
+               strlen(cfg->test_file_cmd), cfg->test_file_cmd, strlen(cfg->test_files_glob), cfg->test_files_glob,
                use_test_files ? 1 : 0, cfg->profile, cfg->timeout_as_killed ? 1 : 0,
                cfg->deterministic ? 1 : 0, cfg->verify_survivors ? 1 : 0,
                cfg->verify_unreached ? 1 : 0, cfg->network_none ? 1 : 0,
                any_fork_incomplete ? 1 : 0,
                cfg->timeout_sec, cfg->baseline_timeout_sec, cfg->build_timeout_sec,
-               cfg->kill_grace_sec, cfg->since_rev);
+               cfg->kill_grace_sec, cfg->since_rev)) complete = false;
     /* A test may behave differently with a TMPDIR of its own */
-    sb_appendf(&fp_in, "|TD%d", cfg->shared_tmpdir ? 1 : 0);
-    if (!append_test_env_fingerprint(&fp_in)) sb_appendf(&fp_in, "|V_INCOMPLETE:%ld:%" PRIu64, (long)getpid(), build_id);
-    append_external_includes_fingerprint(workdir, build_id, abs_proj, mutants, is_source_only, compile_key, cfg->quiet, &fp_in);
-    if (is_source_only) sb_append_str(&fp_in, "|SO1");
+    if (sb_appendf(&fp_in, "|TD%d", cfg->shared_tmpdir ? 1 : 0)) complete = false;
+    if (!append_test_env_fingerprint(&fp_in)) complete = false;
+    if (complete && !append_external_includes_fingerprint(workdir, build_id, abs_proj, mutants, is_source_only, compile_key, failed, &fp_in)) {
+      complete = false;
+      reason = "incomplete compiler records or headers (check the file and rebuild)";
+    }
+    if (is_source_only && sb_append_str(&fp_in, "|SO1")) complete = false;
     if (cfg->has_test_killed_exit) {
-      sb_appendf(&fp_in, "|TKE:%016" PRIx64 ":%016" PRIx64,
-                 cfg->test_killed_exit_mask[0], cfg->test_killed_exit_mask[1]);
+      if (sb_appendf(&fp_in, "|TKE:%016" PRIx64 ":%016" PRIx64,
+                     cfg->test_killed_exit_mask[0], cfg->test_killed_exit_mask[1])) complete = false;
     }
     if (cfg->has_test_error_exit) {
-      sb_appendf(&fp_in, "|TEE:%016" PRIx64 ":%016" PRIx64,
-                 cfg->test_error_exit_mask[0], cfg->test_error_exit_mask[1]);
+      if (sb_appendf(&fp_in, "|TEE:%016" PRIx64 ":%016" PRIx64,
+                     cfg->test_error_exit_mask[0], cfg->test_error_exit_mask[1])) complete = false;
     }
     /* The files in a source replay copy can decide whether it builds */
-    for (int ci = 0; ci < cfg->clone_include_count; ci++) {
-      sb_appendf(&fp_in, "|CI%zu:%s", strlen(cfg->clone_includes[ci]), cfg->clone_includes[ci]);
+    if (complete && !append_clone_inputs(cfg, abs_proj, workdir, &fp_in, failed)) {
+      complete = false;
+      reason = "incomplete --clone-include scan";
     }
     for (int ci = 0; ci < cfg->clone_exclude_count; ci++) {
       /* Length-prefixed: an exclusion may itself contain "|CX:" */
-      sb_appendf(&fp_in, "|CX%zu:%s", strlen(cfg->clone_excludes[ci]), cfg->clone_excludes[ci]);
+      if (sb_appendf(&fp_in, "|CX%zu:%s", strlen(cfg->clone_excludes[ci]), cfg->clone_excludes[ci])) complete = false;
     }
     char work_excl[TMT_CLONE_EXCLUDE_LEN];
     if (tmt_source_replay_workdir_exclusion(cfg, abs_proj, workdir, work_excl, sizeof(work_excl))) {
-      sb_appendf(&fp_in, "|WX%zu:%s", strlen(work_excl), work_excl);
+      if (sb_appendf(&fp_in, "|WX%zu:%s", strlen(work_excl), work_excl)) complete = false;
     }
     /* Sanitizer kills are kept in the checkpoint: they hold only for the same sanitizer build */
     if (cfg->sanitizer_build_cmd[0]) {
-      sb_appendf(&fp_in, "|SBL%.6g|SJ%d|SS%d", sanitizer_baseline_limit, cfg->sanitizer_jobs, cfg->sanitizer_scope);
+      if (sb_appendf(&fp_in, "|SBL%.6g|SJ%d|SS%d", sanitizer_baseline_limit, cfg->sanitizer_jobs, cfg->sanitizer_scope)) complete = false;
       const char *stest = cfg->sanitizer_test_cmd[0] ? cfg->sanitizer_test_cmd : cfg->test_cmd;
-      sb_appendf(&fp_in, "|SB%zu:%s|ST%zu:%s", strlen(cfg->sanitizer_build_cmd), cfg->sanitizer_build_cmd,
-                 strlen(stest), stest);
+      if (sb_appendf(&fp_in, "|SB%zu:%s|ST%zu:%s", strlen(cfg->sanitizer_build_cmd), cfg->sanitizer_build_cmd,
+                     strlen(stest), stest)) complete = false;
     }
     for (size_t ti = 0; ti < tf_count; ti++) {
-      sb_appendf(&fp_in, "|TF:%s:%d", tf_cov[ti].rel_path, tf_cov[ti].has_missing_fork_done ? 1 : 0);
+      if (sb_appendf(&fp_in, "|TF:%s:%d", tf_cov[ti].rel_path, tf_cov[ti].has_missing_fork_done ? 1 : 0)) complete = false;
     }
     for (size_t i = 0; i < mutants->count; i++) {
       /* Whether tmt:ignore covers it: a verdict saved before the directive changed must not return */
-      sb_appendf(&fp_in, "|%s:%u:%c%s", mutants->items[i].id, mutants->items[i].line,
-                 mutants->items[i].probe_eligible ? 'p' : 's',
-                 mutants->items[i].verdict == TMT_V_IGNORED ? "i" : "");
+      if (sb_appendf(&fp_in, "|%s:%u:%c%s", mutants->items[i].id, mutants->items[i].line,
+                     mutants->items[i].probe_eligible ? 'p' : 's',
+                     mutants->items[i].verdict == TMT_V_IGNORED ? "i" : "")) complete = false;
     }
-    tmt_sha256_hex((const uint8_t *)fp_in.data, fp_in.len, ckpt_fp);
+    if (tmt_runner_interrupted(NULL) || !compile_key[0]) complete = false;
+    if (complete) tmt_sha256_hex((const uint8_t *)fp_in.data, fp_in.len, ckpt_fp);
+    else if (!tmt_runner_interrupted(NULL)) {
+      char clean[PATH_MAX];
+      tmt_sanitize_terminal(failed[0] ? failed : abs_proj, clean, sizeof(clean));
+      fprintf(stderr, "[tmtc] %s: %s; checkpoint reuse disabled for this run\n", reason, clean);
+    }
     sb_free(&fp_in);
 
-    if (tmt_checkpoint_load(cfg->checkpoint_path, ckpt_fp, mutants, cfg->checkpoint_reset_on_mismatch) != 0) {
+    /* Keep a separate lock across load, all worker appends and the entire audit.
+       The per-append fcntl lock cannot span arbitrary opens and closes of the checkpoint. */
+    if (complete) *checkpoint_lock = take_tree_lock(cfg->checkpoint_path, NULL, g_checkpoint_lock_path);
+    if (complete && (*checkpoint_lock < 0 || tmt_checkpoint_load(cfg->checkpoint_path, ckpt_fp, mutants, cfg->checkpoint_reset_on_mismatch) != 0)) {
       uint32_t sig_code = 0;
       if (tmt_runner_interrupted(&sig_code)) {
         /* Stopped by a signal while waiting to reset it: an interrupted run, not a mismatch */
@@ -6277,7 +6450,10 @@ static int run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_s
         return (int)TmtCTypes_compute_exit_code(sig_code, false, stats->incomplete, 0, false, false);
       }
       stats->baseline_failed = true;
-      snprintf(stats->baseline_error, sizeof(stats->baseline_error),
+      if (*checkpoint_lock < 0) {
+        snprintf(stats->baseline_error, sizeof(stats->baseline_error), "checkpoint '%s' %s", cfg->checkpoint_path,
+                 *checkpoint_lock == -1 ? "is in use by another run" : "could not be locked");
+      } else snprintf(stats->baseline_error, sizeof(stats->baseline_error),
                "checkpoint '%s' fingerprint mismatch (use --checkpoint-reset-on-mismatch to reset); sources, commands, "
                "options, headers and environment variables count", cfg->checkpoint_path);
       trace_summary_free(&base_ts);
@@ -6515,7 +6691,19 @@ static int run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_s
     wp.mutants = mutants;
     wp.stats = stats;
     wp.killers = (uint32_t *)calloc(mutants->count, sizeof(*wp.killers));
-    if (!wp.killers) fprintf(stderr, "targeted-mutation-c: warning: out of memory: kills are not checked by a last unmutated run\n");
+    if (!wp.killers) {
+      stats->baseline_failed = true;
+      snprintf(stats->baseline_error, sizeof(stats->baseline_error), "out of memory tracking kills for confirmation");
+      free(equiv_rep);
+      tmt_source_replay_drop_snapshot();
+      free(sanitizer_cfg);
+      trace_summary_free(&base_ts);
+      sb_free(&formatted_tf_cmd);
+      free(tf_cov);
+      tmt_site_list_free(&sites);
+      if (temp_workdir) rm_rf_dir(workdir);
+      return 1;
+    }
     wp.progress_label = "progress";
     pthread_mutex_init(&wp.mu, NULL);
     wp_init_progress_cond(&wp.progress_cond, &wp.progress_cond_monotonic);
@@ -6645,6 +6833,7 @@ static int run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_s
     }
   }
 
+  bool io_error = false;
   /* 5b. --audit N: cross-check up to N probe-evaluated mutants against isolated source rebuild */
   if (cfg->audit_count > 0 && cfg->test_cmd[0] && !stats->interrupted && !cfg->report_only && !copies_fail) {
     int audited = 0;
@@ -6673,6 +6862,24 @@ static int run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_s
         rebuilt = &formed;
       }
 
+      /* Persist the pending state before starting the audit. If the audit is
+         interrupted or its final append fails, the old verdict stays invalid. */
+      if (ckpt_fp[0]) {
+        tmt_mutant pending = { .verdict = TMT_V_UNEVALUATED };
+        memcpy(pending.id, m->id, sizeof(pending.id));
+        if (tmt_checkpoint_append(cfg->checkpoint_path, ckpt_fp, &pending)) {
+          fprintf(stderr, "targeted-mutation-c: could not invalidate checkpoint before audit of %s; "
+                          "old verdicts may remain, discard the checkpoint before resuming\n", m->id);
+          m->verdict = TMT_V_ERROR;
+          snprintf(m->detail, sizeof(m->detail), "could not invalidate checkpoint before audit");
+          io_error = true;
+          if (tmt_runner_interrupted(&sig_code)) {
+            stats->interrupted = true;
+            stats->interrupted_code = sig_code;
+          }
+          break;
+        }
+      }
       uint32_t sv = TMT_V_ERROR;
       char sev[32] = {0}, sdet[256] = {0};
       tmt_source_replay_mutant(cfg, abs_proj, workdir, 100000 + i, mutant_timeout, rebuilt, &sv, sev, sdet, NULL, NULL, NULL);
@@ -6693,6 +6900,7 @@ static int run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_s
         snprintf(m->detail, sizeof(m->detail), "audit disagreement: probe=%s vs source-rebuild=%s",
                  probe_killed ? "killed" : "survived", tmt_verdict_name(sv));
       }
+      record_checkpoint(cfg->checkpoint_path, ckpt_fp, m);
     }
   }
 
@@ -6700,7 +6908,7 @@ static int run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_s
      the tests do not check still fails there */
   /* setup_sec is set when the mutants start (0: they did not) */
   stats->mutants_sec = stats->setup_sec > 0 ? tmt_now_sec() - t_start - stats->setup_sec : 0;
-  if (sanitizer_cfg && !stats->interrupted) {
+  if (sanitizer_cfg && !stats->interrupted && !io_error) {
     double san_start = tmt_now_sec();
     run_sanitizer_replays(sanitizer_cfg, abs_proj, workdir, mutants, sanitizer_replay_timeout, ckpt_fp, stats);
     stats->sanitizer_sec = tmt_now_sec() - san_start;
@@ -6713,7 +6921,7 @@ static int run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_s
     }
   }
   free(sanitizer_cfg);
-  if (cfg->proof_cmd[0] && !cfg->report_only && !stats->interrupted) {
+  if (cfg->proof_cmd[0] && !cfg->report_only && !stats->interrupted && !io_error) {
     double start = tmt_now_sec();
     run_proofs(cfg, abs_proj, workdir, mutants, stats);
     stats->proof_sec = tmt_now_sec() - start;
@@ -6722,7 +6930,6 @@ static int run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_s
   mark_out_of_bounds_suspects(abs_proj, mutants);
 
   /* 6. Apply baseline suppression if configured */
-  bool io_error = false;
   if (!stats->baseline_failed && cfg->baseline_path[0]) {
     char berr[256];
     if (tmt_baseline_apply(cfg->baseline_path, mutants, berr, sizeof(berr)) != 0) {
@@ -6739,6 +6946,7 @@ static int run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_s
   }
   compute_stats(mutants, stats);
   if (!cfg->report_only && !stats->interrupted) note_inconclusive(cfg, mutants, copies_fail, stats);
+  stats->incomplete_selection = cfg->candidates_selected && stats->incomplete > 0;
   stats->total_sec = tmt_now_sec() - t_start;
   if (stats->setup_sec == 0) stats->setup_sec = stats->total_sec - stats->sanitizer_sec - stats->proof_sec;
 

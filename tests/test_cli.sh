@@ -1238,7 +1238,7 @@ for idx, row in enumerate(rows, 1):
 
     cmd = [tmtc, "analyze" if subcmd == "ANALYZE" else "list", "--dir", proj, "--format", "json"]
     if subcmd == "ANALYZE":
-        cmd.append("--show-killed")
+        cmd.extend(["--show-killed", "--timeout", "30"])
     if no_cfg == "ON":
         cmd.extend(["--no-config", "--build-cmd", build_cmd, "--test-cmd", test_cmd])
     if cli_tgt == "POSITIONAL":
@@ -1288,7 +1288,7 @@ with open(os.path.join(proj, "tmt.toml"), "w") as tf:
 for sub in ("list", "analyze"):
     cmd = [tmtc, sub, "--dir", proj, "--format", "json"]
     if sub == "analyze":
-        cmd.append("--show-killed")
+        cmd.extend(["--show-killed", "--timeout", "30"])
     cmd.append("c.c")
     proc = subprocess.run(cmd, capture_output=True, text=True)
     assert proc.returncode == 0, f"cap regression ({sub}) rc={proc.returncode}\n{proc.stderr}"
@@ -1322,7 +1322,7 @@ assert json.loads(proc.stdout)["findings"] == []
 
 # Regression: both positional and --include with active tmt.toml (no exclude) preserve both in either order
 for args in (["b.c", "--include", "c.c"], ["--include", "c.c", "b.c"]):
-    proc = subprocess.run([tmtc, "analyze", "--dir", proj, "--show-killed", "--format", "json"] + args, capture_output=True, text=True)
+    proc = subprocess.run([tmtc, "analyze", "--dir", proj, "--timeout", "30", "--show-killed", "--format", "json"] + args, capture_output=True, text=True)
     assert proc.returncode == 0, f"order {args} rc={proc.returncode}\n{proc.stderr}"
     actual_files = {f["file"] for f in json.loads(proc.stdout)["findings"]}
     assert actual_files == {"b.c", "c.c"}, f"order {args}: expected {{'b.c','c.c'}}, got {actual_files}"
@@ -1359,7 +1359,7 @@ assert len(":".join(sixteen_args)) > 2048
 for sub in ("list", "analyze"):
     cmd = [tmtc, sub, "--dir", proj, "--format", "json"]
     if sub == "analyze":
-        cmd.append("--show-killed")
+        cmd.extend(["--show-killed", "--timeout", "30"])
     proc = subprocess.run(cmd + sixteen_args, capture_output=True, text=True)
     assert proc.returncode == 0, f"16-arg ({sub}) rc={proc.returncode}\n{proc.stderr}"
     assert {f["file"] for f in json.loads(proc.stdout)["findings"]} == {"c.c"}
@@ -1369,7 +1369,7 @@ exc_flags = []
 for k in range(15):
     exc_flags.extend(["--exclude", f"dummy_exc_prefix_{k:02d}_" + "y" * 160 + ".c"])
 exc_flags.extend(["--exclude", "b.c"])
-proc = subprocess.run([tmtc, "analyze", "--dir", proj, "--show-killed", "--format", "json"] + exc_flags + ["b.c", "c.c"], capture_output=True, text=True)
+proc = subprocess.run([tmtc, "analyze", "--dir", proj, "--timeout", "30", "--show-killed", "--format", "json"] + exc_flags + ["b.c", "c.c"], capture_output=True, text=True)
 assert proc.returncode == 0, f"16-exc rc={proc.returncode}\n{proc.stderr}"
 assert {f["file"] for f in json.loads(proc.stdout)["findings"]} == {"c.c"}
 
@@ -1440,7 +1440,7 @@ int fn_b(int x) {
 }
 EOF
 set +e
-"$TMTC" analyze --dir "$DIR_S12_GIT" --since HEAD --show-killed --format json b.c > "$DIR_S12_GIT/run.json"
+"$TMTC" analyze --timeout 30 --dir "$DIR_S12_GIT" --since HEAD --show-killed --format json b.c > "$DIR_S12_GIT/run.json"
 RC_S12_GIT=$?
 set -e
 test "$RC_S12_GIT" -eq 2

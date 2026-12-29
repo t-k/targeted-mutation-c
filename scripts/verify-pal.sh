@@ -82,7 +82,7 @@ translate() {
     only_args="$only_args --only-function $t_fn"
   done
   # shellcheck disable=SC2086
-  if ! "$pal" --portable -Isrc/runtime -DC2PULSE $only_args "$1" -o "$2" >"$2/pal.log" 2>&1; then
+  if ! "$pal" --portable -Isrc/runtime -Isrc/c -DC2PULSE $only_args "$1" -o "$2" >"$2/pal.log" 2>&1; then
     echo "PAL failed on $1"
     return 1
   fi
@@ -180,6 +180,12 @@ done <<'EOF_BROKEN'
 tmt_signal_use:s/if (called) return true;/if (called) return !idle;/
 tmt_signal_plan:s/^  return TMT_SIGNAL_REFUSE_RUN;/  return TMT_SIGNAL_RUN_ALL;/
 tmt_site_recorded:s/return site - first < count;/return site - first <= count;/
+tmt_checkpoint_digit:s/c > 53u/c >= 52u/
+tmt_test_execution_error:s/if (resource || sigkill)/if (sigkill)/
+tmt_ar_body_fits:s/return size % 2u <= remaining - size;/return true;/
+tmt_unscored_candidate:s/return v == TMT_V_UNREACHED/return v == TMT_V_KILLED/
+tmt_cmake_metadata:s/return internal || control;/return internal;/
+tmt_checkpoint_reusable:s/v == TMT_V_NON_VIABLE/v == TMT_V_TIMEOUT/
 tmt_baseline_may_write:s/^  return ignored == total;$/  return ignored > 0u;/
 tmt_path_value:s/if (first == '-')/if (first == '-' \&\& len > 2u)/
 tmt_section_class:s/if (tmt_name_is_go(n, len)) return TMT_SECTION_FOREIGN;/if (tmt_name_is_go(n, len)) return TMT_SECTION_OWN;/
