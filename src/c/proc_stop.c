@@ -2,7 +2,9 @@
 #ifdef __APPLE__
 #define _DARWIN_C_SOURCE
 #else
+#ifndef _DEFAULT_SOURCE
 #define _DEFAULT_SOURCE
+#endif
 #endif
 
 /* Stopping a command with everything it started, also what moved to a process group of its own (a

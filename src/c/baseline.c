@@ -3,7 +3,9 @@
 #ifdef __APPLE__
 #define _DARWIN_C_SOURCE
 #else
+#ifndef _DEFAULT_SOURCE
 #define _DEFAULT_SOURCE
+#endif
 #endif
 
 #include "tmt_internal.h"
