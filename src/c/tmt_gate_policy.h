@@ -625,4 +625,20 @@ static inline bool tmt_probe_serves(uint32_t site, uint32_t made)
   return false;
 }
 
+static inline uint64_t tmt_log_append_chunk(uint64_t written, uint64_t chunk, uint64_t limit)
+  _ensures(written < limit || return == 0)
+  _ensures(written >= limit || (return <= limit - written && return <= chunk &&
+                                (return == chunk || return == limit - written)))
+{
+  if (written >= limit) return 0;
+  if (chunk > limit - written) return limit - written;
+  return chunk;
+}
+
+static inline bool tmt_sanitizer_baseline_log_should_write(bool requested, bool passed, bool interrupted)
+  _ensures(return == (requested && !passed && !interrupted))
+{
+  return requested && !passed && !interrupted;
+}
+
 #endif

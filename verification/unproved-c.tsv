@@ -100,3 +100,14 @@ src/runtime/tmt_c_rt.c:fast_obs_reached_publish_locked	writes an atomic that oth
 src/runtime/tmt_c_rt.c:tmt_rt_mark_diverged	records an event behind the runtime's global state	tests/cli_broad_targeted.py (verification/pict/broad_targeted.tsv): input-gap against killed
 src/runtime/tmt_c_rt.c:tmt_rt_truth	reads the selected mutant from the runtime's global state; the value it returns, tmt_rt_truth_next, is proved	test_switched_operators of tests/test_core.c, tests/cli_broad_targeted.py (verification/pict/broad_targeted.tsv)
 src/runtime/tmt_c_rt.h:tmt_rt_gate_truth	reads the selected slot, an atomic of the runtime	tests/cli_broad_targeted.py (verification/pict/broad_targeted.tsv): baseline values and killed rows
+src/c/runner.c:capture_chunk	uses fwrite on a scratch stream and updates its error and truncation flags; tmt_log_append_chunk proves the bound	tests/cli_sanitizer_baseline_log.py: binary stdout and stderr, truncation and tail diagnostics
+src/c/source_replay.c:save_baseline_log	uses exclusive temporary creation, FILE streams, close and atomic rename; tmt_sanitizer_baseline_log_should_write proves the gate	tests/cli_sanitizer_baseline_log.py: build, test, timeout, permissions, hard links and late collision; BaselineLogPublish
+src/c/campaign.c:path_matches_output_cfg	compares filesystem paths and output identities	tests/cli_sanitizer_baseline_log.py: test_resume
+src/c/report.c:emit_html	escapes strings and writes HTML to FILE	tests/cli_sanitizer_baseline_log.py: HTML output
+src/c/report.c:emit_markdown	escapes strings and writes Markdown to FILE	tests/cli_sanitizer_baseline_log.py: Markdown output
+src/c/runner.c:runner_exec	fork, pipe, poll and process supervision	tests/cli_sanitizer_baseline_log.py: interruption, timeout and stream limits
+src/c/runner.c:scan_file_for_signals	reads scratch descriptor and updates process diagnostics	tests/cli_gate_flags.py: source builds
+src/c/runner.c:scan_build_stdout	feeds thread-local compiler records and signal scanner across read buffers	tests/cli_sanitizer_baseline_log.py: build output and test_detail
+src/c/runner.c:drain_log_stdout	nonblocking read and close, tmt_log_append_chunk proves the capture bound	tests/cli_sanitizer_baseline_log.py: exact and over-limit stdout
+src/c/source_replay.c:baseline_log_target	lstat and output alias checks	tests/cli_sanitizer_baseline_log.py: FIFO, symlink and output collisions
+src/c/source_replay.c:tmt_source_replay_check_copy	runs child processes and reports log publication through stderr	tests/cli_sanitizer_baseline_log.py: failure, success and interruption

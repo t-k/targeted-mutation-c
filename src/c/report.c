@@ -130,6 +130,10 @@ static void emit_text(const tmt_config *cfg, const tmt_mutant_list *mutants,
     char clean[512];
     tmt_sanitize_terminal(stats->baseline_error, clean, sizeof(clean));
     fprintf(fp, "BASELINE FAILED: %s\n", clean);
+    if (stats->sanitizer_baseline_log[0]) {
+      tmt_sanitize_terminal(stats->sanitizer_baseline_log, clean, sizeof(clean));
+      fprintf(fp, "Sanitizer baseline log: %s\n", clean);
+    }
     emit_scan_text(stats, fp);
     return;
   }
@@ -343,6 +347,11 @@ static const char *evaluation(const tmt_stats *stats) {
 
 static void append_evaluation(tmt_strbuf *sb, const tmt_config *cfg, const tmt_stats *stats) {
   sb_appendf(sb, "\"evaluation\":\"%s\",", evaluation(stats));
+  if (stats->baseline_failed && stats->sanitizer_baseline_log[0]) {
+    sb_append_str(sb, "\"sanitizer_baseline_log\":");
+    sb_append_json_escaped(sb, stats->sanitizer_baseline_log);
+    sb_append_str(sb, ",");
+  }
   if (cfg && cfg->report_only) sb_appendf(sb, "\"baseline_passed\":%s,", stats->diagnostic_complete ? "true" : "false");
 }
 
@@ -477,6 +486,13 @@ static void emit_markdown(const tmt_config *cfg, const tmt_mutant_list *mutants,
   if (stats->baseline_failed) {
     fprintf(fp, "## targeted-mutation-c: Baseline Failed\n\n");
     md_fenced(fp, stats->baseline_error);
+    if (stats->sanitizer_baseline_log[0]) {
+      char line[512], code[1600];
+      char clean[512];
+      tmt_sanitize_terminal(stats->sanitizer_baseline_log, clean, sizeof(clean));
+      md_line(clean, line, sizeof(line));
+      fprintf(fp, "Sanitizer baseline log: %s\n", md_code(line, code, sizeof(code)));
+    }
     emit_scan_markdown(stats, fp);
     return;
   }
@@ -566,6 +582,13 @@ static void emit_html(const tmt_mutant_list *mutants, const tmt_stats *stats, FI
           "</head><body><h1>targeted-mutation-c: Baseline Failed</h1><pre>", fp);
     fputs_html_escaped(fp, stats->baseline_error);
     fputs("</pre>", fp);
+    if (stats->sanitizer_baseline_log[0]) {
+      fputs("<p>Sanitizer baseline log: <code>", fp);
+      char clean[512];
+      tmt_sanitize_terminal(stats->sanitizer_baseline_log, clean, sizeof(clean));
+      fputs_html_escaped(fp, clean);
+      fputs("</code></p>", fp);
+    }
     emit_scan_html(stats, fp);
     fputs("</body></html>\n", fp);
     return;

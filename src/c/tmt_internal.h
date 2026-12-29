@@ -11,7 +11,7 @@
 #include "Custard.h"
 #include "tmt_c_rt.h"
 
-#define TMT_VERSION "0.26.0"
+#define TMT_VERSION "0.27.0"
 
 /* A struct stat's modification time as a struct timespec */
 #ifdef __APPLE__
@@ -269,6 +269,7 @@ typedef struct tmt_config_s {
      kills them. The test command defaults to test_cmd. */
   char sanitizer_build_cmd[TMT_CMD_MAX];
   char sanitizer_test_cmd[TMT_CMD_MAX];
+  char sanitizer_baseline_log[512];
   char test_files_glob[512];
   char since_rev[128];
   char baseline_path[512];
@@ -422,6 +423,7 @@ typedef struct tmt_stats_s {
   uint32_t interrupted_code;
   bool link_args_limit;
   bool baseline_failed;
+  char sanitizer_baseline_log[512];
   bool diagnostic_complete;
   char baseline_error[512];
   char incomplete_reason[600]; /* why a run left mutants undecided without stopping (e.g. tmt-cc failed) */
@@ -674,6 +676,7 @@ typedef struct {
   const char *name;
   size_t done, total;
   double start, last, interval;
+  struct tmt_output_capture *capture;
 } tmt_setup_progress;
 
 typedef struct {
@@ -699,6 +702,21 @@ typedef struct tmt_proc_result_s {
   double elapsed_sec;
   char stderr_tail[1024];
 } tmt_proc_result;
+
+#define TMT_LOG_LIMIT (16u * 1024u * 1024u)
+typedef struct {
+  FILE *file;
+  size_t written;
+  bool truncated;
+} tmt_log_stream;
+
+typedef struct tmt_output_capture {
+  tmt_log_stream out, err;
+  bool failed;
+  const char *phase, *command;
+  tmt_proc_result result;
+} tmt_output_capture;
+
 
 void tmt_process_failure(char detail[256], const char *where, const tmt_proc_result *r);
 void tmt_append_trial_stderr(char detail[256], const tmt_proc_result *r);
@@ -817,7 +835,8 @@ int tmt_source_replay_validate_includes(const tmt_config *cfg, const char *abs_p
 int tmt_source_replay_check_copy(const tmt_config *cfg, const char *abs_proj, const char *workdir,
                                  double timeout_sec, const char *timeout_flag,
                                  const char *const *touch_files, size_t touch_count,
-                                 bool sanitizer, double *test_sec, char *err, size_t err_cap);
+                                 bool sanitizer, double *test_sec, char *log_written, size_t log_written_cap,
+                                 char *err, size_t err_cap);
 /* An expression comparing something named like an index or a length (i, idx, len, n_items, buf->size,
    sizeof ...): a survivor there may read or write out of bounds without any test noticing */
 bool tmt_expr_mentions_bound(const char *expr);

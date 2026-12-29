@@ -89,6 +89,8 @@ CopyBaseline final-state-ok
 ReplayEnv final-state-ok
 CheckpointKillTrust final-state-ok
 SignalGate final-state-ok
+BaselineLogPublish final-state-ok
+BaselineLogPublish_bug violates:Safe
 RuntimePublish_bug_drop_late violates:PostFlushDetected
 RuntimePublish_bug_fork_keeps_state violates:ForkChildClean
 EmptyGate_bug violates:Safe

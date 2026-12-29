@@ -1,0 +1,5 @@
+# tmt.toml fail_on_gaps interaction with CLI flags and subcommands
+Toml: none, top_false, top_true, c_false, c_true, foreign_false
+Cli: none, fail, no_fail
+Command: analyze, baseline
+Outcome: clean, gaps, low_score

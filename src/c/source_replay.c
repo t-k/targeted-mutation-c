@@ -563,6 +563,7 @@ static void wait_past_outputs_built_second(void) {
 static const char *const *g_touch_files;
 static size_t g_touch_count;
 static bool g_check_sanitizer;
+static _Thread_local tmt_output_capture *check_capture;
 /* A source of the copy to break with #error, to learn whether the build or the tests read it */
 static const char *g_break_file;
 
@@ -1365,10 +1366,88 @@ static bool list_checked_sources(const char *const *files, size_t count) {
   return true;
 }
 
+static bool baseline_log_target(const tmt_config *cfg, char *err, size_t cap) {
+  if (tmt_config_check_outputs(cfg, err, cap) != 0) return false;
+  struct stat st;
+  if (lstat(cfg->sanitizer_baseline_log, &st) == 0) {
+    if (S_ISREG(st.st_mode)) return true;
+    snprintf(err, cap, "not a regular file (symlinks are refused)");
+  } else {
+    if (errno == ENOENT) return true;
+    snprintf(err, cap, "lstat: %s", strerror(errno));
+  }
+  return false;
+}
+
+static bool save_baseline_log(const tmt_config *cfg, tmt_output_capture *log, const char *detail,
+                              char *err, size_t cap) {
+  const char *path = cfg->sanitizer_baseline_log;
+  if (!baseline_log_target(cfg, err, cap)) return false;
+  if (log->failed || fseek(log->out.file, 0, SEEK_SET) || fseek(log->err.file, 0, SEEK_SET)) {
+    snprintf(err, cap, "output capture failed");
+    return false;
+  }
+  char tmp[sizeof(cfg->sanitizer_baseline_log) + 64];
+  const char *slash = strrchr(path, '/');
+  int prefix = slash ? (int)(slash - path + 1) : 0;
+  int fd = -1;
+  for (int attempt = 0; attempt < 100; attempt++) {
+    snprintf(tmp, sizeof(tmp), "%.*s.tmt-log-%ld-%d", prefix, path, (long)getpid(), attempt);
+    if (strcmp(tmp, path) == 0) continue;
+    fd = open(tmp, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+    if (fd >= 0 || errno != EEXIST) break;
+  }
+  if (fd < 0) {
+    snprintf(err, cap, "create temporary log: %s", strerror(errno));
+    return false;
+  }
+  FILE *fp = fdopen(fd, "w");
+  if (!fp) {
+    snprintf(err, cap, "fdopen: %s", strerror(errno));
+    close(fd);
+    unlink(tmp);
+    return false;
+  }
+  const tmt_proc_result *r = &log->result;
+  bool ok = fprintf(fp, "phase: %s\ncommand: %s\nexit_code: %d\nterm_sig: %d\ntimed_out: %s\n",
+                    log->phase, log->command, r->exit_code, r->term_sig, r->timed_out ? "true" : "false") >= 0;
+  if (ok && detail && *detail) ok = fprintf(fp, "detail: %s\n", detail) >= 0;
+  if (ok && r->spawn_failed) {
+    ok = fputs("spawn_failed: true\n", fp) >= 0;
+    if (ok && r->failure_step) ok = fprintf(fp, "failure_step: %s\n", r->failure_step) >= 0;
+    if (ok && r->failure_errno) ok = fprintf(fp, "failure_errno: %d\n", r->failure_errno) >= 0;
+  }
+  tmt_log_stream *streams[] = {&log->out, &log->err};
+  for (size_t i = 0; ok && i < 2; i++) {
+    tmt_log_stream *s = streams[i];
+    const char *name = i ? "stderr" : "stdout";
+    ok = (s->truncated ? fprintf(fp, "\n--- %s (truncated at %u bytes) ---\n", name, TMT_LOG_LIMIT)
+                       : fprintf(fp, "\n--- %s ---\n", name)) >= 0;
+    char buf[16384];
+    size_t n;
+    while (ok && (n = fread(buf, 1, sizeof(buf), s->file)) != 0) ok = fwrite(buf, 1, n, fp) == n;
+    if (ferror(s->file)) ok = false;
+  }
+  int failure = ok ? 0 : errno;
+  if (fclose(fp) != 0) {
+    failure = errno;
+    ok = false;
+  }
+  if (!ok) {
+    snprintf(err, cap, "write temporary log: %s", strerror(failure ? failure : EIO));
+  } else if (!tmt_runner_interrupted(NULL) && baseline_log_target(cfg, err, cap) && !tmt_runner_interrupted(NULL)) {
+    if (rename(tmp, path) == 0) return true;
+    snprintf(err, cap, "rename: %s", strerror(errno));
+  }
+  unlink(tmp);
+  return false;
+}
+
 int tmt_source_replay_check_copy(const tmt_config *cfg, const char *abs_proj, const char *workdir,
                                  double timeout_sec, const char *timeout_flag,
                                  const char *const *touch_files, size_t touch_count,
-                                 bool sanitizer, double *test_sec, char *err, size_t err_cap) {
+                                 bool sanitizer, double *test_sec, char *log_written, size_t log_written_cap,
+                                 char *err, size_t err_cap) {
   uint32_t verdict = 0;
   char evidence[32] = "", detail[256] = "";
   if (!sanitizer && !list_checked_sources(touch_files, touch_count)) {
@@ -1378,9 +1457,32 @@ int tmt_source_replay_check_copy(const tmt_config *cfg, const char *abs_proj, co
   g_touch_files = touch_files;
   g_touch_count = touch_count;
   g_check_sanitizer = sanitizer;
+  if (log_written_cap) log_written[0] = 0;
+  tmt_output_capture log = {0};
+  if (sanitizer && cfg->sanitizer_baseline_log[0]) check_capture = &log;
   g_check_tail[0] = '\0';
   int rc = tmt_source_replay_mutant(cfg, abs_proj, workdir, 0, timeout_sec, NULL, &verdict, evidence, detail, test_sec, NULL, NULL);
   bool passed = rc == 0 && verdict == TMT_V_SOURCE_SURVIVOR;
+  check_capture = NULL;
+  if (verdict == TMT_V_TIMEOUT) {
+    const char *flag = timeout_flag ? timeout_flag
+                     : (sanitizer ? "--sanitizer-baseline-timeout" : "--timeout");
+    snprintf(detail, sizeof(detail), "the tests ran past their time limit of %g s (raise it with %s <SEC>)",
+             timeout_sec, flag);
+  }
+  if (tmt_sanitizer_baseline_log_should_write(log.phase != NULL, passed, tmt_runner_interrupted(NULL))) {
+    char reason[1024] = "";
+    if (save_baseline_log(cfg, &log, detail, reason, sizeof(reason))) {
+      if (log_written_cap) snprintf(log_written, log_written_cap, "%s", cfg->sanitizer_baseline_log);
+    } else if (!tmt_runner_interrupted(NULL)) {
+      char clean[600], why[1024];
+      tmt_sanitize_terminal(reason, why, sizeof(why));
+      tmt_sanitize_terminal(cfg->sanitizer_baseline_log, clean, sizeof(clean));
+      fprintf(stderr, "targeted-mutation-c: warning: could not save sanitizer baseline log to %s: %s\n", clean, why);
+    }
+  }
+  if (log.out.file) fclose(log.out.file);
+  if (log.err.file) fclose(log.err.file);
   if (passed && !sanitizer) {
     probe_unseen_sources(cfg, abs_proj, workdir, timeout_sec);
     report_original_sources(cfg, abs_proj);
@@ -1392,12 +1494,6 @@ int tmt_source_replay_check_copy(const tmt_config *cfg, const char *abs_proj, co
   if (!strncmp(detail, "clone_include ", 14)) {
     snprintf(err, err_cap, "%s", detail);
     return -1;
-  }
-  if (verdict == TMT_V_TIMEOUT) {
-    const char *flag = timeout_flag ? timeout_flag
-                     : (sanitizer ? "--sanitizer-baseline-timeout" : "--timeout");
-    snprintf(detail, sizeof(detail), "the tests ran past their time limit of %g s (raise it with %s <SEC>)",
-             timeout_sec, flag);
   }
   const char *what = detail[0] ? detail
                      : verdict == TMT_V_NON_VIABLE ? "the build failed"
@@ -1568,7 +1664,10 @@ static int replay_in_copy(const tmt_config *cfg, const char *abs_proj, const cha
 
   tmt_proc_result bres;
   tmt_setup_progress phase;
-  if (!m) phase = tmt_setup_start(cfg, g_check_sanitizer ? "sanitizer-build" : "copy-build", 1);
+  if (!m) {
+    phase = tmt_setup_start(cfg, g_check_sanitizer ? "sanitizer-build" : "copy-build", 1);
+    phase.capture = check_capture;
+  }
   if (tmt_runner_exec_build(m ? NULL : &phase, list, m ? m->file : NULL, cfg->build_cmd, iso_dir, benv, cfg->build_timeout_sec, cfg->kill_grace_sec, cfg->network_none, &bres) != 0 || bres.spawn_failed) {
     *out_verdict = TMT_V_ERROR;
     snprintf(out_evidence, 32, "source-replay");
@@ -1698,7 +1797,10 @@ static int replay_in_copy(const tmt_config *cfg, const char *abs_proj, const cha
   }
 
   tmt_proc_result tres;
-  if (!m) phase = tmt_setup_start(cfg, g_check_sanitizer ? "sanitizer-test" : "copy-test", 1);
+  if (!m) {
+    phase = tmt_setup_start(cfg, g_check_sanitizer ? "sanitizer-test" : "copy-test", 1);
+    phase.capture = check_capture;
+  }
   int test_rc = m ? tmt_runner_exec(m, cfg->test_cmd, iso_dir, NULL, timeout_sec, cfg->kill_grace_sec, cfg->network_none, &tres)
                   : tmt_runner_exec_setup(&phase, cfg->test_cmd, iso_dir, NULL, timeout_sec, cfg->kill_grace_sec, cfg->network_none, &tres);
   if (test_rc != 0 || tres.spawn_failed) {

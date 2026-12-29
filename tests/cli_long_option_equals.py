@@ -65,7 +65,7 @@ valid = {"--proof-cmd": "true", "--proof-failure-exit": "10", "--test-killed-exi
          "--dir": ".", "--work-dir": "wd", "--build-cmd": "true", "--build-cmd-file": "a.c", "--test-cmd": "true",
          "--test-file-cmd": "true {}", "--test-files": "t/*.sh", "--include": "a.c", "--exclude": "b.c",
          "--clone-exclude": "build", "--clone-include": "../tools", "--candidate": "0", "--candidates-from": "a.c", "--audit": "1", "--sanitizer-build-cmd": "true",
-         "--sanitizer-test-cmd": "true", "--baseline-timeout": "10", "--build-timeout": "10",
+         "--sanitizer-test-cmd": "true", "--sanitizer-baseline-log": "san-base.log", "--baseline-timeout": "10", "--build-timeout": "10",
          "--kill-grace": "1", "--timeout-recheck": "serial", "--after-abnormal-exit": "x", "--after-failed-trial": "x",
          "--checkpoint": "cp.jsonl", "--write-baseline": "base.json", "--skip-killed-from": "x",
          "--sample-prior-killed": "1", "--out": "o.txt", "--json-out": "o.json", "--jsonl-out": "o.jsonl",

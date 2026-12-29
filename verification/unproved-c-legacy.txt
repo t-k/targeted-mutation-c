@@ -178,7 +178,6 @@ src/c/campaign.c:note_repeated_compiles
 src/c/campaign.c:note_replaced_outputs
 src/c/campaign.c:parse_and_merge_done
 src/c/campaign.c:parse_output_record
-src/c/campaign.c:path_matches_output_cfg
 src/c/campaign.c:path_matches_resolved_target
 src/c/campaign.c:path_under_proj
 src/c/campaign.c:pick_copy_to_evaluate
@@ -389,10 +388,8 @@ src/c/proc_stop.c:tree_runs
 src/c/proc_stop.c:tree_term
 src/c/report.c:after_string
 src/c/report.c:append_evaluation
-src/c/report.c:emit_html
 src/c/report.c:emit_json
 src/c/report.c:emit_jsonl
-src/c/report.c:emit_markdown
 src/c/report.c:emit_sarif
 src/c/report.c:emit_scan_html
 src/c/report.c:emit_scan_markdown
@@ -437,11 +434,9 @@ src/c/runner.c:read_launch
 src/c/runner.c:remove_entry
 src/c/runner.c:remove_private_tmpdir
 src/c/runner.c:rmdir_if_same
-src/c/runner.c:runner_exec
 src/c/runner.c:sandbox_param
 src/c/runner.c:says_stopped_by_signal
 src/c/runner.c:scan_build_messages
-src/c/runner.c:scan_file_for_signals
 src/c/runner.c:scan_stderr_rt_err
 src/c/runner.c:sig_handler
 src/c/runner.c:tmp_base_init
@@ -526,7 +521,6 @@ src/c/source_replay.c:target_left_unbuilt
 src/c/source_replay.c:tmt_file_holds_instrumented_code
 src/c/source_replay.c:tmt_git_apply_since
 src/c/source_replay.c:tmt_proof_trial
-src/c/source_replay.c:tmt_source_replay_check_copy
 src/c/source_replay.c:tmt_source_replay_drop_snapshot
 src/c/source_replay.c:tmt_source_replay_excluded
 src/c/source_replay.c:tmt_source_replay_mutant

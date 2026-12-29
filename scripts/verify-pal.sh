@@ -200,6 +200,8 @@ tmt_rule_is_switched:s/if (rule == TMT_RULE_UNARY_OP) return true;/if (rule == T
 tmt_same_span_depth:s/return 1u;/return 2u;/
 tmt_inside_larger_span:s/(a < s || b > e)/(a < s \&\& b > e)/
 tmt_longest_underscores:s/else run = 0u;/else run = 1u;/
+tmt_log_append_chunk:s/if (chunk > limit - written) return limit - written;/if (chunk > limit - written) return chunk;/
+tmt_sanitizer_baseline_log_should_write:s/return requested \&\& !passed \&\& !interrupted;/return requested \&\& !passed;/
 tmt_probe_serves:s/if (site == TMT_RULE_COND_CONST) return made == TMT_RULE_COND_NEGATE;/if (site == TMT_RULE_COND_CONST) return made == TMT_RULE_COND_CONST;/
 tmt_rt_truth_next:s/if (mode == TMT_TRUTH_FLIP || mode == TMT_TRUTH_DROP_NOT)/if (mode == TMT_TRUTH_FLIP || mode == TMT_TRUTH_SKIP)/
 tmt_rt_arith_differs_i64:s/r != 1 \&\& r != -1/r != 1/

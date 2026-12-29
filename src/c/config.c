@@ -285,7 +285,7 @@ static const char *known_flags[] = {
   "--mutators", "--full", "--conventional", "--source-only",
   "--rule", "--exclude-rule", "--candidate", "--candidates-from",
   "--deterministic", "--verify-survivors", "--verify-unreached",
-  "--audit", "--audit-ignores", "--sanitizer-build-cmd", "--sanitizer-test-cmd",
+  "--audit", "--audit-ignores", "--sanitizer-build-cmd", "--sanitizer-test-cmd", "--sanitizer-baseline-log",
   "--proof-cmd", "--proof-failure-exit", "--test-killed-exit", "--test-error-exit", "--sanitizer-scope", "--sanitizer-jobs", "--jobs", "-j", "--timeout", "--baseline-timeout", "--sanitizer-baseline-timeout", "--build-timeout",
   "--kill-grace", "--timeout-as-killed", "--timeout-recheck",
   "--after-abnormal-exit", "--after-failed-trial", "--network", "--shared-tmpdir",
@@ -652,6 +652,9 @@ int tmt_config_load_file(tmt_config *cfg, const char *path, char *err, size_t er
     char *k = line;
     char *v = eq + 1;
     trim_ws(k);
+    const char *raw = v;
+    while (isspace((unsigned char)*raw)) raw++;
+    bool quoted = *raw == '"' || *raw == '\'';
     const char *malformed = take_toml_value(v, strcmp(k, "test_killed_exit") == 0 || strcmp(k, "test_error_exit") == 0);
     if (malformed) {
       snprintf(err, err_cap, "%s:%d: malformed value for '%.64s': %s", path, lineno, k, malformed);
@@ -698,6 +701,11 @@ int tmt_config_load_file(tmt_config *cfg, const char *path, char *err, size_t er
     } else if (strcmp(k, "sanitizer_build_cmd") == 0) {
       if (copy_cmd_value(cfg->sanitizer_build_cmd, sizeof(cfg->sanitizer_build_cmd), v, path, lineno,
                          "sanitizer_build_cmd", err, err_cap) != 0) {
+        free(buf);
+        return -1;
+      }
+    } else if (strcmp(k, "sanitizer_baseline_log") == 0) {
+      if (take_path(cfg->sanitizer_baseline_log, sizeof(cfg->sanitizer_baseline_log), k, v, err, err_cap) != 0) {
         free(buf);
         return -1;
       }
@@ -778,6 +786,7 @@ int tmt_config_load_file(tmt_config *cfg, const char *path, char *err, size_t er
         return -1;
       }
     }
+    else if (strcmp(k, "fail_on_gaps") == 0) valid = !quoted && parse_bool_strict(v, &cfg->fail_on_gaps);
     else if (strcmp(k, "deterministic") == 0) valid = parse_bool_strict(v, &cfg->deterministic);
     else if (strcmp(k, "timeout_as_killed") == 0) valid = parse_bool_strict(v, &cfg->timeout_as_killed);
     else if (strcmp(k, "network") == 0) valid = parse_network(v, &cfg->network_none);
@@ -870,7 +879,7 @@ static const char *value_flags[] = {
   "--build-cmd", "--build-cmd-file", "--test-cmd", "--test-file-cmd", "--test-files",
   "--include", "--exclude", "--lines", "--since", "--parse-arg", "--clone-exclude", "--clone-include",
   "--mutators", "--rule", "--exclude-rule", "--candidate", "--candidates-from",
-  "--audit", "--sanitizer-build-cmd", "--sanitizer-test-cmd",
+  "--audit", "--sanitizer-build-cmd", "--sanitizer-test-cmd", "--sanitizer-baseline-log",
   "--proof-cmd", "--proof-failure-exit", "--test-killed-exit", "--test-error-exit", "--sanitizer-scope", "--sanitizer-jobs", "--jobs", "--timeout", "--baseline-timeout", "--sanitizer-baseline-timeout", "--build-timeout",
   "--kill-grace", "--timeout-recheck", "--after-abnormal-exit", "--after-failed-trial", "--network",
   "--shard", "--checkpoint", "--baseline", "--write-baseline",
@@ -997,6 +1006,7 @@ int tmt_config_check_outputs(const tmt_config *cfg, char *err, size_t err_cap) {
   const bool baseline = strcmp(cfg->subcommand, "baseline") == 0;
   const struct { const char *option, *path; } files[] = {
     { "--baseline", cfg->baseline_path }, { baseline ? "baseline --out" : "--write-baseline", cfg->write_baseline_path },
+    { "--sanitizer-baseline-log", cfg->sanitizer_baseline_log },
     { "--checkpoint", cfg->checkpoint_path }, { "--out", cfg->out_path }, { "--json-out", cfg->json_out },
     { "--jsonl-out", cfg->jsonl_out }, { "--sarif-out", cfg->sarif_out }, { "--markdown-out", cfg->markdown_out },
     { "--html-out", cfg->html_out }, { "--emit-todos", cfg->emit_todos_path },
@@ -1360,6 +1370,9 @@ static int parse_split_args(int argc, char **argv, tmt_config *cfg, char *err, s
       cfg->format = f;
     } else if (strcmp(a, "--out") == 0) {
       if (take_path(cfg->out_path, sizeof(cfg->out_path), a, i + 1 < argc ? argv[++i] : NULL, err, err_cap) != 0) return -1;
+    } else if (strcmp(a, "--sanitizer-baseline-log") == 0) {
+      if (take_path(cfg->sanitizer_baseline_log, sizeof(cfg->sanitizer_baseline_log), a,
+                    i + 1 < argc ? argv[++i] : NULL, err, err_cap) != 0) return -1;
     } else if (strcmp(a, "--json-out") == 0) {
       if (take_path(cfg->json_out, sizeof(cfg->json_out), a, i + 1 < argc ? argv[++i] : NULL, err, err_cap) != 0) return -1;
     } else if (strcmp(a, "--jsonl-out") == 0) {

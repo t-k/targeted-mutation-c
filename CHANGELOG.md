@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.27.0 (2026-12-29)
+
+### Added
+
+- `fail_on_gaps = true|false` in `tmt.toml` (top-level and `[c]` sections) for parity with `--fail-on-gaps` / `--no-fail-on-gaps` and the other TMT tools. Invalid or quoted values are rejected with exit `1`; explicit CLI flags override `tmt.toml`, and `baseline --out <FILE>` still defaults to `fail_on_gaps = false` unless `--fail-on-gaps` is passed on the CLI.
+- `--sanitizer-baseline-log <FILE>` (`sanitizer_baseline_log` in `tmt.toml`): when the unmutated sanitizer precheck fails (build failure, test failure, timeout, or child signal), atomically saves the failing phase metadata (`phase`, `command`, `exit_code`, `term_sig`, `timed_out`, `detail`, and spawn failure info) plus up to 16 MiB each of `stdout` and `stderr` (with truncation markers) to `<FILE>` (`0600`, relative to the working directory). Reports (`json` / `jsonl` `sanitizer_baseline_log`, `text`, `markdown`, `html`) and `stderr` reference the path only after a successful write; successful prechecks and external interruptions leave the file untouched; non-regular targets (symlinks, FIFOs, directories) and output path collisions with other output options are rejected; and a regular log file inside `--dir` is excluded from checkpoint content fingerprints.
+
 ## 0.26.0 (2026-12-28)
 
 ### Added

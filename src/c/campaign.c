@@ -2354,6 +2354,12 @@ static bool path_matches_output_cfg(const tmt_config *cfg,
     cfg->sarif_out, cfg->markdown_out, cfg->html_out, cfg->write_baseline_path,
     cfg->emit_todos_path, workdir
   };
+  if (cfg->sanitizer_baseline_log[0]) {
+    struct stat st;
+    char res[PATH_MAX];
+    if (lstat(cfg->sanitizer_baseline_log, &st) == 0 && S_ISREG(st.st_mode) &&
+        realpath(cfg->sanitizer_baseline_log, res) && strcmp(abs_file, res) == 0) return true;
+  }
   for (size_t i = 0; i < sizeof(outs) / sizeof(outs[0]); i++) {
     const char *p = outs[i];
     if (!p || !p[0]) continue;
@@ -6355,7 +6361,7 @@ static int run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_s
       print_copy_check(cfg, "source");
       copy_rc = tmt_source_replay_check_copy(cfg, abs_proj, workdir, copy_limit, copy_flag,
                                              ncopy > 0 ? copy_touch : NULL, ncopy,
-                                             false, &copy_test_sec, stats->baseline_error, sizeof(stats->baseline_error));
+                                             false, &copy_test_sec, NULL, 0, stats->baseline_error, sizeof(stats->baseline_error));
       const char *overwritten = NULL;
       if (copy_rc == 0 && count_standing_outputs(log, &overwritten) < standing) {
         /* Not by the compiler, whose outputs are checked: ar, ld, a script */
@@ -6383,7 +6389,8 @@ static int run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_s
       print_copy_check(sanitizer_cfg, "sanitizer");
       copy_rc = tmt_source_replay_check_copy(sanitizer_cfg, abs_proj, workdir, sanitizer_baseline_limit,
                                              "--sanitizer-baseline-timeout", san_touch, nsan, true,
-                                             &test_sec, stats->baseline_error, sizeof(stats->baseline_error));
+                                             &test_sec, stats->sanitizer_baseline_log, sizeof(stats->sanitizer_baseline_log),
+                                             stats->baseline_error, sizeof(stats->baseline_error));
       if (copy_rc == 0) {
         sanitizer_replay_timeout = cfg->timeout_sec > 0 ? 3.0 * mutant_timeout : replay_timeout(0, test_sec);
         if (!cfg->quiet) {

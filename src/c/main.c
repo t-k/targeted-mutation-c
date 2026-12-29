@@ -43,6 +43,7 @@ static void print_help(void) {
     "  --proof-failure-exit <N>      Counterexample exit code (1-125, default 10). Confirmed twice\n"
     "  --sanitizer-build-cmd <CMD>   Rebuild selected survivors with this command (e.g. an ASan+UBSan build) and test\n"
     "                                them again; a failure kills them (evidence: sanitizer). tmt.toml: sanitizer_build_cmd\n"
+    "  --sanitizer-baseline-log <FILE> Save failed sanitizer precheck output (tmt.toml: sanitizer_baseline_log)\n"
     "  --sanitizer-test-cmd <CMD>    Test command for that build (default: --test-cmd; tmt.toml: sanitizer_test_cmd)\n"
     "  --sanitizer-scope <SCOPE>     Which survivors to re-run: oob-suspect (default) or all (tmt.toml: sanitizer_scope)\n"
     "  --source-only --rule comparison-margin  Rebuild guarded margins across all executables\n"
@@ -79,7 +80,7 @@ static void print_help(void) {
     "  --out <FILE> / --json-out <F> Write report to file\n"
     "  --emit-todos <FILE>           Emit markdown TODO checklist (no overwrite)\n"
     "  --fail-on-gaps / --no-fail-on-gaps  Exit 2 when gaps are left (default) / 0 (errors still exit 1, an\n"
-    "                                incomplete run 3, a score below --min-score 2)\n"
+    "                                incomplete run 3, a score below --min-score 2) (tmt.toml: fail_on_gaps)\n"
     "  --allow-signal-code           Also run mutants of files that send signals (kill, raise, ...), ignored by\n"
     "                                default: one may end every process of this user. Only in a VM or container\n"
     "  --min-score <PCT>             Fail with exit 2 if score < PCT (0 to 100)\n"
@@ -151,7 +152,9 @@ static void print_rules(void) {
 static bool outputs_still_apart(tmt_config *cfg) {
   char err[512];
   if (tmt_config_check_outputs(cfg, err, sizeof(err)) == 0) return true;
-  fprintf(stderr, "targeted-mutation-c: error: since the run began, %s: no report is written to a file\n", err);
+  char clean[600];
+  tmt_sanitize_terminal(err, clean, sizeof(clean));
+  fprintf(stderr, "targeted-mutation-c: error: since the run began, %s: no report is written to a file\n", clean);
   cfg->out_path[0] = cfg->json_out[0] = cfg->jsonl_out[0] = cfg->sarif_out[0] = '\0';
   cfg->markdown_out[0] = cfg->html_out[0] = cfg->emit_todos_path[0] = '\0';
   return false;
@@ -184,7 +187,9 @@ int main(int argc, char **argv) {
   char err[512] = {0};
   /* First pass: parse CLI to get --dir, --config, --no-config, subcommand */
   if (tmt_cli_parse(argc, argv, &cfg, err, sizeof(err)) != 0) {
-    fprintf(stderr, "targeted-mutation-c: %s\n", err);
+    char clean[600];
+    tmt_sanitize_terminal(err, clean, sizeof(clean));
+    fprintf(stderr, "targeted-mutation-c: %s\n", clean);
     return 1;
   }
 
@@ -211,17 +216,23 @@ int main(int argc, char **argv) {
   snprintf(base_cfg.config_path, sizeof(base_cfg.config_path), "%s", cfg.config_path);
   base_cfg.no_config = cfg.no_config;
   if (tmt_config_autodiscover(&base_cfg, err, sizeof(err)) != 0) {
-    fprintf(stderr, "targeted-mutation-c: %s\n", err);
+    char clean[600];
+    tmt_sanitize_terminal(err, clean, sizeof(clean));
+    fprintf(stderr, "targeted-mutation-c: %s\n", clean);
     return 1;
   }
   /* Overlay CLI arguments onto config-loaded defaults */
   if (tmt_cli_parse(argc, argv, &base_cfg, err, sizeof(err)) != 0) {
-    fprintf(stderr, "targeted-mutation-c: %s\n", err);
+    char clean[600];
+    tmt_sanitize_terminal(err, clean, sizeof(clean));
+    fprintf(stderr, "targeted-mutation-c: %s\n", clean);
     return 1;
   }
   if (tmt_config_check_outputs(&base_cfg, err, sizeof(err)) != 0) {
     /* Nothing is run or written, a report of the error neither */
-    fprintf(stderr, "targeted-mutation-c: %s\n", err);
+    char clean[600];
+    tmt_sanitize_terminal(err, clean, sizeof(clean));
+    fprintf(stderr, "targeted-mutation-c: %s\n", clean);
     return 1;
   }
   tmt_candidates_free(&cfg); /* of the first pass */
@@ -320,6 +331,10 @@ int main(int argc, char **argv) {
     char clean[600];
     tmt_sanitize_terminal(stats.baseline_error, clean, sizeof(clean));
     fprintf(stderr, "targeted-mutation-c: error: the run stopped before judging mutants: %s\n", clean);
+    if (stats.sanitizer_baseline_log[0]) {
+      tmt_sanitize_terminal(stats.sanitizer_baseline_log, clean, sizeof(clean));
+      fprintf(stderr, "targeted-mutation-c: sanitizer baseline log: %s\n", clean);
+    }
   }
 
   tmt_mutant_list_free(&mutants);

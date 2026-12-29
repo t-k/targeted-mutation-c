@@ -8,6 +8,7 @@
 
 #include "tmt_internal.h"
 #include "tmt_trace_policy.h"
+#include "tmt_gate_policy.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -814,33 +815,65 @@ static int open_scratch_file(void) {
   return fd;
 }
 
+static void capture_chunk(tmt_output_capture *log, tmt_log_stream *stream, const char *buf, size_t len) {
+  if (log->failed || stream->truncated) return;
+  size_t n = tmt_log_append_chunk(stream->written, len, TMT_LOG_LIMIT);
+  if (n && fwrite(buf, 1, n, stream->file) != n) log->failed = true;
+  stream->written += n;
+  stream->truncated = n < len;
+}
+
+typedef struct {
+  char carry[64], line[8192];
+  size_t carry_len, used;
+} build_stdout_scan;
+
+static void scan_build_stdout(build_stdout_scan *scan, const char *buf, size_t n, tmt_proc_result *out) {
+  if (t_compiles && t_compiles->count < 32) {
+    for (size_t i = 0; i < n; i++) {
+      if (buf[i] == '\n') {
+        if (scan->used < sizeof(scan->line)) {
+          scan->line[scan->used] = 0;
+          collect_compile(scan->line);
+        }
+        scan->used = 0;
+      } else if (scan->used < sizeof(scan->line)) scan->line[scan->used++] = buf[i];
+    }
+  }
+  scan_build_messages(buf, n, scan->carry, &scan->carry_len, out);
+}
+
 /* Reads what a child wrote to fd (up to 64 MiB) for the signal messages */
 static void scan_file_for_signals(int fd, tmt_proc_result *out) {
   if (lseek(fd, 0, SEEK_SET) != 0) return;
-  char carry[64];
-  size_t carry_len = 0;
-  char buf[4096], line[8192];
-  size_t used = 0;
+  build_stdout_scan scan = {0};
+  char buf[4096];
   for (size_t total = 0; total < (64u << 20) && !out->saw_signal_msg;) {
     ssize_t r = read(fd, buf, sizeof(buf));
     if (r < 0 && errno == EINTR) continue;
     if (r <= 0) break;
-    if (t_compiles && t_compiles->count < 32) {
-      for (ssize_t i = 0; i < r; i++) {
-        if (buf[i] == '\n') {
-          if (used < sizeof(line)) {
-            line[used] = 0;
-            collect_compile(line);
-          }
-          used = 0;
-        } else if (used < sizeof(line)) line[used++] = buf[i];
-      }
-    }
-    for (ssize_t o = 0; o < r; o += 512) {
-      size_t c = (size_t)(r - o) < 512 ? (size_t)(r - o) : 512;
-      scan_build_messages(buf + o, c, carry, &carry_len, out);
-    }
+    scan_build_stdout(&scan, buf, (size_t)r, out);
     total += (size_t)r;
+  }
+}
+
+/* Bound each turn so a continuous writer cannot starve timeouts or stderr. */
+static void drain_log_stdout(int *fd, int chunks, tmt_output_capture *log, build_stdout_scan *scan,
+                             tmt_proc_result *out) {
+  for (int i = 0; i < chunks; i++) {
+    char buf[4096];
+    ssize_t n = read(*fd, buf, sizeof(buf));
+    if (n > 0) {
+      capture_chunk(log, &log->out, buf, (size_t)n);
+      if (t_capture_stdout) scan_build_stdout(scan, buf, (size_t)n, out);
+      continue;
+    }
+    if (n < 0 && errno == EINTR) continue;
+    if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) return;
+    if (n < 0) log->failed = true;
+    close(*fd);
+    *fd = -1;
+    return;
   }
 }
 
@@ -861,8 +894,9 @@ int tmt_runner_exec_build(tmt_setup_progress *phase, tmt_compile_list *list, con
 }
 
 /* What the child writes to say which step failed: errno, negative for chdir, with this added for
-   --network none */
+   --network none or stdout redirection */
 #define LAUNCH_NETWORK 0x10000
+#define LAUNCH_STDOUT 0x20000
 
 #ifdef __APPLE__
 /* Outbound traffic to the loopback addresses only. A program may also connect to UNIX sockets where
@@ -994,7 +1028,7 @@ int tmt_runner_exec(const tmt_mutant *mutant, const char *cmd, const char *cwd, 
 tmt_setup_progress tmt_setup_start(const tmt_config *cfg, const char *name, size_t total) {
   double now = tmt_now_sec();
   double interval = cfg->quiet ? 0 : tmt_progress_resolve_interval_sec(getenv("TMT_PROGRESS_INTERVAL_SEC"), cfg->progress);
-  return (tmt_setup_progress){name, 0, total, now, now, interval};
+  return (tmt_setup_progress){name, 0, total, now, now, interval, NULL};
 }
 
 int tmt_runner_exec_setup(tmt_setup_progress *phase, const char *cmd, const char *cwd,
@@ -1063,7 +1097,24 @@ int tmt_runner_exec_setup(tmt_setup_progress *phase, const char *cmd, const char
     with_tmp[nextra + 1] = NULL;
     env = with_tmp;
   }
+  tmt_output_capture *log = phase ? phase->capture : NULL;
+  if (log) {
+    /* The test replaces the successful build. Keep only the last command. */
+    if (log->out.file) fclose(log->out.file);
+    if (log->err.file) fclose(log->err.file);
+    *log = (tmt_output_capture){.phase = phase->name, .command = cmd};
+    tmt_log_stream *streams[] = {&log->out, &log->err};
+    for (size_t i = 0; i < 2; i++) {
+      int fd = open_scratch_file();
+      if (fd < 0 || !(streams[i]->file = fdopen(fd, "w+b"))) {
+        if (fd >= 0) close(fd);
+        log->failed = true;
+        break;
+      }
+    }
+  }
   int rc = runner_exec(phase, cmd, cwd, env, timeout_sec, kill_grace_sec, network_none, out, t0);
+  if (log) log->result = *out;
   if (tmpdir[0]) remove_private_tmpdir(tmpdir, &tmp_id);
   return rc;
 }
@@ -1120,9 +1171,12 @@ static int runner_exec(tmt_setup_progress *phase, const char *cmd, const char *c
     out->elapsed_sec = tmt_now_sec() - t0;
     return 0;
   }
+  tmt_output_capture *log = phase ? phase->capture : NULL;
+  int out_pipe[2] = {-1, -1};
   int err_pipe[2], launch[2] = {-1, -1};
   if (pipe(launch) != 0 || fcntl(launch[1], F_SETFD, FD_CLOEXEC) != 0 ||
-      fcntl(launch[0], F_SETFD, FD_CLOEXEC) != 0 || pipe(err_pipe) != 0) {
+      fcntl(launch[0], F_SETFD, FD_CLOEXEC) != 0 ||
+      pipe(err_pipe) != 0) {
     out->failure_errno = errno;
     out->failure_step = "pipe";
     if (launch[0] >= 0) { close(launch[0]); close(launch[1]); }
@@ -1134,10 +1188,17 @@ static int runner_exec(tmt_setup_progress *phase, const char *cmd, const char *c
   fcntl(err_pipe[0], F_SETFD, FD_CLOEXEC);
   fcntl(err_pipe[1], F_SETFD, FD_CLOEXEC);
   fcntl(err_pipe[0], F_SETFL, O_NONBLOCK);
+  if (log && (pipe(out_pipe) != 0 || fcntl(out_pipe[0], F_SETFD, FD_CLOEXEC) != 0 ||
+              fcntl(out_pipe[1], F_SETFD, FD_CLOEXEC) != 0 || fcntl(out_pipe[0], F_SETFL, O_NONBLOCK) != 0)) {
+    if (out_pipe[0] >= 0) { close(out_pipe[0]); close(out_pipe[1]); }
+    out_pipe[0] = out_pipe[1] = -1;
+    log->failed = true;
+    log = NULL;
+  }
   /* A source rebuild's stdout goes to a file removed at once (make 2>&1 sends the signal messages
      there), read after the build. A file, not a pipe: a program the build leaves running writes
      to it later without EPIPE */
-  int out_fd = t_capture_stdout ? open_scratch_file() : -1;
+  int out_fd = t_capture_stdout && !log ? open_scratch_file() : -1;
   /* Made here: a child of a process with several threads may only call async-signal-safe functions */
 #ifdef __APPLE__
   char run_dir[PATH_MAX + 32] = "", run_tmpdir[PATH_MAX + 32] = "";
@@ -1171,6 +1232,7 @@ static int runner_exec(tmt_setup_progress *phase, const char *cmd, const char *c
     free(child_envp);
     close(err_pipe[0]);
     close(err_pipe[1]);
+    if (log) { close(out_pipe[0]); close(out_pipe[1]); }
     if (out_fd >= 0) close(out_fd);
     out->spawn_failed = true;
     return -1;
@@ -1188,7 +1250,11 @@ static int runner_exec(tmt_setup_progress *phase, const char *cmd, const char *c
     close(err_pipe[0]);
     int devnull = open("/dev/null", O_RDONLY);
     if (devnull >= 0) { dup2(devnull, STDIN_FILENO); close(devnull); }
-    if (out_fd >= 0) {
+    if (log) {
+      close(out_pipe[0]);
+      if (dup2(out_pipe[1], STDOUT_FILENO) < 0) child_launch_failure(launch[1], LAUNCH_STDOUT + errno, 126);
+      close(out_pipe[1]);
+    } else if (out_fd >= 0) {
       dup2(out_fd, STDOUT_FILENO);
       close(out_fd);
     } else {
@@ -1230,6 +1296,7 @@ static int runner_exec(tmt_setup_progress *phase, const char *cmd, const char *c
   }
 
   close(err_pipe[1]);
+  if (log) close(out_pipe[1]);
   close(launch[1]);
   setpgid(pid, pid);
   double grace = kill_grace_sec > 0.0 ? kill_grace_sec : 0.1;
@@ -1259,6 +1326,8 @@ static int runner_exec(tmt_setup_progress *phase, const char *cmd, const char *c
   size_t rt_err_pos = 0;
   char sig_carry[64];
   size_t sig_carry_len = 0;
+  build_stdout_scan scan;
+  if (log) scan.used = scan.carry_len = 0;
   bool err_eof = false;
   int status = 0;
   bool reaped = false;
@@ -1270,11 +1339,13 @@ static int runner_exec(tmt_setup_progress *phase, const char *cmd, const char *c
   bool taken = false; /* it is reaped, and status is known */
 
   while (!reaped) {
+    if (out_pipe[0] >= 0) drain_log_stdout(&out_pipe[0], 16, log, &scan, out);
     /* Drain stderr pipe with bounded chunks per iteration so waitpid/timeout are never starved */
     for (int chunk = 0; chunk < 16 && !err_eof; chunk++) {
       char buf[512];
       ssize_t r = read(err_pipe[0], buf, sizeof(buf));
       if (r > 0) {
+        if (log) capture_chunk(log, &log->err, buf, (size_t)r);
         scan_stderr_rt_err(buf, (size_t)r, &rt_err_pos, &out->saw_rt_err);
         scan_build_messages(buf, (size_t)r, sig_carry, &sig_carry_len, out);
         if (err_len + (size_t)r < sizeof(out->stderr_tail)) {
@@ -1362,8 +1433,9 @@ static int runner_exec(tmt_setup_progress *phase, const char *cmd, const char *c
     }
 
     int wait_ms = 20;
-    struct pollfd pfds[2];
+    struct pollfd pfds[3];
     nfds_t nfds = 0;
+    if (out_pipe[0] >= 0) pfds[nfds++] = (struct pollfd){ .fd = out_pipe[0], .events = POLLIN };
     if (!err_eof) pfds[nfds++] = (struct pollfd){ .fd = err_pipe[0], .events = POLLIN };
     if (kq >= 0 && !ended) pfds[nfds++] = (struct pollfd){ .fd = kq, .events = POLLIN };
     poll(pfds, nfds, wait_ms);
@@ -1382,6 +1454,7 @@ static int runner_exec(tmt_setup_progress *phase, const char *cmd, const char *c
         break; /* EAGAIN / EWOULDBLOCK */
       }
       if (r == 0) break;
+      if (log) capture_chunk(log, &log->err, buf, (size_t)r);
       scan_stderr_rt_err(buf, (size_t)r, &rt_err_pos, &out->saw_rt_err);
         scan_build_messages(buf, (size_t)r, sig_carry, &sig_carry_len, out);
       if (err_len + (size_t)r < sizeof(out->stderr_tail)) {
@@ -1399,8 +1472,12 @@ static int runner_exec(tmt_setup_progress *phase, const char *cmd, const char *c
     }
     close(err_pipe[0]);
   }
+  if (out_pipe[0] >= 0) {
+    drain_log_stdout(&out_pipe[0], 256, log, &scan, out);
+    if (out_pipe[0] >= 0) close(out_pipe[0]);
+  }
   if (out_fd >= 0) {
-    scan_file_for_signals(out_fd, out);
+    if (t_capture_stdout) scan_file_for_signals(out_fd, out);
     /* emptied: a program the build left running writes on at its own offset, but what came
        before is not kept */
     if (ftruncate(out_fd, 0) != 0) { /* nothing more to do */ }
@@ -1412,9 +1489,14 @@ static int runner_exec(tmt_setup_progress *phase, const char *cmd, const char *c
   if (launch[0] >= 0) launch_bytes = read_launch(launch[0], &launch_error);
   out->elapsed_sec = tmt_now_sec() - t0;
   if (launch_bytes == (ssize_t)sizeof(launch_error)) {
-    bool network = launch_error >= LAUNCH_NETWORK;
-    out->failure_step = launch_error < 0 ? "chdir" : network ? "network isolation" : "execve";
-    out->failure_errno = network ? launch_error - LAUNCH_NETWORK : abs(launch_error);
+    if (launch_error >= LAUNCH_STDOUT) {
+      out->failure_step = "redirect stdout";
+      out->failure_errno = launch_error - LAUNCH_STDOUT;
+    } else {
+      bool network = launch_error >= LAUNCH_NETWORK;
+      out->failure_step = launch_error < 0 ? "chdir" : network ? "network isolation" : "execve";
+      out->failure_errno = network ? launch_error - LAUNCH_NETWORK : abs(launch_error);
+    }
     out->spawn_failed = true;
     out->exit_code = -1;
     return -1;

@@ -1,0 +1,7 @@
+# Sanitizer baseline log capture and reporting matrix
+ConfigSource: none, cli, toml, cli_overrides_toml
+Outcome: pass, build_fail, test_fail, timeout
+Format: json, text, markdown
+Target: new_file, existing_file, missing_dir
+
+IF [ConfigSource] = "none" THEN [Target] = "new_file";
