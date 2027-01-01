@@ -543,6 +543,14 @@ tmt_stop tmt_stop_step(tmt_proc_tree *tree, pid_t command, double grace, bool en
          filter) tells nothing about it: it is stopped */
       if (asked == 0 ? si.si_pid == command : errno == ECHILD) return TMT_STOP_LEFT;
     }
+    /* Signal the group even when the process table looks complete. A shell can fork
+       between the snapshot and the first signal. Keep tracking separate groups too. */
+    tree->group_told = start_of_now();
+    tree->signalled = kill(-command, SIGTERM) == 0;
+    if (!tree->signalled) tree->group_told = 0;
+    else for (size_t i = 0; i < tree->count; i++) {
+      if (tree->items[i].in_group) tree->items[i].told = true;
+    }
     tree->begun = true;
     tree->begun_at = tmt_now_sec();
     tree_term(tree, command, grace);

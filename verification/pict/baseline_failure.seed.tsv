@@ -1,0 +1,5 @@
+Stage	Stream	Config
+suite	stderr	cli
+file	stderr	cli
+copy	stderr	cli
+early	stdout	toml

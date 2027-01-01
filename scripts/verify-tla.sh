@@ -87,6 +87,8 @@ Proof final-state-ok
 ContextReuse final-state-ok
 OutputRestore final-state-ok
 ProcessStop final-state-ok
+TimeoutGroup final-state-ok
+TimeoutGroup_bug violates:NoOrphan
 CopyBaseline final-state-ok
 ReplayEnv final-state-ok
 CheckpointAudit final-state-ok

@@ -298,6 +298,7 @@ typedef struct tmt_config_s {
   int clone_exclude_count;
   int clone_include_count;
   int profile;               /* TMT_PROFILE_* */
+  bool clone_preflight;
   bool source_only;          /* rebuild/test source copies only (composable with --mutators) */
   bool profile_explicit;     /* profile was explicitly set by config or CLI */
   int format;                /* TMT_FMT_* */
@@ -414,8 +415,8 @@ typedef struct tmt_stats_s {
   bool baseline_failed;
   char sanitizer_baseline_log[512];
   bool diagnostic_complete;
-  char baseline_error[512];
-  char incomplete_reason[600]; /* why a run left mutants undecided without stopping (e.g. tmt-cc failed) */
+  char baseline_error[1536];
+  char incomplete_reason[1536]; /* why a run left mutants undecided without stopping (e.g. tmt-cc failed) */
   double baseline_build_sec;
   double baseline_sec;
   double total_sec;
@@ -669,10 +670,12 @@ typedef struct {
   size_t done, total;
   double start, last, interval;
   struct tmt_output_capture *capture;
+  bool failure_log;
 } tmt_setup_progress;
 
 typedef struct {
   uint64_t hashes[32];
+  char sources[32][256];
   size_t count;
 } tmt_compile_list;
 
@@ -693,6 +696,7 @@ typedef struct tmt_proc_result_s {
   const char *resource_error;
   double elapsed_sec;
   char stderr_tail[1024];
+  char failure_log[224];
 } tmt_proc_result;
 
 #define TMT_LOG_LIMIT (16u * 1024u * 1024u)
@@ -704,6 +708,7 @@ typedef struct {
 
 typedef struct tmt_output_capture {
   tmt_log_stream out, err;
+  bool full;
   bool failed;
   const char *phase, *command;
   tmt_proc_result result;

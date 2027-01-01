@@ -34,6 +34,7 @@ static void print_help(void) {
     "  --parse-arg <ARG>             Extra argument for the libclang parser only, e.g. -Iinclude (repeatable, max 256;\n"
     "                                tmt.toml: parse_arg). list and header scans otherwise know only the file's\n"
     "                                directory and the project root\n"
+    "  --clone-preflight             Build and run --test-cmd in a copy before project tests (clone_preflight)\n"
     "  --clone-include <PATH>        Bundle an external file or directory, e.g. ../tools/runner-node\n"
     "                                (repeatable, max 16; tmt.toml: clone_include).\n"
     "  --clone-exclude <PATH>        Leave a project path out of the copy a source mutant is rebuilt in, e.g.\n"
@@ -328,7 +329,7 @@ int main(int argc, char **argv) {
   if (stats.baseline_failed) {
     /* Say why on stderr too, even with --quiet: a JSON report or one written to a file is easily
        read as a run whose mutants all came out unknown */
-    char clean[600];
+    char clean[sizeof(stats.baseline_error)];
     tmt_sanitize_terminal(stats.baseline_error, clean, sizeof(clean));
     fprintf(stderr, "targeted-mutation-c: error: the run stopped before judging mutants: %s\n", clean);
     if (stats.sanitizer_baseline_log[0]) {
