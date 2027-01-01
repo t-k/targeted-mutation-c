@@ -127,7 +127,7 @@ static void emit_text(const tmt_config *cfg, const tmt_mutant_list *mutants,
                       const tmt_stats *stats, FILE *fp) {
   if (stats->link_args_limit) fprintf(fp, "warning: linker input tracking exceeded 262144 arguments\n");
   if (stats->baseline_failed) {
-    char clean[512];
+    char clean[sizeof(stats->baseline_error)];
     tmt_sanitize_terminal(stats->baseline_error, clean, sizeof(clean));
     fprintf(fp, "BASELINE FAILED: %s\n", clean);
     if (stats->sanitizer_baseline_log[0]) {

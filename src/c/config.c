@@ -283,7 +283,7 @@ static const char *known_flags[] = {
   "--build-cmd", "--build-cmd-file", "--test-cmd", "--test-file-cmd", "--test-files",
   "--include", "--exclude", "--lines", "--since", "--undo-changes", "--parse-arg", "--clone-exclude", "--clone-include",
   "--no-weakened-tests", "--include-headers",
-  "--mutators", "--full", "--conventional", "--source-only",
+  "--mutators", "--full", "--conventional", "--source-only", "--clone-preflight",
   "--rule", "--exclude-rule", "--candidate", "--candidates-from",
   "--deterministic", "--verify-survivors", "--verify-unreached",
   "--audit", "--audit-ignores", "--sanitizer-build-cmd", "--sanitizer-test-cmd", "--sanitizer-baseline-log",
@@ -798,6 +798,7 @@ int tmt_config_load_file(tmt_config *cfg, const char *path, char *err, size_t er
     }
     else if (strcmp(k, "restore_outputs") == 0) valid = parse_bool_strict(v, &cfg->restore_outputs);
     else if (strcmp(k, "keep_instrumented_outputs") == 0) valid = parse_bool_strict(v, &cfg->keep_instrumented_outputs);
+    else if (strcmp(k, "clone_preflight") == 0) valid = parse_bool_strict(v, &cfg->clone_preflight);
     else if (strcmp(k, "source_only") == 0) valid = parse_bool_strict(v, &cfg->source_only);
     else if (strcmp(k, "profile") == 0) {
       cfg->profile_explicit = true;
@@ -1227,6 +1228,8 @@ static int parse_split_args(int argc, char **argv, tmt_config *cfg, char *err, s
     } else if (strcmp(a, "--conventional") == 0) {
       cfg->profile = TMT_PROFILE_CONVENTIONAL;
       cfg->profile_explicit = true;
+    } else if (strcmp(a, "--clone-preflight") == 0) {
+      cfg->clone_preflight = true;
     } else if (strcmp(a, "--source-only") == 0) {
       cfg->source_only = true;
     } else if ((strcmp(a, "--rule") == 0 || strcmp(a, "--exclude-rule") == 0) && i + 1 < argc) {

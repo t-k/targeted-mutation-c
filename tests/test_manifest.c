@@ -22,7 +22,9 @@ static const char *fail_calloc_in;
 static size_t fail_width;
 #define calloc(n, width) ((fail_calloc_in && !strcmp(__func__, fail_calloc_in) && (width) == fail_width) \
                           ? (fail_calloc_in = NULL, (void *)NULL) : calloc(n, width))
+#define getloadavg(values, count) (*(values) = 1e9, 1)
 #include "../src/c/campaign.c"
+#undef getloadavg
 #undef calloc
 #undef sb_append_str
 #undef sb_appendf
@@ -1060,6 +1062,21 @@ static void test_baseline_of_an_unjudged_run(const char *dir) {
 }
 
 int main(int argc, char **argv) {
+  static tmt_config loaded;
+  loaded.build_timeout_sec = 123;
+  loaded.baseline_timeout_sec = 456;
+  FILE *warning = tmpfile();
+  int saved = dup(STDERR_FILENO);
+  assert(warning && saved >= 0 && dup2(fileno(warning), STDERR_FILENO) >= 0);
+  note_machine_load(&loaded);
+  fflush(stderr);
+  assert(dup2(saved, STDERR_FILENO) >= 0);
+  close(saved);
+  rewind(warning);
+  char line[512];
+  assert(fgets(line, sizeof(line), warning));
+  assert(strstr(line, "--build-timeout 123") && strstr(line, "--baseline-timeout 456"));
+  fclose(warning);
   test_signal_calls();
   test_signal_text_table();
   test_slow_baseline_note_and_exit_filter();

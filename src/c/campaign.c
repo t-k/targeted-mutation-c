@@ -3095,11 +3095,17 @@ static void wp_record_progress_locked(worker_pool *wp, uint32_t verdict) {
 }
 
 /* Called under the worker lock, once per completed build copy. */
-static void note_repeated_compiles(worker_pool *wp, const tmt_compile_list *list) {
+static void note_repeated_compiles(worker_pool *wp, const tmt_compile_list *list, const char *target) {
   for (size_t i = 0; i < list->count && !wp->prebuild_noted; i++) {
     for (size_t j = 0; j < wp->seen_compiles.count; j++) {
       if (wp->seen_compiles.hashes[j] != list->hashes[i]) continue;
-      fprintf(stderr, "[tmtc] source replays appear to recompile the same non-mutated source. "
+      if (is_header_ext(target)) {
+        char clean[512];
+        tmt_sanitize_terminal(target, clean, sizeof(clean));
+        fprintf(stderr, "[tmtc] source replays appear to recompile the same non-mutated source. "
+                        "Mutating header %s may require rebuilding dependent translation unit %s.\n",
+                clean, list->sources[i]);
+      } else fprintf(stderr, "[tmtc] source replays appear to recompile the same non-mutated source. "
                       "For incremental builds, prebuild the ordinary target once in a private checkout "
                       "with matching compiler and flags before analysis. Keep its objects separate from instrumented outputs.\n");
       wp->prebuild_noted = true;
@@ -3312,7 +3318,7 @@ static void *eval_worker_fn(void *arg) {
       pthread_mutex_lock(&wp->mu);
       if (rebuilt) wp->stats->source_replays++;
       if (wp->killers && m->verdict == TMT_V_KILLED) wp->killers[i] = 1u | KILLED_IN_COPY | pool_flag(wp);
-      note_repeated_compiles(wp, &compiles);
+      note_repeated_compiles(wp, &compiles, m->file);
       wp_record_replay_locked(wp, m->duration_sec, build_sec, test_sec);
       save_verdict(wp, i);
       wp_record_progress_locked(wp, m->verdict);
@@ -5201,12 +5207,10 @@ static void note_machine_load(const tmt_config *cfg) {
   double load = 0;
   long ncpu = sysconf(_SC_NPROCESSORS_ONLN);
   if (cfg->quiet || getloadavg(&load, 1) != 1 || ncpu <= 0 || load <= (double)ncpu) return;
-  char limit[96];
-  if (cfg->baseline_timeout_sec > 0) {
-    snprintf(limit, sizeof(limit), "and the baseline tests stop at %g s (--baseline-timeout)", cfg->baseline_timeout_sec);
-  } else {
-    snprintf(limit, sizeof(limit), "and the baseline tests have no time limit (--baseline-timeout 0)");
-  }
+  char limit[192];
+  snprintf(limit, sizeof(limit), "--build-timeout %g%s, --baseline-timeout %g%s",
+           cfg->build_timeout_sec, cfg->build_timeout_sec ? " s" : " (unlimited)",
+           cfg->baseline_timeout_sec, cfg->baseline_timeout_sec ? " s" : " (unlimited)");
   fprintf(stderr, "targeted-mutation-c: note: the load average is %.1f on %ld CPUs; builds and tests run slower than alone, %s\n",
           load, ncpu, limit);
 }
@@ -5214,6 +5218,10 @@ static void note_machine_load(const tmt_config *cfg) {
 static void print_copy_check(const tmt_config *cfg, const char *phase) {
   if (cfg->quiet) return;
   char clean[TMT_CMD_MAX];
+  const char *cc = strrchr(cfg->source_cc, '/');
+  tmt_sanitize_terminal(cc ? cc + 1 : cfg->source_cc, clean, sizeof(clean));
+  fprintf(stderr, "[tmtc] copy CC=%s. If objects are keyed by compiler name, prepare matching ordinary "
+                  "objects for this key and flags in the private project, separate from instrumented objects.\n", clean);
   tmt_sanitize_terminal(cfg->test_cmd, clean, sizeof(clean));
   fprintf(stderr, "[tmtc] checking build copy before %s replay: test_cmd='%s' (copy: project", phase, clean);
   if (!cfg->clone_include_count && !cfg->clone_exclude_count) fputs(" only", stderr);
@@ -5243,6 +5251,11 @@ static int run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_s
     stats->baseline_failed = true;
     snprintf(stats->baseline_error, sizeof(stats->baseline_error),
              "analyze requires --build-cmd and --test-cmd (or --test-file-cmd with --test-files / tmt.toml)");
+    return 1;
+  }
+  if (cfg->clone_preflight && !cfg->test_cmd[0]) {
+    stats->baseline_failed = true;
+    snprintf(stats->baseline_error, sizeof(stats->baseline_error), "--clone-preflight requires --test-cmd");
     return 1;
   }
   if (cfg->report_only && cfg->test_files_glob[0] && !cfg->test_file_cmd[0]) {
@@ -6075,6 +6088,24 @@ static int run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_s
       }
     }
   }
+  if (cfg->clone_preflight && !skip_proj_baseline) {
+    double seconds = 0;
+    print_copy_check(cfg, "preflight");
+    (void)tmt_source_replay_take_snapshot(cfg, abs_proj, workdir);
+    int rc = tmt_source_replay_check_copy(cfg, abs_proj, workdir, cfg->baseline_timeout_sec,
+                                          "--baseline-timeout", NULL, 0, false, &seconds, NULL, 0,
+                                          stats->baseline_error, sizeof(stats->baseline_error));
+    tmt_source_replay_drop_snapshot();
+    if (rc) {
+      stats->baseline_failed = true;
+      free(tf_cov);
+      trace_summary_free(&base_ts);
+      tmt_site_list_free(&sites);
+      if (temp_workdir) rm_rf_dir(workdir);
+      return 1;
+    }
+  }
+
   if (use_test_files) {
     tmt_setup_progress files_phase = tmt_setup_start(cfg, "test-files", tf_count);
     double total_bsec = 0.0;
@@ -6101,6 +6132,7 @@ static int run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_s
       const char *f_env[] = { f_env_td, f_env_tf, NULL };
 
       tmt_proc_result tres;
+      files_phase.failure_log = true;
       files_phase.done = ti;
       int trc = tmt_runner_exec_setup(&files_phase, formatted_tf_cmd.data, abs_proj, f_env, cfg->baseline_timeout_sec, cfg->kill_grace_sec, cfg->network_none, &tres);
       tf_cov[ti].baseline_sec = tres.elapsed_sec;
@@ -6113,7 +6145,7 @@ static int run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_s
                         sizeof(limit));
         snprintf(stats->baseline_error, sizeof(stats->baseline_error),
                  "baseline test file '%s' failed (exit=%d, timed_out=%d%s): %s",
-                 tf_cov[ti].rel_path, tres.exit_code, tres.timed_out ? 1 : 0, limit, tres.stderr_tail);
+                 tf_cov[ti].rel_path, tres.exit_code, tres.timed_out ? 1 : 0, limit, tres.failure_log[0] ? tres.failure_log : tres.stderr_tail);
         free(tf_cov);
         trace_summary_free(&base_ts);
         tmt_site_list_free(&sites);
@@ -6180,6 +6212,7 @@ static int run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_s
       const char *ctrl_env[] = { NULL };
       tmt_proc_result full_tres;
       tmt_setup_progress suite = tmt_setup_start(cfg, "baseline-test", 1);
+      suite.failure_log = true;
       int ftrc = tmt_runner_exec_setup(&suite, cfg->test_cmd, abs_proj, ctrl_env, cfg->baseline_timeout_sec, cfg->kill_grace_sec, cfg->network_none, &full_tres);
       stats->baseline_sec += full_tres.elapsed_sec;
       if (ftrc != 0 || full_tres.spawn_failed || full_tres.exit_code != 0 || full_tres.timed_out) {
@@ -6190,7 +6223,7 @@ static int run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_s
                         sizeof(limit));
         snprintf(stats->baseline_error, sizeof(stats->baseline_error),
                  "baseline --test-cmd failed (exit=%d, timed_out=%d%s): %s",
-                 full_tres.exit_code, full_tres.timed_out ? 1 : 0, limit, full_tres.stderr_tail);
+                 full_tres.exit_code, full_tres.timed_out ? 1 : 0, limit, full_tres.failure_log[0] ? full_tres.failure_log : full_tres.stderr_tail);
         free(tf_cov);
         trace_summary_free(&base_ts);
         tmt_site_list_free(&sites);
@@ -6209,6 +6242,7 @@ static int run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_s
 
     tmt_proc_result tres;
     tmt_setup_progress suite = tmt_setup_start(cfg, "baseline-test", 1);
+    suite.failure_log = true;
     int trc = tmt_runner_exec_setup(&suite, cfg->test_cmd, abs_proj, base_env, cfg->baseline_timeout_sec, cfg->kill_grace_sec, cfg->network_none, &tres);
     stats->baseline_sec = tres.elapsed_sec;
 
@@ -6219,7 +6253,7 @@ static int run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_s
                       sizeof(limit));
       snprintf(stats->baseline_error, sizeof(stats->baseline_error),
                "baseline test suite failed (exit=%d, timed_out=%d%s): %s",
-               tres.exit_code, tres.timed_out ? 1 : 0, limit, tres.stderr_tail);
+               tres.exit_code, tres.timed_out ? 1 : 0, limit, tres.failure_log[0] ? tres.failure_log : tres.stderr_tail);
       free(tf_cov);
       trace_summary_free(&base_ts);
       if (temp_workdir) rm_rf_dir(workdir);
@@ -6590,7 +6624,7 @@ static int run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_s
       copy_rc = 0;
       snprintf(stats->incomplete_reason, sizeof(stats->incomplete_reason), "%s", stats->baseline_error);
       stats->baseline_error[0] = '\0';
-      char clean[700];
+      char clean[sizeof(stats->incomplete_reason)];
       tmt_sanitize_terminal(stats->incomplete_reason, clean, sizeof(clean));
       fprintf(stderr, "targeted-mutation-c: error: %s\n", clean);
       refuse_copies(mutants, &cctx, strstr(clean, "ran past their time limit") != NULL, stats->incomplete_reason);

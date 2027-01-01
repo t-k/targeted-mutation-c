@@ -1,0 +1,3 @@
+Stage: suite, file, copy, early
+Stream: stdout, stderr
+Config: cli, toml

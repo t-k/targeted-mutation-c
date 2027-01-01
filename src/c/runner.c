@@ -782,6 +782,7 @@ static void collect_compile(char *line) {
   if (!strcmp(source, t_target) || (n > m && source[n-m-1] == '/' && !strcmp(source+n-m, t_target))) return;
   uint64_t hash = tmt_fnv1a64(source, n);
   for (size_t i = 0; i < t_compiles->count; i++) if (t_compiles->hashes[i] == hash) return;
+  tmt_sanitize_terminal(source, t_compiles->sources[t_compiles->count], sizeof(t_compiles->sources[0]));
   t_compiles->hashes[t_compiles->count++] = hash;
 }
 
@@ -817,7 +818,7 @@ static int open_scratch_file(void) {
 
 static void capture_chunk(tmt_output_capture *log, tmt_log_stream *stream, const char *buf, size_t len) {
   if (log->failed || stream->truncated) return;
-  size_t n = tmt_log_append_chunk(stream->written, len, TMT_LOG_LIMIT);
+  size_t n = log->full ? len : tmt_log_append_chunk(stream->written, len, TMT_LOG_LIMIT);
   if (n && fwrite(buf, 1, n, stream->file) != n) log->failed = true;
   stream->written += n;
   stream->truncated = n < len;
@@ -897,6 +898,7 @@ int tmt_runner_exec_build(tmt_setup_progress *phase, tmt_compile_list *list, con
    --network none or stdout redirection */
 #define LAUNCH_NETWORK 0x10000
 #define LAUNCH_STDOUT 0x20000
+#define LAUNCH_GROUP 0x30000
 
 #ifdef __APPLE__
 /* Outbound traffic to the loopback addresses only. A program may also connect to UNIX sockets where
@@ -1028,7 +1030,42 @@ int tmt_runner_exec(const tmt_mutant *mutant, const char *cmd, const char *cwd, 
 tmt_setup_progress tmt_setup_start(const tmt_config *cfg, const char *name, size_t total) {
   double now = tmt_now_sec();
   double interval = cfg->quiet ? 0 : tmt_progress_resolve_interval_sec(getenv("TMT_PROGRESS_INTERVAL_SEC"), cfg->progress);
-  return (tmt_setup_progress){name, 0, total, now, now, interval, NULL};
+  return (tmt_setup_progress){name, 0, total, now, now, interval, NULL, false};
+}
+
+/* Keep both streams outside the disposable copy. Only publish a complete file. */
+static void finish_failure_log(tmt_output_capture *log, tmt_proc_result *result) {
+  if ((result->exit_code || result->timed_out || result->spawn_failed) && !tmt_runner_interrupted(NULL)) {
+    char path[] = "/tmp/tmt-baseline-XXXXXX";
+    int fd = log->failed ? -1 : mkstemp(path);
+    FILE *file = fd >= 0 ? fdopen(fd, "wb") : NULL;
+    if (!file && fd >= 0) close(fd);
+    bool ok = file != NULL;
+    tmt_log_stream *streams[] = {&log->out, &log->err};
+    char tail[2][84] = {{0}};
+    for (int i = 0; ok && i < 2; i++) {
+      FILE *src = streams[i]->file;
+      ok = !fseek(src, 0, SEEK_SET) && fprintf(file, "\n--- %s ---\n", i ? "stderr" : "stdout") >= 0;
+      char buf[16384];
+      size_t n;
+      while (ok && (n = fread(buf, 1, sizeof(buf), src))) ok = fwrite(buf, 1, n, file) == n;
+      if (ferror(src)) ok = false;
+      off_t end = ftello(src);
+      if (end > 0 && !fseeko(src, end > 83 ? end - 83 : 0, SEEK_SET)) {
+        n = fread(buf, 1, 83, src);
+        buf[n] = 0;
+        const char *start = buf;
+        while (((unsigned char)*start & 0xc0) == 0x80) start++;
+        tmt_sanitize_terminal(start, tail[i], sizeof(tail[i]));
+      }
+    }
+    if (file && fclose(file)) ok = false;
+    if (!ok && fd >= 0) unlink(path);
+    snprintf(result->failure_log, sizeof(result->failure_log), "log: %s Last output: %s%s%s",
+             ok ? path : "unavailable", tail[0], tail[0][0] && tail[1][0] ? " / " : "", tail[1]);
+  }
+  if (log->out.file) fclose(log->out.file);
+  if (log->err.file) fclose(log->err.file);
 }
 
 int tmt_runner_exec_setup(tmt_setup_progress *phase, const char *cmd, const char *cwd,
@@ -1098,11 +1135,13 @@ int tmt_runner_exec_setup(tmt_setup_progress *phase, const char *cmd, const char
     env = with_tmp;
   }
   tmt_output_capture *log = phase ? phase->capture : NULL;
+  tmt_output_capture automatic = {0};
+  if (phase && phase->failure_log) phase->capture = log = &automatic;
   if (log) {
     /* The test replaces the successful build. Keep only the last command. */
     if (log->out.file) fclose(log->out.file);
     if (log->err.file) fclose(log->err.file);
-    *log = (tmt_output_capture){.phase = phase->name, .command = cmd};
+    *log = (tmt_output_capture){.phase = phase->name, .command = cmd, .full = phase->failure_log};
     tmt_log_stream *streams[] = {&log->out, &log->err};
     for (size_t i = 0; i < 2; i++) {
       int fd = open_scratch_file();
@@ -1114,7 +1153,10 @@ int tmt_runner_exec_setup(tmt_setup_progress *phase, const char *cmd, const char
     }
   }
   int rc = runner_exec(phase, cmd, cwd, env, timeout_sec, kill_grace_sec, network_none, out, t0);
-  if (log) log->result = *out;
+  if (log == &automatic) {
+    phase->capture = NULL;
+    finish_failure_log(log, out);
+  } else if (log) log->result = *out;
   if (tmpdir[0]) remove_private_tmpdir(tmpdir, &tmp_id);
   return rc;
 }
@@ -1187,7 +1229,16 @@ static int runner_exec(tmt_setup_progress *phase, const char *cmd, const char *c
   }
   fcntl(err_pipe[0], F_SETFD, FD_CLOEXEC);
   fcntl(err_pipe[1], F_SETFD, FD_CLOEXEC);
-  fcntl(err_pipe[0], F_SETFL, O_NONBLOCK);
+  if (fcntl(err_pipe[0], F_SETFL, O_NONBLOCK) < 0) {
+    out->failure_errno = errno;
+    out->failure_step = "nonblocking stderr";
+    close(err_pipe[0]); close(err_pipe[1]);
+    close(launch[0]); close(launch[1]);
+    pthread_mutex_unlock(&g_spawn_mu);
+    free(child_envp);
+    out->spawn_failed = true;
+    return -1;
+  }
   if (log && (pipe(out_pipe) != 0 || fcntl(out_pipe[0], F_SETFD, FD_CLOEXEC) != 0 ||
               fcntl(out_pipe[1], F_SETFD, FD_CLOEXEC) != 0 || fcntl(out_pipe[0], F_SETFL, O_NONBLOCK) != 0)) {
     if (out_pipe[0] >= 0) { close(out_pipe[0]); close(out_pipe[1]); }
@@ -1240,7 +1291,11 @@ static int runner_exec(tmt_setup_progress *phase, const char *cmd, const char *c
 
   if (pid == 0) {
     /* Dedicated process group so timeout/interrupt reaps all grandchildren */
-    setpgid(0, 0);
+    if (setpgid(0, 0) < 0) {
+      int why = errno;
+      /* The parent may already have established this group. */
+      if (getpgrp() != getpid()) child_launch_failure(launch[1], LAUNCH_GROUP + why, 126);
+    }
     for (size_t i = 0; i < STOP_SIGNAL_COUNT; i++) {
       struct sigaction sa;
       if (sigaction(k_stop_signals[i], NULL, &sa) == 0 && sa.sa_handler != SIG_IGN) signal(k_stop_signals[i], SIG_DFL);
@@ -1425,7 +1480,16 @@ static int runner_exec(tmt_setup_progress *phase, const char *cmd, const char *c
     if (over) out->forced_kill = stop == TMT_STOP_FORCED;
     if (over || (ended && (asked == 0 || stop == TMT_STOP_LEFT))) {
       pid_t wr = taken ? pid : -1;
-      while (!taken && (wr = waitpid(pid, &status, 0)) < 0 && errno == EINTR) {}
+      while (!taken && (wr = waitpid(pid, &status, WNOHANG)) < 0 && errno == EINTR) {}
+      if (wr == 0) {
+        /* Never block on a group signal that may have missed the unreaped leader. */
+        if (over) {
+          (void)kill(-pid, SIGKILL);
+          (void)kill(pid, SIGKILL);
+        }
+        poll(NULL, 0, 2);
+        continue;
+      }
       status_valid = (wr == pid);
       if (!status_valid) out->failure_errno = errno;
       reaped = true;
@@ -1489,7 +1553,10 @@ static int runner_exec(tmt_setup_progress *phase, const char *cmd, const char *c
   if (launch[0] >= 0) launch_bytes = read_launch(launch[0], &launch_error);
   out->elapsed_sec = tmt_now_sec() - t0;
   if (launch_bytes == (ssize_t)sizeof(launch_error)) {
-    if (launch_error >= LAUNCH_STDOUT) {
+    if (launch_error >= LAUNCH_GROUP) {
+      out->failure_step = "setpgid";
+      out->failure_errno = launch_error - LAUNCH_GROUP;
+    } else if (launch_error >= LAUNCH_STDOUT) {
       out->failure_step = "redirect stdout";
       out->failure_errno = launch_error - LAUNCH_STDOUT;
     } else {

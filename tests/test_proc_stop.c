@@ -155,8 +155,7 @@ static void test_tree_stop_and_unrelated_isolation(void) {
      and NEVER to unrelated processes */
   tmt_stop st = tmt_stop_step(&tree, root, 2.0, false);
   assert(st == TMT_STOP_GOING);
-  assert(saw_signal(root, SIGTERM));
-  assert(saw_signal(50001, SIGTERM));
+  assert(saw_signal(-root, SIGTERM));
   assert(!saw_signal(50002, SIGTERM));
   assert(!saw_any_signal_to(1));
   assert(!saw_any_signal_to(self));

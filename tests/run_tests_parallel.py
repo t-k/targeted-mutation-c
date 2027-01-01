@@ -46,6 +46,7 @@ PYTHON_SUITES = [
     ("cli_candidates_from", "{pict}/candidates_from.tsv"),
     ("cli_tmpdir", "{tmp} {pict}/tmpdir.tsv"),
     ("cli_setup", ""),
+    ("cli_baseline_failure", ""),
     ("cli_header_build_context", "{tmp} {pict}/header_build_context.tsv"),
     ("cli_probe_limits", ""),
     ("cli_release_regressions", ""),

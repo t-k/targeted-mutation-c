@@ -703,7 +703,7 @@ bool tmt_source_replay_excluded(const tmt_config *cfg, const char *abs_proj, con
 }
 
 /* The end of the failing command's output in the copy check (which runs alone, with m == NULL) */
-static char g_check_tail[200];
+static char g_check_tail[224];
 
 static void output_tail(const tmt_proc_result *r, char tail[200]) {
   const char *t = r->stderr_tail;
@@ -715,7 +715,8 @@ static void output_tail(const tmt_proc_result *r, char tail[200]) {
 }
 
 static void keep_check_tail(const tmt_mutant *m, const tmt_proc_result *r) {
-  if (!m) output_tail(r, g_check_tail);
+  if (!m && r->failure_log[0]) snprintf(g_check_tail, sizeof(g_check_tail), "%s", r->failure_log);
+  else if (!m) output_tail(r, g_check_tail);
 }
 
 /* ---- The state copies are made of ---- */
@@ -1660,6 +1661,12 @@ int tmt_source_replay_check_copy(const tmt_config *cfg, const char *abs_proj, co
     snprintf(err, err_cap,
              "the unmutated project does not build and pass its tests in the build copy (%s); %s", what, advice);
   }
+  if (!sanitizer && !strncmp(g_check_tail, "log: ", 5)) {
+    char explanation[1024];
+    snprintf(explanation, sizeof(explanation), "%s", err);
+    snprintf(err, err_cap, "%s. %s", g_check_tail, explanation);
+    return -1;
+  }
   size_t used = strlen(err);
   if (g_check_tail[0] && used + 1 < err_cap) snprintf(err + used, err_cap - used, ". Last output: %s", g_check_tail);
   return -1;
@@ -1814,6 +1821,7 @@ static int replay_in_copy(const tmt_config *cfg, const char *abs_proj, const cha
   if (!m) {
     phase = tmt_setup_start(cfg, g_check_sanitizer ? "sanitizer-build" : "copy-build", 1);
     phase.capture = check_capture;
+    phase.failure_log = !g_check_sanitizer && !g_break_file;
   }
   if (tmt_runner_exec_build(m ? NULL : &phase, list, m ? m->file : NULL, cfg->build_cmd, iso_dir, benv, cfg->build_timeout_sec, cfg->kill_grace_sec, cfg->network_none, &bres) != 0 || bres.spawn_failed) {
     *out_verdict = TMT_V_ERROR;
@@ -1947,6 +1955,7 @@ static int replay_in_copy(const tmt_config *cfg, const char *abs_proj, const cha
   if (!m) {
     phase = tmt_setup_start(cfg, g_check_sanitizer ? "sanitizer-test" : "copy-test", 1);
     phase.capture = check_capture;
+    phase.failure_log = !g_check_sanitizer && !g_break_file;
   }
   int test_rc = m ? tmt_runner_exec(m, cfg->test_cmd, iso_dir, NULL, timeout_sec, cfg->kill_grace_sec, cfg->network_none, &tres)
                   : tmt_runner_exec_setup(&phase, cfg->test_cmd, iso_dir, NULL, timeout_sec, cfg->kill_grace_sec, cfg->network_none, &tres);
