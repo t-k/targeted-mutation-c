@@ -722,7 +722,10 @@ int tmt_config_load_file(tmt_config *cfg, const char *path, char *err, size_t er
         return -1;
       }
     }
-    else if (strcmp(k, "test_files") == 0) snprintf(cfg->test_files_glob, sizeof(cfg->test_files_glob), "%s", v);
+    else if (strcmp(k, "test_files") == 0) {
+      snprintf(cfg->test_files_glob[0], sizeof(cfg->test_files_glob[0]), "%s", v);
+      cfg->test_files_count = v[0] ? 1 : 0;
+    }
     else if (strcmp(k, "include") == 0) {
       if (!v[0]) {
         snprintf(err, err_cap, "%s:%d: include pattern must not be empty", path, lineno);
@@ -1064,7 +1067,7 @@ static int use_baseline_command(tmt_config *cfg, bool gap_gate_given, char *err,
 
 static int parse_split_args(int argc, char **argv, tmt_config *cfg, char *err, size_t err_cap) {
   int i = 1;
-  bool cli_has_include = false, cli_has_killed_exit = false, cli_has_error_exit = false, cli_has_gap_gate = false;
+  bool cli_test_files = false, cli_has_include = false, cli_has_killed_exit = false, cli_has_error_exit = false, cli_has_gap_gate = false;
   if (i < argc && argv[i][0] != '-') {
     if (strcmp(argv[i], "analyze") == 0 || strcmp(argv[i], "list") == 0 ||
         strcmp(argv[i], "explain") == 0 || strcmp(argv[i], "baseline") == 0 ||
@@ -1148,7 +1151,14 @@ static int parse_split_args(int argc, char **argv, tmt_config *cfg, char *err, s
         return -1;
       }
     } else if (strcmp(a, "--test-files") == 0 && i + 1 < argc) {
-      snprintf(cfg->test_files_glob, sizeof(cfg->test_files_glob), "%s", argv[++i]);
+      if (!cli_test_files) cfg->test_files_count = 0;
+      cli_test_files = true;
+      if (cfg->test_files_count == TMT_INCLUDE_MAX) {
+        snprintf(err, err_cap, "too many --test-files patterns (maximum %d)", TMT_INCLUDE_MAX);
+        return -1;
+      }
+      if (take_path(cfg->test_files_glob[cfg->test_files_count++], sizeof(cfg->test_files_glob[0]),
+                    a, argv[++i], err, err_cap) != 0) return -1;
     } else if (strcmp(a, "--include") == 0) {
       if (i + 1 >= argc) {
         snprintf(err, err_cap, "--include requires a non-empty path or glob");
@@ -1306,7 +1316,8 @@ static int parse_split_args(int argc, char **argv, tmt_config *cfg, char *err, s
       }
       cfg->sanitizer_jobs = (int)n;
     } else if (strcmp(a, "--no-test-files") == 0) {
-      cfg->test_files_glob[0] = 0;
+      cfg->test_files_count = 0;
+      cfg->test_files_glob[0][0] = 0;
     } else if (strcmp(a, "--fail-on-parse-error") == 0) {
       cfg->fail_on_parse_error = true;
     } else if (strcmp(a, "--timeout") == 0 && i + 1 < argc) {
@@ -1378,8 +1389,7 @@ static int parse_split_args(int argc, char **argv, tmt_config *cfg, char *err, s
     } else if (strcmp(a, "--replace-baseline") == 0) {
       cfg->replace_baseline = true;
     } else if (strcmp(a, "--skip-killed-from") == 0 && i + 1 < argc) {
-      note_noop_option(cfg, a);
-      snprintf(cfg->skip_killed_from, sizeof(cfg->skip_killed_from), "%s", argv[++i]);
+      if (take_path(cfg->skip_killed_from, sizeof(cfg->skip_killed_from), a, argv[++i], err, err_cap) != 0) return -1;
     } else if (strcmp(a, "--sample-prior-killed") == 0 && i + 1 < argc) {
       note_noop_option(cfg, a);
       cfg->sample_prior_killed = atoi(argv[++i]);

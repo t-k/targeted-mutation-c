@@ -27,6 +27,12 @@ static inline bool tmt_clone_include_segment_ok(bool parent, bool body_seen)
   return !parent || !body_seen;
 }
 
+static inline bool tmt_reuse_kill(uint32_t previous, uint32_t current, bool same_source, bool same_mutation)
+  _ensures(return == (previous == TMT_V_KILLED && current == 0u && same_source && same_mutation))
+{
+  return previous == TMT_V_KILLED && current == 0u && same_source && same_mutation;
+}
+
 /* ---- Code that sends signals ---- */
 
 /* Whether one occurrence of a name such as `kill` in C text can send a signal. It can, unless it is a

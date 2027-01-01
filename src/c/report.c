@@ -274,6 +274,7 @@ static void emit_text(const tmt_config *cfg, const tmt_mutant_list *mutants,
 void tmt_append_mutant_json(tmt_strbuf *sb, const tmt_mutant *m) {
   sb_append_str(sb, "{\"id\":");
   sb_append_json_escaped(sb, m->id);
+  if (m->source_sha256[0]) sb_appendf(sb, ",\"source_sha256\":\"%s\"", m->source_sha256);
   sb_append_str(sb, ",\"file\":");
   sb_append_json_escaped(sb, m->file);
   sb_appendf(sb, ",\"line\":%u,\"col\":%u,\"fn\":", m->line, m->col);

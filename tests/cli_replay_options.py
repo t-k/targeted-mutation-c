@@ -142,6 +142,7 @@ class Replay(unittest.TestCase):
                     self.assertEqual(scan.get("unscanned_files", []), [] if direct else ["sample.c"])
                     self.assertEqual(scan.get("unscanned_count", 0), int(not direct))
                     if not direct:
+                        self.assertIn("sample.c", str(scan["diagnostics"]))
                         self.assertIn("not scanned: sample.c", p.stderr)
                         self.assertIn("--source-only", p.stderr)
                         self.assertIn("--parse-arg", p.stderr)

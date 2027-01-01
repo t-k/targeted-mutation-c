@@ -21,7 +21,7 @@ assert not missing, f"options in --help but not in README.md: {', '.join(missing
 if len(sys.argv) > 3:
     parsed = sorted(set(re.findall(r'strcmp\(a, "(--[a-z][a-z0-9-]*)"\)', open(sys.argv[3], encoding="utf-8").read())))
     noop = {"--no-weakened-tests", "--audit-ignores", "--timeout-recheck", "--after-abnormal-exit", "--after-failed-trial",
-            "--skip-killed-from", "--sample-prior-killed", "--ignore-likely-equivalent"}
+            "--sample-prior-killed", "--ignore-likely-equivalent"}
     hidden = [o for o in parsed if o not in options]
     assert not hidden, f"options the parser takes but --help does not name: {', '.join(hidden)}"
     undocumented = [o for o in sorted(noop) if not re.search(r"(?<![\w-])" + re.escape(o) + r"(?![a-z0-9-])", code)]

@@ -383,6 +383,12 @@ void tmt_scan_summary_json(const tmt_scan_summary *sum, tmt_strbuf *out) {
     if (i > 0) sb_append(out, ",", 1);
     sb_append_json_escaped(out, sum->diags[i]);
   }
+  for (size_t off = 0; off < sum->selection_diags.len;) {
+    const char *msg = sum->selection_diags.data + off;
+    if (off || sum->diag_count) sb_append_str(out, ",");
+    sb_append_json_escaped(out, msg);
+    off += strlen(msg) + 1;
+  }
   sb_append_str(out, "],\"parser_args_file\":");
   sb_append_json_escaped(out, sum->args_file);
   sb_append_str(out, ",\"parser_args\":");

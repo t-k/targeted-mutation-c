@@ -118,3 +118,6 @@ src/c/campaign.c:resolve_replay_outputs	PAL skips the pointer to an array of pat
 src/c/campaign.c:tmt_output_is_target	PAL cannot infer a subexpression type in the stat/realpath and dynamically allocated target list traversal	OutputPaths of tests/cli_gate_flags.py over verification/pict/output_inputs.tsv and test_report_redirected_to_source_by_build
 src/c/campaign.c:cmake_configure_probe	reads borrowed directory and source strings from a compile record with strstr and has_suffix; tmt_cmake_probe proves the decision	tests/cli_campaign_v024.py: cmake_include_warning and cmake_checkpoint
 src/c/runner.c:finish_failure_log	PAL rejects array assignment in this mkstemp and stdio stream copier and diagnostic formatter	tests/cli_baseline_failure.py checks complete stdout and stderr logs, tail and path after copy removal
+src/c/campaign.c:explain_selection	resolves filesystem paths and matches project globs	tests/cli_selection_reuse.py
+src/c/campaign.c:tmt_selection_note	formats paths for stderr and a dynamic JSON diagnostics buffer	tests/cli_selection_reuse.py
+src/c/candidates.c:tmt_prior_kills	reads report streams and updates the campaign mutant list using tmt_reuse_kill	tests/cli_selection_reuse.py

@@ -1,0 +1,3 @@
+Ext: inc, h
+Git: diff, untracked
+Target: literal, config, excluded

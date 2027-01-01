@@ -72,6 +72,7 @@ PYTHON_SUITES = [
     ("cli_proof", ""),
     ("cli_replay_eta", "{pict}/replay_eta.tsv"),
     ("cli_lines_direct", "{pict}/lines_direct.tsv"),
+    ("cli_selection_reuse", "{tmp} {pict}/selection_reuse.tsv"),
     ("cli_header_baseline_trace", "{tmp} {pict}/header_baseline_trace.tsv"),
     ("cli_source_replay_make", "{tmp}"),
     ("cli_instrumented_feature_macros", "{tmp}"),

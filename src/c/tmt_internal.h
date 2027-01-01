@@ -154,6 +154,7 @@ typedef struct tmt_site_list_s {
 } tmt_site_list;
 
 typedef struct tmt_mutant_s {
+  char source_sha256[65];
   char id[32];               /* move-resilient 16-hex SHA-256 ID */
   uint64_t build_id;
   uint32_t site_id;
@@ -256,7 +257,8 @@ typedef struct tmt_config_s {
   char sanitizer_build_cmd[TMT_CMD_MAX];
   char sanitizer_test_cmd[TMT_CMD_MAX];
   char sanitizer_baseline_log[512];
-  char test_files_glob[512];
+  char test_files_glob[TMT_INCLUDE_MAX][512];
+  int test_files_count;
   char since_rev[128];
   char baseline_path[512];
   char write_baseline_path[512];
@@ -357,6 +359,7 @@ typedef struct tmt_config_s {
 
 /* Why a scan produced (or failed to produce) mutation sites; shown for zero-site and parse-error runs */
 typedef struct tmt_scan_summary_s {
+  tmt_strbuf selection_diags;
   uint32_t files_scanned;
   uint32_t unscanned_count;
   char unscanned_files[16][512];
@@ -815,8 +818,10 @@ int tmt_checkpoint_load(const char *path, const char *expected_fp,
 int tmt_checkpoint_append(const char *path, const char *fp, const tmt_mutant *m);
 
 /* source_replay.c */
+int tmt_prior_kills(const char *path, tmt_mutant_list *mutants, char *err, size_t cap);
+void tmt_selection_note(tmt_scan_summary *scan, const char *root, const char *name, const char *why);
 int tmt_git_apply_since(tmt_config *cfg, const char *abs_proj,
-                        tmt_mutant_list *undo_mutants, char *err, size_t err_cap);
+                        tmt_mutant_list *undo_mutants, tmt_scan_summary *scan, char *err, size_t err_cap);
 /* A project file as it was at a revision (git show), or NULL */
 char *tmt_git_file_at(const char *abs_proj, const char *rev, const char *rel_file, size_t *out_len);
 /* Whether Git tells that the revision holds no such file. False also when Git fails: that tells nothing */

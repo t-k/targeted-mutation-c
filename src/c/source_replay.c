@@ -354,7 +354,7 @@ bool tmt_git_file_absent(const char *abs_proj, const char *rev, const char *rel_
 }
 
 int tmt_git_apply_since(tmt_config *cfg, const char *abs_proj,
-                        tmt_mutant_list *undo_mutants, char *err, size_t err_cap) {
+                        tmt_mutant_list *undo_mutants, tmt_scan_summary *scan, char *err, size_t err_cap) {
   if (!cfg->since_rev[0]) return 0;
 
   /* Resolve rev to commit SHA via argv array (no shell interpolation) */
@@ -376,7 +376,7 @@ int tmt_git_apply_since(tmt_config *cfg, const char *abs_proj,
   /* Fixed prefixes and no external diff, whatever the user's Git configuration (diff.noprefix,
      diff.mnemonicPrefix, diff.external) */
   char *diff_argv[] = { "git", "-C", (char *)abs_proj, "-c", "core.quotepath=false", "diff", "--relative", "-U0", "--no-color",
-                        "--no-ext-diff", "--src-prefix=a/", "--dst-prefix=b/", cfg->since_rev, "--", "*.c", "*.h", NULL };
+                        "--no-ext-diff", "--src-prefix=a/", "--dst-prefix=b/", cfg->since_rev, "--", "*.c", "*.h", "*.inc", "*.inl", "*.hh", "*.hpp", "*.hxx", NULL };
   size_t dlen = 0;
   char *diff_out = exec_capture_argv(diff_argv, &dlen, &ec);
   if (!diff_out || ec != 0) {
@@ -420,7 +420,7 @@ int tmt_git_apply_since(tmt_config *cfg, const char *abs_proj,
       in_header = false;
     }
     if (names_file && !since_file_selected(cfg, abs_proj, new_file, had_explicit_includes)) {
-      /* not among the paths given: neither its file nor its hunks count */
+      tmt_selection_note(scan, abs_proj, new_file, "outside include patterns");
     } else if (names_file) {
       snprintf(cur_file, sizeof(cur_file), "%s", new_file);
       bool dup = false;
@@ -481,7 +481,7 @@ int tmt_git_apply_since(tmt_config *cfg, const char *abs_proj,
 
   /* Also include untracked .c and .h files with full-file line range */
   /* -z: names as they are, NUL-separated (otherwise git quotes some) */
-  char *untracked_argv[] = { "git", "-C", (char *)abs_proj, "-c", "core.quotepath=false", "ls-files", "-z", "--others", "--exclude-standard", "--", "*.c", "*.h", NULL };
+  char *untracked_argv[] = { "git", "-C", (char *)abs_proj, "-c", "core.quotepath=false", "ls-files", "-z", "--others", "--exclude-standard", "--", "*.c", "*.h", "*.inc", "*.inl", "*.hh", "*.hpp", "*.hxx", NULL };
   size_t ut_len = 0;
   char *ut_out = exec_capture_argv(untracked_argv, &ut_len, &ec);
   if (!ut_out || ec != 0) {
@@ -501,7 +501,9 @@ int tmt_git_apply_since(tmt_config *cfg, const char *abs_proj,
         free(ut_out);
         return -1;
       }
-      if (ul[0] && since_file_selected(cfg, abs_proj, ul, had_explicit_includes)) {
+      if (ul[0] && !since_file_selected(cfg, abs_proj, ul, had_explicit_includes)) {
+        tmt_selection_note(scan, abs_proj, ul, "outside include patterns");
+      } else if (ul[0]) {
         total_matched_files++;
         if (total_matched_files > TMT_INCLUDE_MAX || (!had_explicit_includes && cfg->include_count >= TMT_INCLUDE_MAX) ||
             cfg->line_range_count >= TMT_LINE_RANGE_MAX) {

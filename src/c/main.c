@@ -97,7 +97,7 @@ static void print_help(void) {
     "  --no-test-files               Clear the test file selection, keeping other configuration\n"
     "  --sanitizer-jobs <N>          Parallel sanitizer replays (1-64, defaults to --jobs)\n"
     "  --fail-on-parse-error         Exit 1 on partial libclang scans, keeping the report\n"
-    "  --test-files <GLOB>           Test files for --test-file-cmd (selective per-file replay)\n"
+    "  --test-files <GLOB>           Test files for --test-file-cmd (repeatable)\n"
     "                                 Regular campaigns also baseline --test-cmd for source replay or audit.\n"
     "  --candidate <ID-PREFIX>       Only mutants whose ID starts so (repeatable, analyze)\n"
     "  --candidates-from <FILE>      Only the IDs this file lists, one a line, or all that a JSON or JSONL report\n"
@@ -128,10 +128,11 @@ static void print_help(void) {
     "  -v, --verbose                 List survivors --baseline hides in the text report too\n"
     "  --markdown-summary            Markdown with the gaps folded in <details> (stdout default: markdown)\n"
     "  --jsonl-out / --sarif-out / --markdown-out / --html-out <FILE>  Write that report to a file too\n"
+    "  --skip-killed-from <FILE>     Reuse JSON kills for identical source and mutation (analyze)\n"
     "  --list                        Same as the list subcommand\n\n"
     "Accepted for parity with the other TMT tools; they change nothing in tmtc (a note on stderr says so):\n"
     "  --no-weakened-tests, --audit-ignores, --ignore-likely-equivalent, --timeout-recheck <serial|none>,\n"
-    "  --after-abnormal-exit <CMD>, --after-failed-trial <CMD>, --skip-killed-from <FILE>, --sample-prior-killed <N>\n",
+    "  --after-abnormal-exit <CMD>, --after-failed-trial <CMD>, --sample-prior-killed <N>\n",
     TMT_VERSION);
 }
 
@@ -338,6 +339,7 @@ int main(int argc, char **argv) {
     }
   }
 
+  sb_free(&stats.scan.selection_diags);
   tmt_mutant_list_free(&mutants);
   return rc;
 }

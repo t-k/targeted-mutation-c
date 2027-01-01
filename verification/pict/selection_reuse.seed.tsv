@@ -1,0 +1,4 @@
+Ext	Git	Target
+inc	diff	literal
+inc	diff	config
+h	diff	excluded
