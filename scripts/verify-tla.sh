@@ -62,6 +62,8 @@ trap 'rm -rf "$scratch"' EXIT
 
 cat > "$scratch/jobs" <<'EOF'
 CampaignState final-state-ok
+BaselineTrap final-state-ok
+BaselineTrap_bug violates:TrapObserved
 RuntimePublish final-state-ok
 SlotReserve final-state-ok
 SlotReserve_bug violates:WithinLimits

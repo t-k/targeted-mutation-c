@@ -1404,6 +1404,16 @@ static bool has_suffix(const char *s, const char *suf) {
   return ls > lf && strcmp(s + ls - lf, suf) == 0;
 }
 
+/* CMake runs these checks only while configuring. The ABI source can live outside the project
+   long after the temporary working directory in its compile arguments has disappeared. */
+static bool cmake_configure_probe(const tmt_header_context *ctx) {
+  return tmt_cmake_probe(strstr(ctx->directory, "/CMakeFiles/CMakeScratch/TryCompile-") != NULL,
+                         has_suffix(ctx->directory, "/CMakeFiles/CMakeTmp"),
+                         strstr(ctx->directory, "/CMakeFiles/") != NULL,
+                         has_suffix(ctx->directory, "/CompilerIdC"), has_suffix(ctx->source, "/CMakeCCompilerId.c"),
+                         has_suffix(ctx->directory, "/CompilerIdCXX"), has_suffix(ctx->source, "/CMakeCXXCompilerId.cpp"));
+}
+
 static bool is_header_ext(const char *path) {
   return has_suffix(path, ".h") || has_suffix(path, ".hh") ||
          has_suffix(path, ".hpp") || has_suffix(path, ".hxx") ||
@@ -2796,13 +2806,7 @@ static bool append_external_includes_fingerprint(const char *workdir, uint64_t b
   size_t nsel = 0;
   for (size_t ci = 0; selected && ci < ctx_count; ci++) {
     tmt_header_context *ctx = &contexts[ci];
-    /* CMake runs these checks only while configuring. The ABI source can live outside the project
-       long after the temporary working directory in its compile arguments has disappeared. */
-    if (strstr(ctx->directory, "/CMakeFiles/CMakeScratch/TryCompile-") ||
-        has_suffix(ctx->directory, "/CMakeFiles/CMakeTmp") ||
-        (strstr(ctx->directory, "/CMakeFiles/") &&
-         ((has_suffix(ctx->directory, "/CompilerIdC") && has_suffix(ctx->source, "/CMakeCCompilerId.c")) ||
-          (has_suffix(ctx->directory, "/CompilerIdCXX") && has_suffix(ctx->source, "/CMakeCXXCompilerId.cpp"))))) continue;
+    if (cmake_configure_probe(ctx)) continue;
     /* A source the build made, compiled and removed (a configure probe) is no input of its own */
     if (access(ctx->source, F_OK) != 0) {
       if (errno != ENOENT && errno != ENOTDIR) complete = false;
@@ -4154,7 +4158,7 @@ static void check_included_sources(tmt_mutant_list *mutants, const char *abs_pro
       int n = snprintf(path, sizeof(path), "%s/%s", abs_proj, m->file);
       if (n < 0 || (size_t)n >= sizeof(path) || !realpath(path, resolved)) continue;
       for (size_t k = 0; k < count; k++) {
-        if (strcmp(contexts[k].source, resolved) == 0) continue;
+        if (strcmp(contexts[k].source, resolved) == 0 || cmake_configure_probe(&contexts[k])) continue;
         if (!tmt_header_context_find(&contexts[k], 1, resolved)) continue;
         included = true;
         if (!quiet) {

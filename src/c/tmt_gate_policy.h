@@ -112,6 +112,15 @@ static inline bool tmt_cmake_metadata(bool cache, bool private_dir, bool script,
   return internal || control;
 }
 
+/* Compiler identification needs matching directory and source languages. */
+static inline bool tmt_cmake_probe(bool scratch, bool tmp, bool private_dir, bool c_dir, bool c_src, bool cpp_dir, bool cpp_src)
+  _ensures(return == (scratch || tmp || (private_dir && ((c_dir && c_src) || (cpp_dir && cpp_src)))))
+{
+  if (scratch || tmp) return true;
+  if (!private_dir) return false;
+  return (c_dir && c_src) || (cpp_dir && cpp_src);
+}
+
 /* Operational failures and unknown verdicts need a fresh trial on resume. */
 static inline bool tmt_checkpoint_reusable(uint32_t v)
   _ensures(return == ((v >= TMT_V_KILLED && v <= TMT_V_NON_VIABLE) ||

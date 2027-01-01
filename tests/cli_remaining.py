@@ -13,6 +13,7 @@ import re
 import os
 import platform
 import pty
+import shlex
 import shutil
 import signal
 import stat
@@ -1166,7 +1167,23 @@ def section_d25():
             "--build-cmd", "$CC main.c foo.c bar.c -o app"]
     # the same command in both runs (it is in the fingerprint); a file outside the project arms the trap
     arm = os.path.join(scratch, "interrupted.arm")
-    test = f"./app && if [ -e {arm} ]; then rm {arm}; trap 'touch {flag}.trapped; exit 0' TERM; touch {flag}; sleep 20 & wait; fi"
+    # A single process handles TERM even between publishing readiness and sleeping.
+    # No child needs to start or finish after the parent sees the flag.
+    with open(os.path.join(root, "interrupt.py"), "w") as script:
+        script.write("""import signal
+import sys
+import time
+
+def trap(signum, frame):
+    open(sys.argv[1] + ".trapped", "w").close()
+    sys.exit(0)
+
+signal.signal(signal.SIGTERM, trap)
+open(sys.argv[1], "w").close()
+time.sleep(20)
+""")
+    test = (f"./app && if [ -e {shlex.quote(arm)} ]; then rm {shlex.quote(arm)} && "
+            f"exec {shlex.quote(sys.executable)} interrupt.py {shlex.quote(flag)}; fi")
     first = run(base + ["--test-cmd", test, "foo.c"])
     assert first.returncode in (0, 2) and json.loads(first.stdout)["summary"]["killed"] >= 1, first.stderr[-400:]
     open(arm, "w").close()
@@ -1180,7 +1197,8 @@ def section_d25():
     rp = json.loads(out)
     assert proc.returncode == 143 and not any(f["verdict"] in ("killed", "survived", "input-gap", "assertion-gap")
                                               for f in rp["findings"]), (proc.returncode, rp["summary"], err[-400:])
-    assert os.path.exists(flag + ".trapped") and rp["summary"]["unevaluated"] >= 1, (rp["summary"], err[-400:])
+    assert os.path.exists(flag + ".trapped"), ("baseline missed TERM", err[-400:])
+    assert rp["summary"]["unevaluated"] >= 1, (rp["summary"], err[-400:])
     assert all(not f.get("detail") for f in rp["findings"] if f["verdict"] == "unevaluated"), rp["findings"]
     print("[cli] S26 __LINE__ under the probe, shipped and linker-given archives, thin archives, stopped builds, an interrupted baseline.")
 

@@ -462,6 +462,23 @@ def m11_long_operands_do_not_merge(root):
 
 
 @case
+def cmake_include_warning(root):
+    p = Project(root, a_c=SMALL, t_c=TEST)
+    # Removing the compiler input leaves an incomplete graph in every directory.
+    for directory, source, warn in [
+        ("out/CMakeFiles/CMakeScratch/TryCompile-abc", "CMakeCCompilerABI.c", False),
+        ("out/CMakeFiles/CMakeTmp", "CMakeCXXCompilerABI.cpp", False),
+        ("out/CMakeFiles/ordinary.dir", "CMakeCCompilerABI.c", True),
+    ]:
+        build = (f"mkdir -p {directory} && cp t.c {directory}/{source} && "
+                 f"(cd {directory} && $CC -c {source} -o abi.o && rm {source} abi.o) && " + BUILD)
+        run = p.analyze("--rule", "comparison-boundary", build=build).expect(0, killed=1)
+        assert ("incomplete include graph for" in run.err) == warn, run
+        if warn:
+            assert f"/{source}. Probes may miss" in run.err, run
+
+
+@case
 def cmake_checkpoint(root):
     p = Project(root, a_c=SMALL, t_c=TEST)
     p.write("id.c", "int main(void) { return 0; }\n")

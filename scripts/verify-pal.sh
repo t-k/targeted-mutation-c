@@ -184,6 +184,7 @@ tmt_checkpoint_digit:s/c > 53u/c >= 52u/
 tmt_test_execution_error:s/if (resource || sigkill)/if (sigkill)/
 tmt_ar_body_fits:s/return size % 2u <= remaining - size;/return true;/
 tmt_unscored_candidate:s/return v == TMT_V_UNREACHED/return v == TMT_V_KILLED/
+tmt_cmake_probe:s/if (!private_dir) return false;/if (!private_dir) return true;/
 tmt_cmake_metadata:s/return internal || control;/return internal;/
 tmt_checkpoint_reusable:s/v == TMT_V_NON_VIABLE/v == TMT_V_TIMEOUT/
 tmt_baseline_may_write:s/^  return ignored == total;$/  return ignored > 0u;/

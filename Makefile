@@ -20,7 +20,7 @@ DEP_FLAGS = -MMD -MP
 # Test suites run at a time by `make test` (1: one after the other)
 TEST_JOBS ?= $(shell nproc 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || echo 4)
 
-.PHONY: all build test sanitize tsan fuzz-build fuzz-smoke verify-fstar verify-pal verify-tla verify-pict verify-tmc verify-cbmc check-proved-c verify-all install uninstall clean
+.PHONY: all build test sanitize tsan fuzz-build fuzz-smoke verify-fstar verify-pal verify-tla verify-pict verify-tmc verify-cbmc check-proved-c check-proved-c-list verify-all install uninstall clean
 
 all: build
 
@@ -98,8 +98,13 @@ verify-cbmc:
 	sh scripts/verify-cbmc.sh
 
 # New C functions need a proof or an entry in verification/unproved-c.tsv
-check-proved-c:
+# The full gate creates commits in temporary Git repositories for the history tests.
+# Use make check-proved-c-list to check only the lists without creating commits.
+check-proved-c: check-proved-c-list
+	@echo "Running history tests that create commits in temporary Git repositories"
 	python3 tests/test_check_proved_c.py
+
+check-proved-c-list:
 	python3 scripts/check-proved-c.py
 
 verify-all: check-proved-c verify-fstar verify-pal verify-cbmc verify-tla verify-pict
