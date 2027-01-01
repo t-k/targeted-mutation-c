@@ -1,10 +1,29 @@
 # Changelog
 
-## 0.29.0 (unreleased)
+## 0.29.0 (2027-01-01)
 
-- `--skip-killed-from` now reuses eligible kills from trusted JSON reports for matching sources and mutations. It does not compare the test suite, dependencies or build options.
-- Diagnose unmatched selections individually after generated sources are available. Empty Git selections still enforce explicit candidate checks.
-- Preserve late writes by copy build fixtures and report bounded failure logs with output tails. Copy timeouts use the command result independently of its output.
+### Added
+
+- **`--clone-preflight` (`clone_preflight` in `tmt.toml`)**: Validate the isolated build copy (external dependencies such as `--clone-include` targets) before running long baseline test suites, and report the source-replay compiler wrapper name (`tmt-source-cc`) and object-cache guidance before copy verification begins.
+- **Repeatable `--test-files`**: Multiple `--test-files` flags are now accumulated and deduplicated (like `--include`/`--exclude`) instead of silently overwriting with the last value, with a startup summary line showing the selected test file count and names. TOML `test_files` also enforces the same length bounds as CLI.
+- **`--skip-killed-from <REPORT.json>` reuse**: Loads eligible directly-observed `killed` findings (`replayed`, `replayed-crash`, `source-replay`) from validated `evaluation: "complete"` JSON reports before baseline build, matching compile-time / snapshot SHA-256 and mutation identity via O(N log N) sorted ID lookup. Excludes inherited equivalent-mutant kills (`observed`), interrupted/truncated reports, `--audit` targets, equivalent-mutant checkpoint propagation, and `--require-reached` evidence.
+- **`Makefile` `check-proved-c-list` target**: Runs the proved-C list check without temporary Git-commit fixture tests while preserving the full `check-proved-c` gate.
+
+### Changed
+
+- **Baseline & copy failure diagnostics**: Preserve up to 400 bytes of output tail per stream (with failure reason placed before the log path in `detail`) and save full bounded failure logs (up to 32 MiB per stream, with 64 MiB runtime stdout cap on unlinked temp files so surviving background fixtures do not receive `SIGPIPE`). Falls back cleanly to `stderr_tail` if log creation fails, and propagates copy-check timeouts via an explicit boolean rather than substring matching.
+- **`--since` target selection & zero-site diagnostics**: Include `.inc` and header extensions in `--since` Git diff selection (skipping auto-selected non-C extra-extension files with diagnostics when `--fail-on-parse-error` is off and no sites were parsed), diagnose unmatched selections individually after generated sources are available, and preserve `--candidate` exit code `3` on empty Git selections.
+- **Startup & replay advice**: High-load startup warnings now show effective values of both `--build-timeout` and `--baseline-timeout`; header-mutation recompilation advice identifies the triggering header and translation unit and notes when dependent `.c` recompilation is expected.
+
+### Fixed
+
+- **Process-group timeout termination**: Verified process-group establishment (`setpgid`) and strengthened `SIGTERM` → `SIGKILL` group escalation with non-blocking `waitpid` reaping for `--test-file-cmd` and infinite-loop mutants.
+- **CMake ABI probe warnings**: Excluded CMake configure-time compiler ABI probe files (`CMakeCCompilerABI.c`, `CMakeTmp/`, etc.) from `incomplete include graph` warnings while keeping warnings for normal translation units.
+- **CI stability**: Eliminated the `section_d25` baseline trap startup race (`BaselineTrap.tla`) and standardized explicit `--timeout 30` in `test_cli-config-include`.
+
+### Verification
+
+- Added PAL-proved policy kernels (64 total, with negative mutation tests for `tmt_cmake_probe` and `tmt_reuse_kill`), TLA+ models (`BaselineTrap`, `TimeoutGroup`, 58 total incl. 27 negative), and PICT suites (`baseline_failure`, `selection_reuse`, 65 tables total).
 
 ## 0.28.0 (2026-12-29)
 

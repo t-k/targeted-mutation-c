@@ -1936,7 +1936,7 @@ static int scan_single_file_direct(const tmt_config *cfg, const char *abs_proj,
     }
   }
   if (auto_since && !context && is_header_ext(rel_path) && !has_suffix(rel_path, ".h") &&
-      (best.rc || best.sites.parse_errors)) {
+      !cfg->fail_on_parse_error && best.rc == 0 && best.sites.count == 0 && best.sites.parse_errors > 0) {
     tmt_selection_note(scan, abs_proj, rel_path, "cannot parse without a compile context");
     if (!cfg->quiet) fprintf(stderr, "[tmtc] skipping '%s': cannot parse without a compile context\n", rel_path);
     direct_scan_free(&best);

@@ -117,7 +117,7 @@ typedef struct json_text_s {
 
 /* What a value is in the report. Only a finding may select a mutant: scan diagnostics and fields a
    later version adds are read past, whatever they hold */
-typedef enum { PLACE_ROOT, PLACE_FINDINGS, PLACE_FINDING, PLACE_OTHER } report_place;
+typedef enum { PLACE_ROOT, PLACE_SUMMARY, PLACE_FINDINGS, PLACE_FINDING, PLACE_OTHER } report_place;
 
 static void skip_ws(report_reader *r) {
   r->p += strspn(r->p, " \t\r\n");
@@ -251,6 +251,20 @@ static bool read_object(report_reader *r, report_place place, int depth) {
       r->why = "gives an id, a verdict or its findings twice";
       return false;
     }
+    if (r->prior_targets && place == PLACE_ROOT && text_is(key, "summary")) {
+      if (r->summary || *r->p != '{' || !read_value(r, PLACE_SUMMARY, depth + 1)) return false;
+      r->summary = true;
+      continue;
+    }
+    if (place == PLACE_SUMMARY && text_is(key, "mutants_total")) {
+      if (r->has_total || !isdigit((unsigned char)*r->p)) return false;
+      char *end;
+      r->total = strtoull(r->p, &end, 10);
+      if (!read_scalar(r) || end != r->p) return false;
+      skip_ws(r);
+      r->has_total = true;
+      continue;
+    }
     if (r->prior_targets && place == PLACE_ROOT && text_is(key, "evaluation")) {
       if (evaluation.at || !read_string(r, &evaluation) || !text_is(evaluation, "complete")) return false;
       skip_ws(r);
@@ -298,7 +312,7 @@ static bool read_object(report_reader *r, report_place place, int depth) {
   if (place == PLACE_ROOT) r->end = r->p;
   if (r->prior_targets && place == PLACE_ROOT && !evaluation.at) return false;
   if (has_findings) r->whole = true;
-  if (place == PLACE_OTHER || has_findings) return true;
+  if (place == PLACE_OTHER || place == PLACE_SUMMARY || has_findings) return true;
   if (place == PLACE_ROOT && !has_id && !has_verdict && text_is(type, "summary")) {
     r->summary = true;
     r->has_total = has_total;
@@ -307,6 +321,7 @@ static bool read_object(report_reader *r, report_place place, int depth) {
   }
   if (r->prior_targets) {
     if (place != PLACE_FINDING || !id.at || !verdict.at) return false;
+    r->findings++;
     uint32_t previous = verdict_of(verdict);
     if (previous != TMT_V_KILLED || !values[0].at) return true;
     json_text evidence = values[FIELD_COUNT - 1];
@@ -389,8 +404,11 @@ int tmt_prior_kills(const char *path, char **snapshot, tmt_mutant_list *mutants,
   }
   bool valid = buf && read_value(&r, PLACE_ROOT, 0) && r.whole && !*r.p;
   free(r.by_id);
-  if (!valid) {
-    snprintf(err, cap, "--skip-killed-from: expected a readable JSON report with evaluation=complete from '%.300s'", path);
+  if (!valid || (r.has_total && r.total != r.findings)) {
+    if (valid)
+      snprintf(err, cap, "--skip-killed-from: summary.mutants_total does not match %zu findings in '%.300s'", r.findings, path);
+    else
+      snprintf(err, cap, "--skip-killed-from: expected a readable JSON report with evaluation=complete from '%.300s'", path);
     for (size_t i = 0; i < mutants->count; i++) {
       tmt_mutant *m = &mutants->items[i];
       if (!strcmp(m->evidence, "prior-report")) {

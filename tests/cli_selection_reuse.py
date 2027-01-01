@@ -134,7 +134,7 @@ for i in range(14):
 data, err, rc = run("list", "--since", "HEAD", "a.c")
 assert "more not scanned" in err and len(data["scan"]["diagnostics"]) >= 14, (data, err)
 
-for raw in (None, "{", '{"findings":[]}', '{"evaluation":"interrupted","findings":[]}'):
+for raw in ('{"evaluation":"complete","summary":{"mutants_total":1},"findings":[]}', None, "{", '{"findings":[]}', '{"evaluation":"interrupted","findings":[]}'):
     if raw is not None:
         (root / "bad.json").write_text(raw)
     data, err, rc = run("analyze", "--build-cmd", "touch unexpected; $CC a.c -o app",
@@ -178,6 +178,15 @@ data, err, rc = run("analyze", "--build-cmd", build, "--test-cmd", "./app",
                     "--rule", "comparison-boundary", "gen.c")
 assert rc == 1 and "raise()" in err, (data, err)
 
+partial = root / "partial.inc"
+partial.write_text('int partial(int x){return x >= 2;}\n#include "missing-dependency.h"\n')
+args = ["--since", "HEAD", "--build-cmd", "$CC a.c -o app", "--test-cmd", "./app", "--report-only"]
+data, err, rc = run("analyze", *args)
+assert rc == 0 and any(m["file"] == partial.name for m in data["findings"]), (data, err)
+data, err, rc = run("analyze", *args, "--fail-on-parse-error")
+assert rc == 1 and data["scan"]["parse_errors"] > 0, (data, err)
+partial.unlink()
+
 for name in ("unused.hpp", "foreign.inc"):
     (root / name).write_text("this is not C!\n")
 for flags in ([], ["--source-only"]):
@@ -185,6 +194,8 @@ for flags in ([], ["--source-only"]):
     data, err, rc = run("analyze", *args)
     assert rc == 0 and any(m["file"] == "a.c" for m in data["findings"]), (data, err)
     assert "foreign.inc" in err and "unused.hpp" in err, err
+    data, err, rc = run("analyze", *args, "--fail-on-parse-error")
+    assert rc == 1 and data["scan"]["parse_errors"] > 0, (data, err)
     data, err, rc = run("analyze", *args, "foreign.inc")
     assert rc == 1 and data["evaluation"] == "baseline-failed", (data, err)
 

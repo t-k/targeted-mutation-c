@@ -854,11 +854,11 @@ static void scan_build_stdout(build_stdout_scan *scan, const char *buf, size_t n
 
 /* Reads what a child wrote to fd (up to 64 MiB) for the signal messages */
 static void scan_file_for_signals(int fd, tmt_proc_result *out) {
-  if (lseek(fd, 0, SEEK_SET) != 0) return;
+  /* A surviving fixture shares the file offset. */
   build_stdout_scan scan = {0};
   char buf[4096];
   for (size_t total = 0; total < (64u << 20) && !out->saw_signal_msg;) {
-    ssize_t r = read(fd, buf, sizeof(buf));
+    ssize_t r = pread(fd, buf, sizeof(buf), (off_t)total);
     if (r < 0 && errno == EINTR) continue;
     if (r <= 0) break;
     scan_build_stdout(&scan, buf, (size_t)r, out);
@@ -1038,7 +1038,7 @@ int tmt_runner_exec(const tmt_mutant *mutant, const char *cmd, const char *cwd, 
 tmt_setup_progress tmt_setup_start(const tmt_config *cfg, const char *name, size_t total) {
   double now = tmt_now_sec();
   double interval = cfg->quiet ? 0 : tmt_progress_resolve_interval_sec(getenv("TMT_PROGRESS_INTERVAL_SEC"), cfg->progress);
-  return (tmt_setup_progress){name, 0, total, now, now, interval, NULL, false, NULL};
+  return (tmt_setup_progress){name, 0, total, now, now, interval, NULL, false};
 }
 
 /* Keep both streams outside the disposable copy. Only publish a complete file. */
@@ -1255,7 +1255,7 @@ static int runner_exec(tmt_setup_progress *phase, const char *cmd, const char *c
   }
   /* A successful test may leave a fixture writing during later tests. Keep its
      stdout on an unlinked file so closing our descriptor cannot cause SIGPIPE. */
-  bool file_stdout = log && log->full && !t_capture_stdout;
+  bool file_stdout = log && log->full;
   if (log && !file_stdout && (pipe(out_pipe) != 0 || fcntl(out_pipe[0], F_SETFD, FD_CLOEXEC) != 0 ||
               fcntl(out_pipe[1], F_SETFD, FD_CLOEXEC) != 0 || fcntl(out_pipe[0], F_SETFL, O_NONBLOCK) != 0)) {
     if (out_pipe[0] >= 0) { close(out_pipe[0]); close(out_pipe[1]); }
@@ -1416,9 +1416,8 @@ static int runner_exec(tmt_setup_progress *phase, const char *cmd, const char *c
   pid_t holder = 0; /* only where the command cannot be asked whether it ended without reaping it */
   bool taken = false; /* it is reaped, and status is known */
 
+  bool stdout_exceeded = false;
   while (!reaped) {
-    if (phase && phase->fixture_stdout && *phase->fixture_stdout >= 0)
-      drain_log_stdout(phase->fixture_stdout, 16, NULL, NULL, NULL);
     if (out_pipe[0] >= 0) drain_log_stdout(&out_pipe[0], 16, log, &scan, out);
     /* Drain stderr pipe with bounded chunks per iteration so waitpid/timeout are never starved */
     for (int chunk = 0; chunk < 16 && !err_eof; chunk++) {
@@ -1493,6 +1492,13 @@ static int runner_exec(tmt_setup_progress *phase, const char *cmd, const char *c
        looks at what it wrote. A crash is an end of its own */
     bool outside = si.si_status == SIGTERM || si.si_status == SIGKILL || si.si_status == SIGINT || si.si_status == SIGHUP;
     bool killed_too = ended && si.si_code != CLD_EXITED && (g_interrupted_sig != 0 || outside);
+    struct stat stdout_stat;
+    if (!stdout_exceeded && out_fd >= 0 && fstat(out_fd, &stdout_stat) == 0 && stdout_stat.st_size > (64 << 20)) {
+      fprintf(stderr, "[tmtc] stdout exceeded 64 MiB; stopping command and its process group\n");
+      stdout_exceeded = true;
+      asked = 'S';
+      if (stop == TMT_STOP_LEFT) stop = TMT_STOP_GOING;
+    }
     if (asked == 0 && !ended && (late || g_interrupted_sig != 0)) {
       if (late) out->timed_out = true;
       asked = 's';
@@ -1522,10 +1528,8 @@ static int runner_exec(tmt_setup_progress *phase, const char *cmd, const char *c
     }
 
     int wait_ms = 20;
-    struct pollfd pfds[4];
+    struct pollfd pfds[3];
     nfds_t nfds = 0;
-    if (phase && phase->fixture_stdout && *phase->fixture_stdout >= 0)
-      pfds[nfds++] = (struct pollfd){ .fd = *phase->fixture_stdout, .events = POLLIN };
     if (out_pipe[0] >= 0) pfds[nfds++] = (struct pollfd){ .fd = out_pipe[0], .events = POLLIN };
     if (!err_eof) pfds[nfds++] = (struct pollfd){ .fd = err_pipe[0], .events = POLLIN };
     if (kq >= 0 && !ended) pfds[nfds++] = (struct pollfd){ .fd = kq, .events = POLLIN };
@@ -1565,13 +1569,11 @@ static int runner_exec(tmt_setup_progress *phase, const char *cmd, const char *c
   }
   if (out_pipe[0] >= 0) {
     drain_log_stdout(&out_pipe[0], 256, log, &scan, out);
-    /* A fixture started by the build may still write during the test. */
-    if (phase && phase->fixture_stdout && t_capture_stdout) *phase->fixture_stdout = out_pipe[0];
-    else if (out_pipe[0] >= 0) close(out_pipe[0]);
+    if (out_pipe[0] >= 0) close(out_pipe[0]);
   }
   if (out_fd >= 0) {
     if (t_capture_stdout) scan_file_for_signals(out_fd, out);
-    if (file_stdout && (!status_valid || !WIFEXITED(status) || WEXITSTATUS(status) || out->timed_out)) {
+    if (file_stdout && (stdout_exceeded || !status_valid || !WIFEXITED(status) || WEXITSTATUS(status) || out->timed_out)) {
       /* Read a fixed snapshot without moving a surviving writer's offset. */
       struct stat st;
       if (fstat(out_fd, &st)) log->failed = true;
@@ -1612,6 +1614,13 @@ static int runner_exec(tmt_setup_progress *phase, const char *cmd, const char *c
       out->failure_step = launch_error < 0 ? "chdir" : network ? "network isolation" : "execve";
       out->failure_errno = network ? launch_error - LAUNCH_NETWORK : abs(launch_error);
     }
+    out->spawn_failed = true;
+    out->exit_code = -1;
+    return -1;
+  }
+  if (stdout_exceeded) {
+    out->failure_step = "stdout exceeded 64 MiB";
+    out->failure_errno = EFBIG;
     out->spawn_failed = true;
     out->exit_code = -1;
     return -1;

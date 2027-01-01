@@ -1762,7 +1762,7 @@ static bool target_left_unbuilt(const tmt_config *cfg, const char *abs_proj, con
 /* Builds and tests a prepared copy */
 static int replay_in_copy(const tmt_config *cfg, const char *abs_proj, const char *workdir, const replay_copy *copy,
                           double timeout_sec, const tmt_mutant *m, uint32_t *out_verdict, char out_evidence[32],
-                          char out_detail[256], double *test_sec, double *build_sec, tmt_compile_list *list, int *fixture_stdout) {
+                          char out_detail[256], double *test_sec, double *build_sec, tmt_compile_list *list) {
   const char *iso_dir = copy->dir;
   const char *real_cc = cfg->source_cc[0] ? cfg->source_cc : getenv("TMT_REAL_CC");
   const char *real_cxx = getenv("TMT_REAL_CXX");
@@ -1832,7 +1832,6 @@ static int replay_in_copy(const tmt_config *cfg, const char *abs_proj, const cha
   tmt_setup_progress phase;
   if (!m) {
     phase = tmt_setup_start(cfg, g_check_sanitizer ? "sanitizer-build" : "copy-build", 1);
-    phase.fixture_stdout = fixture_stdout;
     phase.capture = check_capture;
     phase.failure_log = !g_check_sanitizer && !g_break_file;
   }
@@ -1969,7 +1968,6 @@ static int replay_in_copy(const tmt_config *cfg, const char *abs_proj, const cha
   tmt_proc_result tres;
   if (!m) {
     phase = tmt_setup_start(cfg, g_check_sanitizer ? "sanitizer-test" : "copy-test", 1);
-    phase.fixture_stdout = fixture_stdout;
     phase.capture = check_capture;
     phase.failure_log = !g_check_sanitizer && !g_break_file;
   }
@@ -2055,10 +2053,8 @@ int tmt_source_replay_mutant(const tmt_config *cfg, const char *abs_proj, const 
   replay_copy copy;
   if (prepare_copy(cfg, abs_proj, workdir, m, &copy, out_verdict, out_evidence, out_detail) != 0)
     return *out_verdict == TMT_V_NON_VIABLE ? 0 : -1;
-  int fixture_stdout = -1;
   int rc = replay_in_copy(cfg, abs_proj, workdir, &copy, timeout_sec, m, out_verdict, out_evidence, out_detail, test_sec,
-                          build_sec, list, &fixture_stdout);
-  if (fixture_stdout >= 0) close(fixture_stdout);
+                          build_sec, list);
   remove_copy(&copy);
   return rc;
 }

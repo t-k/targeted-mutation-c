@@ -137,3 +137,28 @@ with tempfile.TemporaryDirectory() as tmp:
     ./app # {file}"""
     p = run(root, "./app", "--report-only", "--test-files", "*.suite", "--test-file-cmd", cmd)
     assert p.returncode == 0 and (root / "alive").exists(), p
+
+with tempfile.TemporaryDirectory() as tmp:
+    root = Path(tmp).resolve()
+    (root / "a.c").write_text("int main(int x,char **v){return x>=3;}\n")
+    # Only the original test releases the fixture, after the copy check has returned.
+    build = f"""$CC a.c -o app || exit 1
+    if [ "$PWD" != "{root}" ]; then
+      (cd "{root}" || exit 1
+       i=0; while [ "$i" -lt 100 ] && [ ! -f release ]; do sleep .1; i=$((i+1)); done
+       test -f release && echo late && touch survived) 2>/dev/null &
+    fi"""
+    test = f"""if [ "$PWD" = "{root}" ]; then
+      touch release
+      for i in 1 2 3 4 5 6 7 8 9 10; do test -f survived && break; sleep .1; done
+      test -f survived || exit 1
+    fi
+    ./app"""
+    p = run(root, test, "--clone-preflight", "--report-only", build=build)
+    assert p.returncode == 0 and (root / "survived").exists(), p
+
+    # A sparse file crosses the limit without allocating 65 MiB. The shell must stop before touch.
+    p = run(root, """python3 -c 'import os; os.ftruncate(1, 65 << 20)'; sleep 2; touch continued""", "--report-only")
+    assert p.returncode and "stdout exceeded 64 MiB" in p.stderr and not (root / "continued").exists(), p
+    for path in set(re.findall(r"log: (/tmp/tmt-baseline-[a-zA-Z0-9]+)", p.stderr)):
+        Path(path).unlink(missing_ok=True)

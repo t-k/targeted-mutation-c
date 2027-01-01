@@ -675,7 +675,6 @@ typedef struct {
   double start, last, interval;
   struct tmt_output_capture *capture;
   bool failure_log;
-  int *fixture_stdout;
 } tmt_setup_progress;
 
 typedef struct {
