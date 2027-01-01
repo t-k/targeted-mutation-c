@@ -120,4 +120,6 @@ src/c/campaign.c:cmake_configure_probe	reads borrowed directory and source strin
 src/c/runner.c:finish_failure_log	PAL rejects array assignment in this mkstemp and stdio stream copier and diagnostic formatter	tests/cli_baseline_failure.py checks complete stdout and stderr logs, tail and path after copy removal
 src/c/campaign.c:explain_selection	resolves filesystem paths and matches project globs	tests/cli_selection_reuse.py
 src/c/campaign.c:tmt_selection_note	formats paths for stderr and a dynamic JSON diagnostics buffer	tests/cli_selection_reuse.py
+src/c/candidates.c:compare_prior_id	qsort callback over pointers to mutant records using libc strcmp	tests/cli_selection_reuse.py
 src/c/candidates.c:tmt_prior_kills	reads report streams and updates the campaign mutant list using tmt_reuse_kill	tests/cli_selection_reuse.py
+src/c/campaign.c:hash_mutant_sources	opens regular files and hashes descriptors with interrupt handling	tests/cli_selection_reuse.py

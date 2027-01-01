@@ -91,6 +91,8 @@ OutputRestore final-state-ok
 ProcessStop final-state-ok
 TimeoutGroup final-state-ok
 TimeoutGroup_bug violates:NoOrphan
+TimeoutGroup_bug_reader violates:CanWrite
+TimeoutGroup_bug_group violates:Grouped
 CopyBaseline final-state-ok
 ReplayEnv final-state-ok
 CheckpointAudit final-state-ok

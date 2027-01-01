@@ -12,7 +12,7 @@
 #include "tmt_c_rt.h"
 #include "tmt_verdict.h"
 
-#define TMT_VERSION "0.28.0"
+#define TMT_VERSION "0.29.0"
 
 /* A struct stat's modification time as a struct timespec */
 #ifdef __APPLE__
@@ -674,6 +674,7 @@ typedef struct {
   double start, last, interval;
   struct tmt_output_capture *capture;
   bool failure_log;
+  int *fixture_stdout;
 } tmt_setup_progress;
 
 typedef struct {
@@ -699,13 +700,15 @@ typedef struct tmt_proc_result_s {
   const char *resource_error;
   double elapsed_sec;
   char stderr_tail[1024];
-  char failure_log[224];
+  char failure_log[896];
 } tmt_proc_result;
 
 #define TMT_LOG_LIMIT (16u * 1024u * 1024u)
 typedef struct {
   FILE *file;
   size_t written;
+  char tail[400];
+  size_t tail_len;
   bool truncated;
 } tmt_log_stream;
 
@@ -835,8 +838,13 @@ int tmt_source_replay_validate_includes(const tmt_config *cfg, const char *abs_p
    judged in such copies, so a copy that fails on its own would count every one as killed. touch_files
    (project-relative) get a new modification time in the copy so an incremental build recompiles
    them, as it will for a mutant. sanitizer only selects the error message. */
+typedef struct {
+  bool timed_out;
+  char detail[236];
+} tmt_copy_failure;
+
 int tmt_source_replay_check_copy(const tmt_config *cfg, const char *abs_proj, const char *workdir,
-                                 double timeout_sec, const char *timeout_flag,
+                                 double timeout_sec, const char *timeout_flag, tmt_copy_failure *failure,
                                  const char *const *touch_files, size_t touch_count,
                                  bool sanitizer, double *test_sec, char *log_written, size_t log_written_cap,
                                  char *err, size_t err_cap);

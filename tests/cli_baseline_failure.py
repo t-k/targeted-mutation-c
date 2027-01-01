@@ -4,6 +4,8 @@ import json
 import os
 from pathlib import Path
 import re
+import resource
+import signal
 import shlex
 import subprocess
 import sys
@@ -12,11 +14,11 @@ import tempfile
 binary = str(Path(sys.argv[1]).resolve())
 
 
-def run(root, test, *options, target="a.c", build="$CC a.c -o app"):
+def run(root, test, *options, target="a.c", build="$CC a.c -o app", preexec_fn=None):
     return subprocess.run([binary, "analyze", "--dir", str(root), "--format", "json",
                            "--rule", "comparison-boundary", "--build-cmd", build,
                            "--test-cmd", test, *options, target],
-                          timeout=25, capture_output=True, text=True)
+                          timeout=25, capture_output=True, text=True, preexec_fn=preexec_fn)
 
 
 with open("verification/pict/baseline_failure.tsv") as table:
@@ -83,12 +85,31 @@ while True:
     p = run(root, "./app", "--test-files", "*.suite", "--test-file-cmd", cmd,
             "--timeout", "5", "--kill-grace", ".15", "--timeout-recheck", "none")
     assert json.loads(p.stdout)["findings"][0]["verdict"].lower() == "timeout", p
-    try:
-        os.kill(int((root / "pid").read_text()), 0)
-    except ProcessLookupError:
-        pass
-    else:
-        raise AssertionError("loop survived timeout")
+    pid = (root / "pid").read_text().strip()
+    state = subprocess.run(["ps", "-o", "stat=", "-p", pid], text=True, capture_output=True)
+    assert (state.returncode == 1 and not state.stdout.strip()) or state.stdout.strip().startswith("Z"), state
+
+with tempfile.TemporaryDirectory() as tmp:
+    root = Path(tmp).resolve()
+    (root / "a.c").write_text("int main(int x,char **v){return x>=3;}\n")
+    p = run(root, f'test "$PWD" = "{root}" || {{ echo ran past their time limit; exit 1; }}', "--source-only")
+    finding = json.loads(p.stdout)["findings"][0]
+    assert finding["verdict"] == "error" and "failed" in finding["detail"], p
+    Path(re.search(r"log: (\S+)", finding["detail"])[1]).unlink()
+    def limit_log():
+        signal.signal(signal.SIGXFSZ, signal.SIG_IGN)
+        resource.setrlimit(resource.RLIMIT_FSIZE, (65536, 65536))
+
+    p = run(root, "printf '%0100000d' 1 >&2; echo SAVEME >&2; exit 1", "--source-only",
+            build="true", preexec_fn=limit_log)
+    assert "log: unavailable" in p.stderr and "SAVEME" in p.stderr, p
+    p = run(root, "echo START; printf '%034000000d' 1; echo END; exit 1")
+    message = json.loads(p.stdout)["error"]
+    path = Path(re.search(r"log: (\S+)", message)[1])
+    contents = path.read_bytes()
+    path.unlink()
+    assert b"START" in contents and b"truncated" in contents and b"END" in contents and len(contents) < 34000000
+    assert "0"*300 + "1END" in message, message
 
 with tempfile.TemporaryDirectory() as tmp:
     root = Path(tmp).resolve() / "project"

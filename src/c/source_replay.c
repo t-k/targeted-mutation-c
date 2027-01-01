@@ -705,7 +705,7 @@ bool tmt_source_replay_excluded(const tmt_config *cfg, const char *abs_proj, con
 }
 
 /* The end of the failing command's output in the copy check (which runs alone, with m == NULL) */
-static char g_check_tail[224];
+static char g_check_tail[896];
 
 static void output_tail(const tmt_proc_result *r, char tail[200]) {
   const char *t = r->stderr_tail;
@@ -725,7 +725,7 @@ static void keep_check_tail(const tmt_mutant *m, const tmt_proc_result *r) {
 
 /* Defined here, declared by campaign.c itself */
 bool tmt_file_holds_instrumented_code(const char *path);
-int tmt_source_replay_take_snapshot(const tmt_config *cfg, const char *abs_proj, const char *workdir);
+const char *tmt_source_replay_take_snapshot(const tmt_config *cfg, const char *abs_proj, const char *workdir);
 void tmt_source_replay_drop_snapshot(void);
 
 /* An object, archive or linked program (ELF, Mach-O, ar, LLVM bitcode) */
@@ -1203,24 +1203,24 @@ int tmt_source_replay_validate_includes(const tmt_config *cfg, const char *abs_p
   return -1;
 }
 
-int tmt_source_replay_take_snapshot(const tmt_config *cfg, const char *abs_proj, const char *workdir) {
+const char *tmt_source_replay_take_snapshot(const tmt_config *cfg, const char *abs_proj, const char *workdir) {
   clone_exclude_set excludes;
   char detail[256];
   if (build_clone_excludes(cfg, abs_proj, workdir, &excludes) != 0 ||
       !make_copy_dir(cfg, workdir, "pristine", abs_proj, g_snapshot_root, g_snapshot, detail)) {
     g_snapshot_root[0] = g_snapshot[0] = '\0';
-    return -1;
+    return NULL;
   }
   if (clone_project(abs_proj, g_snapshot, &excludes) != 0 ||
       clone_includes(cfg, abs_proj, workdir, g_snapshot_root, g_snapshot, false, NULL, detail)) {
     tmt_source_replay_drop_snapshot();
-    return -1;
+    return NULL;
   }
   if (!cfg->source_only && cfg->profile != TMT_PROFILE_SOURCE_ONLY) {
     each_logged_output(cfg, abs_proj, 'O', unlink_in_copy, g_snapshot);
     drop_marked_binaries(cfg, abs_proj, g_snapshot, "");
   }
-  return 0;
+  return g_snapshot;
 }
 
 void tmt_source_replay_drop_snapshot(void) {
@@ -1594,7 +1594,7 @@ static bool save_baseline_log(const tmt_config *cfg, tmt_output_capture *log, co
 }
 
 int tmt_source_replay_check_copy(const tmt_config *cfg, const char *abs_proj, const char *workdir,
-                                 double timeout_sec, const char *timeout_flag,
+                                 double timeout_sec, const char *timeout_flag, tmt_copy_failure *failure,
                                  const char *const *touch_files, size_t touch_count,
                                  bool sanitizer, double *test_sec, char *log_written, size_t log_written_cap,
                                  char *err, size_t err_cap) {
@@ -1612,6 +1612,7 @@ int tmt_source_replay_check_copy(const tmt_config *cfg, const char *abs_proj, co
   if (sanitizer && cfg->sanitizer_baseline_log[0]) check_capture = &log;
   g_check_tail[0] = '\0';
   int rc = tmt_source_replay_mutant(cfg, abs_proj, workdir, 0, timeout_sec, NULL, &verdict, evidence, detail, test_sec, NULL, NULL);
+  if (failure) failure->timed_out = verdict == TMT_V_TIMEOUT;
   bool passed = rc == 0 && verdict == TMT_V_SOURCE_SURVIVOR;
   check_capture = NULL;
   if (verdict == TMT_V_TIMEOUT) {
@@ -1662,12 +1663,21 @@ int tmt_source_replay_check_copy(const tmt_config *cfg, const char *abs_proj, co
     copy_advice(cfg, abs_proj, advice, sizeof(advice));
     snprintf(err, err_cap,
              "the unmutated project does not build and pass its tests in the build copy (%s); %s", what, advice);
-  }
-  if (!sanitizer && !strncmp(g_check_tail, "log: ", 5)) {
-    char explanation[1024];
-    snprintf(explanation, sizeof(explanation), "%s", err);
-    snprintf(err, err_cap, "%s. %s", g_check_tail, explanation);
-    return -1;
+    if (!strncmp(g_check_tail, "log: ", 5)) {
+      size_t used = strlen(err);
+      if (used < err_cap) snprintf(err + used, err_cap - used, ". %s", g_check_tail);
+      if (failure) {
+        const char *tail = strstr(g_check_tail, " Last output: ");
+        if (tail) {
+          size_t len = strlen(tail);
+          const char *end = tail + (len > 80 ? len - 80 : 0);
+          while (((unsigned char)*end & 0xc0) == 0x80) end++;
+          snprintf(failure->detail, sizeof(failure->detail), "%.100s; %.*s %s", what,
+                   (int)(tail - g_check_tail), g_check_tail, end);
+        }
+      }
+      return -1;
+    }
   }
   size_t used = strlen(err);
   if (g_check_tail[0] && used + 1 < err_cap) snprintf(err + used, err_cap - used, ". Last output: %s", g_check_tail);
@@ -1752,7 +1762,7 @@ static bool target_left_unbuilt(const tmt_config *cfg, const char *abs_proj, con
 /* Builds and tests a prepared copy */
 static int replay_in_copy(const tmt_config *cfg, const char *abs_proj, const char *workdir, const replay_copy *copy,
                           double timeout_sec, const tmt_mutant *m, uint32_t *out_verdict, char out_evidence[32],
-                          char out_detail[256], double *test_sec, double *build_sec, tmt_compile_list *list) {
+                          char out_detail[256], double *test_sec, double *build_sec, tmt_compile_list *list, int *fixture_stdout) {
   const char *iso_dir = copy->dir;
   const char *real_cc = cfg->source_cc[0] ? cfg->source_cc : getenv("TMT_REAL_CC");
   const char *real_cxx = getenv("TMT_REAL_CXX");
@@ -1822,12 +1832,14 @@ static int replay_in_copy(const tmt_config *cfg, const char *abs_proj, const cha
   tmt_setup_progress phase;
   if (!m) {
     phase = tmt_setup_start(cfg, g_check_sanitizer ? "sanitizer-build" : "copy-build", 1);
+    phase.fixture_stdout = fixture_stdout;
     phase.capture = check_capture;
     phase.failure_log = !g_check_sanitizer && !g_break_file;
   }
   if (tmt_runner_exec_build(m ? NULL : &phase, list, m ? m->file : NULL, cfg->build_cmd, iso_dir, benv, cfg->build_timeout_sec, cfg->kill_grace_sec, cfg->network_none, &bres) != 0 || bres.spawn_failed) {
     *out_verdict = TMT_V_ERROR;
     snprintf(out_evidence, 32, "source-replay");
+    keep_check_tail(m, &bres);
     tmt_process_failure(out_detail, "isolated build", &bres);
     return -1;
   }
@@ -1849,6 +1861,7 @@ static int replay_in_copy(const tmt_config *cfg, const char *abs_proj, const cha
     unbuilt[0] = '\0';
   }
   if (unbuilt[0]) {
+    keep_check_tail(m, &bres);
     *out_verdict = TMT_V_ERROR;
     snprintf(out_evidence, 32, "source-replay");
     snprintf(out_detail, 256, "%s", unbuilt);
@@ -1956,6 +1969,7 @@ static int replay_in_copy(const tmt_config *cfg, const char *abs_proj, const cha
   tmt_proc_result tres;
   if (!m) {
     phase = tmt_setup_start(cfg, g_check_sanitizer ? "sanitizer-test" : "copy-test", 1);
+    phase.fixture_stdout = fixture_stdout;
     phase.capture = check_capture;
     phase.failure_log = !g_check_sanitizer && !g_break_file;
   }
@@ -1964,6 +1978,7 @@ static int replay_in_copy(const tmt_config *cfg, const char *abs_proj, const cha
   if (test_rc != 0 || tres.spawn_failed) {
     *out_verdict = TMT_V_ERROR;
     snprintf(out_evidence, 32, "source-replay");
+    keep_check_tail(m, &tres);
     tmt_process_failure(out_detail, "isolated test", &tres);
     return -1;
   }
@@ -2040,8 +2055,10 @@ int tmt_source_replay_mutant(const tmt_config *cfg, const char *abs_proj, const 
   replay_copy copy;
   if (prepare_copy(cfg, abs_proj, workdir, m, &copy, out_verdict, out_evidence, out_detail) != 0)
     return *out_verdict == TMT_V_NON_VIABLE ? 0 : -1;
+  int fixture_stdout = -1;
   int rc = replay_in_copy(cfg, abs_proj, workdir, &copy, timeout_sec, m, out_verdict, out_evidence, out_detail, test_sec,
-                          build_sec, list);
+                          build_sec, list, &fixture_stdout);
+  if (fixture_stdout >= 0) close(fixture_stdout);
   remove_copy(&copy);
   return rc;
 }

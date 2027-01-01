@@ -1,5 +1,6 @@
 """Target selection, per-file suites and prior kills."""
 import csv
+import hashlib
 import json
 from pathlib import Path
 import subprocess
@@ -37,7 +38,7 @@ for i, row in enumerate(csv.DictReader(open(table), delimiter="\t")):
         assert data["scan"]["files_scanned"] == 1 and data["findings"], (row, data)
     (root / "tmt.toml").unlink(missing_ok=True)
 
-for args in [["missing.inc"], ["--since", "HEAD", "missing.h"], ["--since", "HEAD", "absent*.c"],
+for args in [ ["--since", "HEAD", "missing.h"], ["--since", "HEAD", "absent*.c"],
              ["--since", "HEAD", "--exclude", "f0.inc", "f0.inc"]]:
     data, err, rc = run("analyze", "--build-cmd", "touch built", "--test-cmd", "false", *args)
     assert not (root / "built").exists() and str(root.resolve()) in err and args[-1] in err, err
@@ -55,6 +56,22 @@ for flags, expected in [([], 0), (["--fail-on-empty"], 1), (["--require-reached"
                         "--since", "HEAD", *flags, "clean.h")
     assert not (root / "built").exists() and rc == expected, (rc, err)
 
+data, err, rc = run("analyze", "--since", "HEAD", "--candidate", "deadbeefdeadbeef",
+                    "--build-cmd", "touch built", "--test-cmd", "false", "clean.h")
+assert rc == 3 and data["evaluation"] == "incomplete" and not (root / "built").exists(), (data, err)
+
+for target in ["gen.c", "gen*.c"]:
+    data, err, rc = run("analyze", "--include", target, "--include", "absent/*.c",
+                        "--build-cmd", "echo 'int main(int x,char **v){return x>=3;}' >gen.c && $CC gen.c -o app",
+                        "--test-cmd", "./app", "--report-only")
+    assert rc == 0 and data["findings"] and "absent/*.c" in err, (data, err)
+    assert not any(target in line for line in err.splitlines() if "not scanned" in line), err
+    (root / "gen.c").unlink()
+data, err, rc = run("analyze", "--build-cmd", "touch built", "--test-cmd", "touch tested", "missing.inc")
+assert rc == 1 and (root / "built").exists() and not (root / "tested").exists() and "missing.inc" in err, err
+data, err, rc = run("list", "--quiet", "f0.inc", "absent/*.c")
+assert "not scanned" not in err and "absent/*.c" in str(data["scan"]["diagnostics"]), (data, err)
+
 src = root / "a.c"
 src.write_text("int f(int x){return x >= 1;}\nint main(void){return !f(1);}\n")
 for name in ["a.suite", "b.suite"]:
@@ -69,7 +86,9 @@ first, err, rc = run("analyze", *base)
 kills = [m for m in first["findings"] if m["verdict"] == "killed"]
 assert kills, (first, err)
 base += ["--skip-killed-from", "prior.json"]
-for change in ["none", "replacement", "source"]:
+for change in ["none", "timeout-killed", "proof", "replacement", "source"]:
+    for m in kills:
+        m["evidence"] = change if change in ("timeout-killed", "proof") else "source-replay"
     if change == "replacement":
         for m in kills:
             m["replacement"] += "!"
@@ -83,3 +102,34 @@ for change in ["none", "replacement", "source"]:
     reused = [m for m in data["findings"] if m["evidence"] == "prior-report"]
     assert len(reused) == (len(kills) if change == "none" else 0), (data, err)
     assert data["summary"]["source_replays"] == first["summary"]["source_replays"] - len(reused), data
+
+# The baseline rewrites the input after the build. Only the frozen copy is replayed.
+src.write_text("int f(int x){return x >= 1;}\nint main(void){return !f(1);}\n")
+probe = ["--build-cmd", "$CC a.c -o app", "--lines", "a.c:1", "--rule", "comparison-boundary", "a.c"]
+expected = src.read_bytes() + b"/* regenerated */\n"
+updated, err, rc = run("analyze", *probe, "--source-only", "--test-cmd",
+                       f'if [ "$PWD" = "{root.resolve()}" ]; then grep -q regenerated a.c || echo "/* regenerated */" >> a.c; fi; ./app')
+assert src.read_bytes() == expected
+assert updated["findings"][0]["source_sha256"] == hashlib.sha256(expected).hexdigest(), (updated, err)
+assert updated["findings"][0]["verdict"] == "killed", (updated, err)
+
+# A reused kill has no current probe execution for the audit to compare.
+prior, err, rc = run("analyze", *probe, "--test-cmd", "./app")
+assert prior["findings"][0]["verdict"] == "killed", (prior, err)
+(root / "prior.json").write_text(json.dumps(prior))
+data, err, rc = run("analyze", *probe, "--test-cmd", "./app || true", "--audit", "1",
+                    "--skip-killed-from", "prior.json")
+assert data["findings"][0]["evidence"] == "prior-report" and "audit disagreement" not in err, (data, err)
+
+# x >= 2 is equivalent to the prior x > 1, but the current suite accepts it.
+data, err, rc = run("analyze", "--build-cmd", "$CC a.c -o app", "--lines", "a.c:1", "a.c",
+                    "--test-cmd", "./app || true", "--deterministic", "--checkpoint", "checkpoint",
+                    "--skip-killed-from", "prior.json")
+by_text = {m["replacement"]: m for m in data["findings"]}
+assert by_text["x > 1"]["evidence"] == "prior-report", (data, err)
+assert by_text["x >= 2"]["verdict"] == "assertion-gap", (data, err)
+
+for i in range(14):
+    (root / f"extra{i}.c").write_text("int x;\n")
+data, err, rc = run("list", "--since", "HEAD", "a.c")
+assert "more not scanned" in err and len(data["scan"]["diagnostics"]) >= 14, (data, err)

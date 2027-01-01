@@ -295,7 +295,7 @@ static size_t random_suffix_len(const char *name) {
 static bool own_tmp_name(const char *name) {
   /* The lock of a project's runs (kept: see take_tree_lock in campaign.c) */
   if (strncmp(name, "tmt-c-lock-", 11) == 0) return true;
-  static const char *const prefixes[] = { "tmt.", "tmt-c-outputs-", "tmt-c-" };
+  static const char *const prefixes[] = { "tmt.", "tmt-c-outputs-", "tmt-c-", "tmt-baseline-" };
   for (size_t i = 0; i < sizeof(prefixes) / sizeof(prefixes[0]); i++) {
     size_t pl = strlen(prefixes[i]);
     if (strncmp(name, prefixes[i], pl) != 0 || strlen(name + pl) != 6) continue;
@@ -817,8 +817,16 @@ static int open_scratch_file(void) {
 }
 
 static void capture_chunk(tmt_output_capture *log, tmt_log_stream *stream, const char *buf, size_t len) {
+  if (log->full) {
+    size_t take = len < sizeof(stream->tail) ? len : sizeof(stream->tail);
+    size_t keep = sizeof(stream->tail) - take;
+    if (keep > stream->tail_len) keep = stream->tail_len;
+    memmove(stream->tail, stream->tail + stream->tail_len - keep, keep);
+    memcpy(stream->tail + keep, buf + len - take, take);
+    stream->tail_len = keep + take;
+  }
   if (log->failed || stream->truncated) return;
-  size_t n = log->full ? len : tmt_log_append_chunk(stream->written, len, TMT_LOG_LIMIT);
+  size_t n = tmt_log_append_chunk(stream->written, len, log->full ? 32u * 1024u * 1024u : TMT_LOG_LIMIT);
   if (n && fwrite(buf, 1, n, stream->file) != n) log->failed = true;
   stream->written += n;
   stream->truncated = n < len;
@@ -865,13 +873,13 @@ static void drain_log_stdout(int *fd, int chunks, tmt_output_capture *log, build
     char buf[4096];
     ssize_t n = read(*fd, buf, sizeof(buf));
     if (n > 0) {
-      capture_chunk(log, &log->out, buf, (size_t)n);
-      if (t_capture_stdout) scan_build_stdout(scan, buf, (size_t)n, out);
+      if (log) capture_chunk(log, &log->out, buf, (size_t)n);
+      if (scan && t_capture_stdout) scan_build_stdout(scan, buf, (size_t)n, out);
       continue;
     }
     if (n < 0 && errno == EINTR) continue;
     if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) return;
-    if (n < 0) log->failed = true;
+    if (n < 0 && log) log->failed = true;
     close(*fd);
     *fd = -1;
     return;
@@ -1030,7 +1038,7 @@ int tmt_runner_exec(const tmt_mutant *mutant, const char *cmd, const char *cwd, 
 tmt_setup_progress tmt_setup_start(const tmt_config *cfg, const char *name, size_t total) {
   double now = tmt_now_sec();
   double interval = cfg->quiet ? 0 : tmt_progress_resolve_interval_sec(getenv("TMT_PROGRESS_INTERVAL_SEC"), cfg->progress);
-  return (tmt_setup_progress){name, 0, total, now, now, interval, NULL, false};
+  return (tmt_setup_progress){name, 0, total, now, now, interval, NULL, false, NULL};
 }
 
 /* Keep both streams outside the disposable copy. Only publish a complete file. */
@@ -1042,22 +1050,28 @@ static void finish_failure_log(tmt_output_capture *log, tmt_proc_result *result)
     if (!file && fd >= 0) close(fd);
     bool ok = file != NULL;
     tmt_log_stream *streams[] = {&log->out, &log->err};
-    char tail[2][84] = {{0}};
-    for (int i = 0; ok && i < 2; i++) {
-      FILE *src = streams[i]->file;
-      ok = !fseek(src, 0, SEEK_SET) && fprintf(file, "\n--- %s ---\n", i ? "stderr" : "stdout") >= 0;
+    char tail[2][401] = {{0}};
+    for (int i = 0; i < 2; i++) {
+      tmt_log_stream *stream = streams[i];
       char buf[16384];
+      memcpy(buf, stream->tail, stream->tail_len);
+      buf[stream->tail_len] = 0;
+      const char *start = buf;
+      while (((unsigned char)*start & 0xc0) == 0x80) start++;
+      tmt_sanitize_terminal(start, tail[i], sizeof(tail[i]));
+      if (!ok) continue;
+      FILE *src = stream->file;
+      ok = !fseek(src, 0, SEEK_SET) && fprintf(file, "\n--- %s ---\n", i ? "stderr" : "stdout") >= 0;
       size_t n;
       while (ok && (n = fread(buf, 1, sizeof(buf), src))) ok = fwrite(buf, 1, n, file) == n;
       if (ferror(src)) ok = false;
-      off_t end = ftello(src);
-      if (end > 0 && !fseeko(src, end > 83 ? end - 83 : 0, SEEK_SET)) {
-        n = fread(buf, 1, 83, src);
-        buf[n] = 0;
-        const char *start = buf;
-        while (((unsigned char)*start & 0xc0) == 0x80) start++;
-        tmt_sanitize_terminal(start, tail[i], sizeof(tail[i]));
-      }
+      if (ok && stream->truncated)
+        ok = fputs("\n--- truncated after 32 MiB; last 400 bytes follow ---\n", file) >= 0 &&
+             fwrite(stream->tail, 1, stream->tail_len, file) == stream->tail_len;
+    }
+    if (!tail[1][0] && result->stderr_tail[0]) {
+      size_t len = strlen(result->stderr_tail);
+      tmt_sanitize_terminal(result->stderr_tail + (len > 400 ? len - 400 : 0), tail[1], sizeof(tail[1]));
     }
     if (file && fclose(file)) ok = false;
     if (!ok && fd >= 0) unlink(path);
@@ -1293,7 +1307,12 @@ static int runner_exec(tmt_setup_progress *phase, const char *cmd, const char *c
     /* Dedicated process group so timeout/interrupt reaps all grandchildren */
     if (setpgid(0, 0) < 0) {
       int why = errno;
-      /* The parent may already have established this group. */
+      /* On Darwin the two setpgid calls can race: EPERM may precede the
+         parent's group change becoming visible. Retry once before exec. */
+      if (getpgrp() != getpid() && why == EPERM) {
+        (void)poll(NULL, 0, 1);
+        if (getpgrp() != getpid() && setpgid(0, 0) < 0) why = errno;
+      }
       if (getpgrp() != getpid()) child_launch_failure(launch[1], LAUNCH_GROUP + why, 126);
     }
     for (size_t i = 0; i < STOP_SIGNAL_COUNT; i++) {
@@ -1394,6 +1413,8 @@ static int runner_exec(tmt_setup_progress *phase, const char *cmd, const char *c
   bool taken = false; /* it is reaped, and status is known */
 
   while (!reaped) {
+    if (phase && phase->fixture_stdout && *phase->fixture_stdout >= 0)
+      drain_log_stdout(phase->fixture_stdout, 16, NULL, NULL, NULL);
     if (out_pipe[0] >= 0) drain_log_stdout(&out_pipe[0], 16, log, &scan, out);
     /* Drain stderr pipe with bounded chunks per iteration so waitpid/timeout are never starved */
     for (int chunk = 0; chunk < 16 && !err_eof; chunk++) {
@@ -1497,8 +1518,10 @@ static int runner_exec(tmt_setup_progress *phase, const char *cmd, const char *c
     }
 
     int wait_ms = 20;
-    struct pollfd pfds[3];
+    struct pollfd pfds[4];
     nfds_t nfds = 0;
+    if (phase && phase->fixture_stdout && *phase->fixture_stdout >= 0)
+      pfds[nfds++] = (struct pollfd){ .fd = *phase->fixture_stdout, .events = POLLIN };
     if (out_pipe[0] >= 0) pfds[nfds++] = (struct pollfd){ .fd = out_pipe[0], .events = POLLIN };
     if (!err_eof) pfds[nfds++] = (struct pollfd){ .fd = err_pipe[0], .events = POLLIN };
     if (kq >= 0 && !ended) pfds[nfds++] = (struct pollfd){ .fd = kq, .events = POLLIN };
@@ -1538,7 +1561,9 @@ static int runner_exec(tmt_setup_progress *phase, const char *cmd, const char *c
   }
   if (out_pipe[0] >= 0) {
     drain_log_stdout(&out_pipe[0], 256, log, &scan, out);
-    if (out_pipe[0] >= 0) close(out_pipe[0]);
+    /* A fixture started by the build may still write during the test. */
+    if (phase && phase->fixture_stdout && t_capture_stdout) *phase->fixture_stdout = out_pipe[0];
+    else if (out_pipe[0] >= 0) close(out_pipe[0]);
   }
   if (out_fd >= 0) {
     if (t_capture_stdout) scan_file_for_signals(out_fd, out);

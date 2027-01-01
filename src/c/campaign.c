@@ -1131,6 +1131,7 @@ static void run_proofs(const tmt_config *cfg, const char *abs_proj, const char *
 /* A mutant --audit may rebuild from source (step 5b): a probed one, killed or survived, or one
    still to be probed; not a pr-revert mutant or a sanitizer kill */
 static bool audit_may_rebuild(const tmt_config *cfg, const char *abs_proj, const char *workdir, const tmt_mutant *m) {
+  if (!strcmp(m->evidence, "prior-report")) return false;
   if (cfg->audit_count <= 0 || !cfg->test_cmd[0] || !m->probe_eligible || m->rule == TMT_RULE_PR_REVERT) return false;
   if (strcmp(m->evidence, "sanitizer") == 0) return false;
   if (!tmt_mutant_texts_whole(m)) return false; /* the rewrite would be refused */
@@ -1149,7 +1150,7 @@ static bool audit_may_rebuild(const tmt_config *cfg, const char *abs_proj, const
 
 /* source_replay.c: the state copies are made of, and the marker of instrumented code in a binary */
 bool tmt_file_holds_instrumented_code(const char *path);
-int tmt_source_replay_take_snapshot(const tmt_config *cfg, const char *abs_proj, const char *workdir);
+const char *tmt_source_replay_take_snapshot(const tmt_config *cfg, const char *abs_proj, const char *workdir);
 void tmt_source_replay_drop_snapshot(void);
 
 /* A mutant whose source a build copy may rewrite: one replayed from source, or one --audit may
@@ -1202,7 +1203,7 @@ static void refuse_copies(tmt_mutant_list *mutants, const copy_ctx *ctx, bool ti
     if (m->verdict != 0 || (m->probe_eligible && !ctx->source_only && m->rule != TMT_RULE_PR_REVERT)) continue;
     m->verdict = timed_out ? TMT_V_TIMEOUT : TMT_V_ERROR;
     snprintf(m->evidence, sizeof(m->evidence), "source-replay");
-    snprintf(m->detail, sizeof(m->detail), "not judged: %.230s", why);
+    snprintf(m->detail, sizeof(m->detail), "not judged: %.235s", why);
   }
 }
 
@@ -1614,7 +1615,6 @@ void tmt_selection_note(tmt_scan_summary *scan, const char *root, const char *na
   snprintf(msg, sizeof(msg), "not scanned (cwd=%s): %s%s%s: %s", root,
            name[0] == '/' ? "" : root, name[0] == '/' ? "" : "/", name, why);
   tmt_sanitize_terminal(msg, clean, sizeof(clean));
-  fprintf(stderr, "[tmtc] %s\n", clean);
   sb_append(&scan->selection_diags, clean, strlen(clean) + 1);
 }
 
@@ -1629,19 +1629,19 @@ static void explain_selection(const tmt_config *cfg, const char *root, const tar
     for (int j = cfg->include_count; j < i; j++)
       if (!strcmp(name, cfg->line_ranges[j - cfg->include_count].path)) { duplicate = true; break; }
     if (duplicate) continue;
-    if (is_glob_pattern(name)) {
-      if (!files->count) tmt_selection_note(scan, root, name, "no matching target in selection");
-      continue;
-    }
     char path[PATH_MAX], resolved[PATH_MAX], rel[512];
     snprintf(path, sizeof(path), "%s%s%s", name[0] == '/' ? "" : root, name[0] == '/' ? "" : "/", name);
     struct stat st;
-    if (stat(path, &st) != 0) {
+    bool glob = is_glob_pattern(name);
+    if (!glob && stat(path, &st) != 0) {
       tmt_selection_note(scan, root, name, strerror(errno));
       continue;
     }
-    if (S_ISDIR(st.st_mode)) {
-      if (!files->count) tmt_selection_note(scan, root, name, "no matching target in directory");
+    if (glob || S_ISDIR(st.st_mode)) {
+      size_t j = 0;
+      while (j < files->count && !tmt_path_matches_pattern(root, name, files->items[j].rel_path)) j++;
+      if (j == files->count)
+        tmt_selection_note(scan, root, name, glob ? "no matching target in selection" : "no matching target in directory");
       continue;
     }
     if (!realpath(path, resolved) || !path_under_proj(resolved, root, rel) || tfl_contains(files, rel)) continue;
@@ -1658,6 +1658,14 @@ static void explain_selection(const tmt_config *cfg, const char *root, const tar
   }
   if (!files->count && !scan->selection_diags.len)
     tmt_selection_note(scan, root, ".", cfg->since_rev[0] ? "no added lines selected by --since" : "no eligible source files");
+  if (cfg->quiet) return;
+  size_t count = 0;
+  for (size_t off = 0; off < scan->selection_diags.len; count++) {
+    const char *msg = scan->selection_diags.data + off;
+    if (!files->count || count < 10) fprintf(stderr, "[tmtc] %s\n", msg);
+    off += strlen(msg) + 1;
+  }
+  if (files->count && count > 10) fprintf(stderr, "[tmtc] %zu more not scanned (see scan.diagnostics)\n", count - 10);
 }
 
 /* Compare against the same source set as list, including directory, glob and --lines targets.
@@ -4137,6 +4145,31 @@ static bool mutant_uses_source_replay(const tmt_mutant *m, bool is_source_only) 
   return !m->probe_eligible || is_source_only || m->rule == TMT_RULE_PR_REVERT;
 }
 
+/* Probe binaries use the build inputs. Replays use the later, frozen copy. */
+static void hash_mutant_sources(tmt_mutant_list *mutants, const char *root, bool source_only, bool copies) {
+  const tmt_mutant *last = NULL;
+  for (size_t i = 0; i < mutants->count; i++) {
+    tmt_mutant *m = &mutants->items[i];
+    if (mutant_uses_source_replay(m, source_only) != copies) continue;
+    if (last && !strcmp(m->file, last->file)) {
+      memcpy(m->source_sha256, last->source_sha256, sizeof(m->source_sha256));
+      continue;
+    }
+    last = m;
+    if (!root) {
+      m->source_sha256[0] = 0;
+      continue;
+    }
+    char path[PATH_MAX];
+    int n = snprintf(path, sizeof(path), "%s/%s", root, m->file);
+    int fd = n < 0 || (size_t)n >= sizeof(path) ? -1 : open(path, O_RDONLY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC);
+    struct stat st;
+    if (fd < 0 || fstat(fd, &st) || !S_ISREG(st.st_mode) || tmt_sha256_fd_hex(fd, m->source_sha256, tmt_runner_interrupted))
+      m->source_sha256[0] = 0;
+    if (fd >= 0) close(fd);
+  }
+}
+
 static bool mutant_baseline_reached(const tmt_mutant *m, const trace_summary *base_ts) {
   if (m->site_id >= TMT_RT_MAX_SITES) return false;
   const tmt_rt_slot *slot = &base_ts->slots[m->site_id];
@@ -5386,11 +5419,24 @@ static int run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_s
                outside ? "target path escapes project root" : "out of memory checking targets");
       return 1;
     }
-    explain_selection(cfg, abs_proj, &targets, &stats->scan);
-    bool empty = !targets.count;
+    bool final = !targets.count;
+    /* A build may populate a directory, a missing literal or an unmatched glob. */
+    for (int i = 0; final && !cfg->since_rev[0] && i < cfg->include_count + cfg->line_range_count; i++) {
+      const char *name = i < cfg->include_count ? cfg->include_globs[i] : cfg->line_ranges[i - cfg->include_count].path;
+      char path[PATH_MAX];
+      snprintf(path, sizeof(path), "%s%s%s", name[0] == '/' ? "" : abs_proj, name[0] == '/' ? "" : "/", name);
+      struct stat st;
+      if (is_glob_pattern(name) || stat(path, &st) || S_ISDIR(st.st_mode)) final = false;
+    }
+    if (!cfg->include_count && !cfg->line_range_count) final = false;
+    if (final) explain_selection(cfg, abs_proj, &targets, &stats->scan);
     tfl_free(&targets);
-    if (empty) {
+    if (final) {
       if (is_empty_since_sentinel(cfg)) {
+        tmt_candidates_warn_unmatched(cfg);
+        note_inconclusive(cfg, mutants, false, stats);
+        stats->incomplete_selection = cfg->candidates_selected && stats->incomplete > 0;
+        if (stats->incomplete) return 3;
         if (cfg->fail_on_empty || cfg->require_reached || cfg->write_baseline_path[0]) {
           fprintf(stderr, "targeted-mutation-c: %s: 0 mutants selected\n",
                   cfg->fail_on_empty ? "--fail-on-empty" : cfg->require_reached ? "--require-reached" : "--write-baseline");
@@ -5673,6 +5719,23 @@ static int run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_s
     tmt_mutant_list_free(&undo_mutants);
     if (temp_workdir) rm_rf_dir(workdir);
     return 1;
+  }
+
+  if (!undo_mutants.count && (cfg->include_count || cfg->line_range_count || cfg->exclude_count)) {
+    target_file_list targets;
+    bool outside = false;
+    int rc = collect_target_files(cfg, abs_proj, COLLECT_ALL_C_AND_H, &targets, &outside);
+    if (!rc && !outside) explain_selection(cfg, abs_proj, &targets, &stats->scan);
+    bool empty = !targets.count;
+    tfl_free(&targets);
+    if (rc || outside || (empty && !is_empty_since_sentinel(cfg))) {
+      stats->baseline_failed = true;
+      snprintf(stats->baseline_error, sizeof(stats->baseline_error), "%s",
+               rc ? "out of memory checking targets" : outside ? "target path escapes project root" :
+               "no target C/header files matched --include / --lines patterns");
+      if (temp_workdir) rm_rf_dir(workdir);
+      return 1;
+    }
   }
 
   /* 2. Collect sites from link-time manifests and/or direct AST scan (headers & --source-only) */
@@ -6059,22 +6122,6 @@ static int run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_s
     return 1;
   }
 
-  /* Mutants are sorted by source. Hash once per file before running the tests. */
-  for (size_t i = 0; i < mutants->count; i++) {
-    tmt_mutant *m = &mutants->items[i];
-    if (i && !strcmp(m->file, mutants->items[i - 1].file)) {
-      memcpy(m->source_sha256, mutants->items[i - 1].source_sha256, sizeof(m->source_sha256));
-      continue;
-    }
-    char path[PATH_MAX];
-    int n = snprintf(path, sizeof(path), "%s/%s", abs_proj, m->file);
-    int fd = n < 0 || (size_t)n >= sizeof(path) ? -1 : open(path, O_RDONLY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC);
-    struct stat st;
-    if (fd < 0 || fstat(fd, &st) || !S_ISREG(st.st_mode) || tmt_sha256_fd_hex(fd, m->source_sha256, tmt_runner_interrupted))
-      m->source_sha256[0] = 0;
-    if (fd >= 0) close(fd);
-  }
-
   /* Reject source-replay mutants when --test-cmd is omitted (would run empty shell command) */
   if (!is_source_only && mutants->count) {
     check_included_sources(mutants, abs_proj, workdir, build_id, cfg->quiet);
@@ -6106,6 +6153,9 @@ static int run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_s
     tmt_site_list_free(&sites);
     return 1;
   }
+
+  hash_mutant_sources(mutants, abs_proj, is_source_only, false);
+  if (cfg->report_only) hash_mutant_sources(mutants, abs_proj, is_source_only, true);
 
   /* 3. Check that the baseline passes, and collect traces if any mutant needs a probe */
   trace_summary base_ts;
@@ -6199,7 +6249,7 @@ static int run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_s
     print_copy_check(cfg, "preflight");
     (void)tmt_source_replay_take_snapshot(cfg, abs_proj, workdir);
     int rc = tmt_source_replay_check_copy(cfg, abs_proj, workdir, cfg->baseline_timeout_sec,
-                                          "--baseline-timeout", NULL, 0, false, &seconds, NULL, 0,
+                                          "--baseline-timeout", NULL, NULL, 0, false, &seconds, NULL, 0,
                                           stats->baseline_error, sizeof(stats->baseline_error));
     tmt_source_replay_drop_snapshot();
     if (rc) {
@@ -6615,21 +6665,6 @@ static int run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_s
     }
   }
 
-  if (cfg->skip_killed_from[0] && !cfg->report_only) {
-    int reused = tmt_prior_kills(cfg->skip_killed_from, mutants, stats->baseline_error, sizeof(stats->baseline_error));
-    if (reused < 0) {
-      stats->baseline_failed = true;
-      trace_summary_free(&base_ts);
-      sb_free(&formatted_tf_cmd);
-      free(tf_cov);
-      tmt_site_list_free(&sites);
-      if (temp_workdir) rm_rf_dir(workdir);
-      return 1;
-    }
-    stats->avoided_replays += (uint32_t)reused;
-    if (!cfg->quiet) fprintf(stderr, "[tmtc] --skip-killed-from: reused %d kills\n", reused);
-  }
-
   double mutant_timeout = replay_timeout(cfg->timeout_sec, stats->baseline_sec);
   double sanitizer_replay_timeout = 0.0;
 
@@ -6660,6 +6695,28 @@ static int run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_s
     sanitizer_cfg->timeout_as_killed = false;
   }
 
+  const char *snapshot = NULL;
+  if (!cfg->report_only && (any_source_replay_needed || cfg->audit_count > 0 || skip_proj_baseline || sanitizer_cfg || cfg->proof_cmd[0]))
+    snapshot = tmt_source_replay_take_snapshot(cfg, abs_proj, workdir);
+  if (!cfg->report_only) hash_mutant_sources(mutants, snapshot, is_source_only, true);
+
+  if (cfg->skip_killed_from[0] && !cfg->report_only) {
+    int reused = tmt_prior_kills(cfg->skip_killed_from, mutants, stats->baseline_error, sizeof(stats->baseline_error));
+    if (reused < 0) {
+      tmt_source_replay_drop_snapshot();
+      free(sanitizer_cfg);
+      stats->baseline_failed = true;
+      trace_summary_free(&base_ts);
+      sb_free(&formatted_tf_cmd);
+      free(tf_cov);
+      tmt_site_list_free(&sites);
+      if (temp_workdir) rm_rf_dir(workdir);
+      return 1;
+    }
+    stats->avoided_replays += (uint32_t)reused;
+    if (!cfg->quiet) fprintf(stderr, "[tmtc] --skip-killed-from: reused %d kills\n", reused);
+  }
+
   /* The baseline ran in the project itself. With paths left out of the build copies, check that
      the unmutated project still builds and passes there before blaming any mutant. With a
      sanitizer build, check that the unmutated project passes in it before survivors are re-run
@@ -6677,12 +6734,9 @@ static int run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_s
   if (sanitizer_cfg) san_touch = touch_list(mutants, &nsan, keep_sanitizer, &sctx);
   /* Without its list a check cannot run, and a failure of the copy itself would be blamed on mutants */
   bool touch_oom = (want_copy && !copy_touch) || (sanitizer_cfg && !san_touch);
+  tmt_copy_failure copy_failure = {0};
   bool check_copy = ncopy > 0 || skip_proj_baseline;
   bool check_sanitizer = nsan > 0;
-  /* A copy that cannot be made says so in its check */
-  if (check_copy || check_sanitizer || (cfg->proof_cmd[0] && !cfg->report_only)) {
-    (void)tmt_source_replay_take_snapshot(cfg, abs_proj, workdir);
-  }
   if (!check_copy && !check_sanitizer && !touch_oom) {
     free(copy_touch);
     free(san_touch);
@@ -6700,7 +6754,7 @@ static int run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_s
       char *log = cfg->outputs_log[0] ? tmt_read_file(cfg->outputs_log, &log_len) : NULL;
       size_t standing = count_standing_outputs(log, NULL);
       print_copy_check(cfg, "source");
-      copy_rc = tmt_source_replay_check_copy(cfg, abs_proj, workdir, copy_limit, copy_flag,
+      copy_rc = tmt_source_replay_check_copy(cfg, abs_proj, workdir, copy_limit, copy_flag, &copy_failure,
                                              ncopy > 0 ? copy_touch : NULL, ncopy,
                                              false, &copy_test_sec, NULL, 0, stats->baseline_error, sizeof(stats->baseline_error));
       const char *overwritten = NULL;
@@ -6729,7 +6783,7 @@ static int run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_s
       double test_sec = 0;
       print_copy_check(sanitizer_cfg, "sanitizer");
       copy_rc = tmt_source_replay_check_copy(sanitizer_cfg, abs_proj, workdir, sanitizer_baseline_limit,
-                                             "--sanitizer-baseline-timeout", san_touch, nsan, true,
+                                             "--sanitizer-baseline-timeout", NULL, san_touch, nsan, true,
                                              &test_sec, stats->sanitizer_baseline_log, sizeof(stats->sanitizer_baseline_log),
                                              stats->baseline_error, sizeof(stats->baseline_error));
       if (copy_rc == 0) {
@@ -6752,7 +6806,8 @@ static int run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_s
       char clean[sizeof(stats->incomplete_reason)];
       tmt_sanitize_terminal(stats->incomplete_reason, clean, sizeof(clean));
       fprintf(stderr, "targeted-mutation-c: error: %s\n", clean);
-      refuse_copies(mutants, &cctx, strstr(clean, "ran past their time limit") != NULL, stats->incomplete_reason);
+      refuse_copies(mutants, &cctx, copy_failure.timed_out,
+                    copy_failure.detail[0] ? copy_failure.detail : stats->incomplete_reason);
     }
     free(copy_touch);
     free(san_touch);
@@ -6809,7 +6864,7 @@ static int run_analyze(const tmt_config *cfg_in, tmt_mutant_list *mutants, tmt_s
         for (size_t s = 0; s < TMT_RT_MAX_SITES; s++) boundary_by_site[s] = -1;
         for (size_t j = 0; j < mutants->count; j++) {
           const tmt_mutant *rm = &mutants->items[j];
-          if (rm->rule == TMT_RULE_CMP_BOUNDARY && rm->probe_eligible && rm->site_id < TMT_RT_MAX_SITES) {
+          if (strcmp(rm->evidence, "prior-report") && rm->rule == TMT_RULE_CMP_BOUNDARY && rm->probe_eligible && rm->site_id < TMT_RT_MAX_SITES) {
             boundary_by_site[rm->site_id] = (int)j;
           }
         }

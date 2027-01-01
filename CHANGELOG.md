@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.29.0 (unreleased)
+
+- `--skip-killed-from` now reuses eligible kills from trusted JSON reports for matching sources and mutations. It does not compare the test suite, dependencies or build options.
+- Diagnose unmatched selections individually after generated sources are available. Empty Git selections still enforce explicit candidate checks.
+- Preserve late writes by copy build fixtures and report bounded failure logs with output tails. Copy timeouts use the command result independently of its output.
+
 ## 0.28.0 (2026-12-29)
 
 ### Changed

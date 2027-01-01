@@ -89,11 +89,16 @@ static char *read_stream(const char *path, size_t *len) {
 /* ---- A report: one JSON object (--format json), or a summary and findings on lines of their own
    (jsonl; a finding may span lines, as jq prints them) ---- */
 
+static int compare_prior_id(const void *a, const void *b) {
+  tmt_mutant *const *left = a, *const *right = b;
+  return strcmp((*left)->id, (*right)->id);
+}
+
 typedef struct report_reader_s {
   const char *p; /* NUL-terminated */
   tmt_config *cfg;
   tmt_mutant_list *prior_targets;
-  size_t next_target;
+  tmt_mutant **by_id;
   size_t findings, selected;
   size_t held;     /* findings ignored as code that sends signals, and not selected */
   const char *end; /* of the last object at the root */
@@ -222,7 +227,7 @@ static bool read_array(report_reader *r, report_place place, int depth) {
 
 static bool read_object(report_reader *r, report_place place, int depth) {
   static const char *const fields[] = {"source_sha256", "file", "rule", "original", "replacement",
-                                       "line", "col", "rule_id", "mut_op_or_mode", "param_u64"};
+                                       "line", "col", "rule_id", "mut_op_or_mode", "param_u64", "evidence"};
   enum { FIELD_COUNT = sizeof(fields) / sizeof(fields[0]) };
   json_text values[FIELD_COUNT] = {0};
   json_text id = {0}, verdict = {0}, type = {0}, detail = {0};
@@ -297,15 +302,22 @@ static bool read_object(report_reader *r, report_place place, int depth) {
     if (place != PLACE_FINDING || !id.at || !verdict.at) return false;
     uint32_t previous = verdict_of(verdict);
     if (previous != TMT_V_KILLED || !values[0].at) return true;
-    /* Reports normally follow source order. A different shard or order may wrap the search. */
-    for (size_t n = 0; n < r->prior_targets->count; n++) {
-      tmt_mutant *m = &r->prior_targets->items[r->next_target];
-      if (++r->next_target == r->prior_targets->count) r->next_target = 0;
-      if (!text_is(id, m->id) || !m->source_sha256[0] || m->rule == TMT_RULE_PR_REVERT) continue;
+    json_text evidence = values[FIELD_COUNT - 1];
+    if (!text_is(evidence, "\"source-replay\"") && !text_is(evidence, "\"replayed\"") &&
+        !text_is(evidence, "\"replayed-crash\"") && !text_is(evidence, "\"observed\"")) return true;
+    size_t lo = 0, hi = r->prior_targets->count;
+    while (lo < hi) {
+      size_t mid = lo + (hi - lo) / 2;
+      tmt_mutant *m = r->by_id[mid];
+      int cmp = strncmp(m->id, id.at, id.len);
+      if (!cmp && strlen(m->id) > id.len) cmp = 1;
+      if (cmp < 0) { lo = mid + 1; continue; }
+      if (cmp > 0) { hi = mid; continue; }
+      if (!m->source_sha256[0] || m->rule == TMT_RULE_PR_REVERT) break;
       const char *strings[] = {m->source_sha256, m->file, tmt_rule_name(m->rule), m->original, m->replacement};
       const uint64_t numbers[] = {m->line, m->col, m->rule, m->mut_op_or_mode, m->param_u64};
       bool same_source = false, same_mutation = true;
-      for (int k = 0; k < FIELD_COUNT; k++) {
+      for (int k = 0; k < FIELD_COUNT - 1; k++) {
         tmt_strbuf expected;
         sb_init(&expected);
         if (k < 5) sb_append_json_escaped(&expected, strings[k]);
@@ -351,7 +363,18 @@ int tmt_prior_kills(const char *path, tmt_mutant_list *mutants, char *err, size_
   size_t len = 0;
   char *buf = read_stream(path, &len);
   report_reader r = {.p = buf, .prior_targets = mutants};
+  if (mutants->count) {
+    r.by_id = calloc(mutants->count, sizeof(*r.by_id));
+    if (!r.by_id) {
+      free(buf);
+      snprintf(err, cap, "out of memory indexing prior kills");
+      return -1;
+    }
+    for (size_t i = 0; i < mutants->count; i++) r.by_id[i] = &mutants->items[i];
+    qsort(r.by_id, mutants->count, sizeof(*r.by_id), compare_prior_id);
+  }
   bool valid = buf && !memchr(buf, 0, len) && read_value(&r, PLACE_ROOT, 0) && r.whole && !*r.p;
+  free(r.by_id);
   free(buf);
   if (!valid) {
     snprintf(err, cap, "--skip-killed-from: cannot read a complete JSON report from '%.300s'", path);

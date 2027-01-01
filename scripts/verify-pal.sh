@@ -177,6 +177,7 @@ while IFS=: read -r fn edit; do
   [ -f "$scratch/broken_$fn/$module.fst" ] || module=FuncImpl_$fn # one with a loop
   echo "$scratch/broken_$fn $module fail" >> "$scratch/broken_jobs"
 done <<'EOF_BROKEN'
+tmt_reuse_kill:s/return previous == TMT_V_KILLED .*;/return same_mutation;/
 tmt_signal_use:s/if (called) return true;/if (called) return !idle;/
 tmt_signal_plan:s/^  return TMT_SIGNAL_REFUSE_RUN;/  return TMT_SIGNAL_RUN_ALL;/
 tmt_site_recorded:s/return site - first < count;/return site - first <= count;/

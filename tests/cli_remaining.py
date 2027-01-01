@@ -577,7 +577,7 @@ def section_d6():
     root = project("leftover", lib_files)
     base = os.path.join(scratch, "leftover-tmp")
     os.makedirs(base)
-    made = ["femu-exec-kp8yd0i2", "femu-exec-xb_7kur_", "tmt.Ab12Cd", "tmt-c-Xy12Zq", "tmt-c-outputs-Qw34Er", "plain.txt"]
+    made = ["femu-exec-kp8yd0i2", "femu-exec-xb_7kur_", "tmt.Ab12Cd", "tmt-c-Xy12Zq", "tmt-c-outputs-Qw34Er", "tmt-baseline-Kl89Rs", "plain.txt"]
     mk = " ".join(f'"{base}/{n}"' for n in made)
     res = run([tmtc, "analyze", "--dir", root, "--no-config", "--format", "json", "--timeout-as-killed",
                "--build-cmd", "$CC -std=c11 main.c lib.c -o app",
@@ -954,7 +954,7 @@ def section_d22():
     # A link of archives alone gets the runtime and the archive's sites
     _, rp, res = judged("archive-only", "$CC -c foo.c -o foo.o && $CC -c main.c -o main.o && ar rcs libfoo.a foo.o && "
                                         "ar rcs libmain.a main.o && $CC -o app libmain.a libfoo.a")
-    assert rp["summary"]["sites"] >= 1 and rp["summary"]["killed"] >= 1 and rp["summary"]["incomplete"] == 0, (rp["summary"], res.stderr[-400:])
+    assert rp["summary"]["sites"] >= 1 and rp["summary"]["killed"] >= 1 and rp["summary"]["incomplete"] == 0, (rp["summary"], [(m["verdict"], m.get("detail")) for m in rp["findings"]], res.stderr)
     # A link that fails after the archive was made: the archive is removed all the same
     judged("archive-failed-link", "$CC -c foo.c -o foo.o && ar rcs libfoo.a foo.o && $CC main.c -L. -lfoo -lnosuchlib -o app")
     # Clang LTO: the members are bitcode, where the marker is not spelled out
@@ -1307,7 +1307,7 @@ def section_d26():
                       f"sleep 3; test -f {alive}.{key}", "--source-only")
     assert rp and rp["evaluation"] == "complete" and rp["summary"]["survived"] >= 1 and \
         not any(f["verdict"] == "killed" for f in rp["findings"]), \
-        ([(f["replacement"], f["verdict"]) for f in rp["findings"]], res.stderr[-400:])
+        ([(f["replacement"], f["verdict"], f.get("detail")) for f in rp["findings"]], res.stderr)
     # A compiler that crashes in a compound make recipe is no mutant that fails to compile
     root = project("make-segv", dict(lib, Makefile=(
         "app: main.c foo.c\n\t@case \"$$PWD\" in */iso-*) sh -c 'kill -SEGV $$$$';; esac && "
@@ -1406,7 +1406,7 @@ def section_d27():
                    "--build-cmd", "$CC main.c foo.c bar.c -o app", "--test-cmd", "./app", "foo.c", "bar.c"], env=env)
         rp = json.loads(res.stdout)
         assert rp["evaluation"] == "complete" and rp["summary"]["incomplete"] == 0 and rp["summary"]["source_replays"] >= 4, \
-            (mode, rp["summary"], res.stderr[-400:])
+            (mode, rp["summary"], [(m["verdict"], m.get("detail")) for m in rp["findings"]], res.stderr)
     # A compiler aborting in a direct recipe: make says "Abort trap: 6" (macOS) or "Aborted"
     root = project("make-abort", dict(lib, Makefile=(
         "app: main.c foo.c\n\t@case \"$$PWD\" in */iso-*) kill -ABRT $$$$;; esac; $(CC) main.c foo.c bar.c -o app\n")))

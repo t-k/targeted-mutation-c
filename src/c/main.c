@@ -128,7 +128,7 @@ static void print_help(void) {
     "  -v, --verbose                 List survivors --baseline hides in the text report too\n"
     "  --markdown-summary            Markdown with the gaps folded in <details> (stdout default: markdown)\n"
     "  --jsonl-out / --sarif-out / --markdown-out / --html-out <FILE>  Write that report to a file too\n"
-    "  --skip-killed-from <FILE>     Reuse JSON kills for identical source and mutation (analyze)\n"
+    "  --skip-killed-from <FILE>     Trust prior JSON kills for identical source and mutation (tests and dependencies unchecked)\n"
     "  --list                        Same as the list subcommand\n\n"
     "Accepted for parity with the other TMT tools; they change nothing in tmtc (a note on stderr says so):\n"
     "  --no-weakened-tests, --audit-ignores, --ignore-likely-equivalent, --timeout-recheck <serial|none>,\n"
@@ -308,7 +308,7 @@ int main(int argc, char **argv) {
         uint32_t v = mutants.items[i].verdict;
         if (v != TMT_V_IGNORED && v != TMT_V_UNREACHED && v != TMT_V_NON_VIABLE) why = mutants.items[i].detail;
       }
-      char clean[300];
+      char clean[sizeof(stats.incomplete_reason)];
       tmt_sanitize_terminal(why, clean, sizeof(clean));
       fprintf(stderr, "targeted-mutation-c: error: no mutant could be judged (%u incomplete)%s%s\n", stats.incomplete,
               clean[0] ? ": " : "", clean);
