@@ -1,6 +1,6 @@
 --------------------------- MODULE TimeoutGroup ---------------------------
 EXTENDS Naturals
-CONSTANTS Escalate, KeepReader, VerifyGroup
+CONSTANTS Escalate, KeepReader, VerifyGroup, FileStdout
 VARIABLES stage, shell, child, grace, group, reader, pending
 vars == <<stage, shell, child, grace, group, reader, pending>>
 Init == /\ stage = "launch" /\ shell = TRUE /\ child = TRUE /\ grace = 2
@@ -15,7 +15,10 @@ Retry == /\ stage = "retry" /\ group' \in BOOLEAN
          /\ UNCHANGED <<shell, child, grace, reader, pending>>
 BuildDone == /\ stage = "running" /\ stage' = "test" /\ shell' = FALSE
              /\ reader' = KeepReader /\ UNCHANGED <<child, grace, group, pending>>
-LateWrite == /\ stage = "test" /\ stage' = "done" /\ reader' = FALSE
+\* The first test exits. Its fixture keeps the file open during the next test.
+TestDone == /\ stage = "test" /\ stage' = "nextTest"
+            /\ reader' = FileStdout /\ UNCHANGED <<shell, child, grace, group, pending>>
+LateWrite == /\ stage = "nextTest" /\ stage' = "done" /\ reader' = FALSE
              /\ child' = FALSE /\ UNCHANGED <<shell, grace, group, pending>>
 Term == /\ stage = "running" /\ stage' = "term"
         /\ shell' \in BOOLEAN /\ child' \in BOOLEAN
@@ -36,10 +39,10 @@ Deliver == /\ stage = "reaping" /\ pending /\ pending' = FALSE /\ child' = FALSE
            /\ UNCHANGED <<stage, shell, grace, group, reader>>
 Reap == /\ stage = "reaping" /\ ~pending /\ stage' = "timeout"
         /\ reader' = FALSE /\ UNCHANGED <<shell, child, grace, group, pending>>
-Next == Launch \/ Retry \/ BuildDone \/ LateWrite \/ Term \/ Wait \/ Kill \/ Fallback \/ Deliver \/ Reap
+Next == Launch \/ Retry \/ BuildDone \/ TestDone \/ LateWrite \/ Term \/ Wait \/ Kill \/ Fallback \/ Deliver \/ Reap
 Spec == Init /\ [][Next]_vars /\ WF_vars(Next)
 NoOrphan == stage = "timeout" => ~shell /\ ~child
-CanWrite == stage = "test" => child /\ reader
+CanWrite == stage \in {"test", "nextTest"} => child /\ reader
 Grouped == stage = "running" => group
 Terminates == <>(stage \in {"timeout", "done", "refused"})
 =============================================================================

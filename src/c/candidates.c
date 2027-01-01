@@ -13,6 +13,7 @@
 #include <limits.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 
 #define ID_MAX (sizeof(((tmt_candidate *)0)->prefix) - 1)
 #define REPORT_DEPTH_MAX 64
@@ -230,7 +231,7 @@ static bool read_object(report_reader *r, report_place place, int depth) {
                                        "line", "col", "rule_id", "mut_op_or_mode", "param_u64", "evidence"};
   enum { FIELD_COUNT = sizeof(fields) / sizeof(fields[0]) };
   json_text values[FIELD_COUNT] = {0};
-  json_text id = {0}, verdict = {0}, type = {0}, detail = {0};
+  json_text evaluation = {0}, id = {0}, verdict = {0}, type = {0}, detail = {0};
   bool has_id = false, has_verdict = false, has_type = false, has_findings = false, has_total = false;
   unsigned long long total = 0;
   r->p++;
@@ -249,6 +250,11 @@ static bool read_object(report_reader *r, report_place place, int depth) {
     if (place != PLACE_OTHER && ((is_id && has_id) || (is_verdict && has_verdict) || (is_findings && has_findings))) {
       r->why = "gives an id, a verdict or its findings twice";
       return false;
+    }
+    if (r->prior_targets && place == PLACE_ROOT && text_is(key, "evaluation")) {
+      if (evaluation.at || !read_string(r, &evaluation) || !text_is(evaluation, "complete")) return false;
+      skip_ws(r);
+      continue;
     }
     const bool is_type = place == PLACE_ROOT && text_is(key, "type");
     if (is_type && has_type) return false;
@@ -290,6 +296,7 @@ static bool read_object(report_reader *r, report_place place, int depth) {
     return false;
   }
   if (place == PLACE_ROOT) r->end = r->p;
+  if (r->prior_targets && place == PLACE_ROOT && !evaluation.at) return false;
   if (has_findings) r->whole = true;
   if (place == PLACE_OTHER || has_findings) return true;
   if (place == PLACE_ROOT && !has_id && !has_verdict && text_is(type, "summary")) {
@@ -304,7 +311,7 @@ static bool read_object(report_reader *r, report_place place, int depth) {
     if (previous != TMT_V_KILLED || !values[0].at) return true;
     json_text evidence = values[FIELD_COUNT - 1];
     if (!text_is(evidence, "\"source-replay\"") && !text_is(evidence, "\"replayed\"") &&
-        !text_is(evidence, "\"replayed-crash\"") && !text_is(evidence, "\"observed\"")) return true;
+        !text_is(evidence, "\"replayed-crash\"")) return true;
     size_t lo = 0, hi = r->prior_targets->count;
     while (lo < hi) {
       size_t mid = lo + (hi - lo) / 2;
@@ -359,25 +366,31 @@ static bool read_value(report_reader *r, report_place place, int depth) {
   return ok;
 }
 
-int tmt_prior_kills(const char *path, tmt_mutant_list *mutants, char *err, size_t cap) {
+int tmt_prior_kills(const char *path, char **snapshot, tmt_mutant_list *mutants, char *err, size_t cap) {
   size_t len = 0;
-  char *buf = read_stream(path, &len);
+  /* Validate once before the build, then match against those same bytes. */
+  if (!*snapshot) {
+    *snapshot = read_stream(path, &len);
+    if (*snapshot && memchr(*snapshot, 0, len)) {
+      free(*snapshot);
+      *snapshot = NULL;
+    }
+  }
+  const char *buf = *snapshot;
   report_reader r = {.p = buf, .prior_targets = mutants};
   if (mutants->count) {
     r.by_id = calloc(mutants->count, sizeof(*r.by_id));
     if (!r.by_id) {
-      free(buf);
       snprintf(err, cap, "out of memory indexing prior kills");
       return -1;
     }
     for (size_t i = 0; i < mutants->count; i++) r.by_id[i] = &mutants->items[i];
     qsort(r.by_id, mutants->count, sizeof(*r.by_id), compare_prior_id);
   }
-  bool valid = buf && !memchr(buf, 0, len) && read_value(&r, PLACE_ROOT, 0) && r.whole && !*r.p;
+  bool valid = buf && read_value(&r, PLACE_ROOT, 0) && r.whole && !*r.p;
   free(r.by_id);
-  free(buf);
   if (!valid) {
-    snprintf(err, cap, "--skip-killed-from: cannot read a complete JSON report from '%.300s'", path);
+    snprintf(err, cap, "--skip-killed-from: expected a readable JSON report with evaluation=complete from '%.300s'", path);
     for (size_t i = 0; i < mutants->count; i++) {
       tmt_mutant *m = &mutants->items[i];
       if (!strcmp(m->evidence, "prior-report")) {
@@ -746,12 +759,14 @@ const char *tmt_text_signal_call(const char *text, size_t len) {
   return text && strlen(text) == len ? tmt_source_signal_call(text) : UNREADABLE;
 }
 
-static const char *signal_call_in_file(const char *abs_proj, const char *file) {
+static const char *signal_call_in_file(const char *abs_proj, const char *file, bool *missing) {
   char path[PATH_MAX];
   int n = file[0] == '/' ? snprintf(path, sizeof(path), "%s", file) : snprintf(path, sizeof(path), "%s/%s", abs_proj, file);
   if (n < 0 || (size_t)n >= sizeof(path)) return UNREADABLE;
   size_t len = 0;
   char *src = tmt_read_file(path, &len);
+  struct stat st;
+  *missing = !src && errno == ENOENT && lstat(path, &st) != 0 && errno == ENOENT;
   const char *call = tmt_text_signal_call(src, len);
   free(src);
   return call;
@@ -820,9 +835,12 @@ const char *tmt_compiled_signal_call(const tmt_compile_checks *compiled, const c
 /* What the file of the mutants from i on calls: its text now, and as each object of it was compiled (the build
    may have changed it since) */
 static const char *signal_call_of_target(const char *abs_proj, const tmt_compile_checks *compiled,
-                                         const tmt_mutant_list *mutants, size_t i) {
+                                         const tmt_mutant_list *mutants, size_t i, bool *missing) {
   const char *file = mutants->items[i].file;
-  const char *call = signal_call_in_file(abs_proj, file);
+  *missing = false;
+  const char *call = signal_call_in_file(abs_proj, file, missing);
+  /* A removed generated input still has a compile-time signal check for each probe. */
+  if (*missing && compiled) call = NULL;
   const tmt_mutant *last = NULL;
   for (; !call && compiled && i < mutants->count && strcmp(mutants->items[i].file, file) == 0; i++) {
     const tmt_mutant *m = &mutants->items[i];
@@ -843,7 +861,7 @@ uint32_t tmt_refuse_signal_targets(const tmt_config *cfg, const char *abs_proj, 
                                    tmt_mutant_list *mutants, char *err, size_t err_cap) {
   const char *last = "", *call = NULL;
   char first[700] = "";
-  bool said = false;
+  bool said = false, missing = false;
   uint32_t open = 0, refused = 0;
   for (size_t i = 0; i < mutants->count; i++) {
     tmt_mutant *m = &mutants->items[i];
@@ -851,10 +869,12 @@ uint32_t tmt_refuse_signal_targets(const tmt_config *cfg, const char *abs_proj, 
     open++;
     if (strcmp(m->file, last) != 0) { /* the mutants of a file stand together */
       last = m->file;
-      call = signal_call_of_target(abs_proj, compiled, mutants, i);
+      call = signal_call_of_target(abs_proj, compiled, mutants, i, &missing);
       said = false;
     }
     const char *why = call;
+    if (!why && missing && (!m->probe_eligible || !m->source_sha256[0] || m->rule == TMT_RULE_PR_REVERT))
+      why = UNREADABLE;
     if (!why && m->rule == TMT_RULE_PR_REVERT) why = signal_call_before(cfg, abs_proj, m->file);
     if (!why) continue;
     refused++;

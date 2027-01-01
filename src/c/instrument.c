@@ -911,6 +911,7 @@ static void push_mutant(tmt_mutant_list *out, const tmt_site *s, uint64_t build_
   m.start_off = s->start_off;
   m.end_off = s->end_off;
   snprintf(m.file, sizeof(m.file), "%s", s->file);
+  memcpy(m.source_sha256, s->source_sha256, sizeof(m.source_sha256));
   snprintf(m.enclosing_fn, sizeof(m.enclosing_fn), "%s", s->enclosing_fn);
   snprintf(m.original, sizeof(m.original), "%s", s->expr_text);
   snprintf(m.replacement, sizeof(m.replacement), "%s", repl);

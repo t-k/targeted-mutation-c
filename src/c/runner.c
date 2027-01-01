@@ -1253,7 +1253,10 @@ static int runner_exec(tmt_setup_progress *phase, const char *cmd, const char *c
     out->spawn_failed = true;
     return -1;
   }
-  if (log && (pipe(out_pipe) != 0 || fcntl(out_pipe[0], F_SETFD, FD_CLOEXEC) != 0 ||
+  /* A successful test may leave a fixture writing during later tests. Keep its
+     stdout on an unlinked file so closing our descriptor cannot cause SIGPIPE. */
+  bool file_stdout = log && log->full && !t_capture_stdout;
+  if (log && !file_stdout && (pipe(out_pipe) != 0 || fcntl(out_pipe[0], F_SETFD, FD_CLOEXEC) != 0 ||
               fcntl(out_pipe[1], F_SETFD, FD_CLOEXEC) != 0 || fcntl(out_pipe[0], F_SETFL, O_NONBLOCK) != 0)) {
     if (out_pipe[0] >= 0) { close(out_pipe[0]); close(out_pipe[1]); }
     out_pipe[0] = out_pipe[1] = -1;
@@ -1263,7 +1266,8 @@ static int runner_exec(tmt_setup_progress *phase, const char *cmd, const char *c
   /* A source rebuild's stdout goes to a file removed at once (make 2>&1 sends the signal messages
      there), read after the build. A file, not a pipe: a program the build leaves running writes
      to it later without EPIPE */
-  int out_fd = t_capture_stdout && !log ? open_scratch_file() : -1;
+  int out_fd = (file_stdout || (t_capture_stdout && !log)) ? open_scratch_file() : -1;
+  if (file_stdout && out_fd < 0) log->failed = true;
   /* Made here: a child of a process with several threads may only call async-signal-safe functions */
 #ifdef __APPLE__
   char run_dir[PATH_MAX + 32] = "", run_tmpdir[PATH_MAX + 32] = "";
@@ -1297,7 +1301,7 @@ static int runner_exec(tmt_setup_progress *phase, const char *cmd, const char *c
     free(child_envp);
     close(err_pipe[0]);
     close(err_pipe[1]);
-    if (log) { close(out_pipe[0]); close(out_pipe[1]); }
+    if (out_pipe[0] >= 0) { close(out_pipe[0]); close(out_pipe[1]); }
     if (out_fd >= 0) close(out_fd);
     out->spawn_failed = true;
     return -1;
@@ -1324,12 +1328,12 @@ static int runner_exec(tmt_setup_progress *phase, const char *cmd, const char *c
     close(err_pipe[0]);
     int devnull = open("/dev/null", O_RDONLY);
     if (devnull >= 0) { dup2(devnull, STDIN_FILENO); close(devnull); }
-    if (log) {
+    if (out_pipe[0] >= 0) {
       close(out_pipe[0]);
       if (dup2(out_pipe[1], STDOUT_FILENO) < 0) child_launch_failure(launch[1], LAUNCH_STDOUT + errno, 126);
       close(out_pipe[1]);
     } else if (out_fd >= 0) {
-      dup2(out_fd, STDOUT_FILENO);
+      if (dup2(out_fd, STDOUT_FILENO) < 0) child_launch_failure(launch[1], LAUNCH_STDOUT + errno, 126);
       close(out_fd);
     } else {
       int devnull_w = open("/dev/null", O_WRONLY);
@@ -1370,7 +1374,7 @@ static int runner_exec(tmt_setup_progress *phase, const char *cmd, const char *c
   }
 
   close(err_pipe[1]);
-  if (log) close(out_pipe[1]);
+  if (out_pipe[1] >= 0) close(out_pipe[1]);
   close(launch[1]);
   setpgid(pid, pid);
   double grace = kill_grace_sec > 0.0 ? kill_grace_sec : 0.1;
@@ -1567,6 +1571,25 @@ static int runner_exec(tmt_setup_progress *phase, const char *cmd, const char *c
   }
   if (out_fd >= 0) {
     if (t_capture_stdout) scan_file_for_signals(out_fd, out);
+    if (file_stdout && (!status_valid || !WIFEXITED(status) || WEXITSTATUS(status) || out->timed_out)) {
+      /* Read a fixed snapshot without moving a surviving writer's offset. */
+      struct stat st;
+      if (fstat(out_fd, &st)) log->failed = true;
+      else {
+        char chunk[16384];
+        for (off_t pos = 0; pos < st.st_size;) {
+          off_t remaining = st.st_size - pos;
+          size_t want = remaining < (off_t)sizeof(chunk) ? (size_t)remaining : sizeof(chunk);
+          ssize_t n = pread(out_fd, chunk, want, pos);
+          if (n < 0 && errno == EINTR) continue;
+          if (n <= 0) { log->failed = true; break; }
+          capture_chunk(log, &log->out, chunk, (size_t)n);
+          pos += n;
+          if (log->out.truncated && st.st_size - pos > (off_t)sizeof(log->out.tail))
+            pos = st.st_size - (off_t)sizeof(log->out.tail);
+        }
+      }
+    }
     /* emptied: a program the build left running writes on at its own offset, but what came
        before is not kept */
     if (ftruncate(out_fd, 0) != 0) { /* nothing more to do */ }

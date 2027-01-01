@@ -133,3 +133,61 @@ for i in range(14):
     (root / f"extra{i}.c").write_text("int x;\n")
 data, err, rc = run("list", "--since", "HEAD", "a.c")
 assert "more not scanned" in err and len(data["scan"]["diagnostics"]) >= 14, (data, err)
+
+for raw in (None, "{", '{"findings":[]}', '{"evaluation":"interrupted","findings":[]}'):
+    if raw is not None:
+        (root / "bad.json").write_text(raw)
+    data, err, rc = run("analyze", "--build-cmd", "touch unexpected; $CC a.c -o app",
+                        "--test-cmd", "./app", "--skip-killed-from", "bad.json", "a.c")
+    assert rc == 1 and "--skip-killed-from" in str(data) and not (root / "unexpected").exists(), (data, err)
+
+full = [*probe[:4], "a.c", "--deterministic", "-j", "1"]
+inherited, err, rc = run("analyze", *full, "--test-cmd", "./app")
+by_text = {m["replacement"]: m for m in inherited["findings"]}
+assert by_text["x >= 2"]["evidence"] == "observed" and by_text["x >= 2"]["verdict"] == "killed", (inherited, err)
+(root / "both.json").write_text(json.dumps(inherited))
+# Match the report validated before the build even if the build replaces it.
+data, err, rc = run("analyze", "--build-cmd", "echo '{}' > both.json; $CC a.c -o app", *full[2:],
+                    "--test-cmd", "./app || true", "--skip-killed-from", "both.json")
+by_text = {m["replacement"]: m for m in data["findings"]}
+assert by_text["x > 1"]["evidence"] == "prior-report" and by_text["x >= 2"]["verdict"] == "assertion-gap", (data, err)
+
+data, err, rc = run("analyze", *probe, "--source-only", "--test-cmd", "true", "--require-reached",
+                    "--skip-killed-from", "prior.json")
+assert rc == 1 and data["findings"][0]["evidence"] == "prior-report", (data, err)
+
+before = src.read_bytes()
+data, err, rc = run("analyze", "--build-cmd", "$CC a.c -o app && echo '/* later */' >> a.c",
+                    *probe[2:], "--test-cmd", "./app")
+assert data["findings"][0]["source_sha256"] == hashlib.sha256(before).hexdigest(), (data, err)
+(root / "changed.json").write_text(json.dumps(data))
+data, err, rc = run("analyze", *probe, "--test-cmd", "./app || true", "--skip-killed-from", "changed.json")
+assert data["findings"][0]["verdict"] == "assertion-gap", (data, err)
+
+for path, target, cleanup in [("gen.c", "gen.c", "rm gen.c"),
+                              ("node_modules/gen.c", "node_modules/*.c", "true")]:
+    build = f"mkdir -p node_modules && cp a.c {path} && $CC {path} -o app && {cleanup}"
+    data, err, rc = run("analyze", "--build-cmd", build, "--test-cmd", "./app",
+                        "--rule", "comparison-boundary", target)
+    assert rc == 0 and any(m["file"] == path and m["verdict"] == "killed" and
+                           m["source_sha256"] == hashlib.sha256(src.read_bytes()).hexdigest()
+                           for m in data["findings"]), (data, err)
+
+build = "cp a.c gen.c && echo 'extern int raise(int); void unused(void){raise(1);}' >> gen.c && $CC gen.c -o app && rm gen.c"
+data, err, rc = run("analyze", "--build-cmd", build, "--test-cmd", "./app",
+                    "--rule", "comparison-boundary", "gen.c")
+assert rc == 1 and "raise()" in err, (data, err)
+
+for name in ("unused.hpp", "foreign.inc"):
+    (root / name).write_text("this is not C!\n")
+for flags in ([], ["--source-only"]):
+    args = ["--since", "HEAD", "--build-cmd", "$CC a.c -o app", "--test-cmd", "./app", "--report-only", *flags]
+    data, err, rc = run("analyze", *args)
+    assert rc == 0 and any(m["file"] == "a.c" for m in data["findings"]), (data, err)
+    assert "foreign.inc" in err and "unused.hpp" in err, err
+    data, err, rc = run("analyze", *args, "foreign.inc")
+    assert rc == 1 and data["evaluation"] == "baseline-failed", (data, err)
+
+(root / "tmt.toml").write_text('test_files = "' + "x"*512 + '"\n')
+p = subprocess.run([exe, "list", "a.c"], cwd=root, text=True, capture_output=True)
+assert p.returncode and "test_files" in p.stderr, p

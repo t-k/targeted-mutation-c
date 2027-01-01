@@ -120,3 +120,20 @@ with tempfile.TemporaryDirectory() as tmp:
             "--clone-preflight", "--clone-include", "../dependency")
     assert p.returncode == 0 and (root / "checked").exists(), p
     assert json.loads(p.stdout)["summary"]["killed"] == 1, p
+
+with tempfile.TemporaryDirectory() as tmp:
+    root = Path(tmp)
+    (root / "a.c").write_text("int main(int x,char **v){return x>=3;}\n")
+    for name in ("a.suite", "b.suite"):
+        (root / name).touch()
+    cmd = """if mkdir first 2>/dev/null; then
+      (for i in 1 2 3 4 5 6 7 8 9 10; do test -f next && break; sleep .1; done
+       test -f next && echo late && touch alive) 2>/dev/null &
+    else
+      touch next
+      for i in 1 2 3 4 5 6 7 8 9 10; do test -f alive && break; sleep .1; done
+      test -f alive || exit 1
+    fi
+    ./app # {file}"""
+    p = run(root, "./app", "--report-only", "--test-files", "*.suite", "--test-file-cmd", cmd)
+    assert p.returncode == 0 and (root / "alive").exists(), p

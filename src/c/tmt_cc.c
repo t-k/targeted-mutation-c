@@ -1490,13 +1490,16 @@ static void record_inst_failure(const char *workdir, const char *src_path, const
 
 /* Keeps what the text about to be compiled with probes calls that sends signals, or that it calls nothing:
    tmtc checks the file after the build, which may have changed it by then. False when that cannot be written down */
-static bool record_signal_source(const char *workdir, uint64_t build_id, const tmt_site_list *sites, const char *rel_src,
+static bool record_signal_source(const char *workdir, uint64_t build_id, tmt_site_list *sites, const char *rel_src,
                                  const char *src, size_t len) {
+  char digest[65];
+  tmt_sha256_hex((const uint8_t *)src, len, digest);
   const char *call = tmt_text_signal_call(src, len);
   call = !call ? "-" : call[0] ? call : "?";
   /* assign_site_ids gives two ranges of IDs, one of them maybe empty */
   uint32_t first[2] = { UINT32_MAX, UINT32_MAX }, count[2] = { 0, 0 };
   for (size_t i = 0; i < sites->count; i++) {
+    memcpy(sites->items[i].source_sha256, digest, sizeof(digest));
     const uint32_t id = sites->items[i].site_id;
     const int k = id >= TMT_SOURCE_SITE_BASE;
     if (id < first[k]) first[k] = id;
@@ -1561,7 +1564,7 @@ static void write_obj_sidecar(const char *workdir, const char *obj_path, const s
     const tmt_site *s = &sites->items[i];
     char expr_clean[256];
     tmt_sanitize_terminal(s->expr_text, expr_clean, sizeof(expr_clean));
-    sb_appendf(&sb, "SITE2\t%u\t%u\t%u\t%u\t%u\t%u\t%u\t%u\t%u\t%u\t%u\t%u\t%u\t%u\t%u\t%u\t%u\t%u\t%016" PRIx64 "\t%s\t%s\t%s\t%s\t%u\t%u\t%s\t%s\n",
+    sb_appendf(&sb, "SITE2\t%u\t%u\t%u\t%u\t%u\t%u\t%u\t%u\t%u\t%u\t%u\t%u\t%u\t%u\t%u\t%u\t%u\t%u\t%016" PRIx64 "\t%s\t%s\t%s\t%s\t%u\t%u\t%s\t%s\t%s\n",
                s->site_id,
                s->rule, s->dom, s->op,
                s->start_off, s->end_off, s->op_start_off, s->op_end_off,
@@ -1571,7 +1574,7 @@ static void write_obj_sidecar(const char *workdir, const char *obj_path, const s
                (unsigned)s->is_unsigned, s->rhs_const_u64,
                s->file, s->enclosing_fn, expr_clean, s->ignore_spec[0] ? s->ignore_spec : "-",
                s->format_min, s->format_max, s->alt_text[0] ? s->alt_text : "-",
-               s->skip_reason[0] ? s->skip_reason : "-");
+               s->skip_reason[0] ? s->skip_reason : "-", s->source_sha256);
   }
   tmt_write_file_atomic(sc_path, sb.data ? sb.data : "", sb.len);
   char content_path[1280];

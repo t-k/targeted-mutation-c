@@ -723,7 +723,10 @@ int tmt_config_load_file(tmt_config *cfg, const char *path, char *err, size_t er
       }
     }
     else if (strcmp(k, "test_files") == 0) {
-      snprintf(cfg->test_files_glob[0], sizeof(cfg->test_files_glob[0]), "%s", v);
+      if (take_path(cfg->test_files_glob[0], sizeof(cfg->test_files_glob[0]), k, v, err, err_cap) != 0) {
+        free(buf);
+        return -1;
+      }
       cfg->test_files_count = v[0] ? 1 : 0;
     }
     else if (strcmp(k, "include") == 0) {

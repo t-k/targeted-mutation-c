@@ -110,6 +110,7 @@ typedef struct tmt_site_s {
   uint8_t is_unsigned;       /* 1 if unsigned domain */
   uint8_t ignored;           /* 1 if a tmt:ignore covers every mutant of the site */
   uint64_t rhs_const_u64;    /* constant RHS value in common type T */
+  char source_sha256[65];    /* instrumented input, empty for legacy manifests */
   char file[512];            /* project-relative or canonical path */
   char enclosing_fn[128];
   char expr_text[256];
@@ -821,7 +822,7 @@ int tmt_checkpoint_load(const char *path, const char *expected_fp,
 int tmt_checkpoint_append(const char *path, const char *fp, const tmt_mutant *m);
 
 /* source_replay.c */
-int tmt_prior_kills(const char *path, tmt_mutant_list *mutants, char *err, size_t cap);
+int tmt_prior_kills(const char *path, char **snapshot, tmt_mutant_list *mutants, char *err, size_t cap);
 void tmt_selection_note(tmt_scan_summary *scan, const char *root, const char *name, const char *why);
 int tmt_git_apply_since(tmt_config *cfg, const char *abs_proj,
                         tmt_mutant_list *undo_mutants, tmt_scan_summary *scan, char *err, size_t err_cap);
